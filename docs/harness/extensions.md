@@ -2,7 +2,7 @@
 
 ## Cross-extension event bus and settlement gate
 
-Cross-extension imports have one home per extension: `.pi/extensions/orchestrator/events.ts` owns the typed event bus (`orchestrator:run-started`, `orchestrator:runs-snapshot`, `orchestrator:run-settled`, `orchestrator:plan-settled`, `orchestrator:todo-changed`, `orchestrator:gate-decided`, `orchestrator:subagent-dispatch`) imported by `todos.ts`, `review.ts`, `session-cost/index.ts`, and `subagent/index.ts`, keeping the publisher independent of the bus and avoiding directories without entry points (which fail the manifest test for the 8 `.pi/extensions/` entry points).
+Cross-extension imports have one home per extension: `.pi/extensions/orchestrator/events.ts` owns the typed event bus (`orchestrator:run-started`, `orchestrator:runs-snapshot`, `orchestrator:run-settled`, `orchestrator:plan-settled`, `orchestrator:todo-changed`, `orchestrator:gate-decided`, `orchestrator:subagent-dispatch`) imported by `todos.ts`, `review.ts`, `session-cost/index.ts`, and `subagent/index.ts`, keeping the publisher independent of the bus and avoiding directories without entry points (which fail the manifest test for the 9 `.pi/extensions/` entry points).
 
 The settlement gate (`.pi/extensions/orchestrator/`) records a verdict as a session `custom` entry at `agent_before_settle`, publishes `orchestrator:gate-decided`, and acts only when a trusted project commits `.pi/orchestrator.json` (see `orchestrator.example.json` beside the extension). This repository intentionally commits none, so its gate is report-only.
 

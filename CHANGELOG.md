@@ -6,6 +6,10 @@ Older releases are read from their tags with `git show vX.Y.Z:CHANGELOG.md` and 
 
 ## Unreleased
 
+Added:
+
+- Bundled `web_search` using Brave Search (`BRAVE_API_KEY`) and keyless `web_fetch` using Jina Reader or direct HTTP. Disable standalone `@nbafrank/pi-webfetch` to use the bundled tools.
+
 Changed:
 
 - All six subagent roles now inherit the parent session’s model by default. Explicit model overrides still apply.

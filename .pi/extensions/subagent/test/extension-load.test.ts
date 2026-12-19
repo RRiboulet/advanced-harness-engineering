@@ -32,6 +32,7 @@ const EXTENSIONS = [
 	"../../review.ts",
 	"../../session-cost/index.ts",
 	"../../todos.ts",
+	"../../web-search.ts",
 	"../index.ts",
 ] as const;
 

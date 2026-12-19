@@ -2,7 +2,7 @@
 
 Harness engineering setup for the **`pi` coding agent**, hosted at `https://github-ct.int.automotive-wan.com/uih00686/advanced-harness-engineering`.
 
-This repository provides **31 canonical Agent Skills** ([`skills/`](skills/)), **8 `pi` extensions** (`.pi/extensions/`), and devcontainer/worktree isolation tooling (`bin/`, [`.devcontainer/`](.devcontainer/devcontainer.json)).
+This repository provides **31 canonical Agent Skills** ([`skills/`](skills/)), **9 `pi` extensions** (`.pi/extensions/`), and devcontainer/worktree isolation tooling (`bin/`, [`.devcontainer/`](.devcontainer/devcontainer.json)).
 
 ---
 
@@ -32,7 +32,7 @@ pi install /path/to/advanced-harness-engineering
 bash scripts/install.sh --instructions-only ~/.pi/agent/AGENTS.md
 ```
 
-- [`package.json`](package.json) declares all 8 entry points in `.pi/extensions/` and all 31 skills in `skills/`.
+- [`package.json`](package.json) declares all 9 entry points in `.pi/extensions/` and all 31 skills in `skills/`.
 - Use `--instructions-only` (rather than `--instructions`) so `scripts/install.sh` does not also link skills into `~/.agents/skills/`, which would collide with `pi install`.
 - **Isolated checkouts and linked worktrees:** Never combine a `git:` install with a working checkout of this repo—`pi` treats duplicate tool registration as a hard load error. See [One copy of the extensions, never two](#one-copy-of-the-extensions-never-two) below.
 
@@ -84,7 +84,7 @@ in-your-own-words ──► grilling (if coupled decisions remain)
 |---|---|
 | `docs/harness/` | `pi` deep dives: [`branches.md`](docs/harness/branches.md), [`extensions.md`](docs/harness/extensions.md), [`github-auth.md`](docs/harness/github-auth.md), [`pi-local-setup.md`](docs/harness/pi-local-setup.md), [`reviews.md`](docs/harness/reviews.md), [`skills.md`](docs/harness/skills.md), [`subagents.md`](docs/harness/subagents.md), [`testing.md`](docs/harness/testing.md), [`workflow-schema.md`](docs/harness/workflow-schema.md) |
 | [`skills/`](skills/) | 31 canonical Agent Skills (15 user-invoked, 16 model-invoked) |
-| `.pi/extensions/` | 8 `pi` extensions: `subagent`, `orchestrator`, `review`, `todos`, `jira`, `session-cost`, `mcp-servers`, `git-checkpoint` (file-level `/checkpoint`, `/undo`, and `/fork` restore) |
+| `.pi/extensions/` | 9 `pi` extensions: `web-search`, `subagent`, `orchestrator`, `review`, `todos`, `jira`, `session-cost`, `mcp-servers`, `git-checkpoint` (file-level `/checkpoint`, `/undo`, and `/fork` restore) |
 | [`.pi/settings.json`](.pi/settings.json) | Default `pi` tool config (`+codemode`, `codemode.mode: "on"`) |
 | [`instructions/AGENTS.md`](instructions/AGENTS.md) | Shared global instruction snippet injected by `scripts/install.sh --instructions-only` |
 | `bin/` | Host & container wrappers: [`devc`](bin/devc), [`pi-agent-dir`](bin/pi-agent-dir), [`pi-wrapped`](bin/pi-wrapped) |
@@ -92,6 +92,15 @@ in-your-own-words ──► grilling (if coupled decisions remain)
 | `tools/` | Node stdlib repo checkers and tooling (`skills-index.mjs`, `branch-base.mjs`, `quality-gate.mjs`, `bench/`) |
 | [`AGENTS.md`](AGENTS.md) & [`REVIEW_GUIDELINES.md`](REVIEW_GUIDELINES.md) | Repository workflow invariants, rule-enforcement table, and review rubric |
 | [`NOTICE.md`](NOTICE.md) & [`licenses/`](licenses/NOTICE.md) | Upstream attributions and license texts |
+
+### Brave web search and page fetch
+
+[Web search](.pi/extensions/web-search.ts) is bundled. Set `BRAVE_API_KEY` in the environment that launches Pi, then restart Pi. Don't put the key in repository settings.
+
+- `web_search({ query, max? })` sends the query only to Brave Search. It returns up to 5 results by default (1–20). Missing credentials and Brave errors don't trigger a search with another provider.
+- `web_fetch({ url, provider? })` works without a key. By default it sends the URL to Jina Reader, then tries a direct GET on failure. Use `provider: "direct"` or set `FETCH_PROVIDER=direct` to skip Jina.
+
+**Migrating from `@nbafrank/pi-webfetch`?** Existing tools take precedence. To use the bundled version, disable the standalone extension in `pi config` or run `pi remove npm:@nbafrank/pi-webfetch` in that profile, then reload Pi.
 
 ### Bundled MCP Servers (`mcp-servers.ts`)
 

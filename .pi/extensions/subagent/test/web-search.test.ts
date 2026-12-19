@@ -1,0 +1,127 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, test } from "node:test";
+import { validateToolArguments } from "@earendil-works/pi-ai";
+import webSearchExtension from "../../web-search.ts";
+import { createFakeHost } from "./fake-pi.ts";
+
+async function start(signal?: AbortSignal) {
+	const host = createFakeHost({ signal });
+	host.pi.getAllTools = () => [...host.tools.values()] as ReturnType<typeof host.pi.getAllTools>;
+	webSearchExtension(host.pi);
+	await host.fire("session_start");
+	return host;
+}
+
+const env = process.env;
+beforeEach(() => { process.env = { BRAVE_API_KEY: "test-token" }; });
+afterEach(() => { process.env = env; });
+
+test("web_search schema allows only Brave and one to twenty results", async () => {
+	const host = await start();
+	const parameters = host.tools.get("web_search")!.parameters;
+	const validate = (max: number, provider = "brave") => validateToolArguments(
+		{ parameters: parameters as never },
+		{ type: "toolCall", id: "search", name: "web_search", arguments: { query: "hello", max, provider } },
+	);
+	assert.doesNotThrow(() => validate(20));
+	assert.throws(() => validate(21));
+	assert.throws(() => validate(0));
+	assert.throws(() => validate(5, "duckduckgo"));
+});
+
+test("web_search sends the query and limit to Brave and returns numbered results", async (t) => {
+	const request = t.mock.method(globalThis, "fetch", async () => Response.json({
+		web: { results: [
+			{ title: "One", url: "https://example.org/1", description: "A snippet" },
+			{ title: "Two", url: "https://example.org/2" },
+		] },
+	}));
+	const host = await start();
+	const result = await host.callTool("web_search", { query: "C++ & π", max: 1 });
+	assert.equal(request.mock.callCount(), 1);
+	const [input, init] = request.mock.calls[0].arguments;
+	const url = new URL(String(input));
+	assert.equal(url.origin + url.pathname, "https://api.search.brave.com/res/v1/web/search");
+	assert.equal(url.searchParams.get("q"), "C++ & π");
+	assert.equal(url.searchParams.get("count"), "1");
+	assert.ok(!url.href.includes("test-token"));
+	assert.equal(new Headers(init?.headers).get("X-Subscription-Token"), "test-token");
+	assert.equal(init?.redirect, "error");
+	assert.deepEqual(result.details, [{ title: "One", url: "https://example.org/1", content: "A snippet" }]);
+	assert.match(result.content[0].text!, /1\. One\n   https:\/\/example.org\/1\n   A snippet/);
+});
+
+test("web_search requires a non-blank key and query before doing any network I/O", async (t) => {
+	const request = t.mock.method(globalThis, "fetch", async () => Response.json({}));
+	const host = await start();
+	await assert.rejects(host.callTool("web_search", { query: "  " }), /query/);
+	process.env.BRAVE_API_KEY = "  ";
+	await assert.rejects(host.callTool("web_search", { query: "hello" }), /BRAVE_API_KEY/);
+	assert.equal(request.mock.callCount(), 0);
+});
+
+test("Brave errors never expose response bodies or fall back to another provider", async (t) => {
+	const request = t.mock.method(globalThis, "fetch", async () => new Response("test-token", { status: 429 }));
+	const host = await start();
+	await assert.rejects(host.callTool("web_search", { query: "hello" }), { message: "Brave Search HTTP 429" });
+	request.mock.mockImplementation(async () => new Response("test-token"));
+	await assert.rejects(host.callTool("web_search", { query: "hello" }), { message: "Invalid Brave Search response" });
+	assert.equal(request.mock.callCount(), 2);
+});
+
+test("web_search defaults to five, handles empty results and passes through cancellation", async (t) => {
+	const request = t.mock.method(globalThis, "fetch", async () => Response.json({ web: { results: [] } }));
+	const controller = new AbortController();
+	const host = await start(controller.signal);
+	const result = await host.callTool("web_search", { query: "hello", provider: "brave" });
+	assert.deepEqual(result.details, []);
+	assert.match(result.content[0].text!, /No web results/);
+	const [input, init] = request.mock.calls[0].arguments;
+	assert.equal(new URL(String(input)).searchParams.get("count"), "5");
+	controller.abort();
+	assert.equal(init?.signal?.aborted, true);
+});
+
+test("web_fetch stays keyless and falls back from Jina to the original URL without Brave headers", async (t) => {
+	delete process.env.BRAVE_API_KEY;
+	const request = t.mock.method(globalThis, "fetch", async () => new Response("", { status: 503 }));
+	request.mock.mockImplementationOnce(async () => new Response(
+		'<html><title>A &amp; B</title><p>Hello</p><a href="/next">Next</a></html>',
+		{ headers: { "content-type": "text/html" } },
+	), 1);
+	const host = await start();
+	const result = await host.callTool("web_fetch", { url: "https://example.org/a" });
+	assert.deepEqual(request.mock.calls.map(({ arguments: [url] }) => String(url)), [
+		"https://r.jina.ai/https://example.org/a", "https://example.org/a",
+	]);
+	for (const { arguments: [, init] } of request.mock.calls) {
+		assert.ok(!new Headers(init?.headers).has("X-Subscription-Token"));
+	}
+	assert.match(result.content[0].text!, /# A & B[\s\S]*Hello[\s\S]*Linked pages:\n- https:\/\/example.org\/next/);
+});
+
+test("web_fetch direct never contacts Jina and rejects non-web URLs", async (t) => {
+	const request = t.mock.method(globalThis, "fetch", async () => new Response("page body"));
+	const host = await start();
+	await assert.rejects(host.callTool("web_fetch", { url: "file:///etc/hosts" }), /http/i);
+	await host.callTool("web_fetch", { url: "https://example.org/", provider: "direct" });
+	assert.equal(request.mock.callCount(), 1);
+	assert.equal(String(request.mock.calls[0].arguments[0]), "https://example.org/");
+	assert.ok(!new Headers(request.mock.calls[0].arguments[1]?.headers).has("X-Subscription-Token"));
+});
+
+test("a bad FETCH_PROVIDER setting never silently sends a URL to Jina", async (t) => {
+	process.env.FETCH_PROVIDER = "dircet";
+	const request = t.mock.method(globalThis, "fetch", async () => new Response("page body"));
+	const host = await start();
+	await assert.rejects(host.callTool("web_fetch", { url: "https://example.org/" }), /FETCH_PROVIDER/);
+	assert.equal(request.mock.callCount(), 0);
+});
+
+test("session_start leaves existing tools alone, including a standalone pi-webfetch install", async () => {
+	const host = createFakeHost();
+	host.pi.getAllTools = () => [{ name: "web_search" }, { name: "web_fetch" }] as ReturnType<typeof host.pi.getAllTools>;
+	webSearchExtension(host.pi);
+	await host.fire("session_start");
+	assert.deepEqual(host.toolOrder, []);
+});
