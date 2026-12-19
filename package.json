@@ -1,0 +1,55 @@
+{
+  "name": "advanced-harness-engineering",
+  "version": "4.1.1",
+  "private": true,
+  "type": "module",
+  "description": "pi coding agent skills, extensions, and orchestration guardrails: subagent delegation, todos, review, Jira/MCP integrations, a coding skill stack, and changelog and commit workflow skills.",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      ".pi/extensions/git-checkpoint.ts",
+      ".pi/extensions/jira/index.ts",
+      ".pi/extensions/mcp-servers.ts",
+      ".pi/extensions/orchestrator/index.ts",
+      ".pi/extensions/review.ts",
+      ".pi/extensions/session-cost/index.ts",
+      ".pi/extensions/todos.ts",
+      ".pi/extensions/subagent/index.ts"
+    ],
+    "skills": [
+        "skills/architect",
+        "skills/arena",
+        "skills/benchmark-checklist",
+        "skills/blast-radius",
+        "skills/commit",
+        "skills/delegation-playbook",
+        "skills/devcontainer",
+        "skills/diagnosing-bugs",
+        "skills/github",
+        "skills/grilling",
+        "skills/handoff",
+        "skills/idempotent-operations",
+        "skills/implement",
+        "skills/implement-spec",
+        "skills/in-your-own-words",
+        "skills/interrogate",
+        "skills/librarian",
+        "skills/prevent-recurrence",
+        "skills/prove-it-works",
+        "skills/recall",
+        "skills/retro",
+        "skills/review-change",
+        "skills/show-me-your-work",
+        "skills/tdd",
+        "skills/tmux",
+        "skills/to-spec",
+        "skills/to-tickets",
+        "skills/update-changelog",
+        "skills/verify-app",
+        "skills/worktree",
+        "skills/writing-for-agents"
+    ]
+  }
+}

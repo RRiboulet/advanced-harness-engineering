@@ -1,0 +1,2116 @@
+// Tests for tools/bench/run.mjs's workspace resolution, through the CLI.
+//
+// Risk covered: every task file hardcoded one machine's agent directory as its
+// `repo`, so the recorded set ran nowhere else — not in this repository's own
+// container, not on CI — while the README promised a `--repo` override the
+// runner did not have. So the contract asserted here is the CLI's: what the
+// effective repo is, which of `--repo` / the task's own field wins, and which
+// broken workspace the runner refuses to run rather than quietly skipping.
+//
+// Resolution is asserted on `--list` because that is the catalogue view: it
+// prints and exits without touching the filesystem, which is why it works before
+// the fixture worktrees exist (they do not exist in a fresh checkout). The
+// failure cases are asserted on `--dry-run`, which resolves *and* validates —
+// the same preflight a real run uses, so the assertion covers what a real run
+// would do without spending a token. Nothing here starts a cell.
+//
+// Fixtures are real `git init` repositories in the OS temp dir, under the same
+// isolated git environment `tools/branch-base.test.mjs` uses, so a developer's
+// own git config cannot change the answer.
+
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { resolveRepo } from "./lib/tasks.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(HERE, "../..");
+const CLI = path.join(HERE, "run.mjs");
+
+const SCRATCH = [];
+after(() => {
+	for (const dir of SCRATCH) rmSync(dir, { recursive: true, force: true });
+});
+
+function scratchDir(prefix) {
+	const dir = mkdtempSync(path.join(os.tmpdir(), `bench-run-${prefix}-`));
+	SCRATCH.push(dir);
+	return dir;
+}
+
+// Deterministic, isolated git: no user config, no credential prompts, fixed
+// identity, and no inherited GIT_* variable pointing at the wrong repository.
+function isolatedEnv() {
+	const env = {};
+	for (const [key, value] of Object.entries(process.env)) {
+		if (!key.startsWith("GIT_")) env[key] = value;
+	}
+	return {
+		...env,
+		GIT_CONFIG_GLOBAL: "/dev/null",
+		GIT_CONFIG_SYSTEM: "/dev/null",
+		GIT_TERMINAL_PROMPT: "0",
+		GIT_AUTHOR_NAME: "bench run test",
+		GIT_AUTHOR_EMAIL: "bench-run@example.invalid",
+		GIT_COMMITTER_NAME: "bench run test",
+		GIT_COMMITTER_EMAIL: "bench-run@example.invalid",
+	};
+}
+
+const ENV = isolatedEnv();
+
+function git(cwd, ...args) {
+	const result = spawnSync("git", args, { cwd, encoding: "utf8", env: ENV });
+	assert.equal(result.status, 0, `git ${args.join(" ")} failed: ${result.stderr}`);
+	return result.stdout.trim();
+}
+
+/** A clean git work tree with one commit — the shape `--repo` must accept. */
+function cleanRepo() {
+	const dir = scratchDir("clean");
+	git(dir, "init", "-q");
+	writeFileSync(path.join(dir, "README.md"), "# fixture\n");
+	git(dir, "add", "README.md");
+	git(dir, "commit", "-q", "-m", "fixture");
+	return dir;
+}
+
+function run(args, env = ENV) {
+	const result = spawnSync(process.execPath, [CLI, ...args], { cwd: REPO_ROOT, encoding: "utf8", env });
+	return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+/**
+ * Create an isolated env with a zero-token stub `pi` executable on PATH.
+ * `handlerBody` is JS executed inside the stub with `process.cwd()`, `process.env`,
+ * and `process.argv` available; by default it emits valid `pi --mode json` JSONL.
+ */
+function stubPiEnv(handlerBody = "") {
+	const binDir = scratchDir("stub-pi-bin");
+	writeFileSync(path.join(binDir, "package.json"), '{"type":"commonjs"}\n');
+	const piPath = path.join(binDir, "pi");
+	const script = `#!/usr/bin/env node
+${handlerBody}
+console.log(JSON.stringify({ type: "agent_start" }));
+console.log(JSON.stringify({
+  type: "message_end",
+  message: {
+    role: "assistant",
+    content: [{ type: "text", text: "stub-ok" }],
+    usage: { totalTokens: 42, cost: { total: 0.001 } },
+  },
+}));
+console.log(JSON.stringify({ type: "turn_end", message: { role: "assistant" }, toolResults: [] }));
+console.log(JSON.stringify({ type: "agent_settled", aborted: false }));
+`;
+	writeFileSync(piPath, script);
+	chmodSync(piPath, 0o755);
+	return { ...ENV, PATH: `${binDir}${path.delimiter}${ENV.PATH}` };
+}
+
+/** `--list` prints `id\trepo\ttimeout ms` per task, then one `models\t...` line. */
+function listRows(stdout) {
+	const rows = new Map();
+	for (const line of stdout.split("\n")) {
+		const cells = line.split("\t");
+		if (cells.length >= 3 && cells[0] !== "models") rows.set(cells[0], { repo: cells[1], timeoutMs: cells[2] });
+	}
+	return rows;
+}
+
+// A fresh --out per run: without one, a stored result under the default
+// tools/bench/results would put the head-hash cell in skip scope, and the
+// preflight refusals below assert on cells that will actually run.
+function dryRunArgs() {
+	return ["--state", "baseline", "--tasks", "head-hash", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--dry-run", "--out", scratchDir("dry-run-out")];
+}
+
+test("every recorded task repo resolves inside this repository, not one machine's agent directory", () => {
+	const { status, stdout, stderr } = run(["--list"]);
+	assert.equal(status, 0, stderr);
+	const rows = listRows(stdout);
+	assert.equal(rows.size, 14, "expected all 14 task definitions");
+
+	for (const [id, row] of rows) {
+		assert.ok(path.isAbsolute(row.repo), `${id}: ${row.repo} is not absolute`);
+		assert.ok(
+			row.repo === REPO_ROOT || row.repo.startsWith(`${REPO_ROOT}${path.sep}`),
+			`${id} resolves outside the repository (${row.repo}), so the recorded set is not portable`,
+		);
+	}
+
+	// The relative form, resolved: the same two fixture worktrees the tasks mean.
+	assert.equal(rows.get("head-hash").repo, path.join(REPO_ROOT, ".worktrees", "bench-fixture"));
+	assert.equal(rows.get("count-extensions").repo, path.join(REPO_ROOT, ".worktrees", "bench-fixture"));
+	assert.equal(rows.get("tdd-cli-flag").repo, path.join(REPO_ROOT, ".worktrees", "bench-tdd-baseline"));
+});
+
+test("--list shows the effective repo, and --repo wins over every task's own field", () => {
+	const override = cleanRepo();
+	const { status, stdout, stderr } = run(["--list", "--repo", override]);
+	assert.equal(status, 0, stderr);
+	const rows = listRows(stdout);
+	assert.equal(rows.size, 14);
+	for (const [id, row] of rows) assert.equal(row.repo, override, `${id} did not take the --repo override`);
+});
+
+test("resolveRepo: --repo wins, an absolute field is kept, a relative one resolves against the repo root", () => {
+	assert.equal(
+		resolveRepo(".worktrees/bench-fixture", { repoOverride: "/tmp/override", repoRoot: "/repo" }),
+		path.resolve("/tmp/override"),
+		"--repo did not win over a relative task repo",
+	);
+	assert.equal(
+		resolveRepo("/elsewhere/bench-fixture", { repoOverride: "/tmp/override", repoRoot: "/repo" }),
+		path.resolve("/tmp/override"),
+		"--repo did not win over an absolute task repo",
+	);
+	assert.equal(resolveRepo(".worktrees/bench-fixture", { repoRoot: "/repo" }), path.resolve("/repo/.worktrees/bench-fixture"));
+	assert.equal(resolveRepo("/elsewhere/bench-fixture", { repoRoot: "/repo" }), path.resolve("/elsewhere/bench-fixture"));
+});
+
+test("--dry-run prints the resolved repo for every cell", () => {
+	const override = cleanRepo();
+	const { status, stdout, stderr } = run([...dryRunArgs(), "--repo", override]);
+	assert.equal(status, 0, stderr);
+	assert.ok(stdout.includes(`\thead-hash\t${override}`), `dry-run did not print the resolved repo:\n${stdout}`);
+	assert.match(stdout, /1 cell\(s\)/);
+});
+
+test("a --repo that does not exist exits non-zero, naming the task and the fix", () => {
+	const missing = path.join(scratchDir("missing"), "not-there");
+	const { status, stderr } = run([...dryRunArgs(), "--repo", missing]);
+	assert.equal(status, 1, "a missing repo must fail the run, not skip the cell");
+	assert.ok(stderr.includes("head-hash"), `stderr does not name the task:\n${stderr}`);
+	assert.ok(stderr.includes(missing), `stderr does not name the path:\n${stderr}`);
+	assert.match(stderr, /does not exist/);
+	assert.ok(stderr.includes("--repo"), `stderr does not name the --repo fix:\n${stderr}`);
+});
+
+test("a --repo that is not inside a git work tree exits non-zero, naming the task and the fix", () => {
+	const plain = scratchDir("plain");
+	const { status, stderr } = run([...dryRunArgs(), "--repo", plain]);
+	assert.equal(status, 1, "a non-git repo must fail the run, not skip the cell");
+	assert.ok(stderr.includes("head-hash"), `stderr does not name the task:\n${stderr}`);
+	assert.ok(stderr.includes(plain), `stderr does not name the path:\n${stderr}`);
+	assert.match(stderr, /not inside a git work tree/);
+	assert.match(stderr, /--repo/);
+});
+
+test("a dirty --repo exits non-zero unless --allow-dirty, naming the task and the fix", () => {
+	const dirty = cleanRepo();
+	writeFileSync(path.join(dirty, "scratch.txt"), "uncommitted\n");
+
+	const refused = run([...dryRunArgs(), "--repo", dirty]);
+	assert.equal(refused.status, 1, "a dirty repo must fail the run, not skip the cell");
+	assert.ok(refused.stderr.includes("head-hash"), `stderr does not name the task:\n${refused.stderr}`);
+	assert.match(refused.stderr, /dirty/);
+	assert.ok(refused.stderr.includes("--allow-dirty"), `stderr does not name the --allow-dirty fix:\n${refused.stderr}`);
+
+	const allowed = run([...dryRunArgs(), "--repo", dirty, "--allow-dirty"]);
+	assert.equal(allowed.status, 0, allowed.stderr);
+});
+
+test("--repo requires a value", () => {
+	const { status, stderr } = run(["--state", "baseline", "--repo"]);
+	assert.equal(status, 1);
+	assert.match(stderr, /--repo needs a value/);
+});
+
+// --- allowDirty: the devc tasks run in the checkout being edited ---
+
+const DRY_RUN_DEVC = ["--state", "baseline", "--tasks", "devc-doctor", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--dry-run"];
+
+test("a task with allowDirty runs --dry-run in a dirty repo without --allow-dirty", () => {
+	// The devc tasks read nothing from their workspace, but their preflight
+	// checked the checkout the operator is editing, so --tasks all refused
+	// while that checkout was dirty. The field is what exempts them; the
+	// --out keeps stored results from skipping the cell, and --repo points the
+	// recorded task at a disposable dirty fixture instead of this checkout.
+	const dirty = cleanRepo();
+	writeFileSync(path.join(dirty, "scratch.txt"), "uncommitted\n");
+	const out = scratchDir("allow-dirty-out");
+
+	const { status, stderr } = run([...DRY_RUN_DEVC, "--out", out, "--repo", dirty]);
+	assert.equal(status, 0, `a task that opted into a dirty repo must not be refused:\n${stderr}`);
+	assert.ok(stderr === "", stderr);
+});
+
+test("the two devc tasks record allowDirty: true because their repo is the checkout being edited", () => {
+	for (const id of ["devc-doctor", "devc-ls"]) {
+		const task = JSON.parse(readFileSync(path.join(HERE, "tasks", `${id}.json`), "utf8"));
+		assert.equal(task.repo, ".", `${id} is expected to run against the repository root`);
+		assert.equal(task.allowDirty, true, `${id} must set "allowDirty": true, or --tasks all refuses while the checkout is dirty`);
+	}
+});
+
+// --- preflight scope: only cells that will actually run (v1.15.1 finding F3) ---
+
+const MODEL_DIR = encodeURIComponent("dbx/model_service.models.1adp-deepseek-4-1-flash");
+
+function storeResult(out, task, modelDir, value = {}) {
+	mkdirSync(path.join(out, "baseline", modelDir), { recursive: true });
+	writeFileSync(path.join(out, "baseline", modelDir, `${task}.json`), `${JSON.stringify(value)}\n`);
+}
+
+test("a cell whose result already exists is skipped without preflighting its repo", () => {
+	// A resumed grid holds stored results for tasks whose repo has since gone
+	// missing or dirty; re-running the invocation with the default --tasks all
+	// must skip those cells, not fail on repos the cells will never use. The
+	// stored result is faked with --out rather than by editing tools/bench/results,
+	// and --repo points at a path that does not exist, so a preflight would
+	// refuse and the skip is provable only if the refusal is gone.
+	const out = scratchDir("preflight-out");
+	storeResult(out, "head-hash", MODEL_DIR);
+	const missing = path.join(scratchDir("missing-repo"), "not-there");
+
+	const skipped = run([...dryRunArgs(), "--out", out, "--repo", missing]);
+	assert.equal(skipped.status, 0, `a stored result must cover the cell without preflighting its repo:\n${skipped.stderr}`);
+	assert.ok(skipped.stdout.includes("skip"), `the skipped cell must be reported as skipped:\n${skipped.stdout}`);
+
+	// --force rewrites the cell, so its repo is back in scope and the refusal
+	// must return: preflighting late would mean discovering the bad workspace
+	// only when the cell starts.
+	const forced = run([...dryRunArgs(), "--out", out, "--repo", missing, "--force"]);
+	assert.equal(forced.status, 1, "--force puts the cell back in preflight scope");
+	assert.ok(forced.stderr.includes("head-hash"), forced.stderr);
+});
+
+test("a task that will run still fails the invocation on a bad repo before any cell starts", () => {
+	// No --dry-run here: the refusal is the same preflight, and it must fire
+	// before the first cell rather than when the cell comes up. Nothing spawns:
+	// the bad repo is caught before a token is spent.
+	const missing = path.join(scratchDir("bad-repo"), "not-there");
+	const out = scratchDir("bad-repo-out");
+	const { status, stderr } = run([
+		"--state", "baseline", "--tasks", "head-hash", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out, "--repo", missing,
+	]);
+	assert.equal(status, 1, "a cell that will run must still be preflighted");
+	assert.ok(stderr.includes("head-hash"), `stderr does not name the task:\n${stderr}`);
+	assert.match(stderr, /does not exist/);
+});
+
+// --- --tasks-dir: external task suites ---
+
+function writeExternalTask(dir, id, repo) {
+	const task = {
+		id,
+		repo,
+		timeoutMs: 10000,
+		prompt: "Say stub-ok.",
+		check: { expectAnswerContains: ["stub-ok"] },
+	};
+	writeFileSync(path.join(dir, `${id}.json`), `${JSON.stringify(task, null, 2)}\n`);
+}
+
+test("--tasks-dir loads external tasks for --list and --dry-run without altering built-in tasks", () => {
+	const extDir = scratchDir("ext-tasks");
+	const repo = cleanRepo();
+	writeExternalTask(extDir, "ext-alpha", repo);
+	writeExternalTask(extDir, "ext-beta", repo);
+
+	const listed = run(["--tasks-dir", extDir, "--list"]);
+	assert.equal(listed.status, 0, listed.stderr);
+	const rows = listRows(listed.stdout);
+	assert.deepEqual([...rows.keys()], ["ext-alpha", "ext-beta"]);
+	assert.equal(rows.get("ext-alpha").repo, repo);
+
+	const out = scratchDir("ext-dry-out");
+	const dry = run([
+		"--tasks-dir", extDir,
+		"--state", "baseline",
+		"--tasks", "ext-alpha",
+		"--models", "model_service.models.1adp-deepseek-4-1-flash",
+		"--dry-run",
+		"--out", out,
+	]);
+	assert.equal(dry.status, 0, dry.stderr);
+	assert.ok(dry.stdout.includes(`\text-alpha\t${repo}`), dry.stdout);
+	assert.match(dry.stdout, /1 cell\(s\)/);
+});
+
+test("--tasks-dir fails preflight with a clear non-zero error when missing, not a directory, or empty", () => {
+	const missing = path.join(scratchDir("missing-tasks"), "nope");
+	const missingRes = run(["--tasks-dir", missing, "--list"]);
+	assert.equal(missingRes.status, 1);
+	assert.match(missingRes.stderr, /does not exist/i);
+	assert.ok(missingRes.stderr.includes(missing), missingRes.stderr);
+
+	const filePath = path.join(scratchDir("file-tasks"), "not-a-dir.json");
+	writeFileSync(filePath, "{}");
+	const fileRes = run(["--tasks-dir", filePath, "--list"]);
+	assert.equal(fileRes.status, 1);
+	assert.match(fileRes.stderr, /not a directory/i);
+
+	const emptyDir = scratchDir("empty-tasks");
+	const emptyRes = run(["--tasks-dir", emptyDir, "--list"]);
+	assert.equal(emptyRes.status, 1);
+	assert.match(emptyRes.stderr, /no task definitions/i);
+});
+
+test("--tasks-dir requires a value", () => {
+	const { status, stderr } = run(["--tasks-dir"]);
+	assert.equal(status, 1);
+	assert.match(stderr, /--tasks-dir needs a value/);
+});
+
+// --- --env KEY=VAL: repeatable overrides, propagation, and secret masking ---
+
+test("--env rejects malformed entries without '=' or with an empty key, and requires a value", () => {
+	const noEq = run(["--state", "baseline", "--env", "NO_EQUALS", "--dry-run"]);
+	assert.equal(noEq.status, 1);
+	assert.match(noEq.stderr, /--env/);
+
+	const emptyKey = run(["--state", "baseline", "--env", "=value", "--dry-run"]);
+	assert.equal(emptyKey.status, 1);
+	assert.match(emptyKey.stderr, /--env/);
+
+	const missingVal = run(["--state", "baseline", "--env"]);
+	assert.equal(missingVal.status, 1);
+	assert.match(missingVal.stderr, /--env needs a value/);
+});
+
+test("repeatable --env KEY=VAL propagates to spawned pi and masks secret-like keys in result JSON", () => {
+	const extDir = scratchDir("env-tasks");
+	const repo = cleanRepo();
+	writeExternalTask(extDir, "env-probe", repo);
+	const out = scratchDir("env-out");
+	const captureFile = path.join(scratchDir("env-capture"), "env.json");
+
+	const env = stubPiEnv(`
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+  PI_ORCHESTRATOR_DELEGATION: process.env.PI_ORCHESTRATOR_DELEGATION,
+  EQUALS_VAL: process.env.EQUALS_VAL,
+  MY_API_KEY: process.env.MY_API_KEY,
+  GH_TOKEN: process.env.GH_TOKEN,
+  APP_SECRET: process.env.APP_SECRET,
+  DB_PASSWORD: process.env.DB_PASSWORD,
+  AWS_CREDENTIAL: process.env.AWS_CREDENTIAL,
+  custom_auth_header: process.env.custom_auth_header,
+}));
+`);
+
+	const { status, stderr } = run(
+		[
+			"--tasks-dir", extDir,
+			"--state", "changed",
+			"--tasks", "env-probe",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--out", out,
+			"--env", "PI_ORCHESTRATOR_DELEGATION=warn",
+			"--env", "PI_ORCHESTRATOR_DELEGATION=off",
+			"--env", "EQUALS_VAL=a=b=c",
+			"--env", "MY_API_KEY=sk-123",
+			"--env", "GH_TOKEN=ghp_456",
+			"--env", "APP_SECRET=s3cr3t",
+			"--env", "DB_PASSWORD=pw",
+			"--env", "AWS_CREDENTIAL=cred",
+			"--env", "custom_auth_header=bearer-xyz",
+		],
+		env,
+	);
+	assert.equal(status, 0, stderr);
+
+	const captured = JSON.parse(readFileSync(captureFile, "utf8"));
+	assert.equal(captured.PI_ORCHESTRATOR_DELEGATION, "off");
+	assert.equal(captured.EQUALS_VAL, "a=b=c");
+	assert.equal(captured.MY_API_KEY, "sk-123");
+	assert.equal(captured.GH_TOKEN, "ghp_456");
+	assert.equal(captured.APP_SECRET, "s3cr3t");
+	assert.equal(captured.DB_PASSWORD, "pw");
+	assert.equal(captured.AWS_CREDENTIAL, "cred");
+	assert.equal(captured.custom_auth_header, "bearer-xyz");
+
+	const resultFile = path.join(out, "changed", MODEL_DIR, "env-probe.json");
+	const record = JSON.parse(readFileSync(resultFile, "utf8"));
+	assert.equal(record.check.passed, true);
+	assert.deepEqual(record.envOverrides, {
+		PI_ORCHESTRATOR_DELEGATION: "off",
+		EQUALS_VAL: "a=b=c",
+		MY_API_KEY: "[REDACTED]",
+		GH_TOKEN: "[REDACTED]",
+		APP_SECRET: "[REDACTED]",
+		DB_PASSWORD: "[REDACTED]",
+		AWS_CREDENTIAL: "[REDACTED]",
+		custom_auth_header: "[REDACTED]",
+	});
+});
+
+// --- isolatedWorktree: per-cell worktree isolation, .venv symlink, diff capture, conditional pi-agent-dir ---
+
+function writeIsolatedTask(dir, id, repo, extra = {}) {
+	const task = {
+		id,
+		repo,
+		isolatedWorktree: true,
+		timeoutMs: 10000,
+		prompt: "Edit README.md.",
+		...extra,
+	};
+	writeFileSync(path.join(dir, `${id}.json`), `${JSON.stringify(task, null, 2)}\n`);
+}
+
+test("isolatedWorktree runs in a detached worktree, leaves dirty source repo untouched, isolates .venv by default (opt-in via --symlink-venv), and captures diff", () => {
+	const extDir = scratchDir("wt-tasks");
+	const repo = cleanRepo();
+	const headSha = git(repo, "rev-parse", "HEAD");
+	const branchBefore = git(repo, "branch", "--show-current");
+	// Unrelated dirty file in source repo must not block isolatedWorktree preflight or be touched
+	writeFileSync(path.join(repo, "dirty-source.txt"), "keep-me\n");
+	// .venv in source repo should NOT be symlinked by default
+	mkdirSync(path.join(repo, ".venv"));
+	writeFileSync(path.join(repo, ".venv", "pyvenv.cfg"), "home = /usr/bin\n");
+
+	writeIsolatedTask(extDir, "wt-edit", repo, {
+		check: { command: "grep -q mutated README.md && test ! -e .venv", expectExit: 0 },
+	});
+	const out = scratchDir("wt-out");
+	const probeFile = path.join(scratchDir("wt-probe"), "probe.json");
+
+	const env = stubPiEnv(`
+const fs = require("node:fs");
+const path = require("node:path");
+fs.writeFileSync("README.md", "# mutated\\n");
+fs.writeFileSync("new-file.txt", "created\\n");
+fs.writeFileSync(${JSON.stringify(probeFile)}, JSON.stringify({
+  cwd: process.cwd(),
+  venvExists: fs.existsSync(".venv"),
+}));
+`);
+
+	const { status, stderr } = run(
+		[
+			"--tasks-dir", extDir,
+			"--state", "baseline",
+			"--tasks", "wt-edit",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(status, 0, stderr);
+
+	// Source repo untouched
+	assert.equal(git(repo, "rev-parse", "HEAD"), headSha);
+	assert.equal(git(repo, "branch", "--show-current"), branchBefore);
+	assert.equal(readFileSync(path.join(repo, "README.md"), "utf8"), "# fixture\n");
+	assert.equal(readFileSync(path.join(repo, "dirty-source.txt"), "utf8"), "keep-me\n");
+	assert.equal(git(repo, "worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, 1);
+
+	const probe = JSON.parse(readFileSync(probeFile, "utf8"));
+	assert.notEqual(probe.cwd, repo);
+	assert.equal(probe.venvExists, false);
+
+	// Opt-in via --symlink-venv
+	writeIsolatedTask(extDir, "wt-edit-venv", repo, {
+		check: { command: "test -L .venv", expectExit: 0 },
+	});
+	const optInRes = run(
+		[
+			"--tasks-dir", extDir,
+			"--state", "changed",
+			"--tasks", "wt-edit-venv",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--symlink-venv",
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(optInRes.status, 0, optInRes.stderr);
+
+	const resultFile = path.join(out, "baseline", MODEL_DIR, "wt-edit.json");
+	const record = JSON.parse(readFileSync(resultFile, "utf8"));
+	assert.equal(record.check.passed, true);
+	assert.equal(record.worktreeBaseRef, "HEAD");
+	assert.equal(record.worktreeHead, headSha);
+	assert.equal(record.diff.path, "wt-edit.diff");
+	assert.deepEqual(record.diff.changedFiles, ["README.md"]);
+	assert.deepEqual(record.diff.untrackedFiles, ["new-file.txt"]);
+	const diffContent = readFileSync(path.join(out, "baseline", MODEL_DIR, "wt-edit.diff"), "utf8");
+	assert.match(diffContent, /\+# mutated/);
+});
+
+test("isolatedWorktree cleans up temporary worktree on check failure and cell timeout", () => {
+	const extDir = scratchDir("wt-cleanup-tasks");
+	const repo = cleanRepo();
+	writeIsolatedTask(extDir, "wt-fail-check", repo, {
+		check: { command: "exit 1", expectExit: 0 },
+	});
+	writeIsolatedTask(extDir, "wt-timeout", repo, {
+		timeoutMs: 250,
+	});
+	const out = scratchDir("wt-cleanup-out");
+
+	const failEnv = stubPiEnv(`require("node:fs").writeFileSync("README.md", "# fail\\n");`);
+	const failRes = run(
+		["--tasks-dir", extDir, "--state", "baseline", "--tasks", "wt-fail-check", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out],
+		failEnv,
+	);
+	assert.equal(failRes.status, 0, failRes.stderr);
+	assert.equal(git(repo, "worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, 1);
+
+	const timeoutEnv = stubPiEnv(`setTimeout(() => {}, 10000);`);
+	const timeoutRes = run(
+		["--tasks-dir", extDir, "--state", "baseline", "--tasks", "wt-timeout", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out],
+		timeoutEnv,
+	);
+	assert.equal(timeoutRes.status, 0, timeoutRes.stderr);
+	const timeoutRecord = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "wt-timeout.json"), "utf8"));
+	assert.equal(timeoutRecord.timedOut, true);
+	assert.equal(git(repo, "worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, 1);
+});
+
+test("isolatedWorktree sets PI_CODING_AGENT_DIR via bin/pi-agent-dir only when .pi/extensions exists", () => {
+	const extDir = scratchDir("wt-agentdir-tasks");
+	const repoNoExt = cleanRepo();
+	const repoWithExt = cleanRepo();
+	mkdirSync(path.join(repoWithExt, ".pi", "extensions"), { recursive: true });
+	writeFileSync(path.join(repoWithExt, ".pi", "extensions", "dummy.ts"), "export default function() {}\n");
+	git(repoWithExt, "add", ".pi/extensions/dummy.ts");
+	git(repoWithExt, "commit", "-q", "-m", "add extension");
+
+	writeIsolatedTask(extDir, "no-ext", repoNoExt);
+	writeIsolatedTask(extDir, "with-ext", repoWithExt);
+
+	const out = scratchDir("wt-agentdir-out");
+	const captureNoExt = path.join(scratchDir("wt-agentdir-cap1"), "env.json");
+	const captureWithExt = path.join(scratchDir("wt-agentdir-cap2"), "env.json");
+	const fakeAgentRoot = scratchDir("wt-agent-root");
+	const inheritedDir = "/tmp/inherited-agent-dir-sentinel";
+
+	const env1 = {
+		...stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(captureNoExt)}, JSON.stringify({ dir: process.env.PI_CODING_AGENT_DIR }));`),
+		PI_CODING_AGENT_DIR: inheritedDir,
+		PI_AGENT_ROOT: fakeAgentRoot,
+	};
+	const res1 = run(["--tasks-dir", extDir, "--state", "baseline", "--tasks", "no-ext", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out], env1);
+	assert.equal(res1.status, 0, res1.stderr);
+	assert.equal(JSON.parse(readFileSync(captureNoExt, "utf8")).dir, inheritedDir);
+
+	const env2 = {
+		...stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(captureWithExt)}, JSON.stringify({ dir: process.env.PI_CODING_AGENT_DIR }));`),
+		PI_CODING_AGENT_DIR: inheritedDir,
+		PI_AGENT_ROOT: fakeAgentRoot,
+	};
+	const res2 = run(["--tasks-dir", extDir, "--state", "baseline", "--tasks", "with-ext", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out], env2);
+	assert.equal(res2.status, 0, res2.stderr);
+	const expectedDir = path.join(fakeAgentRoot, `agent-${path.basename(repoWithExt)}`);
+	assert.equal(JSON.parse(readFileSync(captureWithExt, "utf8")).dir, expectedDir);
+});
+
+test("isolatedWorktree preflight validates baseRef and --recheck refuses isolatedWorktree tasks", () => {
+	const extDir = scratchDir("wt-preflight-tasks");
+	const repo = cleanRepo();
+	writeIsolatedTask(extDir, "bad-ref", repo, { baseRef: "refs/heads/does-not-exist" });
+	writeIsolatedTask(extDir, "good-wt", repo);
+	const out = scratchDir("wt-preflight-out");
+
+	const badRefRes = run([
+		"--tasks-dir", extDir,
+		"--state", "baseline",
+		"--tasks", "bad-ref",
+		"--models", "model_service.models.1adp-deepseek-4-1-flash",
+		"--dry-run",
+		"--out", out,
+	]);
+	assert.equal(badRefRes.status, 1);
+	assert.ok(badRefRes.stderr.includes("bad-ref"), badRefRes.stderr);
+	assert.match(badRefRes.stderr, /baseRef|does-not-exist/);
+
+	const recheckRes = run([
+		"--tasks-dir", extDir,
+		"--state", "baseline",
+		"--tasks", "good-wt",
+		"--models", "model_service.models.1adp-deepseek-4-1-flash",
+		"--recheck",
+		"--out", out,
+	]);
+	assert.equal(recheckRes.status, 1);
+	assert.match(recheckRes.stderr, /recheck/i);
+	assert.match(recheckRes.stderr, /isolated/i);
+});
+
+// --- two-stage oracleCheck grading & --validate-oracles ---
+
+function makeOracleRepo() {
+	const repo = scratchDir("oracle-repo");
+	git(repo, "init", "-q");
+	writeFileSync(path.join(repo, "package.json"), '{"type":"commonjs"}\n');
+	writeFileSync(path.join(repo, "app.js"), "module.exports = () => 1;\n");
+	writeFileSync(path.join(repo, "smoke.test.js"), "const fn = require('./app'); if (fn() !== 1) process.exit(1);\n");
+	git(repo, "add", "package.json", "app.js", "smoke.test.js");
+	git(repo, "commit", "-q", "-m", "base");
+	const baseSha = git(repo, "rev-parse", "HEAD");
+
+	writeFileSync(path.join(repo, "app.js"), "module.exports = () => 2;\n");
+	mkdirSync(path.join(repo, "oracle"), { recursive: true });
+	writeFileSync(
+		path.join(repo, "oracle", "hidden.test.js"),
+		"const fn = require('../app'); if (fn() !== 2) { console.error('expected 2'); process.exit(1); } console.log('ORACLE_OK');\n",
+	);
+	git(repo, "add", "app.js", "oracle/hidden.test.js");
+	git(repo, "commit", "-q", "-m", "target");
+	const targetSha = git(repo, "rev-parse", "HEAD");
+
+	// Leave repo at baseSha
+	git(repo, "checkout", "-q", baseSha);
+	return { repo, baseSha, targetSha };
+}
+
+test("two-stage oracleCheck: captures diff before overlay, runs stage-1 check then stage-2 oracle + quality", () => {
+	const { repo, baseSha, targetSha } = makeOracleRepo();
+	const extDir = scratchDir("oracle-two-stage-tasks");
+	writeIsolatedTask(extDir, "oracle-pass", repo, {
+		baseRef: baseSha,
+		check: { command: "test ! -e oracle/hidden.test.js && grep -q '=> 2' app.js", expectExit: 0 },
+		oracleCheck: {
+			targetRef: targetSha,
+			overlayPaths: ["oracle/hidden.test.js"],
+			command: "node oracle/hidden.test.js",
+			expectExit: 0,
+			expectContains: "ORACLE_OK",
+			qualityCommand: "echo LINT_OK",
+		},
+	});
+	const out = scratchDir("oracle-pass-out");
+	const env = stubPiEnv(`require("node:fs").writeFileSync("app.js", "module.exports = () => 2;\\n");`);
+
+	const res = run(
+		["--tasks-dir", extDir, "--state", "baseline", "--tasks", "oracle-pass", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr);
+
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "oracle-pass.json"), "utf8"));
+	assert.equal(record.check.passed, true);
+	assert.equal(record.oracleCheck.passed, true);
+	assert.equal(record.oracleCheck.command.passed, true);
+	assert.equal(record.oracleCheck.command.exitCode, 0);
+	assert.equal(record.oracleCheck.command.timedOut, false);
+	assert.match(record.oracleCheck.command.output, /ORACLE_OK/);
+	assert.equal(record.oracleCheck.quality.passed, true);
+	assert.equal(record.oracleCheck.quality.exitCode, 0);
+	assert.equal(record.overallPassed, true);
+
+	// Diff must contain agent's edit to app.js and MUST NOT contain overlaid oracle/hidden.test.js
+	const diff = readFileSync(path.join(out, "baseline", MODEL_DIR, "oracle-pass.diff"), "utf8");
+	assert.match(diff, /app\.js/);
+	assert.doesNotMatch(diff, /hidden\.test\.js/);
+	assert.deepEqual(record.diff.changedFiles, ["app.js"]);
+	assert.deepEqual(record.diff.untrackedFiles, []);
+});
+
+test("two-stage oracleCheck: stage-1 pass + stage-2 fail, qualityCommand fail, and stage-1 fail + stage-2 pass", () => {
+	const { repo, baseSha, targetSha } = makeOracleRepo();
+	const extDir = scratchDir("oracle-fail-tasks");
+
+	// Stage 1 passes (app.js changed), stage 2 oracle fails (wrong return value 99 instead of 2)
+	writeIsolatedTask(extDir, "stage2-fail", repo, {
+		baseRef: baseSha,
+		check: { command: "grep -q '=> 99' app.js", expectExit: 0 },
+		oracleCheck: {
+			targetRef: targetSha,
+			overlayPaths: ["oracle/hidden.test.js"],
+			command: "node oracle/hidden.test.js",
+			expectExit: 0,
+		},
+	});
+
+	// Stage 1 passes, oracle passes, qualityCommand fails
+	writeIsolatedTask(extDir, "quality-fail", repo, {
+		baseRef: baseSha,
+		check: { command: "grep -q '=> 2' app.js", expectExit: 0 },
+		oracleCheck: {
+			targetRef: targetSha,
+			overlayPaths: ["oracle/hidden.test.js"],
+			command: "node oracle/hidden.test.js",
+			expectExit: 0,
+			qualityCommand: "exit 2",
+		},
+	});
+
+	// Stage 1 fails, stage 2 oracle passes
+	writeIsolatedTask(extDir, "stage1-fail", repo, {
+		baseRef: baseSha,
+		check: { command: "exit 1", expectExit: 0 },
+		oracleCheck: {
+			targetRef: targetSha,
+			overlayPaths: ["oracle/hidden.test.js"],
+			command: "node oracle/hidden.test.js",
+			expectExit: 0,
+		},
+	});
+
+	const out = scratchDir("oracle-fail-out");
+
+	const env99 = stubPiEnv(`require("node:fs").writeFileSync("app.js", "module.exports = () => 99;\\n");`);
+	const r1 = run(["--tasks-dir", extDir, "--state", "baseline", "--tasks", "stage2-fail", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out], env99);
+	assert.equal(r1.status, 0, r1.stderr);
+	const rec1 = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "stage2-fail.json"), "utf8"));
+	assert.equal(rec1.check.passed, true);
+	assert.equal(rec1.oracleCheck.passed, false);
+	assert.equal(rec1.oracleCheck.command.passed, false);
+	assert.equal(rec1.oracleCheck.quality, null);
+	assert.equal(rec1.overallPassed, false);
+
+	const env2 = stubPiEnv(`require("node:fs").writeFileSync("app.js", "module.exports = () => 2;\\n");`);
+	const r2 = run(["--tasks-dir", extDir, "--state", "baseline", "--tasks", "quality-fail,stage1-fail", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out], env2);
+	assert.equal(r2.status, 0, r2.stderr);
+	const rec2 = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "quality-fail.json"), "utf8"));
+	assert.equal(rec2.check.passed, true);
+	assert.equal(rec2.oracleCheck.command.passed, true);
+	assert.equal(rec2.oracleCheck.quality.passed, false);
+	assert.equal(rec2.oracleCheck.quality.exitCode, 2);
+	assert.equal(rec2.oracleCheck.passed, false);
+	assert.equal(rec2.overallPassed, false);
+
+	const rec3 = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "stage1-fail.json"), "utf8"));
+	assert.equal(rec3.check.passed, false);
+	assert.equal(rec3.oracleCheck.passed, true);
+	assert.equal(rec3.overallPassed, false);
+});
+
+test("preflight rejects invalid oracleCheck.targetRef before running any cell", () => {
+	const { repo, baseSha } = makeOracleRepo();
+	const extDir = scratchDir("oracle-bad-ref");
+	writeIsolatedTask(extDir, "bad-target", repo, {
+		baseRef: baseSha,
+		oracleCheck: {
+			targetRef: "refs/heads/no-such-target",
+			overlayPaths: ["oracle/hidden.test.js"],
+			command: "true",
+		},
+	});
+	const res = run([
+		"--tasks-dir", extDir,
+		"--state", "baseline",
+		"--tasks", "bad-target",
+		"--models", "model_service.models.1adp-deepseek-4-1-flash",
+		"--dry-run",
+		"--out", scratchDir("oracle-bad-ref-out"),
+	]);
+	assert.equal(res.status, 1);
+	assert.ok(res.stderr.includes("bad-target"), res.stderr);
+	assert.match(res.stderr, /no-such-target/);
+});
+
+test("--validate-oracles exits 0 with zero LLM calls when oracle fails on baseRef and passes on targetRef", () => {
+	const { repo, baseSha, targetSha } = makeOracleRepo();
+	const extDir = scratchDir("validate-ok-tasks");
+	writeIsolatedTask(extDir, "valid-oracle", repo, {
+		baseRef: baseSha,
+		oracleCheck: {
+			targetRef: targetSha,
+			overlayPaths: ["oracle/hidden.test.js"],
+			command: "node oracle/hidden.test.js",
+			expectExit: 0,
+			expectContains: "ORACLE_OK",
+			qualityCommand: "test -f app.js",
+		},
+	});
+
+	// Notice: no --state, and no stub pi on PATH
+	const res = run(["--tasks-dir", extDir, "--validate-oracles"]);
+	assert.equal(res.status, 0, res.stderr);
+	assert.ok(res.stdout.includes("valid-oracle"), res.stdout);
+	assert.match(res.stdout, /PASS/i);
+	assert.equal(git(repo, "worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, 1);
+});
+
+test("--validate-oracles exits 1 naming the offending task for vacuous or broken oracles, or when no oracle tasks selected", () => {
+	const { repo, baseSha, targetSha } = makeOracleRepo();
+	const extDir = scratchDir("validate-bad-tasks");
+
+	// Vacuous: passes on baseRef too
+	writeIsolatedTask(extDir, "vacuous-oracle", repo, {
+		baseRef: baseSha,
+		oracleCheck: {
+			targetRef: targetSha,
+			overlayPaths: ["oracle/hidden.test.js"],
+			command: "test -f app.js",
+			expectExit: 0,
+		},
+	});
+
+	// Broken: fails on targetRef
+	writeIsolatedTask(extDir, "broken-oracle", repo, {
+		baseRef: baseSha,
+		oracleCheck: {
+			targetRef: targetSha,
+			overlayPaths: ["oracle/hidden.test.js"],
+			command: "exit 1",
+			expectExit: 0,
+		},
+	});
+
+	// Non-oracle task
+	writeExternalTask(extDir, "plain-task", repo);
+
+	const vacuousRes = run(["--tasks-dir", extDir, "--tasks", "vacuous-oracle", "--validate-oracles"]);
+	assert.equal(vacuousRes.status, 1);
+	assert.ok(vacuousRes.stderr.includes("vacuous-oracle") || vacuousRes.stdout.includes("vacuous-oracle"));
+	assert.ok(vacuousRes.stderr.includes("vacuous-oracle"), vacuousRes.stderr);
+
+	const brokenRes = run(["--tasks-dir", extDir, "--tasks", "broken-oracle", "--validate-oracles"]);
+	assert.equal(brokenRes.status, 1);
+	assert.ok(brokenRes.stderr.includes("broken-oracle"), brokenRes.stderr);
+
+	const noneRes = run(["--tasks-dir", extDir, "--tasks", "plain-task", "--validate-oracles"]);
+	assert.equal(noneRes.status, 1);
+	assert.match(noneRes.stderr, /oracleCheck/i);
+	assert.equal(git(repo, "worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, 1);
+});
+
+test("isolatedWorktree captures committed changes against baseHead and untracked files in new directories via --no-index", () => {
+	const extDir = scratchDir("wt-commit-tasks");
+	const repo = cleanRepo();
+	const baseSha = git(repo, "rev-parse", "HEAD");
+	writeIsolatedTask(extDir, "wt-commit-untracked", repo, {
+		baseRef: baseSha,
+		check: { command: "test -f nested/dir/new-file.txt", expectExit: 0 },
+	});
+	const out = scratchDir("wt-commit-out");
+
+	const env = stubPiEnv(`
+const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
+fs.writeFileSync("README.md", "# committed change\\n");
+execFileSync("git", ["add", "README.md"]);
+execFileSync("git", ["commit", "-q", "-m", "agent commit"]);
+fs.mkdirSync(path.join("nested", "dir"), { recursive: true });
+fs.writeFileSync(path.join("nested", "dir", "new-file.txt"), "untracked-in-subdir\\n");
+`);
+
+	const res = run(
+		["--tasks-dir", extDir, "--state", "baseline", "--tasks", "wt-commit-untracked", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr);
+
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "wt-commit-untracked.json"), "utf8"));
+	assert.equal(record.check.passed, true);
+	assert.deepEqual(record.diff.changedFiles, ["README.md"]);
+	assert.deepEqual(record.diff.untrackedFiles, ["nested/dir/new-file.txt"]);
+	assert.equal(record.diff.changedFileCount, 2);
+
+	const diffContent = readFileSync(path.join(out, "baseline", MODEL_DIR, "wt-commit-untracked.diff"), "utf8");
+	assert.match(diffContent, /\+# committed change/);
+	assert.match(diffContent, /nested\/dir\/new-file\.txt/);
+	assert.match(diffContent, /\+untracked-in-subdir/);
+});
+
+test("--validate-oracles continues past overlay errors naming the task id, and cell execution records overlay errors as oracleCheck failure", () => {
+	const { repo, baseSha, targetSha } = makeOracleRepo();
+	const extDir = scratchDir("overlay-err-tasks");
+
+	writeIsolatedTask(extDir, "a-bad-overlay", repo, {
+		baseRef: baseSha,
+		oracleCheck: {
+			targetRef: targetSha,
+			overlayPaths: ["oracle/does-not-exist.test.js"],
+			command: "true",
+		},
+	});
+	writeIsolatedTask(extDir, "b-good-oracle", repo, {
+		baseRef: baseSha,
+		oracleCheck: {
+			targetRef: targetSha,
+			overlayPaths: ["oracle/hidden.test.js"],
+			command: "node oracle/hidden.test.js",
+			expectExit: 0,
+			expectContains: "ORACLE_OK",
+		},
+	});
+
+	const valRes = run(["--tasks-dir", extDir, "--validate-oracles"]);
+	assert.equal(valRes.status, 1);
+	assert.ok(valRes.stdout.includes("a-bad-overlay"), valRes.stdout);
+	assert.ok(valRes.stdout.includes("b-good-oracle"), valRes.stdout);
+	assert.ok(valRes.stderr.includes("a-bad-overlay"), valRes.stderr);
+
+	const out = scratchDir("overlay-err-out");
+	const env = stubPiEnv(`require("node:fs").writeFileSync("app.js", "module.exports = () => 2;\\n");`);
+	const cellRes = run(
+		["--tasks-dir", extDir, "--state", "baseline", "--tasks", "a-bad-overlay", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out],
+		env,
+	);
+	assert.equal(cellRes.status, 0, cellRes.stderr);
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "a-bad-overlay.json"), "utf8"));
+	assert.equal(record.oracleCheck.passed, false);
+	assert.ok(record.oracleCheck.overlayError, "expected oracleCheck.overlayError");
+	assert.equal(record.overallPassed, false);
+	assert.equal(git(repo, "worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, 1);
+});
+
+test("SIGTERM cleanup kills active child process group and removes isolated worktree", async () => {
+	const extDir = scratchDir("sigterm-tasks");
+	const repo = cleanRepo();
+	writeIsolatedTask(extDir, "wt-sigterm", repo, { timeoutMs: 30000 });
+	const out = scratchDir("sigterm-out");
+	const pidFile = path.join(scratchDir("sigterm-pid"), "child.pid");
+
+	const env = stubPiEnv(`
+require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+setInterval(() => {}, 1000);
+`);
+
+	const child = spawn(
+		process.execPath,
+		[
+			CLI,
+			"--tasks-dir", extDir,
+			"--state", "baseline",
+			"--tasks", "wt-sigterm",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--out", out,
+		],
+		{ cwd: REPO_ROOT, env, stdio: ["ignore", "pipe", "pipe"] },
+	);
+
+	// Wait until stub pi writes its PID file
+	const deadline = Date.now() + 5000;
+	let stubPid = null;
+	while (Date.now() < deadline) {
+		try {
+			const raw = readFileSync(pidFile, "utf8").trim();
+			if (raw) {
+				stubPid = Number(raw);
+				break;
+			}
+		} catch {
+			// not written yet
+		}
+		await new Promise((r) => setTimeout(r, 25));
+	}
+	assert.ok(stubPid && Number.isInteger(stubPid), "stub pi did not start in time");
+
+	child.kill("SIGTERM");
+	await new Promise((resolve) => child.on("close", resolve));
+
+	// Allow brief OS reap time, then verify stub process is dead
+	const reapDeadline = Date.now() + 2000;
+	let alive = true;
+	while (Date.now() < reapDeadline) {
+		try {
+			process.kill(stubPid, 0);
+			await new Promise((r) => setTimeout(r, 25));
+		} catch (err) {
+			if (err?.code === "ESRCH") {
+				alive = false;
+				break;
+			}
+		}
+	}
+	assert.equal(alive, false, "stub pi process should be terminated on SIGTERM");
+	assert.equal(git(repo, "worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, 1);
+});
+
+test("--state accepts safe custom labels such as smoke, ablation-off, and exp1-v2.0", () => {
+	const repo = cleanRepo();
+	for (const label of ["smoke", "ablation-off", "exp1-v2.0"]) {
+		const out = scratchDir(`state-${label}`);
+		const { status, stdout, stderr } = run([
+			"--state", label,
+			"--tasks", "head-hash",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--repo", repo,
+			"--dry-run",
+			"--out", out,
+		]);
+		assert.equal(status, 0, `--state ${label} should succeed: ${stderr}`);
+		assert.ok(stdout.includes(`${label}\t`), `dry-run output should include state ${label}:\n${stdout}`);
+	}
+});
+
+test("--state rejects unsafe labels like ../escape, a/b, .hidden, and empty strings", () => {
+	const repo = cleanRepo();
+	for (const bad of ["../escape", "a/b", ".hidden", "-dash", "with space", ""]) {
+		const out = scratchDir("state-bad");
+		const { status, stderr } = run([
+			"--state", bad,
+			"--tasks", "head-hash",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--repo", repo,
+			"--dry-run",
+			"--out", out,
+		]);
+		assert.equal(status, 1, `--state ${JSON.stringify(bad)} must exit non-zero`);
+		assert.match(stderr, /--state/);
+	}
+});
+
+test("runCell aggregates child subagent tokens/cost and --recheck backfills existing results", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("subagent-tasks");
+	const out = scratchDir("subagent-out");
+	const agentDir = scratchDir("subagent-agent-dir");
+
+	writeFileSync(
+		path.join(tasksDir, "subagent-agg.json"),
+		JSON.stringify({
+			id: "subagent-agg",
+			repo,
+			timeoutMs: 30000,
+			prompt: "test subagent aggregation",
+			check: { expectAnswerContains: ["stub-ok"] },
+		}),
+	);
+
+	// Stub pi writes parent session JSONL to --session-dir and child/grandchild JSONLs to PI_CODING_AGENT_DIR
+	const handlerBody = `
+const fs = require("node:fs");
+const path = require("node:path");
+const idx = process.argv.indexOf("--session-dir");
+const sessionDir = idx !== -1 ? process.argv[idx + 1] : null;
+const parentId = "parent-sess-1";
+if (sessionDir) {
+  fs.mkdirSync(sessionDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(sessionDir, "2026-01-01T00-00-00-000Z_" + parentId + ".jsonl"),
+    JSON.stringify({ type: "session", id: parentId }) + "\\n"
+  );
+}
+const agentDir = process.env.PI_CODING_AGENT_DIR;
+if (agentDir) {
+  const c1 = path.join(agentDir, "subagents", parentId, "run-1", "session");
+  fs.mkdirSync(c1, { recursive: true });
+  fs.writeFileSync(
+    path.join(c1, "2026-01-01T00-00-01-000Z_child-1.jsonl"),
+    JSON.stringify({ type: "session", id: "child-1" }) + "\\n" +
+    JSON.stringify({ type: "message", message: { role: "assistant", content: [], usage: { totalTokens: 100, cost: { total: 0.01 } } } }) + "\\n"
+  );
+  fs.writeFileSync(
+    path.join(c1, "stream.jsonl"),
+    JSON.stringify({ type: "message_end", message: { role: "assistant", content: [], usage: { totalTokens: 8888, cost: { total: 88 } } } }) + "\\n"
+  );
+  const g1 = path.join(agentDir, "subagents", "child-1", "run-2", "session");
+  fs.mkdirSync(g1, { recursive: true });
+  fs.writeFileSync(
+    path.join(g1, "2026-01-01T00-00-02-000Z_grand-1.jsonl"),
+    JSON.stringify({ type: "session", id: "grand-1" }) + "\\n" +
+    JSON.stringify({ type: "message", message: { role: "assistant", content: [], usage: { totalTokens: 58, cost: { total: 0.005 } } } }) + "\\n"
+  );
+}
+`;
+	const env = { ...stubPiEnv(handlerBody), PI_CODING_AGENT_DIR: agentDir };
+
+	const res = run(
+		[
+			"--state", "baseline",
+			"--tasks-dir", tasksDir,
+			"--tasks", "subagent-agg",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr);
+
+	const resultFile = path.join(out, "baseline", MODEL_DIR, "subagent-agg.json");
+	const record = JSON.parse(readFileSync(resultFile, "utf8"));
+	assert.equal(record.metrics.parentTokens, 42);
+	assert.equal(record.metrics.subagentTokens, 158);
+	assert.equal(record.metrics.tokens, 200);
+	assert.ok(Math.abs(record.metrics.parentCost - 0.001) < 1e-9);
+	assert.ok(Math.abs(record.metrics.subagentCost - 0.015) < 1e-9);
+	assert.ok(Math.abs(record.metrics.cost - 0.016) < 1e-9);
+	assert.equal(record.metrics.subagentSessionCount, 2);
+
+	// Simulate an older saved baseline cell without parentTokens/subagentTokens and verify --recheck backfills it
+	delete record.metrics.parentTokens;
+	delete record.metrics.subagentTokens;
+	delete record.metrics.parentCost;
+	delete record.metrics.subagentCost;
+	delete record.metrics.subagentSessionCount;
+	record.metrics.tokens = 42;
+	record.metrics.cost = 0.001;
+	writeFileSync(resultFile, `${JSON.stringify(record, null, 2)}\n`);
+
+	const recheckRes = run(
+		[
+			"--state", "baseline",
+			"--tasks-dir", tasksDir,
+			"--tasks", "subagent-agg",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--out", out,
+			"--recheck",
+		],
+		env,
+	);
+	assert.equal(recheckRes.status, 0, recheckRes.stderr);
+
+	const backfilled = JSON.parse(readFileSync(resultFile, "utf8"));
+	assert.equal(backfilled.metrics.parentTokens, 42);
+	assert.equal(backfilled.metrics.subagentTokens, 158);
+	assert.equal(backfilled.metrics.tokens, 200);
+	assert.ok(Math.abs(backfilled.metrics.parentCost - 0.001) < 1e-9);
+	assert.ok(Math.abs(backfilled.metrics.subagentCost - 0.015) < 1e-9);
+	assert.ok(Math.abs(backfilled.metrics.cost - 0.016) < 1e-9);
+	assert.equal(backfilled.metrics.subagentSessionCount, 2);
+
+	// Remove subagent sessions (simulating cleanup) and verify --recheck preserves stored subagent totals
+	rmSync(path.join(agentDir, "subagents"), { recursive: true, force: true });
+	const preservedRecheckRes = run(
+		[
+			"--state", "baseline",
+			"--tasks-dir", tasksDir,
+			"--tasks", "subagent-agg",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--out", out,
+			"--recheck",
+		],
+		env,
+	);
+	assert.equal(preservedRecheckRes.status, 0, preservedRecheckRes.stderr);
+
+	const preserved = JSON.parse(readFileSync(resultFile, "utf8"));
+	assert.equal(preserved.metrics.parentTokens, 42);
+	assert.equal(preserved.metrics.subagentTokens, 158);
+	assert.equal(preserved.metrics.tokens, 200);
+	assert.ok(Math.abs(preserved.metrics.parentCost - 0.001) < 1e-9);
+	assert.ok(Math.abs(preserved.metrics.subagentCost - 0.015) < 1e-9);
+	assert.ok(Math.abs(preserved.metrics.cost - 0.016) < 1e-9);
+	assert.equal(preserved.metrics.subagentSessionCount, 2);
+});
+
+test("--timeout 0 disables per-task timeout while still recording wallMs, and negative --timeout is rejected", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("timeout-zero-tasks");
+	const out = scratchDir("timeout-zero-out");
+
+	writeFileSync(
+		path.join(tasksDir, "slow-task.json"),
+		JSON.stringify({
+			id: "slow-task",
+			repo,
+			timeoutMs: 50,
+			prompt: "Take 150ms to finish",
+			check: { expectAnswerContains: ["stub-ok"] },
+		}),
+	);
+
+	// Negative --timeout is still rejected
+	const negRes = run(
+		[
+			"--state", "baseline",
+			"--tasks-dir", tasksDir,
+			"--tasks", "slow-task",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--timeout", "-1",
+			"--dry-run",
+			"--out", out,
+		],
+	);
+	assert.equal(negRes.status, 1);
+	assert.match(negRes.stderr, /--timeout/);
+
+	// Blank --timeout "" is rejected rather than coerced to 0
+	const blankRes = run(
+		[
+			"--state", "baseline",
+			"--tasks-dir", tasksDir,
+			"--tasks", "slow-task",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--timeout", "",
+			"--dry-run",
+			"--out", out,
+		],
+	);
+	assert.equal(blankRes.status, 1);
+	assert.match(blankRes.stderr, /--timeout/);
+
+	// --timeout 0 overrides task.timeoutMs (50ms) and lets a 150ms run complete without timing out
+	const slowEnv = stubPiEnv(`Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);`);
+	const res = run(
+		[
+			"--state", "baseline",
+			"--tasks-dir", tasksDir,
+			"--tasks", "slow-task",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--timeout", "0",
+			"--out", out,
+		],
+		slowEnv,
+	);
+	assert.equal(res.status, 0, res.stderr);
+
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "slow-task.json"), "utf8"));
+	assert.equal(record.timedOut, false);
+	assert.equal(record.overallPassed, true);
+	assert.ok(typeof record.wallMs === "number" && record.wallMs >= 100, `expected wallMs >= 100, got ${record.wallMs}`);
+});
+
+test("run.mjs redacts secret --env values from stderrTail and answer, passes --approve for worktrees, and handles non-ASCII untracked filenames", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("review-fixes-tasks");
+	const out = scratchDir("review-fixes-out");
+	writeFileSync(
+		path.join(tasksDir, "wt-unicode-secret.json"),
+		JSON.stringify({
+			id: "wt-unicode-secret",
+			repo,
+			prompt: "Write a unicode file",
+			timeoutMs: 10000,
+			isolatedWorktree: true,
+			check: { expectAnswerContains: ["done"] },
+		}),
+	);
+
+	const env = stubPiEnv(`
+		const fs = require("node:fs");
+		fs.writeFileSync("café.txt", "bonjour\\n");
+		console.error("leaked=" + (process.env.MY_API_KEY || ""));
+		if (!process.argv.includes("--approve")) {
+			console.error("MISSING_APPROVE_FLAG");
+			process.exit(2);
+		}
+		const secret = process.env.MY_API_KEY || "";
+		console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done " + secret }] } }));
+		process.exit(0);
+	`);
+	const res = run(
+		[
+			"--state", "baseline",
+			"--tasks-dir", tasksDir,
+			"--tasks", "wt-unicode-secret",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--env", "MY_API_KEY=super-secret-xyz",
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr);
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "wt-unicode-secret.json"), "utf8"));
+	assert.equal(record.exitCode, 0);
+	assert.equal(record.envOverrides.MY_API_KEY, "[REDACTED]");
+	assert.ok(!record.stderrTail.includes("super-secret-xyz"), `stderrTail leaked secret: ${record.stderrTail}`);
+	assert.ok(!record.answer.includes("super-secret-xyz"), `answer leaked secret: ${record.answer}`);
+	assert.ok(record.stderrTail.includes("[REDACTED]"));
+	const diffText = readFileSync(path.join(out, "baseline", MODEL_DIR, "wt-unicode-secret.diff"), "utf8");
+	assert.match(diffText, /bonjour/);
+});
+
+test("summarize.mjs --state respects overallPassed for two-stage oracle failures and --compare includes stage verdicts", () => {
+	const resultsDir = scratchDir("summarize-oracle-results");
+	const baseDir = path.join(resultsDir, "baseline", MODEL_DIR);
+	const chgDir = path.join(resultsDir, "changed", MODEL_DIR);
+	mkdirSync(baseDir, { recursive: true });
+	mkdirSync(chgDir, { recursive: true });
+
+	const mkCell = (state, oraclePassed) => ({
+		cell: { task: "t1", model: "model_service.models.1adp-deepseek-4-1-flash", state },
+		startedAt: "2026-12-15T00:00:00Z",
+		wallMs: 1000,
+		timedOut: false,
+		repoState: { head: "1234567890" },
+		metrics: { toolCallCount: 1, longestToolMs: 100, tokens: 500, cost: 0.01, errors: 0, orchestration: { subagentSpawns: 0, subagentErrors: 0, delegationBlocks: 0 } },
+		check: { passed: true },
+		oracleCheck: { passed: oraclePassed },
+		overallPassed: oraclePassed,
+	});
+	writeFileSync(path.join(baseDir, "t1.json"), JSON.stringify(mkCell("baseline", false)));
+	writeFileSync(path.join(chgDir, "t1.json"), JSON.stringify(mkCell("changed", true)));
+
+	const sumCli = path.join(REPO_ROOT, "tools", "bench", "summarize.mjs");
+	const single = spawnSync(process.execPath, [sumCli, "--state", "baseline", "--results-dir", resultsDir], { encoding: "utf8", env: ENV });
+	assert.equal(single.status, 0, single.stderr);
+	const singleJson = JSON.parse(readFileSync(path.join(resultsDir, "baseline", "summary.json"), "utf8"));
+	assert.equal(singleJson.cells[0].passed, false, "single-state summary must use overallPassed");
+	assert.equal(singleJson.cells[0].checkPassed, true);
+	assert.equal(singleJson.cells[0].oraclePassed, false);
+	assert.match(single.stdout, /\| FAIL \|/);
+
+	const cmp = spawnSync(process.execPath, [sumCli, "--compare", "baseline", "changed", "--results-dir", resultsDir], { encoding: "utf8", env: ENV });
+	assert.equal(cmp.status, 0, cmp.stderr);
+	assert.match(cmp.stdout, /FAIL \(c:pass\/o:FAIL\) -> pass \(c:pass\/o:pass\)/);
+});
+
+test("isolatedWorktree cells receive allowlisted env and do not forward ambient GH_TOKEN", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("env-allow-tasks");
+	const out = scratchDir("env-allow-out");
+	const captureFile = path.join(scratchDir("env-allow-cap"), "env.json");
+	writeIsolatedTask(tasksDir, "env-allow", repo);
+
+	const baseEnv = stubPiEnv(`
+		const fs = require("node:fs");
+		fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+			GH_TOKEN: process.env.GH_TOKEN ?? null,
+			AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY ?? null,
+			EXPLICIT_KEY: process.env.EXPLICIT_KEY ?? null,
+			HAS_PATH: Boolean(process.env.PATH),
+		}));
+	`);
+	const env = {
+		...baseEnv,
+		GH_TOKEN: "ghp_ambient_secret_do_not_leak",
+		AWS_SECRET_ACCESS_KEY: "aws_ambient_secret_do_not_leak",
+	};
+
+	const res = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "env-allow",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--env", "EXPLICIT_KEY=explicit-val",
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr);
+	const captured = JSON.parse(readFileSync(captureFile, "utf8"));
+	assert.equal(captured.GH_TOKEN, null, "ambient GH_TOKEN must not leak to pi --approve cells");
+	assert.equal(captured.AWS_SECRET_ACCESS_KEY, null, "ambient AWS_SECRET_ACCESS_KEY must not leak to pi --approve cells");
+	assert.equal(captured.EXPLICIT_KEY, "explicit-val");
+	assert.equal(captured.HAS_PATH, true);
+	assert.match(res.stderr, /warning:.*--env-file/i);
+});
+
+test("run.mjs redacts split secrets across tail boundaries and in check, oracle, quality, and diff outputs", () => {
+	const repo = cleanRepo();
+	// Create target branch with an oracle test file
+	git(repo, "checkout", "-q", "-b", "target-oracle");
+	writeFileSync(path.join(repo, "oracle.sh"), "#!/bin/sh\necho \"oracle-leak=$MY_API_KEY\"\nexit 0\n");
+	chmodSync(path.join(repo, "oracle.sh"), 0o755);
+	git(repo, "add", "oracle.sh");
+	git(repo, "commit", "-q", "-m", "oracle");
+	git(repo, "checkout", "-q", "-");
+
+	const tasksDir = scratchDir("redact-all-tasks");
+	const out = scratchDir("redact-all-out");
+	const envFile = path.join(scratchDir("redact-envfile"), "bench.env");
+	const secret = "SPLIT_SECRET_TOKEN_987654321";
+	writeFileSync(envFile, `# comment\nMY_API_KEY=${secret}\n`);
+
+	writeIsolatedTask(tasksDir, "redact-all", repo, {
+		check: {
+			command: `echo "check-leak=${secret}" && python3 -c "print('${secret}' + 'x'*1990)"`,
+			expectExit: 0,
+		},
+		oracleCheck: {
+			targetRef: "target-oracle",
+			overlayPaths: ["oracle.sh"],
+			command: `echo "oracle-cmd=${secret}" && python3 -c "print('${secret}' + 'y'*3990)"`,
+			qualityCommand: `echo "quality-cmd=${secret}" && python3 -c "print('${secret}' + 'z'*3990)"`,
+			expectExit: 0,
+		},
+	});
+
+	// Emit stderr where secret straddles the 2000-char boundary:
+	// 10 chars of secret before last 2000 chars, remaining chars inside last 2000 chars.
+	const env = stubPiEnv(`
+		const fs = require("node:fs");
+		const secret = process.env.MY_API_KEY || "";
+		fs.writeFileSync("README.md", "diff-secret=" + secret + "\\n");
+		process.stderr.write("HEADER_" + secret + "A".repeat(1990));
+	`);
+
+	const res = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "redact-all",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--env-file", envFile,
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr);
+
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "redact-all.json"), "utf8"));
+	assert.equal(record.envOverrides.MY_API_KEY, "[REDACTED]");
+	// Check tail & stderrTail must not contain even a trailing fragment of the secret
+	const tailFragment = secret.slice(-10);
+	assert.ok(!record.stderrTail.includes(secret), "stderrTail leaked full secret");
+	assert.ok(!record.stderrTail.includes(tailFragment), `stderrTail leaked split secret fragment: ${record.stderrTail.slice(0, 40)}`);
+	assert.ok(!record.check.outputTail.includes(secret), "check.outputTail leaked full secret");
+	assert.ok(!record.check.outputTail.includes(tailFragment), "check.outputTail leaked split secret fragment");
+	assert.ok(!record.oracleCheck.command.output.includes(secret), "oracleCheck.command.output leaked secret");
+	assert.ok(!record.oracleCheck.command.output.includes(tailFragment), "oracleCheck.command.output leaked split secret fragment");
+	assert.ok(!record.oracleCheck.quality.output.includes(secret), "oracleCheck.quality.output leaked secret");
+	assert.ok(!record.oracleCheck.quality.output.includes(tailFragment), "oracleCheck.quality.output leaked split secret fragment");
+
+	const diffText = readFileSync(path.join(out, "baseline", MODEL_DIR, "redact-all.diff"), "utf8");
+	assert.ok(!diffText.includes(secret), `diff leaked secret:\n${diffText}`);
+	assert.match(diffText, /\[REDACTED\]/);
+});
+
+test("run.mjs rejects path-traversal --models values before touching the filesystem", () => {
+	const out = scratchDir("traversal-out");
+	const victim = path.join(out, "baseline", "sessions");
+	mkdirSync(victim, { recursive: true });
+	writeFileSync(path.join(victim, "keep.txt"), "do-not-delete\n");
+
+	for (const badModel of ["..", ".", "dbx/../escape", "./bad", "/bad"]) {
+		const res = run([
+			"--state", "baseline",
+			"--tasks", "head-hash",
+			"--models", badModel,
+			"--out", out,
+		]);
+		assert.equal(res.status, 1, `expected --models ${badModel} to fail`);
+		assert.match(res.stderr, /invalid --models|path traversal|model/i);
+	}
+	assert.equal(readFileSync(path.join(victim, "keep.txt"), "utf8"), "do-not-delete\n");
+});
+
+test("loadTasks and run.mjs preflight reject leading-hyphen baseRef and targetRef", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("hyphen-ref-tasks");
+	writeIsolatedTask(tasksDir, "bad-base-ref", repo, {
+		baseRef: "--upload-pack=evil",
+	});
+	const out = scratchDir("hyphen-ref-out");
+	const res1 = run([
+		"--tasks-dir", tasksDir,
+		"--state", "baseline",
+		"--models", "model_service.models.1adp-deepseek-4-1-flash",
+		"--dry-run",
+		"--out", out,
+	]);
+	assert.equal(res1.status, 1);
+	assert.match(res1.stderr, /baseRef must not start with "-"/);
+
+	const tasksDir2 = scratchDir("hyphen-target-tasks");
+	writeIsolatedTask(tasksDir2, "bad-target-ref", repo, {
+		oracleCheck: {
+			targetRef: "-HEAD",
+			overlayPaths: ["README.md"],
+			command: "true",
+		},
+	});
+	const res2 = run([
+		"--tasks-dir", tasksDir2,
+		"--state", "baseline",
+		"--models", "model_service.models.1adp-deepseek-4-1-flash",
+		"--dry-run",
+		"--out", out,
+	]);
+	assert.equal(res2.status, 1);
+	assert.match(res2.stderr, /targetRef must not start with "-"/);
+});
+
+test("run.mjs preserves telemetry when pi emits a stray non-JSON line mid-stream", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("midstream-tasks");
+	const out = scratchDir("midstream-out");
+	writeIsolatedTask(tasksDir, "midstream-jsonl", repo);
+
+	const env = stubPiEnv(`
+		console.log(JSON.stringify({ type: "agent_start" }));
+		console.log("STRAY NON-JSON LOG LINE MID-STREAM");
+	`);
+	const res = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "midstream-jsonl",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr);
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "midstream-jsonl.json"), "utf8"));
+	assert.equal(record.metrics.tokens, 42);
+	assert.equal(record.answer, "stub-ok");
+	assert.equal(record.parseTruncated, false);
+	assert.equal(record.arm, "harness");
+});
+
+test("--vanilla and --arm vanilla pass --no-extensions --no-skills --no-mcp without --no-context-files and record arm + usage", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("vanilla-tasks");
+	const taskFile = path.join(tasksDir, "vanilla-check.json");
+	writeFileSync(
+		taskFile,
+		JSON.stringify({
+			id: "vanilla-check",
+			repo,
+			timeoutMs: 30000,
+			prompt: "test vanilla arm",
+			check: { expectAnswerContains: ["stub-ok"] },
+		}),
+	);
+
+	for (const [label, extraFlags] of [
+		["flag-vanilla", ["--vanilla"]],
+		["flag-arm-vanilla", ["--arm", "vanilla"]],
+	]) {
+		const out = scratchDir(`vanilla-out-${label}`);
+		const agentDir = scratchDir(`vanilla-agent-${label}`);
+		const argvFile = path.join(out, "captured-argv.json");
+		const handlerBody = `
+const fs = require("node:fs");
+const path = require("node:path");
+fs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));
+const idx = process.argv.indexOf("--session-dir");
+const sessionDir = idx !== -1 ? process.argv[idx + 1] : null;
+const parentId = "vanilla-parent-1";
+if (sessionDir) {
+  fs.mkdirSync(sessionDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(sessionDir, "2026-01-01T00-00-00-000Z_" + parentId + ".jsonl"),
+    JSON.stringify({ type: "session", id: parentId }) + "\\n"
+  );
+}
+const agentDir = process.env.PI_CODING_AGENT_DIR;
+if (agentDir) {
+  const c1 = path.join(agentDir, "subagents", parentId, "run-1", "session");
+  fs.mkdirSync(c1, { recursive: true });
+  fs.writeFileSync(
+    path.join(c1, "2026-01-01T00-00-01-000Z_child-1.jsonl"),
+    JSON.stringify({ type: "session", id: "child-1" }) + "\\n" +
+    JSON.stringify({ type: "message", message: { role: "assistant", content: [], usage: { totalTokens: 100, cost: { total: 0.01 } } } }) + "\\n"
+  );
+}
+`;
+		const env = { ...stubPiEnv(handlerBody), PI_CODING_AGENT_DIR: agentDir };
+		const res = run(
+			[
+				"--tasks-dir", tasksDir,
+				"--state", "baseline",
+				"--tasks", "vanilla-check",
+				"--models", "model_service.models.1adp-deepseek-4-1-flash",
+				"--out", out,
+				...extraFlags,
+			],
+			env,
+		);
+		assert.equal(res.status, 0, `${label} failed: ${res.stderr}`);
+
+		const argv = JSON.parse(readFileSync(argvFile, "utf8"));
+		assert.ok(argv.includes("--no-extensions"), `${label}: missing --no-extensions in ${JSON.stringify(argv)}`);
+		assert.ok(argv.includes("--no-skills"), `${label}: missing --no-skills in ${JSON.stringify(argv)}`);
+		assert.ok(argv.includes("--no-mcp"), `${label}: missing --no-mcp in ${JSON.stringify(argv)}`);
+		assert.ok(!argv.includes("--no-context-files"), `${label}: must NOT pass --no-context-files in ${JSON.stringify(argv)}`);
+
+		const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "vanilla-check.json"), "utf8"));
+		assert.equal(record.arm, "vanilla");
+		assert.equal(record.metrics.parentTokens, 42);
+		assert.equal(record.metrics.subagentTokens, 100);
+		assert.equal(record.metrics.tokens, 142);
+		assert.ok(Math.abs(record.metrics.parentCost - 0.001) < 1e-9);
+		assert.ok(Math.abs(record.metrics.subagentCost - 0.01) < 1e-9);
+		assert.ok(Math.abs(record.metrics.cost - 0.011) < 1e-9);
+		assert.equal(record.metrics.subagentSessionCount, 1);
+	}
+});
+
+test("default harness arm does not pass --no-extensions --no-skills --no-mcp", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("harness-tasks");
+	const out = scratchDir("harness-out");
+	writeFileSync(
+		path.join(tasksDir, "harness-check.json"),
+		JSON.stringify({
+			id: "harness-check",
+			repo,
+			timeoutMs: 30000,
+			prompt: "test harness arm",
+			check: { expectAnswerContains: ["stub-ok"] },
+		}),
+	);
+	const argvFile = path.join(out, "captured-argv.json");
+	const env = stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));`);
+	const res = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "harness-check",
+			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--arm", "harness",
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr);
+	const argv = JSON.parse(readFileSync(argvFile, "utf8"));
+	assert.ok(!argv.includes("--no-extensions"));
+	assert.ok(!argv.includes("--no-skills"));
+	assert.ok(!argv.includes("--no-mcp"));
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "harness-check.json"), "utf8"));
+	assert.equal(record.arm, "harness");
+});
+
+test("invalid --arm values and missing --arm value fail cleanly", () => {
+	for (const badArgs of [
+		["--state", "baseline", "--arm", "bogus", "--list"],
+		["--state", "baseline", "--arm", "stock", "--dry-run"],
+		["--state", "baseline", "--arm"],
+	]) {
+		const res = run(badArgs);
+		assert.equal(res.status, 1, `expected failure for ${JSON.stringify(badArgs)}`);
+		assert.match(res.stderr, /--arm/);
+	}
+});
+
+function stubBinaryEnv(binName, scriptBody) {
+	const binDir = scratchDir(`stub-${binName}-bin`);
+	writeFileSync(path.join(binDir, "package.json"), '{"type":"commonjs"}\n');
+	const binPath = path.join(binDir, binName);
+	const script = `#!/usr/bin/env node
+${scriptBody}
+`;
+	writeFileSync(binPath, script);
+	chmodSync(binPath, 0o755);
+	return { ...ENV, PATH: `${binDir}${path.delimiter}${ENV.PATH}` };
+}
+
+test("--runner claude spawns claude with expected argv, parses stream-json, and records runner: claude", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("claude-tasks");
+	const out = scratchDir("claude-out");
+	writeIsolatedTask(tasksDir, "claude-probe", repo, {
+		prompt: "Inspect repo",
+		check: { expectAnswerContains: ["CLAUDE_OK"] },
+	});
+
+	const argvFile = path.join(out, "claude-argv.json");
+	const env = stubBinaryEnv(
+		"claude",
+		`
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "s1" }));
+console.log(JSON.stringify({
+  type: "assistant",
+  timestamp: "2026-12-16T10:00:00.000Z",
+  message: {
+    role: "assistant",
+    content: [
+      { type: "tool_use", id: "tu-1", name: "Bash", input: { command: "ls" } },
+      { type: "tool_use", id: "tu-2", name: "Read", input: { file_path: "README.md" } }
+    ]
+  }
+}));
+console.log(JSON.stringify({
+  type: "user",
+  timestamp: "2026-12-16T10:00:00.250Z",
+  message: {
+    role: "user",
+    content: [
+      { type: "tool_result", tool_use_id: "tu-1", content: "ok", is_error: false },
+      { type: "tool_result", tool_use_id: "tu-2", content: "err", is_error: true }
+    ]
+  }
+}));
+console.log(JSON.stringify({
+  type: "assistant",
+  timestamp: "2026-12-16T10:00:01.000Z",
+  message: {
+    role: "assistant",
+    content: [{ type: "text", text: "fallback-text" }]
+  }
+}));
+console.log(JSON.stringify({
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  num_turns: 2,
+  result: "CLAUDE_OK",
+  total_cost_usd: 0.0125,
+  usage: {
+    input_tokens: 100,
+    output_tokens: 50,
+    cache_read_input_tokens: 20,
+    cache_creation_input_tokens: 10
+  },
+  subagent_stats: {
+    spawned: 2,
+    failed: 1,
+    by_type: { Explore: 2 }
+  }
+}));
+`,
+	);
+
+	const res = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "claude-run",
+			"--runner", "claude",
+			"--vanilla",
+			"--tasks", "claude-probe",
+			"--models", "dbx-claude/model_service.models.1adp-opus-5-5",
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr);
+
+	const argv = JSON.parse(readFileSync(argvFile, "utf8"));
+	assert.ok(argv.includes("-p"));
+	assert.ok(argv.includes("Inspect repo"));
+	assert.ok(argv.includes("--output-format"));
+	assert.ok(argv.includes("stream-json"));
+	assert.ok(argv.includes("--verbose"));
+	assert.ok(argv.includes("--dangerously-skip-permissions"));
+	assert.ok(argv.includes("--disable-slash-commands"));
+	assert.ok(argv.includes("--strict-mcp-config"));
+	assert.ok(!argv.includes("--bare"));
+	const modelIdx = argv.indexOf("--model");
+	assert.notEqual(modelIdx, -1);
+	assert.equal(argv[modelIdx + 1], "model_service.models.1adp-opus-5-5");
+
+	const modelDir = encodeURIComponent("model_service.models.1adp-opus-5-5");
+	const record = JSON.parse(readFileSync(path.join(out, "claude-run", modelDir, "claude-probe.json"), "utf8"));
+	assert.equal(record.runner, "claude");
+	assert.equal(record.arm, "vanilla");
+	assert.equal(record.answer, "CLAUDE_OK");
+	assert.equal(record.check.passed, true);
+	assert.equal(record.metrics.turns, 2);
+	assert.equal(record.metrics.assistantMessages, 2);
+	assert.equal(record.metrics.toolCallCount, 2);
+	assert.deepEqual(record.metrics.toolCallsByName, { Bash: 1, Read: 1 });
+	assert.equal(record.metrics.toolResultCount, 2);
+	assert.equal(record.metrics.errors, 1);
+	assert.equal(record.metrics.toolTimeMs, 500);
+	assert.equal(record.metrics.longestToolMs, 250);
+	assert.deepEqual(record.metrics.toolDurations, { Bash: 250, Read: 250 });
+	assert.equal(record.metrics.tokens, 180);
+	assert.equal(record.metrics.parentTokens, 180);
+	assert.equal(record.metrics.subagentTokens, 0);
+	assert.ok(Math.abs(record.metrics.cost - 0.0125) < 1e-9);
+	assert.ok(Math.abs(record.metrics.parentCost - 0.0125) < 1e-9);
+	assert.equal(record.metrics.subagentCost, 0);
+	assert.equal(record.metrics.subagentSessionCount, 0);
+	assert.equal(record.metrics.aborted, false);
+	assert.deepEqual(record.metrics.skillLoads, {});
+	assert.deepEqual(record.metrics.orchestration, {
+		subagentSpawns: 2,
+		subagentSpawnsByRole: { Explore: 2 },
+		subagentErrors: 1,
+		delegationBlocks: 0,
+	});
+});
+
+test("--runner copilot spawns copilot with expected argv, parses JSONL, and records runner: copilot", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("copilot-tasks");
+	const out = scratchDir("copilot-out");
+	writeIsolatedTask(tasksDir, "copilot-probe", repo, {
+		prompt: "Check files",
+		check: { expectAnswerContains: ["COPILOT_OK"] },
+	});
+
+	const argvFile = path.join(out, "copilot-argv.json");
+	const env = stubBinaryEnv(
+		"copilot",
+		`
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));
+console.log(JSON.stringify({ type: "assistant.turn_start", timestamp: "2026-12-16T10:00:00.000Z" }));
+console.log(JSON.stringify({
+  type: "assistant.message",
+  timestamp: "2026-12-16T10:00:00.100Z",
+  data: {
+    content: "",
+    outputTokens: 30,
+    toolRequests: [{ toolCallId: "c1", name: "bash" }]
+  }
+}));
+console.log(JSON.stringify({
+  type: "tool.execution_start",
+  timestamp: "2026-12-16T10:00:00.200Z",
+  data: { toolCallId: "c1", toolName: "bash" }
+}));
+console.log(JSON.stringify({
+  type: "tool.execution_complete",
+  timestamp: "2026-12-16T10:00:00.550Z",
+  data: { toolCallId: "c1", toolName: "bash", success: false }
+}));
+console.log(JSON.stringify({ type: "assistant.turn_end", timestamp: "2026-12-16T10:00:00.600Z" }));
+console.log(JSON.stringify({ type: "assistant.turn_start", timestamp: "2026-12-16T10:00:00.700Z" }));
+console.log(JSON.stringify({
+  type: "assistant.message",
+  timestamp: "2026-12-16T10:00:00.800Z",
+  data: { content: "COPILOT_OK", outputTokens: 15 }
+}));
+console.log(JSON.stringify({ type: "assistant.turn_end", timestamp: "2026-12-16T10:00:00.900Z" }));
+console.log(JSON.stringify({ type: "result", exitCode: 0 }));
+`,
+	);
+
+	const res = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "copilot-run",
+			"--runner", "copilot",
+			"--vanilla",
+			"--tasks", "copilot-probe",
+			"--models", "model_service.models.1adp-gemini-4-neon",
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr);
+
+	const argv = JSON.parse(readFileSync(argvFile, "utf8"));
+	assert.ok(argv.includes("-p"));
+	assert.ok(argv.includes("Check files"));
+	assert.ok(argv.includes("--output-format"));
+	assert.ok(argv.includes("json"));
+	assert.ok(argv.includes("--allow-all"));
+	assert.ok(argv.includes("--disable-builtin-mcps"));
+	assert.ok(!argv.includes("--no-custom-instructions"));
+	const modelIdx = argv.indexOf("--model");
+	assert.notEqual(modelIdx, -1);
+	assert.equal(argv[modelIdx + 1], "dbx/model_service.models.1adp-gemini-4-neon");
+
+	const modelDir = encodeURIComponent("dbx/model_service.models.1adp-gemini-4-neon");
+	const record = JSON.parse(readFileSync(path.join(out, "copilot-run", modelDir, "copilot-probe.json"), "utf8"));
+	assert.equal(record.runner, "copilot");
+	assert.equal(record.arm, "vanilla");
+	assert.equal(record.answer, "COPILOT_OK");
+	assert.equal(record.check.passed, true);
+	assert.equal(record.metrics.turns, 2);
+	assert.equal(record.metrics.assistantMessages, 2);
+	assert.equal(record.metrics.toolCallCount, 1);
+	assert.deepEqual(record.metrics.toolCallsByName, { bash: 1 });
+	assert.equal(record.metrics.toolResultCount, 1);
+	assert.equal(record.metrics.errors, 1);
+	assert.equal(record.metrics.toolTimeMs, 350);
+	assert.equal(record.metrics.longestToolMs, 350);
+	assert.deepEqual(record.metrics.toolDurations, { bash: 350 });
+	assert.equal(record.metrics.tokens, 0);
+	assert.equal(record.metrics.cost, 0);
+	assert.equal(record.metrics.aborted, false);
+	assert.deepEqual(record.metrics.skillLoads, {});
+	assert.deepEqual(record.metrics.orchestration, {
+		subagentSpawns: 0,
+		subagentSpawnsByRole: {},
+		subagentErrors: 0,
+		delegationBlocks: 0,
+	});
+});
+
+test("--runner copilot reads full token usage from HOME/.copilot/session-state/<sessionId>/events.jsonl (session.shutdown and session.usage_record)", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("copilot-usage-tasks");
+	const out = scratchDir("copilot-usage-out");
+	const fakeHome = scratchDir("copilot-fake-home");
+
+	const shutdownSessionId = "sess-shutdown-123";
+	const shutdownDir = path.join(fakeHome, ".copilot", "session-state", shutdownSessionId);
+	mkdirSync(shutdownDir, { recursive: true });
+	writeFileSync(
+		path.join(shutdownDir, "events.jsonl"),
+		[
+			JSON.stringify({ type: "session.start", data: { sessionId: shutdownSessionId } }),
+			JSON.stringify({
+				type: "session.usage_record",
+				data: { usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 1, cacheWriteTokens: 1 } },
+			}),
+			JSON.stringify({
+				type: "session.shutdown",
+				data: {
+					modelMetrics: {
+						"model_service.models.1adp-gemini-4-neon": {
+							usage: {
+								inputTokens: 1000,
+								outputTokens: 200,
+								cacheReadTokens: 300,
+								cacheWriteTokens: 50,
+								reasoningTokens: 99,
+							},
+						},
+					},
+				},
+			}),
+		].join("\n") + "\n",
+	);
+
+	const usageOnlySessionId = "sess-usage-only-456";
+	const usageOnlyDir = path.join(fakeHome, ".copilot", "session-state", usageOnlySessionId);
+	mkdirSync(usageOnlyDir, { recursive: true });
+	writeFileSync(
+		path.join(usageOnlyDir, "events.jsonl"),
+		[
+			JSON.stringify({
+				type: "session.usage_record",
+				data: { usage: { inputTokens: 400, outputTokens: 20, cacheReadTokens: 30, cacheWriteTokens: 5 } },
+			}),
+			JSON.stringify({
+				type: "session.usage_record",
+				data: { usage: { inputTokens: 500, outputTokens: 25, cacheWriteTokens: 10 } },
+			}),
+		].join("\n") + "\n",
+	);
+
+	writeIsolatedTask(tasksDir, "copilot-shutdown", repo, {
+		prompt: "Shutdown usage",
+		check: { expectAnswerContains: ["SHUTDOWN_OK"] },
+	});
+	writeIsolatedTask(tasksDir, "copilot-usage-only", repo, {
+		prompt: "Usage record fallback",
+		check: { expectAnswerContains: ["USAGE_ONLY_OK"] },
+	});
+
+	const env1 = {
+		...stubBinaryEnv(
+			"copilot",
+			`
+console.log(JSON.stringify({ type: "session.start", data: { sessionId: ${JSON.stringify(shutdownSessionId)} } }));
+console.log(JSON.stringify({ type: "assistant.message", data: { content: "SHUTDOWN_OK", outputTokens: 7 } }));
+console.log(JSON.stringify({ type: "result", exitCode: 0 }));
+`,
+		),
+		HOME: fakeHome,
+	};
+	const res1 = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "copilot-usage",
+			"--runner", "copilot",
+			"--tasks", "copilot-shutdown",
+			"--models", "model_service.models.1adp-gemini-4-neon",
+			"--out", out,
+		],
+		env1,
+	);
+	assert.equal(res1.status, 0, res1.stderr);
+	const modelDir = encodeURIComponent("dbx/model_service.models.1adp-gemini-4-neon");
+	const rec1 = JSON.parse(readFileSync(path.join(out, "copilot-usage", modelDir, "copilot-shutdown.json"), "utf8"));
+	assert.equal(rec1.metrics.tokens, 1550);
+	assert.equal(rec1.metrics.parentTokens, 1550);
+	assert.deepEqual(rec1.metrics.skillLoads, {});
+
+	const env2 = {
+		...stubBinaryEnv(
+			"copilot",
+			`
+console.log(JSON.stringify({ type: "assistant.message", data: { content: "USAGE_ONLY_OK", outputTokens: 9 } }));
+console.log(JSON.stringify({ type: "result", exitCode: 0, sessionId: ${JSON.stringify(usageOnlySessionId)} }));
+`,
+		),
+		HOME: fakeHome,
+	};
+	const res2 = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "copilot-usage",
+			"--runner", "copilot",
+			"--tasks", "copilot-usage-only",
+			"--models", "model_service.models.1adp-gemini-4-neon",
+			"--out", out,
+		],
+		env2,
+	);
+	assert.equal(res2.status, 0, res2.stderr);
+	const rec2 = JSON.parse(readFileSync(path.join(out, "copilot-usage", modelDir, "copilot-usage-only.json"), "utf8"));
+	assert.equal(rec2.metrics.tokens, 990);
+	assert.equal(rec2.metrics.parentTokens, 990);
+	assert.deepEqual(rec2.metrics.skillLoads, {});
+});
+
+test("--runner claude deduplicates assistant message.id, handles is_error, modelUsage fallback, missing timestamps, and skillLoads: {}", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("claude-edge-tasks");
+	const out = scratchDir("claude-edge-out");
+	writeIsolatedTask(tasksDir, "claude-edge", repo, {
+		prompt: "Edge cases",
+		check: { expectAnswerContains: ["EDGE_OK"] },
+	});
+
+	const env = stubBinaryEnv(
+		"claude",
+		`
+// Two streaming chunks sharing the same message.id => 1 assistantMessage
+console.log(JSON.stringify({
+  type: "assistant",
+  message: {
+    id: "msg-dup-1",
+    role: "assistant",
+    content: [{ type: "thinking", thinking: "hmm" }]
+  }
+}));
+console.log(JSON.stringify({
+  type: "assistant",
+  message: {
+    id: "msg-dup-1",
+    role: "assistant",
+    content: [{ type: "tool_use", id: "tu-notime", name: "Bash", input: { command: "pwd" } }]
+  }
+}));
+// Missing timestamp on tool_result => duration 0
+console.log(JSON.stringify({
+  type: "user",
+  message: {
+    role: "user",
+    content: [{ type: "tool_result", tool_use_id: "tu-notime", content: "ok" }]
+  }
+}));
+// Assistant message without id => still increments assistantMessages
+console.log(JSON.stringify({
+  type: "assistant",
+  message: {
+    role: "assistant",
+    content: [{ type: "text", text: "EDGE_OK" }]
+  }
+}));
+// Result with is_error: true and modelUsage fallback (no top-level usage)
+console.log(JSON.stringify({
+  type: "result",
+  subtype: "error_during_execution",
+  is_error: true,
+  num_turns: 2,
+  total_cost_usd: 0.02,
+  modelUsage: {
+    "model_service.models.1adp-opus-5-5": {
+      inputTokens: 1000,
+      outputTokens: 100,
+      cacheReadInputTokens: 200,
+      cacheCreationInputTokens: 50
+    }
+  }
+}));
+`,
+	);
+
+	const res = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "claude-edge",
+			"--runner", "claude",
+			"--tasks", "claude-edge",
+			"--models", "dbx-claude/model_service.models.1adp-opus-5-5",
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr);
+
+	const modelDir = encodeURIComponent("model_service.models.1adp-opus-5-5");
+	const record = JSON.parse(readFileSync(path.join(out, "claude-edge", modelDir, "claude-edge.json"), "utf8"));
+	assert.equal(record.metrics.assistantMessages, 2);
+	assert.equal(record.metrics.turns, 2);
+	assert.equal(record.metrics.aborted, true);
+	assert.equal(record.metrics.tokens, 1350);
+	assert.equal(record.metrics.toolTimeMs, 0);
+	assert.equal(record.metrics.longestToolMs, 0);
+	assert.deepEqual(record.metrics.toolDurations, { Bash: 0 });
+	assert.deepEqual(record.metrics.skillLoads, {});
+	assert.equal(record.answer, "EDGE_OK");
+});
+
+test("invalid --runner values and missing --runner value fail cleanly", () => {
+	for (const badArgs of [
+		["--state", "baseline", "--runner", "foo", "--list"],
+		["--state", "baseline", "--runner", "codex", "--dry-run"],
+		["--state", "baseline", "--runner"],
+	]) {
+		const res = run(badArgs);
+		assert.equal(res.status, 1, `expected failure for ${JSON.stringify(badArgs)}`);
+		assert.match(res.stderr, /--runner/);
+	}
+});

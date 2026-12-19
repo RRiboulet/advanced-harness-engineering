@@ -1,0 +1,110 @@
+{
+  "version": 1,
+  "attemptCap": 3,
+  "loopAttemptCap": 3,
+  "block": {
+    "openTodos": false,
+    "repeatedFailure": false,
+    "loops": false,
+    "waitForSubagents": true
+  },
+  "verification": {
+    "command": "node --test --test-concurrency=8 .pi/extensions/subagent/test/*.test.ts",
+    "timeoutMs": 300000,
+    "maxOutputBytes": 16000,
+    "successPattern": "fail 0"
+  },
+  "advisor": {
+    "provider": "dbx",
+    "model": "model_service.models.1adp-gemini-4-hydrogen",
+    "cooldownMs": 600000,
+    "budget": 2,
+    "minGateBlocks": 2,
+    "timeoutMs": 60000,
+    "redact": true,
+    "fallback": {
+      "provider": "dbx-claude",
+      "model": "model_service.models.1adp-haiku-5-5"
+    }
+  },
+  "workspace": {
+    "lockScope": "worktree"
+  },
+  "delegation": {
+    "mode": "warn",
+    "maxEditedFilesPerTurn": 3,
+    "maxEditLines": 60,
+    "softFirstOffense": true,
+    "discoveryReclassifyRefill": true,
+    "reviewThresholdFiles": 3,
+    "reviewThresholdLines": 80,
+    "selfReviewMaxFiles": 3,
+    "selfReviewMaxLines": 150,
+    "selfReviewBlockedPatterns": [
+      "**/auth/**",
+      "**/auth",
+      "**/auth.*",
+      "**/auth-*",
+      "**/auth-*/**",
+      "**/auth_*",
+      "**/auth_*/**",
+      "**/*-auth*",
+      "**/*-auth*/**",
+      "**/*_auth*",
+      "**/*_auth*/**",
+      "**/oauth*",
+      "**/oauth*/**",
+      "**/*security*",
+      "**/*security*/**",
+      "**/*crypto*",
+      "**/*crypto*/**",
+      "**/*policy*",
+      "**/*policy*/**",
+      "**/*credentials*",
+      "**/*credentials*/**",
+      "**/migrations/**",
+      "**/.github/workflows/**"
+    ],
+    "roles": {
+      "explore": {
+        "provider": "dbx",
+        "model": "model_service.models.1adp-deepseek-4-1-flash",
+        "thinking": "medium",
+        "tools": ["read", "grep", "find", "ls", "bash"],
+        "description": "Fast/cheap read-only codebase search and discovery"
+      },
+      "research": {
+        "provider": "dbx",
+        "model": "model_service.models.1adp-deepseek-4-1-flash",
+        "thinking": "low",
+        "tools": ["read", "grep", "find", "ls", "bash"],
+        "description": "Fast/cheap read-only docs and reference lookup"
+      },
+      "oracle": {
+        "thinking": "high",
+        "tools": ["read", "grep", "find", "ls", "bash"],
+        "enabled": true,
+        "description": "Cross-family frontier second opinion for high-risk/complex planning, architecture tradeoffs, spec stress-testing, and post-stall diagnosis (omit provider/model to preserve built-in auth fallback to parent model; set explicit provider/model to pin a model, or set enabled: false to disable)"
+      },
+      "coder": {
+        "provider": "dbx",
+        "model": "model_service.models.1adp-gemini-4-hydrogen",
+        "thinking": "high",
+        "description": "Mid-tier implementation, multi-file edits, and running tests/linters"
+      },
+      "reviewer": {
+        "provider": "dbx-claude",
+        "model": "model_service.models.1adp-opus-5-5",
+        "thinking": "high",
+        "tools": ["read", "grep", "find", "ls", "bash"],
+        "description": "Cross-family frontier-model independent code review (setting model defaults inheritModel to false)"
+      },
+      "security-reviewer": {
+        "inheritModel": true,
+        "thinking": "high",
+        "tools": ["read", "grep", "find", "ls", "bash"],
+        "description": "Frontier-model security and vulnerability audit"
+      }
+    }
+  }
+}

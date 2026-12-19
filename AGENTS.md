@@ -1,0 +1,70 @@
+# Agent Notes
+
+## Branches and releases
+
+Two long-lived branches: `dev` (integration — every feature branch starts and merges here) and `main` (releases only — tags cut here; never branch work off `main`). Verify before committing:
+
+```bash
+node tools/branch-base.mjs
+```
+
+Feature/release workflows, `GH_TOKEN` auth (`docs/harness/github-auth.md`), and manual base checks: `docs/harness/branches.md`.
+
+## Layout, extensions, and settings
+
+- `skills/` — **31 canonical Agent Skills** (15 user-invoked, 16 model-invoked), listed in `package.json`'s `pi.skills` (routing snippet in `instructions/AGENTS.md`).
+- `.pi/extensions/` — **8 `pi` extensions** (`git-checkpoint`, `jira`, `mcp-servers`, `orchestrator`, `review`, `session-cost`, `todos`, `subagent`), listed in `package.json`'s `pi.extensions` (`package-manifest.test.ts`). Cross-extension imports use `.pi/extensions/orchestrator/events.ts`.
+
+`.pi/settings.json` sets `defaultTools: ["+codemode"]` and `codemode.mode: "on"`; prefer `codemode` for parallel/filtered calls and direct tools (`read`, `edit`, `write`, `bash`) for single-step work. On a host running `pi` from this checkout, install by local path (`pi install /path/to/advanced-harness-engineering`), never `git:` (`README.md`). Linked worktrees live under `.worktrees/` (`worktree`). Consult pi's API docs at `/usr/lib/node_modules/@earendil-works/pi-coding-agent/docs/`; do not modify pi itself. Orchestrator settlement gate, locks, event bus, and delegation (`warn` by default): `docs/harness/extensions.md`.
+
+## Coding skills
+
+Skill routing lives in `instructions/AGENTS.md` (provenance and mechanics: `docs/harness/skills.md`). Only the user starts the 15 `disable-model-invocation: true` skills (`/skill:<name>`).
+
+Repo overrides over adapted skill bodies: commits follow `commit`; worktrees use `.worktrees/` (`worktree`); reviews follow `## Reviews` below (`/skill:implement` and `prove-it-works` end at proof, never start a review); delegation in `enforce` mode overrides inline edit/test steps via `coder` delegation (`docs/harness/skills.md`).
+
+## Subagent tools
+
+For a `pi` child rooted in `.worktrees/<slug>`, inherit the per-checkout agent dir or pi fails on duplicate tools (`bin/pi-wrapped` handles non-login launchers):
+
+```bash
+cd .worktrees/<slug> && PI_CODING_AGENT_DIR="$(bin/pi-agent-dir --print)" pi -p "<task>"
+```
+
+Management tools (`subagent_wait`, `subagent_status`, `subagent_cancel`, `subagent_interrupt`, `subagent_resume`, `subagent_clean`) are accessed via `tools.subagent_*` in `codemode`. Pass `role` (`explore`, `research`, `oracle`, `coder`, `reviewer`, `security-reviewer`) and optional `tools` on `subagent`; use `/delegation [enforce|warn|off|enable <role>|disable <role>|reset|--json]` to inspect or toggle mode/roles (`docs/harness/subagents.md`).
+
+## Reviews
+
+Ad-hoc reviews run only when requested (`/review` dispatches `subagent({ role: "reviewer" })`). In Pragmatic Orchestrator mode, multi-file/large edits (`>= 3` non-doc files or `>= 80` lines in `enforce`) arm an automatic `reviewer` gate (`docs/harness/reviews.md`).
+
+## Rules and enforcement
+
+| Rule | Level | Enforced by | Proof |
+|---|---|---|---|
+| A branch descends from origin/dev and carries only its own commits | test | `node tools/branch-base.mjs` | `tools/branch-base.test.mjs` |
+| CI checks match AGENTS.md Tests in order | test | `node --test .pi/extensions/subagent/test/checks-parity.test.ts` | `.pi/extensions/subagent/test/checks-parity.test.ts` |
+| Release merge never passes --delete-branch | test | `node --test .pi/extensions/subagent/test/github-skill.test.ts` | `.pi/extensions/subagent/test/github-skill.test.ts` |
+| Every extension in .pi/extensions and skill in skills/ is listed in package.json manifest | test | `node --test .pi/extensions/subagent/test/package-manifest.test.ts` | `.pi/extensions/subagent/test/package-manifest.test.ts` |
+| Every extension loads under strict ESM without side effects | test | `node --test .pi/extensions/subagent/test/extension-load.test.ts` | `.pi/extensions/subagent/test/extension-load.test.ts` |
+| Per-container agent dir is declared in devcontainer.json only | test | `node --test .pi/extensions/subagent/test/devcontainer-agent-dir.test.ts` | `.pi/extensions/subagent/test/devcontainer-agent-dir.test.ts` |
+| CHANGELOG.md keeps ## Unreleased at H2 above descending versions | test | `node --test .pi/extensions/subagent/test/changelog-structure.test.ts` | `.pi/extensions/subagent/test/changelog-structure.test.ts` |
+| CHANGELOG.md holds ## Unreleased plus the newest major's releases only, older ones via git show | test | `node --test .pi/extensions/subagent/test/changelog-structure.test.ts` | `.pi/extensions/subagent/test/changelog-structure.test.ts` |
+| CHANGELOG.md merges with the union driver so concurrent Unreleased appends merge | test | `node --test .pi/extensions/subagent/test/changelog-union-attribute.test.ts` | `.pi/extensions/subagent/test/changelog-union-attribute.test.ts` |
+| Skills follow naming, invocation, byte-cap, and reference-link contracts | test | `node --test .pi/extensions/subagent/test/coding-skills.test.ts` | `.pi/extensions/subagent/test/coding-skills.test.ts` |
+| README skill index matches skills/ frontmatter | test | `node tools/skills-index.mjs --check` | `.pi/extensions/subagent/test/skills-index.test.ts` |
+| Pragmatic Orchestrator delegation enforces role routing, parent budgets/edit caps, and post-edit test/reviewer gates | test | `node --test .pi/extensions/subagent/test/orchestrator-delegation.test.ts` | `.pi/extensions/subagent/test/orchestrator-delegation.test.ts` |
+
+Table format and checker contract: `skills/prevent-recurrence/references/rule-table.md`.
+
+## Tests
+
+Full check list, `--test-concurrency=8` benchmark, host-load rule, and `tools/quality-gate.mjs`: `docs/harness/testing.md`. Run `node tools/quality-gate.mjs --stage final_gate` (plus `node tools/branch-base.mjs`).
+
+## Line endings
+
+`.gitattributes` sets `* text=auto eol=lf`, which can hide pre-existing CRLF files in the working tree from `git status`. Keep shell scripts LF; if one fails inexplicably (`$'\r'`), check `grep -qU $'\r' <file>` and repair the tree with:
+
+```bash
+git add --renormalize .
+git ls-files -z | xargs -0 rm -f && git checkout-index -a -f
+```

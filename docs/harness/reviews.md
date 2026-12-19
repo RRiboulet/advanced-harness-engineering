@@ -1,0 +1,75 @@
+# Review Policy and Frontier Review Pipeline
+
+## Single unified frontier review pipeline
+
+All code reviews run on one unified frontier pipeline—either an ad-hoc user-requested review or an automatic delegation-gated review—using the parent's frontier model by default (`inheritModel: true`, `thinking: "high"`, read-only tools `["read", "grep", "find", "ls", "bash"]`), or a configured cross-family frontier model override (see below):
+
+- **Ad-hoc user-requested reviews** follow the one-review-on-request policy below (`/review` or one requested `subagent({ role: "reviewer" })` / `security-reviewer` on `pi`; `code-review` / `security-review` on Copilot CLI). `prove-it-works` is author verification (proving the change and reporting the test that fails on revert); it is not a review and never triggers one.
+- **`/review` isolated dispatch (`pi`)**: `/review` (and `/review pr|branch|commit|uncommitted|folder`) preserves target-selection picking, `REVIEW_GUIDELINES.md` lookup, and rubric assembly, then dispatches an isolated `subagent` with `role: "reviewer"` and read-only tools via `orchestrator:subagent-dispatch` without injecting prompts into the parent session or running an inline code-fixing loop. Completion settles via `orchestrator:run-settled`, automatically marking `reviewVerified`.
+- **Automatic `reviewer` gate in Pragmatic Orchestrator mode**: when delegation is active (`mode: "warn"` [default] or `"enforce"` [opt-in], see `docs/harness/extensions.md`), non-doc edits reaching `>= 3` review-relevant files (`reviewThresholdFiles`) or `>= 80` changed lines (`reviewThresholdLines`) arm a `code-review` gate before `git commit`, `git push`, `gh pr create`, `gh pr merge`, or settlement. Clear it either:
+  - by inspecting the post-edit diff/files (`git diff`/`git show`/`git status`/`git log`/`gh pr diff` or `read`) and calling `orchestrator_record_review` with verdict `"pass"` or `"accepted_with_notes"` — **only** when the diff was not parent-edited once the review gate triggers while `reviewer` is enabled, dirty files `<= selfReviewMaxFiles` (`3`), changed lines `<= selfReviewMaxLines` (`150`), no dirty file matches `selfReviewBlockedPatterns` (`**/auth/**`, `**/auth`, `**/auth.*`, `**/auth-*`, `**/auth-*/**`, `**/auth_*`, `**/auth_*/**`, `**/*-auth*`, `**/*-auth*/**`, `**/*_auth*`, `**/*_auth*/**`, `**/oauth*`, `**/oauth*/**`, `**/*security*`, `**/*security*/**`, `**/*crypto*`, `**/*crypto*/**`, `**/*policy*`, `**/*policy*/**`, `**/*credentials*`, `**/*credentials*/**`, `**/migrations/**`, `**/.github/workflows/**`), and the turn mode is not `'security'`; or
+  - by dispatching an isolated `subagent({ role: "reviewer", ... })`, `security-reviewer`, or `/review` (required for security-sensitive diffs, for parent-edited diffs once the review gate triggers while `reviewer` is enabled, or whenever any self-review threshold check trips, unless bypassed via `orchestrator_override`).
+  Any subsequent review-eligible edit after `reviewVerified` was set resets `reviewVerified` unconditionally, even if the follow-up edit is below the initial file/line threshold.
+
+## One ad-hoc review, only on request
+
+Never start an ad-hoc `/review` automatically because a change seems non-trivial. When the user requests a review, run one isolated review:
+1. **`/review`** on `pi` for interactive or targeted reviews (PR, branch, commit, folder, uncommitted); appends `REVIEW_GUIDELINES.md` and dispatches `subagent({ role: "reviewer", ... })`.
+2. **A single `reviewer` / `security-reviewer` subagent** on `pi` (or `code-review` / `security-review` on Copilot CLI) when invoked directly by task.
+
+Never run redundant sequential re-reviews for an unchanged diff, never launch a second reviewer because the first found little, and never allow unbounded recursive reviewer spawning. Inside `review-change` (Spec / Correctness / Standards axes) or `interrogate` (adversarial failure angles), **one structured parallel multi-axis or adversarial fan-out paired with a single deduplicating verifier** is permitted so long as it produces one consolidated review and spawned reviewers do not spawn further reviewers. If a `show-me-your-work` trail exists, pass it alongside the diff to that single reviewer.
+
+## Cross-family reviewer model override
+
+To avoid same-family judging bias, configure an explicit `model` (and optional `provider`) on `reviewer` or `security-reviewer` in global `~/.pi/agent/orchestrator-delegation.json` or trusted project `.pi/orchestrator.json`. When `model` (or `provider`) is explicitly set on a role without `inheritModel: true`, `RoleSpec` normalization automatically defaults `inheritModel` to `false` so the configured cross-family model is used instead of silently falling back to the parent model.
+
+Global `~/.pi/agent/orchestrator-delegation.json`:
+
+```json
+{
+  "roles": {
+    "reviewer": {
+      "provider": "dbx-claude",
+      "model": "model_service.models.1adp-opus-5-5",
+      "thinking": "high",
+      "tools": ["read", "grep", "find", "ls", "bash"]
+    },
+    "security-reviewer": {
+      "provider": "dbx-claude",
+      "model": "model_service.models.1adp-opus-5-5",
+      "thinking": "high",
+      "tools": ["read", "grep", "find", "ls", "bash"]
+    }
+  }
+}
+```
+
+Project `.pi/orchestrator.json` (nested under `"delegation"`):
+
+```json
+{
+  "version": 1,
+  "delegation": {
+    "selfReviewMaxFiles": 3,
+    "selfReviewMaxLines": 150,
+    "roles": {
+      "reviewer": {
+        "provider": "dbx-claude",
+        "model": "model_service.models.1adp-opus-5-5",
+        "thinking": "high",
+        "tools": ["read", "grep", "find", "ls", "bash"]
+      }
+    }
+  }
+}
+```
+
+## Worklog-to-reviewer handoff (`pi`)
+
+When an ephemeral swarm worklog run is active (multi-worker / `.worktrees/` execution), read the high-signal digest **before** worklog teardown and pass it into the `reviewer` / `security-reviewer` brief alongside the diff:
+
+```ts
+orchestrator_worklog({ action: "read", format: "digest", peek: true })
+```
+
+Passing `format: "digest"` and `peek: true` extracts unsuperseded `dead_end`, `interface_change`, and `blocker` entries without advancing the parent's cursor, so the isolated reviewer does not re-litigate resolved dead ends or miss upstream interface shifts.

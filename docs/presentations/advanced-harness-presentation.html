@@ -1,0 +1,2954 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Advanced Harness Engineering</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:ital,wdth,wght@0,62..125,100..900;1,62..125,100..900&family=Red+Hat+Mono:wght@400;500;600&display=swap">
+<style>
+  :root {
+    --desk: #d8d3c6;          /* page background around the stage */
+    --paper: #f3f0e8;         /* stage */
+    --paper-2: #e9e5da;       /* bands: table header, code bg, tracks */
+    --paper-3: #faf8f3;       /* figure boxes */
+    --ink: #161513;
+    --ink-2: #45433e;
+    --ink-3: #66635b;         /* muted; >=4.5:1 on paper and paper-2 */
+    --rule: rgba(22,21,19,.16);
+    --rule-strong: #161513;
+    --grid: rgba(22,21,19,.055);
+    --accent: #c8102e;        /* crimson, the only accent */
+    --accent-wash: rgba(200,16,46,.06);
+    --pass: #1e7a46;
+    --warn: #9a5b00;
+    --info: #2b5a9e;
+    --term-bg: #171614;
+    --term-bar: #201f1c;
+    --term-ink: #ece8df;
+    --term-dim: #a9a49a;
+    --term-red: #ff6b5e;
+    --term-green: #6fd49b;
+    --term-amber: #f2b44a;
+    --term-blue: #8ab4f8;
+
+    --sans: "Archivo", "Helvetica Neue", Arial, sans-serif;
+    --mono: "Red Hat Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+    /* Type roles, in stage px (the 1600x900 stage is scaled as a whole) */
+    --t-display: 80px;
+    --t-statement: 54px;
+    --t-title: 50px;
+    --t-large: 30px;
+    --t-lead: 25px;
+    --t-subhead: 22px;
+    --t-body: 20px;
+    --t-small: 18px;
+    --t-label: 16px;
+    --measure: 64ch;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  ::selection { background: var(--accent-wash); color: var(--ink); }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px; height: 1px;
+    padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0);
+    white-space: nowrap; border: 0;
+  }
+
+  html, body {
+    margin: 0; padding: 0;
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background: var(--desk);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-stretch: 100%;
+    font-weight: 400;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  strong, b { font-weight: 600; }
+  p, .num-desc, .demo-act-v, .econ-cell span { text-wrap: pretty; }
+
+  /* Progress hairline at very top */
+  .top-progress {
+    position: fixed; top: 0; left: 0; right: 0;
+    height: 2px; background: var(--paper-2);
+    z-index: 50;
+  }
+  .top-progress-fill {
+    height: 100%; width: 6.25%;
+    background: var(--accent);
+    transition: width 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* Viewport + 16:9 Stage */
+  .viewport {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    padding: 18px 20px 62px;
+    transition: padding-bottom 0.25s ease;
+  }
+  .deck-root.notes-open .viewport {
+    padding-bottom: 248px;
+  }
+
+  .scaler {
+    width: 1600px; height: 900px;
+    flex: 0 0 auto;
+    transform-origin: center center;
+  }
+
+  .stage {
+    width: 1600px; height: 900px;
+    position: relative;
+    overflow: hidden;
+    background: var(--paper);
+    border: none;
+    border-radius: 0;
+    box-shadow: 0 1px 0 rgba(22,21,19,.08), 0 40px 80px -40px rgba(60,45,20,.45);
+    padding: 52px 72px 52px;
+    display: flex; flex-direction: column;
+  }
+
+  /* Running header */
+  .runhead {
+    flex: 0 0 auto;
+    display: flex; align-items: center; justify-content: space-between;
+    font-family: var(--mono); font-size: 13px; font-weight: 500;
+    text-transform: uppercase; letter-spacing: 0.1em;
+    color: var(--ink-3);
+    padding-bottom: 10px;
+    border-bottom: 1.5px solid var(--ink);
+    margin-bottom: 28px;
+  }
+  .runhead span:nth-child(1) { flex: 1; text-align: left; }
+  .runhead span:nth-child(2) { text-align: center; }
+  .runhead span:nth-child(3) { flex: 1; text-align: right; font-variant-numeric: tabular-nums; }
+
+  .slide-content {
+    flex: 1 1 auto;
+    display: flex; flex-direction: column;
+    min-height: 0;
+    padding-bottom: 4px;
+    animation: slideEnter 0.32s cubic-bezier(.2,.7,.2,1);
+  }
+  @keyframes slideEnter {
+    from { opacity: 0; transform: translateY(6px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+
+  /* Typography */
+  h1, h2, h3, .h1, .hero-title, .card-title, .num-title, .pull-quote {
+    text-wrap: balance;
+  }
+  .h1 {
+    margin: 0;
+    font-size: var(--t-title);
+    font-weight: 760;
+    font-stretch: 88%;
+    line-height: 1.04;
+    letter-spacing: -0.028em;
+    color: var(--ink);
+  }
+  .lead {
+    margin: 12px 0 0;
+    font-size: var(--t-lead); line-height: 1.45;
+    color: var(--ink-2); font-weight: 400;
+    max-width: 58ch;
+  }
+  .slide-head {
+    display: flex; align-items: flex-end; justify-content: space-between;
+    gap: 28px;
+    padding-bottom: 0;
+    margin-bottom: 44px;
+    border-bottom: none;
+  }
+  /* Body starts a fixed gap under the intro; multi-block slides spread their
+     blocks down the page instead of floating in the middle. */
+  .slide-body {
+    flex: 1 1 auto;
+    display: flex; flex-direction: column; justify-content: space-between;
+    padding-bottom: 8px;
+    min-height: 0;
+  }
+  /* Sparse card slides (4, 6, 13) spend the projector space on larger text. */
+  .slide-body > .grid-2x2 { gap: 48px 44px; }
+  .slide-body > .grid-2x2 .card-title { font-size: var(--t-large); }
+  .slide-body > .grid-2x2 .card-body,
+  .slide-body > .grid-3:only-child .card-body { font-size: 22px; line-height: 1.45; }
+
+  code {
+    font-family: var(--mono);
+    font-size: 0.88em;
+    font-weight: 400;
+    color: var(--ink);
+    background: var(--paper-2);
+    padding: 1px 5px;
+    border-radius: 2px;
+  }
+  p code, .card-body code, .num-desc code, .econ-cell code, .lead code, .demo-act-v code, .mini-cell p code, td code {
+    white-space: nowrap;
+  }
+  h1 code,
+  .h1 code,
+  .card-title code,
+  .cmp-table th code,
+  .num-title code,
+  .mini-cell h3 code,
+  .econ-cell strong code {
+    background: none;
+    padding: 0;
+    color: inherit;
+  }
+
+  .tag {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: var(--mono);
+    font-size: 12.5px; font-weight: 500;
+    text-transform: uppercase; letter-spacing: 0.08em;
+    padding: 3px 7px; border-radius: 0;
+    border: 1px solid currentColor;
+    color: var(--ink-2); background: transparent;
+    white-space: nowrap;
+  }
+  .tag-amber, .tag-crimson { color: var(--accent); }
+  .tag-mint  { color: var(--ink-2); }
+  .tag-ice   { color: var(--ink-2); }
+
+  /* Figures */
+  .fig {
+    margin: 0;
+  }
+  .fig-plate {
+    position: relative;
+    background-color: var(--paper-3);
+    background-image:
+      linear-gradient(var(--grid) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+    background-size: 24px 24px;
+    border: 1px solid var(--ink);
+    border-radius: 0;
+    padding: 22px 26px;
+  }
+  .fig-plate::before {
+    content: "";
+    position: absolute;
+    inset: -11px;
+    pointer-events: none;
+    background-image:
+      linear-gradient(var(--ink), var(--ink)),
+      linear-gradient(var(--ink), var(--ink)),
+      linear-gradient(var(--ink), var(--ink)),
+      linear-gradient(var(--ink), var(--ink)),
+      linear-gradient(var(--ink), var(--ink)),
+      linear-gradient(var(--ink), var(--ink)),
+      linear-gradient(var(--ink), var(--ink)),
+      linear-gradient(var(--ink), var(--ink));
+    background-repeat: no-repeat;
+    background-size:
+      10px 1px, 1px 10px,
+      10px 1px, 1px 10px,
+      10px 1px, 1px 10px,
+      10px 1px, 1px 10px;
+    background-position:
+      left 0 top 10px, left 10px top 0,
+      right 0 top 10px, right 10px top 0,
+      left 0 bottom 10px, left 10px bottom 0,
+      right 0 bottom 10px, right 10px bottom 0;
+  }
+  .figcap {
+    margin-top: 14px;
+    font-size: 15px; line-height: 1.4;
+    color: var(--ink-2);
+  }
+  .figcap b {
+    font-weight: 650;
+    color: var(--ink);
+  }
+
+  /* Slide 1: Hero */
+  .hero-wrap {
+    flex: 1; display: flex; flex-direction: column; justify-content: space-between;
+    gap: 24px;
+  }
+  .hero-top {
+    flex: 1;
+    display: grid; grid-template-columns: 0.92fr 1.08fr;
+    gap: 44px; align-items: center;
+    min-height: 0;
+  }
+  .hero-main {
+    min-width: 0;
+  }
+  .hero-title {
+    margin: 0;
+    font-size: 104px;
+    font-weight: 820;
+    font-stretch: 84%;
+    line-height: 0.92;
+    letter-spacing: -0.04em;
+    color: var(--ink);
+  }
+  .hero-title .accent { color: var(--accent); }
+  .hero-sub {
+    margin: 22px 0 0;
+    font-size: 26px; line-height: 1.35; letter-spacing: -0.01em;
+    color: var(--ink-2); max-width: 30ch;
+    font-weight: 400;
+  }
+  .hero-fig-wrap .fig-plate {
+    padding: 16px 20px;
+  }
+  .hero-draw {
+    stroke-dasharray: 100;
+    stroke-dashoffset: 100;
+    animation: heroLineDraw 0.22s ease-out forwards;
+  }
+  @keyframes heroLineDraw {
+    to { stroke-dashoffset: 0; }
+  }
+  .hero-strip {
+    display: grid; grid-template-columns: repeat(4, 1fr);
+    border-top: 1.5px solid var(--ink);
+    padding-top: 20px; gap: 28px;
+  }
+  .stat-val {
+    font-family: var(--sans);
+    font-variant-numeric: tabular-nums;
+    font-size: 44px; font-weight: 760; font-stretch: 86%;
+    letter-spacing: -0.03em;
+    color: var(--ink); line-height: 1;
+  }
+  .stat-lbl {
+    margin-top: 10px;
+    font-size: var(--t-small); color: var(--ink-2); line-height: 1.45;
+  }
+
+  /* Slide 2: Asymmetric Thesis */
+  .split-thesis {
+    display: grid; grid-template-columns: 0.9fr 1.1fr;
+    gap: 56px; align-items: center;
+  }
+  .pull-quote {
+    margin: 0;
+    font-size: var(--t-statement);
+    font-weight: 760; font-stretch: 86%;
+    line-height: 1.1; letter-spacing: -0.03em;
+    color: var(--ink);
+  }
+  .pull-quote .pq-muted { color: var(--ink-3); }
+  .thesis-note {
+    margin-top: 24px; padding-top: 22px;
+    border-top: 1px solid var(--rule);
+    font-size: var(--t-lead); line-height: 1.5; color: var(--ink-2);
+  }
+  .num-list { display: flex; flex-direction: column; }
+  .num-row {
+    padding: 16px 0;
+    border-top: 1px solid var(--rule);
+  }
+  .num-list > .num-row:first-child { border-top: 1px solid var(--ink); }
+  .num-row:last-child { border-bottom: 1px solid var(--rule); }
+  .num-compact .num-row { padding: 10px 0; }
+  .num-compact .num-row:last-child { border-bottom: none; padding-bottom: 0; }
+  .num-compact .num-title { font-size: var(--t-body); margin-bottom: 3px; }
+  .num-compact .num-desc { font-size: var(--t-small); }
+  .num-title {
+    font-size: var(--t-subhead); font-weight: 650; font-stretch: 92%;
+    letter-spacing: -0.012em; line-height: 1.3;
+    color: var(--ink); margin-bottom: 5px;
+  }
+  .num-desc {
+    font-size: var(--t-body); line-height: 1.5; color: var(--ink-2); margin: 0;
+    max-width: var(--measure);
+  }
+
+  /* Common Grids & Cards */
+  .grid-2x2 {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 28px 38px;
+  }
+  .grid-3 {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px;
+    align-items: stretch;
+  }
+  .card {
+    background: transparent;
+    border: 0;
+    border-top: 2px solid var(--ink);
+    border-radius: 0;
+    padding: 18px 0 0;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .card.is-ours { border-top-color: var(--accent); }
+  .card.card-spacious { padding: 20px 0 0; gap: 12px; }
+  .card-head {
+    display: flex; align-items: baseline; justify-content: space-between;
+    gap: 12px; flex-wrap: wrap;
+  }
+  .card-meta-tag {
+    font-family: var(--mono); font-size: 13.5px; font-weight: 500;
+    text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+  .card-title {
+    margin: 0; font-size: var(--t-lead); font-weight: 650; font-stretch: 92%;
+    line-height: 1.25; letter-spacing: -0.012em; color: var(--ink);
+  }
+  .card-title.is-large { font-size: var(--t-large); letter-spacing: -0.016em; }
+  .card-title.is-compact { font-size: var(--t-subhead); letter-spacing: -0.012em; }
+  .card-sub {
+    margin: 2px 0 0; font-size: 15px; font-weight: 500; color: var(--ink-2);
+  }
+  .card-foot {
+    margin: 28px 0 0; padding-top: 14px;
+    border-top: 1px solid var(--rule);
+    font-size: var(--t-small); line-height: 1.5; color: var(--ink-2);
+  }
+  .card-foot b { color: var(--ink); font-weight: 600; }
+  .card-body {
+    margin: 0; font-size: var(--t-body); line-height: 1.5; color: var(--ink-2);
+    max-width: var(--measure);
+  }
+  .footnote {
+    margin-top: 14px;
+    font-size: var(--t-label); line-height: 1.45; color: var(--ink-3);
+  }
+
+  /* Comparison Matrix (Slide 5 & 15) */
+  .cmp-table {
+    width: 100%; border-collapse: collapse;
+    background: transparent;
+    border: 0;
+    border-top: 2px solid var(--ink);
+    border-radius: 0;
+    font-size: var(--t-small);
+  }
+  .cmp-table th, .cmp-table td {
+    padding: 13px 16px;
+    text-align: left;
+    border-bottom: 1px solid var(--rule);
+    border-right: none;
+    vertical-align: top;
+    line-height: 1.45;
+  }
+  .cmp-table thead th {
+    background: var(--paper-2);
+    font-family: var(--mono);
+    font-size: 13.5px; font-weight: 500;
+    text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--ink-2);
+    padding: 13px 16px;
+    border-bottom: 1px solid var(--ink);
+  }
+  .cmp-table thead th.col-harness {
+    color: var(--accent);
+    background: var(--paper-2);
+  }
+  .cmp-table td.dim-col {
+    font-weight: 600; color: var(--ink); width: 17%;
+    background: transparent;
+  }
+  .cmp-table td.col-harness {
+    color: var(--ink);
+    background: var(--accent-wash);
+  }
+  .cmp-table td { color: var(--ink-2); }
+
+  /* Interactive Role Switcher (Slide 7) */
+  .role-layout {
+    display: grid; grid-template-columns: 430px 1fr; gap: 36px;
+    align-items: stretch;
+  }
+  .role-btn > span:first-child { white-space: nowrap; }
+  .role-list { display: flex; flex-direction: column; gap: 0; }
+  .role-btn {
+    appearance: none; text-align: left; cursor: pointer;
+    background: transparent;
+    border: 0; border-top: 1px solid var(--rule);
+    border-radius: 0;
+    padding: 12px 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    color: var(--ink-2);
+    font-family: var(--mono); font-size: var(--t-small); font-weight: 500;
+    transition: background 0.15s, color 0.15s;
+  }
+  .role-btn:last-child { border-bottom: 1px solid var(--rule); }
+  .role-btn:hover { background: var(--paper-2); color: var(--ink); }
+  .role-btn.is-active {
+    background: var(--ink);
+    border-top-color: var(--ink);
+    color: var(--paper);
+  }
+  .role-btn .tag,
+  .role-detail .tag { color: var(--ink-2); }
+  .role-btn .tag-amber,
+  .role-btn .tag-crimson,
+  .role-detail .tag-amber,
+  .role-detail .tag-crimson { color: var(--accent); }
+  .role-btn.is-active .tag { color: var(--paper); }
+  .role-detail {
+    background: transparent;
+    border: 0;
+    border-top: 2px solid var(--ink);
+    border-radius: 0;
+    padding: 20px 0 0;
+    display: flex; flex-direction: column; justify-content: space-between; gap: 16px;
+  }
+  .role-meta-grid { display: grid; grid-template-columns: 1.75fr 1fr; gap: 14px; }
+  .meta-box {
+    background: var(--paper-2);
+    border: none;
+    border-radius: 0;
+    padding: 12px 15px;
+  }
+  .meta-k {
+    font-family: var(--mono); font-size: 13.5px; font-weight: 500;
+    text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--ink-3); margin-bottom: 4px;
+  }
+  .meta-v {
+    font-family: var(--mono); font-size: var(--t-small); color: var(--ink);
+    word-break: break-word; line-height: 1.45;
+  }
+  .econ-strip {
+    margin-top: 18px;
+    display: grid; grid-template-columns: 1fr 1fr; gap: 36px;
+  }
+  .econ-cell {
+    border-top: 1px solid var(--ink);
+    padding: 14px 0 0;
+  }
+  .econ-cell > strong {
+    color: var(--ink); font-size: var(--t-body); font-weight: 650;
+    font-stretch: 92%; letter-spacing: -0.012em;
+    line-height: 1.35; display: block; margin-bottom: 4px;
+  }
+  .econ-cell span { display: block; color: var(--ink-2); font-size: var(--t-small); line-height: 1.5; max-width: var(--measure); }
+
+  /* Two-column & Mini-cell */
+  .two-col {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 38px;
+    align-items: stretch;
+  }
+  .col-head {
+    font-size: var(--t-subhead); font-weight: 650; font-stretch: 92%;
+    letter-spacing: -0.012em; line-height: 1.3;
+    color: var(--ink); margin-bottom: 4px;
+  }
+  .mini-cell {
+    background: transparent;
+    border: 0; border-top: 1px solid var(--ink);
+    border-radius: 0;
+    padding: 14px 0 0;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .mini-cell h3 {
+    margin: 0; font-size: var(--t-body); font-weight: 650;
+    font-stretch: 92%; letter-spacing: -0.012em;
+    line-height: 1.35; color: var(--ink);
+  }
+  .mini-cell p { margin: 0; font-size: var(--t-small); line-height: 1.5; color: var(--ink-2); max-width: var(--measure); }
+  .stack-col { display: flex; flex-direction: column; gap: 14px; }
+
+  /* Interactive Cost Calculator (Slide 10) */
+  .calc-controls {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 16px; margin-bottom: 22px;
+  }
+  .legend-wrap {
+    display: inline-flex; align-items: center; gap: 14px;
+    font-family: var(--mono); font-size: 13.5px; font-weight: 500;
+    text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--ink-3);
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .legend-swatch {
+    display: inline-block; width: 9px; height: 9px; border-radius: 0;
+  }
+  .legend-swatch.is-crimson { background: rgba(22,21,19,.22); }
+  .legend-swatch.is-mint { background: var(--accent); }
+  .seg-group {
+    display: inline-flex; gap: 0;
+    background: var(--paper);
+    border: 1px solid var(--ink);
+    border-radius: 0; padding: 0;
+  }
+  .seg-btn {
+    appearance: none; cursor: pointer;
+    background: transparent; border: none;
+    color: var(--ink-2);
+    font-family: var(--sans); font-size: var(--t-label); font-weight: 500;
+    padding: 8px 14px; border-radius: 0;
+    transition: background 0.15s, color 0.15s;
+  }
+  .seg-btn + .seg-btn { border-left: 1px solid var(--ink); }
+  .seg-btn:hover { background: var(--paper-2); color: var(--ink); }
+  .seg-btn.is-active {
+    background: var(--ink); color: var(--paper); font-weight: 600;
+  }
+  .calc-grid {
+    display: grid; grid-template-columns: 1.25fr 0.75fr; gap: 36px;
+    align-items: stretch;
+  }
+  .calc-bars {
+    background: transparent;
+    border: 0; border-top: 2px solid var(--ink);
+    border-radius: 0;
+    padding: 18px 0 0;
+    display: flex; flex-direction: column; justify-content: space-between; gap: 14px;
+  }
+  .bar-row {
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .bar-head {
+    display: flex; justify-content: space-between; align-items: baseline;
+    gap: 16px; font-size: var(--t-small);
+  }
+  .bar-name { font-weight: 600; color: var(--ink); }
+  .bar-detail { font-weight: 400; color: var(--ink-3); font-size: var(--t-label); margin-left: 6px; }
+  .bar-nums { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: var(--t-label); color: var(--ink-2); white-space: nowrap; }
+  .bar-track {
+    height: 10px; background: var(--paper-2);
+    border: none;
+    border-radius: 0; overflow: hidden;
+    position: relative;
+  }
+  .bar-fill-base {
+    position: absolute; top: 0; left: 0; bottom: 0;
+    background: rgba(22,21,19,.22);
+    border-radius: 0;
+    transition: width 0.35s ease;
+  }
+  .bar-fill-v4 {
+    position: absolute; top: 0; left: 0; bottom: 0;
+    background: var(--accent);
+    border-radius: 0;
+    transition: width 0.35s ease;
+  }
+  .calc-summary {
+    background: transparent;
+    border: 0; border-top: 2px solid var(--ink);
+    border-radius: 0;
+    padding: 18px 0 0;
+    display: flex; flex-direction: column; justify-content: space-between; gap: 14px;
+  }
+  .summary-label {
+    font-family: var(--mono); font-size: 13.5px; font-weight: 500;
+    text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--ink-3); margin-bottom: 10px;
+  }
+  .calc-big {
+    font-family: var(--sans); font-variant-numeric: tabular-nums;
+    font-size: var(--t-statement); font-weight: 760; font-stretch: 86%;
+    letter-spacing: -0.03em;
+    color: var(--accent); line-height: 1;
+  }
+
+  .bus-strip {
+    margin-top: 14px;
+    background: var(--paper-2);
+    border: none;
+    border-radius: 0;
+    padding: 12px 14px;
+    font-family: var(--mono); font-size: 14px; color: var(--ink-2);
+    line-height: 1.5;
+  }
+
+  /* Simulator & Live Demo (Slide 14) */
+  .sim-wrap { display: flex; flex-direction: column; gap: 14px; flex: 1; min-height: 0; }
+  .sim-tabs { display: grid; grid-template-columns: repeat(5, 1fr); gap: 18px; }
+  .sim-tab {
+    appearance: none; cursor: pointer; text-align: left;
+    background: transparent;
+    border: 0; border-top: 2px solid var(--rule);
+    border-radius: 0;
+    padding: 9px 0 0;
+    color: var(--ink-2);
+    transition: border-color 0.15s, color 0.15s;
+  }
+  .sim-tab:hover { border-top-color: var(--ink-2); color: var(--ink); }
+  .sim-tab.is-active { background: transparent; border-top-color: var(--ink); color: var(--ink); }
+  .sim-tab.is-done { border-top-color: var(--ink); }
+  .sim-tab-num {
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+    font-size: 13px; font-weight: 500;
+    color: var(--ink-3); display: block; margin-bottom: 2px;
+  }
+  .sim-tab.is-active .sim-tab-num { color: var(--accent); }
+  .sim-tab.is-done .sim-tab-num { color: var(--ink); }
+  .sim-tab-lbl { font-size: var(--t-label); font-weight: 600; }
+  .sim-main { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 330px; gap: 28px; }
+  .sim-term {
+    background: var(--term-bg);
+    border: none;
+    border-radius: 6px;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .sim-term code { background: transparent; color: var(--term-ink); padding: 0; }
+  .sim-term-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 16px;
+    background: var(--term-bar);
+    border-bottom: 1px solid rgba(255,255,255,.08);
+    font-family: var(--mono); font-size: 13px; color: var(--term-dim);
+  }
+  .sim-term-bar .dots {
+    display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;
+  }
+  .sim-term-bar .dots span {
+    display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #3a3833;
+  }
+  .sim-term-log {
+    flex: 1; overflow-y: auto;
+    padding: 14px 18px;
+    font-family: var(--mono); font-size: 14px; line-height: 1.55;
+    display: flex; flex-direction: column; gap: 8px;
+    scrollbar-width: thin; scrollbar-color: rgba(255,255,255,.18) transparent;
+  }
+  .sim-line { display: flex; align-items: flex-start; gap: 10px; animation: slideEnter 0.18s ease-out; }
+  .sim-badge {
+    flex: 0 0 74px; text-align: center;
+    background: transparent;
+    font-family: var(--mono);
+    font-size: 11px; font-weight: 600; letter-spacing: 0.06em;
+    padding: 2px 6px; border-radius: 0; margin-top: 2px; text-transform: uppercase;
+    border: 1px solid currentColor;
+  }
+  .sb-prompt { color: var(--term-blue); }
+  .sb-warn   { color: var(--term-amber); }
+  .sb-block  { color: var(--term-red); }
+  .sb-pass   { color: var(--term-green); }
+  .sb-rpc    { color: var(--term-ink); }
+  .sb-log    { color: var(--term-dim); }
+
+  .sim-sidebar {
+    background: transparent;
+    border: 0; border-top: 2px solid var(--ink);
+    border-radius: 0;
+    padding: 16px 0 0;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .gate-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 0;
+    background: transparent;
+    border-bottom: 1px solid var(--rule);
+    border-radius: 0;
+    font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 13px;
+  }
+  .gate-k { color: var(--ink-2); }
+  .gate-v { font-weight: 600; }
+  .sim-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .btn-group { display: flex; align-items: center; gap: 8px; }
+  .btn {
+    appearance: none; cursor: pointer;
+    background: var(--paper);
+    border: 1px solid var(--ink);
+    color: var(--ink);
+    font-family: var(--sans); font-size: var(--t-label); font-weight: 500;
+    padding: 8px 14px; border-radius: 0;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+  }
+  .btn:hover:not(:disabled) { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+  .btn:disabled { opacity: 0.35; cursor: not-allowed; }
+  .btn-primary { background: var(--ink); border-color: var(--ink); color: var(--paper); font-weight: 600; }
+  .btn-primary:hover:not(:disabled) { background: var(--accent); border-color: var(--accent); color: var(--paper); }
+
+  /* Bench Grid (Slide 15) */
+  .bench-grid {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px 32px;
+  }
+  .bench-card {
+    background: transparent;
+    border: 0; border-top: 2px solid var(--ink);
+    border-radius: 0;
+    padding: 16px 0 0;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .bench-card.is-pending { border-top: 2px dashed var(--ink-3); }
+  .bench-metric {
+    font-size: var(--t-body); font-weight: 650; font-stretch: 92%;
+    letter-spacing: -0.012em; color: var(--ink);
+  }
+  .bench-vals {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  }
+  .bench-num { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: var(--t-large); font-weight: 600; color: var(--ink); line-height: 1.1; }
+  .bench-delta { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: var(--t-label); font-weight: 600; }
+  .bench-controls {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 16px; margin-bottom: 18px;
+  }
+  #demo-runbook-view .card-head {
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: flex-start;
+    gap: 6px;
+    min-height: 76px;
+  }
+  .demo-act-row {
+    display: flex; flex-direction: column; gap: 4px;
+    padding-top: 10px; border-top: 1px solid var(--rule);
+  }
+  .demo-act-k {
+    font-family: var(--mono); font-size: 13.5px; font-weight: 500;
+    text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--ink-3);
+  }
+  .demo-act-v {
+    font-size: var(--t-small); line-height: 1.5; color: var(--ink-2);
+  }
+  .bottom-strip {
+    margin-top: 18px;
+    display: grid; grid-template-columns: 1fr 1fr; gap: 36px;
+  }
+
+  /* Code Copy & Rollout */
+  .code-cmd {
+    position: relative;
+    background: var(--term-bg);
+    border: 0;
+    border-radius: 0;
+    padding: 14px 74px 14px 16px;
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.5;
+    color: var(--term-ink);
+    white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .copy-btn {
+    position: absolute; top: 9px; right: 10px;
+    appearance: none; cursor: pointer;
+    background: var(--term-bg);
+    border: 1px solid var(--term-dim);
+    color: var(--term-ink);
+    font-family: var(--sans); font-size: 13px; font-weight: 500;
+    padding: 4px 9px; border-radius: 0;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+  }
+  .copy-btn:hover { background: var(--term-ink); color: var(--term-bg); border-color: var(--term-ink); }
+
+  /* Floating Minimal HUD */
+  .hud {
+    position: fixed; left: 24px; right: 24px; bottom: 14px;
+    height: 40px;
+    display: flex; align-items: center; justify-content: space-between;
+    z-index: 35; pointer-events: none;
+  }
+  .hud-group {
+    pointer-events: auto;
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--paper);
+    border: 1px solid var(--rule);
+    border-radius: 0;
+    padding: 4px 8px;
+  }
+  .hud-btn {
+    appearance: none; cursor: pointer;
+    background: transparent; border: none;
+    color: var(--ink-2);
+    font-family: var(--sans); font-size: 13px; font-weight: 500;
+    padding: 4px 9px; border-radius: 0;
+    white-space: nowrap;
+    transition: background 0.15s, color 0.15s;
+  }
+  #btn-timer {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .hud-btn:hover:not(:disabled) { background: var(--paper-2); color: var(--ink); }
+  .hud-btn:disabled { opacity: 0.3; cursor: not-allowed; }
+  .hud-btn.is-active { background: var(--ink); color: var(--paper); }
+  .hud-sep { width: 1px; height: 14px; background: var(--rule); }
+  .hud-counter {
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+    font-size: 12px; font-weight: 600;
+    color: var(--ink); padding: 0 6px;
+    white-space: nowrap;
+  }
+  .hud-chapter {
+    font-size: 12.5px; color: var(--ink-2); padding: 0 8px;
+    max-width: 380px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  /* Speaker Notes Drawer */
+  .notes-drawer {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    height: 230px;
+    background: var(--paper);
+    border-top: 1.5px solid var(--ink);
+    transform: translateY(105%);
+    visibility: hidden;
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.24s;
+    z-index: 40;
+    padding: 16px 32px 62px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .deck-root.notes-open .notes-drawer,
+  .notes-drawer.is-open { transform: translateY(0%); visibility: visible; }
+  .notes-head {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 13px; font-weight: 600; color: var(--ink);
+  }
+  .notes-cols {
+    display: grid; grid-template-columns: 1fr 1.8fr 1fr; gap: 28px;
+    overflow-y: auto; font-size: 14px; line-height: 1.5; color: var(--ink-2);
+    scrollbar-width: thin; scrollbar-color: var(--rule) transparent;
+  }
+  .notes-cols h4 {
+    margin: 0 0 6px;
+    font-family: var(--mono); font-size: 13.5px; font-weight: 500;
+    text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--ink-3);
+  }
+  .notes-cols p { margin: 0; }
+  .notes-cols ul { margin: 0; padding-left: 16px; }
+
+  /* Overview Modal */
+  .overview {
+    position: fixed; inset: 0;
+    background: var(--desk);
+    z-index: 60;
+    display: none; flex-direction: column;
+    padding: 36px 48px; overflow-y: auto;
+    scrollbar-width: thin; scrollbar-color: var(--rule) transparent;
+  }
+  .deck-root.overview-open .overview { display: flex; }
+  .ov-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding-bottom: 18px; margin-bottom: 24px;
+    border-bottom: 1.5px solid var(--ink);
+    color: var(--ink);
+  }
+  .ov-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 18px 24px;
+  }
+  .ov-card {
+    appearance: none; text-align: left; cursor: pointer;
+    background: var(--paper);
+    border: 0;
+    border-top: 2px solid var(--ink);
+    border-radius: 0;
+    padding: 16px 18px;
+    display: flex; flex-direction: column; gap: 7px;
+    color: var(--ink);
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .ov-card:hover { background: var(--paper-3); }
+  .ov-card.is-current { border-top-color: var(--accent); }
+  .ov-meta {
+    display: flex; justify-content: space-between;
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+    font-size: 12px; color: var(--ink-3);
+  }
+  .ov-chapter {
+    font-family: var(--mono); font-size: 12px; font-weight: 500;
+    text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--ink-3);
+  }
+  .ov-title { font-size: 15.5px; font-weight: 600; line-height: 1.3; color: var(--ink); }
+
+  .sim-term-log::-webkit-scrollbar,
+  .notes-cols::-webkit-scrollbar,
+  .overview::-webkit-scrollbar { width: 6px; height: 6px; }
+  .sim-term-log::-webkit-scrollbar-track,
+  .notes-cols::-webkit-scrollbar-track,
+  .overview::-webkit-scrollbar-track { background: transparent; }
+  .sim-term-log::-webkit-scrollbar-thumb,
+  .notes-cols::-webkit-scrollbar-thumb,
+  .overview::-webkit-scrollbar-thumb { background: var(--rule); border-radius: 0; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+    .hero-draw {
+      animation: none !important;
+      stroke-dashoffset: 0 !important;
+    }
+  }
+
+  @media (max-width: 820px) {
+    .hud { left: 10px; right: 10px; bottom: 10px; }
+    .hud-group { gap: 2px; padding: 3px 5px; }
+    .hud-btn { padding: 3px 6px; font-size: 11.5px; }
+    .hud-counter { font-size: 11.5px; padding: 0 4px; }
+    #hud-chapter, .hud-sep-chapter { display: none; }
+  }
+
+  @media (max-width: 480px) {
+    #btn-overview { display: none; }
+  }
+
+  @media print {
+    @page { size: 16in 9in; margin: 0; }
+    html, body {
+      overflow: visible;
+      background: var(--paper);
+      print-color-adjust: exact;
+      -webkit-print-color-adjust: exact;
+    }
+    .hud, .top-progress, .notes-drawer, .overview { display: none !important; }
+    .viewport { position: static; padding: 0; }
+    .scaler { transform: none !important; width: 100%; height: auto; }
+    .stage {
+      background: var(--paper);
+      box-shadow: none;
+      overflow: visible;
+      border: none;
+      border-radius: 0;
+    }
+  }
+</style>
+</head>
+<body>
+<div id="deck-root" class="deck-root">
+  <div class="top-progress"><div id="top-progress-fill" class="top-progress-fill"></div></div>
+  <div id="slide-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <main class="viewport" id="viewport">
+    <div class="scaler" id="scaler">
+      <section class="stage" id="stage"></section>
+    </div>
+  </main>
+
+  <nav class="hud" aria-label="Presentation controls">
+    <div class="hud-group">
+      <button id="btn-prev" class="hud-btn" type="button">&larr; Prev</button>
+      <span class="hud-sep"></span>
+      <span id="hud-counter" class="hud-counter">01 / 16</span>
+      <span class="hud-sep"></span>
+      <button id="btn-next" class="hud-btn" type="button">Next &rarr;</button>
+      <span class="hud-sep hud-sep-chapter"></span>
+      <span id="hud-chapter" class="hud-chapter">Opening</span>
+    </div>
+    <div class="hud-group">
+      <button id="btn-timer" class="hud-btn" type="button" title="Click to reset timer" aria-label="Presentation timer: click to reset">00:00</button>
+      <span class="hud-sep"></span>
+      <button id="btn-notes" class="hud-btn" type="button">Notes (S)</button>
+      <button id="btn-overview" class="hud-btn" type="button">Grid (O)</button>
+    </div>
+  </nav>
+
+  <aside id="notes-drawer" class="notes-drawer" aria-hidden="true" inert>
+    <div class="notes-head">
+      <span id="notes-title">Speaker Notes</span>
+      <button id="btn-notes-close" class="hud-btn" type="button">Close (Esc)</button>
+    </div>
+    <div id="notes-cols" class="notes-cols"></div>
+  </aside>
+
+  <div id="overview" class="overview" aria-hidden="true" aria-modal="true" role="dialog" aria-label="Slide overview">
+    <div class="ov-head">
+      <div>
+        <h2 style="margin:0;font-size:26px;font-weight:600;">Slide Overview &middot; Advanced Harness Engineering (17 Slides &middot; 39m + 12m Demo + 9m Q&amp;A)</h2>
+      </div>
+      <button id="btn-ov-close" class="btn" type="button">Close (Esc)</button>
+    </div>
+    <div id="ov-grid" class="ov-grid"></div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* =========================================================================
+   * BENCH_DATA: Verified v4.1.0 3-Task AgentOps Suite (Opus 5.5 + Neon Judges)
+   * ========================================================================= */
+  var BENCH_DATA = {
+    status: "verified", // "pending_run" | "verified"
+    label: "Verified: 3-Task AgentOps Suite (Opus 5.5 &middot; Dual Opus 5.5 + Neon High Judges)",
+    tasksCount: "3-Task AgentOps Suite (Opus 5.5 + Neon)",
+    metrics: [
+      { id: "agentOpsQuality", label: "AgentOps Quality (Dual Judges)",  unit: "/10",    higherIsBetter: true,  vanilla: 8.10, harness: 8.70, harnessLabel: "pi + Harness", note: "Opus 8.50 + Neon 8.90 -> #1 overall!" },
+      { id: "t2AuthSecurity",  label: "T2 Auth Security (Dual Judges)",  unit: "/10",    higherIsBetter: true,  vanilla: 6.70, harness: 8.75, harnessLabel: "pi + Harness", note: "+31% security score (0 leaks)" },
+      { id: "siblingRegress",  label: "Sibling-Suite Regressions",       unit: "suites", higherIsBetter: false, vanilla: 0,    harness: 0,    harnessLabel: "pi + Harness", note: "0 of 5 sibling suites broken" },
+      { id: "swarmTokens",     label: "4-Track Swarm Tokens (M)",        unit: "M tok",  higherIsBetter: false, vanilla: 0.57, harness: 1.20, harnessLabel: "pi + Harness", note: "4 parallel coders + review; 39% fewer than Copilot 1.97M" },
+      { id: "securityAudits",  label: "Independent Security Audits",     unit: "audits", higherIsBetter: true,  vanilla: 0,    harness: 3,    harnessLabel: "pi + Harness", note: "100% of tasks independently audited" },
+      { id: "totalCost",       label: "Total Cost (USD)",                unit: "$",      higherIsBetter: false, vanilla: 1.78, harness: 3.97, harnessLabel: "pi + Harness", note: "Includes 10 subagents + 3 security audits" }
+    ],
+    crossHarness: [
+      { id: "agentOpsQuality", label: "AgentOps Quality (Dual Judges)", copilot: "6.39/10",                           claudeCode: "7.69/10",                             piHarness: "8.70/10 (#1!)",          note: "Vanilla pi: 8.10/10" },
+      { id: "t2AuthSecurity",  label: "T2 Auth Log Security",           copilot: "4.75/10 (PII + token + exc leaks)", claudeCode: "5.65/10 (token + exc + ANSI leaks)", piHarness: "8.75/10 (0 leaks!)",     note: "" },
+      { id: "siblingRegress",  label: "Sibling-Suite Regressions",      copilot: "2 suites (424 tests)",              claudeCode: "0 suites",                            piHarness: "0 suites",               note: "" },
+      { id: "swarmTokens",     label: "4-Track Swarm Tokens",           copilot: "1.97M (4 agents)",                  claudeCode: "0.82M (0 agents)",                    piHarness: "1.20M (4 coders + review)", note: "" },
+      { id: "securityAudits",  label: "Independent Security Audits",    copilot: "0",                                 claudeCode: "0",                                   piHarness: "3 (100% of tasks)",      note: "" },
+      { id: "totalCost",       label: "Total Cost (USD)",               copilot: "N/A (seat)",                        claudeCode: "$2.64 (0 audits)",                    piHarness: "$3.97 (3 audits)",       note: "Vanilla pi: $1.78" }
+    ],
+    codemodeTelemetry: {
+      schemaTokensSavedPerReq: "~890 tok/req",
+      skillLoadTracking: "Logged via codemode skill-load telemetry"
+    }
+  };
+
+  /* Authoritative DEFAULT_ROLES */
+  var ROLES = [
+    {
+      id: "explore",
+      tier: "Tier 1 · Fast / Cheap",
+      tagClass: "tag-ice",
+      model: "dbx/model_service.models.1adp-deepseek-4-1-flash",
+      thinking: "medium",
+      tools: "read, grep, find, ls, bash (read-only)",
+      maxTurns: "20 turns",
+      purpose: "Fast parallel codebase discovery, locating conventions, configs, and test seams without bloating the parent context window. Also powers cheap-model compaction.",
+      guard: "Strict read-only worker policy; write/edit blocked inside worker hooks."
+    },
+    {
+      id: "research",
+      tier: "Tier 1 · Fast / Cheap",
+      tagClass: "tag-ice",
+      model: "dbx/model_service.models.1adp-deepseek-4-1-flash",
+      thinking: "low",
+      tools: "read, grep, find, ls, bash (read-only)",
+      maxTurns: "20 turns",
+      purpose: "External docs, reference repositories, and API lookup returning compact, evidence-backed summaries.",
+      guard: "Read-only allowlist; never mutates repo state or stalls on interactive prompts."
+    },
+    {
+      id: "coder",
+      tier: "Tier 2 · Mid-Tier",
+      tagClass: "tag-mint",
+      model: "dbx/model_service.models.1adp-gemini-4-hydrogen",
+      thinking: "high",
+      tools: "Full default toolset (scoped inside worktree)",
+      maxTurns: "30 turns",
+      purpose: "Multi-file implementation, vertical-slice TDD, running test suites, linters, and prove-it-works revert-to-red checks.",
+      guard: "Pre/post git diff snapshots feed gate-decided events and quality-gate receipts."
+    },
+    {
+      id: "oracle",
+      tier: "Tier 3 · Frontier",
+      tagClass: "tag-amber",
+      model: "dbx-claude/model_service.models.1adp-opus-5-5",
+      thinking: "high",
+      tools: "read, grep, find, ls, bash (read-only)",
+      maxTurns: "20 turns",
+      purpose: "Cross-family frontier second opinion for high-risk architecture, tradeoff analysis, spec stress-testing, and post-stall diagnosis.",
+      guard: "Read-only by design; reserved for judgment calls, never burned on routine grep."
+    },
+    {
+      id: "reviewer",
+      tier: "Tier 3 · Frontier",
+      tagClass: "tag-amber",
+      model: "dbx-claude/model_service.models.1adp-opus-5-5 (Opus 5.5)",
+      thinking: "high",
+      tools: "read, grep, find, ls, bash (read-only)",
+      maxTurns: "20 turns",
+      purpose: "Independent cross-family code audit on Spec, Correctness, and Standards for diffs >= 3 files or >= 80 lines, consuming quality-gate receipts.",
+      guard: "Fail-closed if subagent-report missing; unresolved blocking findings halt settlement."
+    },
+    {
+      id: "security-reviewer",
+      tier: "Tier 3 · Frontier",
+      tagClass: "tag-crimson",
+      model: "dbx-claude/model_service.models.1adp-opus-5-5 (Opus 5.5)",
+      thinking: "medium (default, configurable to high)",
+      tools: "read, grep, find, ls, bash (read-only)",
+      maxTurns: "20 turns",
+      purpose: "Adversarial break-the-change audit on Opus 5.5 for auth, security, crypto, policy, credentials, migrations, and workflows.",
+      guard: "Mandatory routing whenever any dirty file matches sensitive security patterns (thinking configurable to high)."
+    }
+  ];
+
+  /* Illustrative cost calculator presets grounded in tiered role split */
+  var CALC_SCENARIOS = {
+    small: {
+      label: "Small Fix (1-2 files)",
+      notes: "Parent handles surgical edit directly (<= 3 files / 60 lines). Cheap compaction & codemode still trim overhead.",
+      phases: [
+        { name: "Discovery",      base: 0.045, v4: 0.008, detail: "Opus grep vs DeepSeek Flash explore" },
+        { name: "Implementation", base: 0.110, v4: 0.055, detail: "Frontier edit vs Gemini / direct cap" },
+        { name: "Review",         base: 0.040, v4: 0.000, detail: "Below >=3f / >=80L threshold (self-check)" },
+        { name: "Compaction",     base: 0.025, v4: 0.004, detail: "Frontier summary vs explore + 4KB snap" },
+        { name: "Verification",   base: 0.030, v4: 0.006, detail: "Re-runs vs quality-gate.mjs receipt hit" }
+      ]
+    },
+    feature: {
+      label: "Multi-File Feature (4-6 files)",
+      notes: "Explore maps seams on DeepSeek, Coder builds in Gemini, Opus 5.5 reviews with cached quality-gate receipt.",
+      phases: [
+        { name: "Discovery",      base: 0.180, v4: 0.018, detail: "Frontier reads vs DeepSeek explore (20t)" },
+        { name: "Implementation", base: 0.520, v4: 0.140, detail: "Opus coding vs Gemini Hydrogen (30t)" },
+        { name: "Review",         base: 0.120, v4: 0.145, detail: "Self-review vs independent Opus 5.5 audit" },
+        { name: "Compaction",     base: 0.095, v4: 0.012, detail: "Frontier compaction vs explore + 4KB snap" },
+        { name: "Verification",   base: 0.115, v4: 0.015, detail: "Redundant runs vs tree-hash receipt cache" }
+      ]
+    },
+    refactor: {
+      label: "Large Refactor (10+ files)",
+      notes: "Up to 8x parallel .worktrees/ DAG + swarm worklog + codemode N-to-1 batching + cheap compaction.",
+      phases: [
+        { name: "Discovery",      base: 0.420, v4: 0.038, detail: "Serial reads vs parallel DeepSeek workers" },
+        { name: "Implementation", base: 1.350, v4: 0.340, detail: "Serial Opus vs up to 8x Gemini worktree DAG" },
+        { name: "Review",         base: 0.240, v4: 0.260, detail: "Weak self-check vs Opus 5.5 + security-reviewer" },
+        { name: "Compaction",     base: 0.280, v4: 0.028, detail: "Multiple frontier compactions vs explore" },
+        { name: "Verification",   base: 0.310, v4: 0.034, detail: "Repeated suites vs quality-gate.mjs cache" }
+      ]
+    }
+  };
+
+  /* 5-Step Simulator (mounted in Slide 14 Fallback) */
+  var SIM_STEPS = [
+    {
+      num: "01",
+      label: "Checkpoint & Cap",
+      cmd: "~/repo/.worktrees/rate-limit [pi · delegation=enforce]",
+      gates: {
+        mode: ["implement (budget 6)", "var(--ink)"],
+        discovery: ["1 / 6 calls", "var(--ink)"],
+        tests: ["not_armed", "var(--ink-3)"],
+        review: ["not_armed", "var(--ink-3)"],
+        checkpoint: ["snap #14 saved", "var(--ink)"],
+        cost: ["$0.031 main", "var(--ink-2)"]
+      },
+      lines: [
+        { b: "log", t: "git-checkpoint: Pre-turn snapshot #14 captured (/undo ready, 20-entry ring)." },
+        { b: "prompt", t: "USER: \"Add sliding-window rate-limit policy across config, middleware, and unit tests.\"" },
+        { b: "log", t: "Turn classified: mode=implement | discoveryBudget=6 | cap=3 files / 60 lines | softFirstOffense=true" },
+        { b: "warn", t: "SOFT WARN [softFirstOffense]: Parent edit (+68 lines) exceeds 60L cap. Allowed once; delegate to coder." },
+        { b: "block", t: "BLOCKED [orchestrator]: 2nd over-cap edit in turn. Route to subagent({ role: \"coder\" })." }
+      ]
+    },
+    {
+      num: "02",
+      label: "Tiered DAG + Bus",
+      cmd: "RPC DAG (Up to 8x) + Event Bus + codemode (~890 tok/req saved)",
+      gates: {
+        mode: ["implement", "var(--ink)"],
+        discovery: ["1 / 6 (exempt)", "var(--ink)"],
+        tests: ["PENDING", "var(--ink-2)"],
+        review: ["PENDING (4f/142L)", "var(--ink-2)"],
+        checkpoint: ["snap #14", "var(--ink)"],
+        cost: ["$0.128 Σ", "var(--ink-2)"]
+      },
+      lines: [
+        { b: "rpc", t: "subagent({ role: \"explore\" }) -> DeepSeek 4.1 Flash · mapped 4 files in 3.2s ($0.009)" },
+        { b: "log", t: "event-bus [run-started -> run-settled]: worklog.post(kind=\"discovery\", summary=\"createLimiter() reads PolicyConfig\")" },
+        { b: "rpc", t: "subagent({ role: \"coder\" }) -> Gemini 4 Hydrogen · edited 4 files (+142 / -16 lines, $0.088)" },
+        { b: "log", t: "codemode batched 5 file checks in 1 JS script (saved 4 LLM round-trips + ~890 schema tok/req)." }
+      ]
+    },
+    {
+      num: "03",
+      label: "Quality-Gate Receipt",
+      cmd: "node tools/quality-gate.mjs (.agent/quality.yaml)",
+      gates: {
+        mode: ["implement", "var(--ink)"],
+        discovery: ["1 / 6", "var(--ink)"],
+        tests: ["RECEIPT CACHED", "var(--ink)"],
+        review: ["BLOCKING (4f/142L)", "var(--accent)"],
+        checkpoint: ["snap #14", "var(--ink)"],
+        cost: ["$0.141 Σ", "var(--ink-2)"]
+      },
+      lines: [
+        { b: "pass", t: "quality-gate.mjs: Computed git tree-hash (HEAD + working tree + untracked) -> ran lint + tests -> 14/14 GREEN." },
+        { b: "log", t: "Receipt cached in quality-gate-receipts.json (<=64 entries). Re-run hit cache in 18ms (0 redundant runs)." },
+        { b: "block", t: "BLOCKED [review]: Diff = 4 files, 142 lines (>= 3f / >= 80L). policy.ts matches security pattern -> security-reviewer." },
+        { b: "rpc", t: "Dispatching Opus 5.5 security-reviewer with tree-hash receipt + worklog digest..." }
+      ]
+    },
+    {
+      num: "04",
+      label: "Cross-Family Audit",
+      cmd: "Opus 5.5 security-reviewer (interrogate) + prove-it-works",
+      gates: {
+        mode: ["implement", "var(--ink)"],
+        discovery: ["1 / 6", "var(--ink)"],
+        tests: ["PASSED (revert✓)", "var(--ink)"],
+        review: ["PASSED (delta✓)", "var(--ink)"],
+        checkpoint: ["snap #15", "var(--ink)"],
+        cost: ["$0.312 Σ", "var(--ink-2)"]
+      },
+      lines: [
+        { b: "pass", t: "PROVE-IT-WORKS: Reverted eviction check -> test failed RED -> restored -> 14/14 GREEN." },
+        { b: "block", t: "SECURITY FINDING [blocking]: Off-by-one boundary at exact windowMs expiry. gate-decided -> halt settlement." },
+        { b: "rpc", t: "coder (Gemini) patched boundary + regression test; quality-gate.mjs issued new tree-hash receipt." },
+        { b: "pass", t: "Delta security-reviewer (Opus 5.5) returned verdict=\"pass\". All gates cleared." }
+      ]
+    },
+    {
+      num: "05",
+      label: "Compaction & Settle",
+      cmd: "Cheap compaction + session-cost footer + clean teardown",
+      gates: {
+        mode: ["settled", "var(--ink)"],
+        discovery: ["1 / 6", "var(--ink)"],
+        tests: ["PASSED", "var(--ink)"],
+        review: ["PASSED", "var(--ink)"],
+        checkpoint: ["snap #15", "var(--ink)"],
+        cost: ["$0.118 · Σ $0.324", "var(--ink)"]
+      },
+      lines: [
+        { b: "log", t: "Cheap-model compaction: Offloaded summary to DeepSeek explore + 4 KB snapshot (cache-stable sections.delegation)." },
+        { b: "pass", t: "git commit succeeded -> ephemeral swarm worklog auto-torn-down." },
+        { b: "log", t: "session-cost footer: ↑16.2k ↓1.9k R138k CH86.4% | main $0.118 · Σ$0.324 (explore $0.009 · coder $0.088 · sec-rev $0.109)" },
+        { b: "pass", t: "Settled cleanly. /undo remains available across the 20-entry git-checkpoint ring." }
+      ]
+    }
+  ];
+
+  var SLIDES = [
+    {
+      id: 1,
+      chapter: "Opening",
+      time: "1.5 min",
+      title: "Advanced Harness Engineering",
+      notes: {
+        hook: "Most teams already have AI coding tools. Today is about AgentOps: turning probabilistic models into a predictable, cost-controlled engineering runtime.",
+        points: [
+          "Set the stage: raw coding assistants are easy to try, but shipping production code reliably at controlled cost requires an engineering harness.",
+          "Highlight the 4 pillars on the strip: 8 runtime extensions, 31 modular skills, up to 8x isolated parallel workers, and 3-tier cross-family model routing."
+        ],
+        figures: ["8 extensions", "31 skills", "Up to 8x parallel workers", "3-tier model routing", "37m slides + 12m demo + 11m Q&A"]
+      },
+      render: function () {
+        return (
+          '<div class="hero-wrap">' +
+            '<div class="hero-top">' +
+              '<div class="hero-main">' +
+                '<h1 class="hero-title">Advanced Harness<br><span class="accent">Engineering</span></h1>' +
+                '<p class="hero-sub"><strong>AgentOps</strong>: deterministic quality gates, cross-family model tiering, and multi isolated execution</p>' +
+              '</div>' +
+              '<figure class="fig hero-fig-wrap">' +
+                '<div class="fig-plate">' +
+                  '<svg viewBox="0 0 740 430" style="width:100%;height:auto;display:block;" role="img" aria-label="Advanced Harness Engineering architecture schematic">' +
+                    '<defs>' +
+                      '<marker id="hero-arr" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="var(--ink)"/></marker>' +
+                    '</defs>' +
+                    '<text x="14" y="24" fill="var(--ink-3)" font-family="var(--mono)" font-size="11" font-weight="500" letter-spacing="0.1em">INPUTS</text>' +
+                    '<text x="726" y="24" text-anchor="end" fill="var(--ink-3)" font-family="var(--mono)" font-size="11" font-weight="500" letter-spacing="0.1em">OUTPUTS</text>' +
+
+                    '<line x1="154" y1="135" x2="224.5" y2="135" stroke="var(--ink)" stroke-width="1.25" marker-end="url(#hero-arr)" pathLength="100" class="hero-draw" style="animation-delay:0ms;"/>' +
+                    '<circle cx="154" cy="135" r="3.5" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.25"/>' +
+                    '<text x="144" y="131" text-anchor="end" fill="var(--ink)" font-family="var(--mono)" font-size="13" font-weight="600" letter-spacing="0.06em">TASK</text>' +
+                    '<text x="144" y="147" text-anchor="end" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">prompt</text>' +
+
+                    '<line x1="154" y1="199" x2="224.5" y2="199" stroke="var(--ink)" stroke-width="1.25" marker-end="url(#hero-arr)" pathLength="100" class="hero-draw" style="animation-delay:20ms;"/>' +
+                    '<circle cx="154" cy="199" r="3.5" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.25"/>' +
+                    '<text x="144" y="195" text-anchor="end" fill="var(--ink)" font-family="var(--mono)" font-size="13" font-weight="600" letter-spacing="0.06em">REPO</text>' +
+                    '<text x="144" y="211" text-anchor="end" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">.agent/quality.yaml</text>' +
+
+                    '<line x1="154" y1="263" x2="224.5" y2="263" stroke="var(--ink)" stroke-width="1.25" marker-end="url(#hero-arr)" pathLength="100" class="hero-draw" style="animation-delay:40ms;"/>' +
+                    '<circle cx="154" cy="263" r="3.5" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.25"/>' +
+                    '<text x="144" y="259" text-anchor="end" fill="var(--ink)" font-family="var(--mono)" font-size="13" font-weight="600" letter-spacing="0.06em">ROLES</text>' +
+                    '<text x="144" y="275" text-anchor="end" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">DEFAULT_ROLES</text>' +
+
+                    '<rect x="225" y="34" width="290" height="276" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.25"/>' +
+                    '<text x="370" y="68" text-anchor="middle" fill="var(--ink)" font-family="var(--sans)" font-size="22" font-weight="650" letter-spacing="-0.015em">pi + Harness</text>' +
+                    '<text x="370" y="88" text-anchor="middle" fill="var(--ink-3)" font-family="var(--mono)" font-size="12">8 extensions &middot; 31 skills</text>' +
+
+                    '<rect x="245" y="108" width="250" height="54" fill="var(--paper-3)" stroke="var(--ink)" stroke-width="1"/>' +
+                    '<text x="259" y="130" fill="var(--ink)" font-family="var(--mono)" font-size="13" font-weight="600" letter-spacing="0.06em">DELEGATE</text>' +
+                    '<text x="259" y="149" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">explore &middot; coder &middot; reviewer</text>' +
+
+                    '<rect x="245" y="172" width="250" height="54" fill="var(--paper-3)" stroke="var(--ink)" stroke-width="1"/>' +
+                    '<text x="259" y="194" fill="var(--ink)" font-family="var(--mono)" font-size="13" font-weight="600" letter-spacing="0.06em">VERIFY</text>' +
+                    '<text x="259" y="213" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">lint &middot; tests &middot; receipt</text>' +
+
+                    '<rect x="245" y="236" width="250" height="54" fill="var(--accent)" stroke="var(--accent)" stroke-width="1"/>' +
+                    '<text x="259" y="258" fill="var(--paper)" font-family="var(--mono)" font-size="13" font-weight="600" letter-spacing="0.06em">REVIEW</text>' +
+                    '<text x="259" y="277" fill="var(--paper)" font-family="var(--mono)" font-size="11">Opus 5.5 &middot; security</text>' +
+
+                    '<line x1="515" y1="135" x2="585" y2="135" stroke="var(--ink)" stroke-width="1.25" marker-end="url(#hero-arr)" pathLength="100" class="hero-draw" style="animation-delay:60ms;"/>' +
+                    '<circle cx="515" cy="135" r="3.5" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.25"/>' +
+                    '<text x="595" y="131" fill="var(--ink)" font-family="var(--mono)" font-size="13" font-weight="600" letter-spacing="0.06em">DIFF</text>' +
+                    '<text x="595" y="147" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">verified &middot; reviewed</text>' +
+
+                    '<line x1="515" y1="199" x2="585" y2="199" stroke="var(--ink)" stroke-width="1.25" marker-end="url(#hero-arr)" pathLength="100" class="hero-draw" style="animation-delay:80ms;"/>' +
+                    '<circle cx="515" cy="199" r="3.5" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.25"/>' +
+                    '<text x="595" y="195" fill="var(--ink)" font-family="var(--mono)" font-size="13" font-weight="600" letter-spacing="0.06em">COST</text>' +
+                    '<text x="595" y="211" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">session-cost</text>' +
+
+                    '<line x1="515" y1="263" x2="585" y2="263" stroke="var(--ink)" stroke-width="1.25" marker-end="url(#hero-arr)" pathLength="100" class="hero-draw" style="animation-delay:100ms;"/>' +
+                    '<circle cx="515" cy="263" r="3.5" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.25"/>' +
+                    '<text x="595" y="259" fill="var(--ink)" font-family="var(--mono)" font-size="13" font-weight="600" letter-spacing="0.06em">UNDO</text>' +
+                    '<text x="595" y="275" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">git-checkpoint</text>' +
+
+                    '<line x1="370" y1="310" x2="370" y2="338" stroke="var(--accent)" stroke-width="1.5" pathLength="100" class="hero-draw" style="animation-delay:120ms;"/>' +
+                    '<line x1="184.25" y1="338" x2="555.75" y2="338" stroke="var(--accent)" stroke-width="1.5" pathLength="100" class="hero-draw" style="animation-delay:140ms;"/>' +
+                    '<line x1="185" y1="338" x2="185" y2="362" stroke="var(--accent)" stroke-width="1.5" pathLength="100" class="hero-draw" style="animation-delay:160ms;"/>' +
+                    '<line x1="370" y1="338" x2="370" y2="362" stroke="var(--accent)" stroke-width="1.5" pathLength="100" class="hero-draw" style="animation-delay:160ms;"/>' +
+                    '<line x1="555" y1="338" x2="555" y2="362" stroke="var(--accent)" stroke-width="1.5" pathLength="100" class="hero-draw" style="animation-delay:160ms;"/>' +
+
+                    '<rect x="115" y="362" width="140" height="50" fill="var(--paper)" stroke="var(--ink)" stroke-width="1"/>' +
+                    '<text x="185" y="383" text-anchor="middle" fill="var(--ink)" font-family="var(--mono)" font-size="12" font-weight="600" letter-spacing="0.06em">TIER 1</text>' +
+                    '<text x="185" y="400" text-anchor="middle" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">DeepSeek</text>' +
+
+                    '<rect x="300" y="362" width="140" height="50" fill="var(--paper)" stroke="var(--ink)" stroke-width="1"/>' +
+                    '<text x="370" y="383" text-anchor="middle" fill="var(--ink)" font-family="var(--mono)" font-size="12" font-weight="600" letter-spacing="0.06em">TIER 2</text>' +
+                    '<text x="370" y="400" text-anchor="middle" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">Gemini</text>' +
+
+                    '<rect x="485" y="362" width="140" height="50" fill="var(--paper)" stroke="var(--accent)" stroke-width="1"/>' +
+                    '<text x="555" y="383" text-anchor="middle" fill="var(--accent)" font-family="var(--mono)" font-size="12" font-weight="600" letter-spacing="0.06em">TIER 3</text>' +
+                    '<text x="555" y="400" text-anchor="middle" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">Opus 5.5</text>' +
+                  '</svg>' +
+                '</div>' +
+                '<figcaption class="figcap"><b>Figure 1.</b> Advanced Harness Engineering &amp; AgentOps</figcaption>' +
+              '</figure>' +
+            '</div>' +
+            '<div class="hero-strip">' +
+              '<div><div class="stat-val">8</div><div class="stat-lbl">Extensions<br><span style="color:var(--ink-3)">Wired via 8 event channels</span></div></div>' +
+              '<div><div class="stat-val">31</div><div class="stat-lbl">Skills<br><span style="color:var(--ink-3)">15 explicit workflows &middot; 16 disciplines</span></div></div>' +
+              '<div><div class="stat-val">Up to 8x</div><div class="stat-lbl">Parallel Workers<br><span style="color:var(--ink-3)">Isolated .worktrees/ execution</span></div></div>' +
+              '<div><div class="stat-val">3-Tier</div><div class="stat-lbl">Model Routing<br><span style="color:var(--ink-3)">DeepSeek &rarr; Gemini &rarr; Opus 5.5</span></div></div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+    },
+    {
+      id: 2,
+      chapter: "The Bottleneck",
+      time: "2.0 min",
+      title: "Why Capable Models Still Ship Broken Code",
+      notes: {
+        hook: "Raw model intelligence is no longer our bottleneck. Operationalizing it without context rot, fake green tests, or runaway frontier spend is.",
+        points: [
+          "Walk through the 4 failure modes every engineer hits in casual chat sessions, paired with the AgentOps primitive that solves each one.",
+          "Key takeaway: prose rules in system prompts decay as context fills; AgentOps enforces invariants in deterministic runtime code."
+        ],
+        figures: ["4 failure modes", "Deterministic runtime over prompt prose"]
+      },
+      render: function () {
+        return (
+          '<div class="slide-head">' +
+            '<div>' +
+              '<h1 class="h1">Why Capable Models Still Ship Broken Code</h1>' +
+            '</div>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<div class="split-thesis">' +
+              '<div>' +
+                '<blockquote class="pull-quote"><span class="pq-muted">Generation is cheap.</span><br>Verification and economics are the bottleneck.</blockquote>' +
+                '<p class="thesis-note">Polite instructions in a prompt decay as context fills. Raw models still drift unless wrapped in deterministic guardrails, independent checks, and cost-aware routing.</p>' +
+              '</div>' +
+              '<div class="num-list">' +
+                '<div class="num-row"><div class="num-title">Context Rot</div><p class="num-desc">Unbounded file reads pollute the context window, causing models to forget constraints and repeat mistakes mid-task.</p></div>' +
+                '<div class="num-row"><div class="num-title">Unverified Claims</div><p class="num-desc">Agents declare &ldquo;done&rdquo; after weak or partial checks without proving that tests actually fail on regression.</p></div>' +
+                '<div class="num-row"><div class="num-title">Expensive Frontier Models Doing Simple Search</div><p class="num-desc">Burning top-tier frontier tokens on routine file search and log reading inflates cost without improving accuracy.</p></div>' +
+                '<div class="num-row"><div class="num-title">Silent Regressions</div><p class="num-desc">Without pre-turn checkpoints and automated post-edit audits, subtle bugs slip into multi-file diffs unnoticed.</p></div>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+    },
+    {
+      id: 3,
+      chapter: "What Is AgentOps",
+      time: "2.5 min",
+      title: "What Is AgentOps & Why a Custom Harness?",
+      notes: {
+        hook: "If DevOps turned ad-hoc server scripts into reliable production deployments, AgentOps does the same for AI coding agents.",
+        points: [
+          "Plain definition: AgentOps treats coding agents like production engineering systems with observability, guardrails, deterministic verification, rollback, and continuous improvement.",
+          "Why a custom harness brings high value at the lowest cost: it maps directly to our repos and quality gates, routes each subtask to the cheapest capable model, prevents wasted retries, and compounds team standards across projects."
+        ],
+        figures: ["AgentOps = production discipline for agents", "Lowest cost per verified task", "Compounding team standards"]
+      },
+      render: function () {
+        return (
+          '<div class="slide-head">' +
+            '<div>' +
+              '<h1 class="h1">What Is AgentOps &amp; Why a Custom Harness?</h1>' +
+              '<p class="lead">Treating coding agents like production engineering systems delivers higher reliability at the lowest total cost.</p>' +
+            '</div>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<div class="two-col">' +
+              '<div class="card">' +
+                '<h2 class="card-title">Production Discipline for Coding Agents</h2>' +
+                '<p class="card-body">Instead of hoping a chat prompt behaves, AgentOps wraps every agent run in three engineering controls:</p>' +
+                '<div class="num-list num-compact" style="margin-top:6px;">' +
+                  '<div class="num-row"><div class="num-title">Observability</div><p class="num-desc">Real-time cost, token, and cache-hit visibility per agent and sub-task.</p></div>' +
+                  '<div class="num-row"><div class="num-title">Guardrails &amp; Verification</div><p class="num-desc">Deterministic lint, build, and test gates enforced in code before commit.</p></div>' +
+                  '<div class="num-row"><div class="num-title">Rollback &amp; Continuous Improvement</div><p class="num-desc">Instant pre-turn snapshots plus post-task learnings that prevent repeat bugs.</p></div>' +
+                '</div>' +
+              '</div>' +
+              '<div class="card">' +
+                '<h2 class="card-title">Maximum Value at the Lowest Cost</h2>' +
+                '<p class="card-body">A thin, custom harness tailored to our engineering org outperforms generic one-size-fits-all defaults:</p>' +
+                '<div class="num-list num-compact" style="margin-top:6px;">' +
+                  '<div class="num-row"><div class="num-title">Tailored to Our Repos &amp; Gates</div><p class="num-desc">Speaks our exact languages, test runners, and repo conventions out of the box.</p></div>' +
+                  '<div class="num-row"><div class="num-title">Right-Sized Model Routing</div><p class="num-desc">Routes each subtask to the cheapest model that does it well, avoiding wasted retries.</p></div>' +
+                  '<div class="num-row"><div class="num-title">Compounding Team Standards</div><p class="num-desc">Every workflow improvement and regression check ships once and benefits every team.</p></div>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+    },
+    {
+      id: 4,
+      chapter: "Why Own It",
+      time: "2.0 min",
+      title: "Why Own Our Harness Instead of Generic Defaults",
+      notes: {
+        hook: "Generic agent CLIs optimize for quick solo demos. Owning a thin, repo-native harness gives us architectural leverage across every project.",
+        points: [
+          "1. Zero single-vendor lock-in: swap models per role across DeepSeek, Gemini, and Anthropic as price/performance shifts.",
+          "2. Portable repo standards (.agent/quality.yaml): one declarative contract defines how every repo is verified.",
+          "3. Ergonomic adoption path: start in zero-friction warn mode and opt into enforce when a repo is ready.",
+          "4. Full transparency over spend and quality: live cost telemetry and controlled A/B benchmarking."
+        ],
+        figures: ["Zero vendor lock-in", ".agent/quality.yaml", "warn -> enforce path", "Full spend & quality visibility"]
+      },
+      render: function () {
+        return (
+          '<div class="slide-head">' +
+            '<div>' +
+              '<h1 class="h1">Why Own Our Harness Instead of Generic Defaults</h1>' +
+              '<p class="lead">A thin, repo-native harness gives us control over model economics, verification contracts, and developer ergonomics.</p>' +
+            '</div>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<div class="grid-2x2">' +
+              '<div class="card">' +
+                '<h2 class="card-title">Zero Single-Vendor Lock-In</h2>' +
+                '<p class="card-body">Route discovery, coding, and auditing across different model families. As newer or cheaper models arrive, we update one role table without rewriting workflows.</p>' +
+              '</div>' +
+              '<div class="card">' +
+                '<h2 class="card-title">Repo Standards via <code>.agent/quality.yaml</code></h2>' +
+                '<p class="card-body">Each repository declares its exact lint, syntax, and test commands in one versioned file. Verification works identically across local worktrees and CI.</p>' +
+              '</div>' +
+              '<div class="card">' +
+                '<h2 class="card-title">Ergonomic Adoption (<code>warn</code> to <code>enforce</code>)</h2>' +
+                '<p class="card-body">Teams never hit a bureaucratic wall on Day 1. Start with non-blocking <code>warn</code> nudges, then enable <code>enforce</code> once habits and tests are in place.</p>' +
+              '</div>' +
+              '<div class="card">' +
+                '<h2 class="card-title">Spend &amp; Quality Observability</h2>' +
+                '<p class="card-body">Every session surfaces live main and subagent costs, cache-hit rates, and verified pass/fail receipts, backed by controlled A/B benchmarking.</p>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+    },
+    {
+      id: 5,
+      chapter: "Comparison",
+      time: "3.5 min",
+      title: "Harness Landscape: GitHub Copilot vs Claude Code vs Our Harness",
+      notes: {
+        hook: "Let's compare the three options engineers and managers actually evaluate side by side. No strawmen, just concrete engineering and business differences.",
+        points: [
+          "Walk down the 6 dimensions: Model Cost Tiering, Deterministic Quality Checks, Independent Cross-Family Review, Isolated Parallel Workers, Cost Observability & Benchmarking, and Team Standardization.",
+          "Notice the focus on concrete outcomes rather than internal command names."
+        ],
+        figures: ["3-column comparison", "6 engineering & business dimensions"]
+      },
+      render: function () {
+        return (
+          '<div class="slide-head">' +
+            '<div>' +
+              '<h1 class="h1">GitHub Copilot vs Claude Code vs Our Harness</h1>' +
+            '</div>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<table class="cmp-table">' +
+              '<thead>' +
+                '<tr>' +
+                  '<th>Dimension</th>' +
+                  '<th>GitHub Copilot (IDE / CLI)</th>' +
+                  '<th>Claude Code</th>' +
+                  '<th class="col-harness">Our Harness (on <code>pi</code>)</th>' +
+                '</tr>' +
+              '</thead>' +
+              '<tbody>' +
+                '<tr>' +
+                  '<td class="dim-col">Multi-Model Cost Tiering</td>' +
+                  '<td>Single model per turn; no automated per-role tiering or cheap history compaction.</td>' +
+                  '<td>Single-vendor (Anthropic); routine codebase searches still pay frontier rates.</td>' +
+                  '<td class="col-harness"><strong>3-tier cross-family routing:</strong> fast low-cost discovery &amp; compaction, mid-tier coding, frontier auditing.</td>' +
+                '</tr>' +
+                '<tr>' +
+                  '<td class="dim-col">Deterministic Quality Checks</td>' +
+                  '<td>Manual terminal runs; no enforced exit gate or cached verification proof.</td>' +
+                  '<td>Custom hooks possible, but no built-in cached verification receipts or regression proof.</td>' +
+                  '<td class="col-harness"><strong>Cached repo-wide quality gates:</strong> deterministic fingerprint receipts plus regression-proof test checks.</td>' +
+                '</tr>' +
+                '<tr>' +
+                  '<td class="dim-col">Independent Review</td>' +
+                  '<td>Human PR review later or same-session self-check.</td>' +
+                  '<td>Same-family subagent; no mandatory security-boundary escalation.</td>' +
+                  '<td class="col-harness"><strong>Cross-family code &amp; security review:</strong> independent Opus 5.5 audit on multi-file diffs and sensitive paths.</td>' +
+                '</tr>' +
+                '<tr>' +
+                  '<td class="dim-col">Parallel Workers &amp; Isolation</td>' +
+                  '<td>Inline IDE / single CLI flow; limited parallel isolation.</td>' +
+                  '<td>Subagents and worktrees, without shared intra-run swarm memory.</td>' +
+                  '<td class="col-harness"><strong>Up to 8x isolated parallel workers:</strong> linked git worktrees, zero merge collisions, shared ephemeral run log.</td>' +
+                '</tr>' +
+                '<tr>' +
+                  '<td class="dim-col">Cost &amp; A/B Observability</td>' +
+                  '<td>Flat seat pricing; limited visibility into per-task token efficiency.</td>' +
+                  '<td>Session cost summary; no built-in A/B benchmarking harness.</td>' +
+                  '<td class="col-harness"><strong>Per-agent cost telemetry &amp; A/B bench:</strong> live parent + child spend footer and controlled benchmark suite.</td>' +
+                '</tr>' +
+                '<tr>' +
+                  '<td class="dim-col">Team Standardization</td>' +
+                  '<td>Per-user IDE settings; hard to enforce consistently across repos.</td>' +
+                  '<td>Markdown prompt instructions that can decay as context grows.</td>' +
+                  '<td class="col-harness"><strong>Git-installed portable standards:</strong> shared runtime guardrails, playbooks, and per-repo quality contracts.</td>' +
+                '</tr>' +
+              '</tbody>' +
+            '</table>' +
+          '</div>'
+        );
+      }
+    },
+    {
+      id: 6,
+      chapter: "Positioning",
+      time: "2.5 min",
+      title: "When to Use What (Honest Positioning)",
+      notes: {
+        hook: "Engineers lose trust fast if you claim one tool wins every scenario. Here is our honest guidance on when to reach for each.",
+        points: [
+          "Copilot stays great for inline IDE autocomplete and 1-file edits.",
+          "Claude Code is a strong single-developer CLI when you want Anthropic-only simplicity.",
+          "Our Harness on pi is the right choice whenever a task spans multiple files, touches sensitive boundaries, or needs team-wide cost and quality governance."
+        ],
+        figures: ["3 clear sweet spots", "Zero strawman positioning"]
+      },
+      render: function () {
+        return (
+          '<div class="slide-head">' +
+            '<div>' +
+              '<h1 class="h1">When to Use What</h1>' +
+              '<p class="lead">Credible tool choice means matching the runtime to the stakes, not forcing ceremony on a two-line typo.</p>' +
+            '</div>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<div class="grid-3">' +
+              '<div class="card" style="justify-content:space-between;">' +
+                '<div>' +
+                  '<h2 class="card-title is-large">Inline IDE Speed</h2>' +
+                  '<div class="card-sub" style="margin-bottom:16px;">GitHub Copilot (IDE / CLI)</div>' +
+                  '<p class="card-body"><strong>Use when:</strong> Tab autocomplete, quick single-file refactors, boilerplate, or staying inside your editor flow.</p>' +
+                '</div>' +
+                '<div class="card-foot"><div class="meta-k">Tradeoff</div><div>No multi-agent verification, no cross-family review, and no deterministic quality receipts.</div></div>' +
+              '</div>' +
+              '<div class="card" style="justify-content:space-between;">' +
+                '<div>' +
+                  '<h2 class="card-title is-large">Single-Dev CLI Loop</h2>' +
+                  '<div class="card-sub" style="margin-bottom:16px;">Claude Code</div>' +
+                  '<p class="card-body"><strong>Use when:</strong> Solo exploratory coding or rapid prototyping in a single-vendor Anthropic environment.</p>' +
+                '</div>' +
+                '<div class="card-foot"><div class="meta-k">Tradeoff</div><div>Single-vendor cost on routine searches, no built-in A/B bench or cached quality receipts.</div></div>' +
+              '</div>' +
+              '<div class="card is-ours" style="justify-content:space-between;">' +
+                '<div>' +
+                  '<h2 class="card-title is-large">Production AgentOps</h2>' +
+                  '<div class="card-sub" style="margin-bottom:16px;">Our Harness (on <code>pi</code>)</div>' +
+                  '<p class="card-body"><strong>Use when:</strong> Multi-file features, high-stakes repos (<code>auth</code>, <code>migrations</code>, <code>policy</code>), multi-team governance, and controlled token spend.</p>' +
+                '</div>' +
+                '<div class="card-foot"><div class="meta-k">Tradeoff</div><div>5-minute install; <code>warn</code> mode by default lets teams adopt <code>enforce</code> smoothly.</div></div>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+    },
+    {
+      id: 7,
+      chapter: "Cost Lever 1",
+      time: "3.0 min",
+      title: "Lever 1: Cross-Family Role Routing & Cheap Compaction",
+      notes: {
+        hook: "Click any role on the left to inspect its exact model tier, turn cap, and read-only enforcement.",
+        points: [
+          "explore and research run on DeepSeek 4.1 Flash (20 turns, read-only).",
+          "coder runs on Gemini 4 Hydrogen (30 turns, full toolset in worktree).",
+          "oracle, reviewer, and security-reviewer run on cross-family frontier Opus 5.5 for independent judgment.",
+          "Cheap-model compaction offloads conversation summarization to DeepSeek 4.1 Flash and injects a 4 KB post-compaction snapshot."
+        ],
+        figures: ["6 DEFAULT_ROLES", "20 / 30 turn caps", "Opus 5.5 independent audit", "Cheap compaction + 4 KB snapshot"]
+      },
+      render: function () {
+        var btns = ROLES.map(function (r, idx) {
+          return (
+            '<button type="button" class="role-btn' + (idx === 0 ? " is-active" : "") + '" data-role-idx="' + idx + '" aria-pressed="' + (idx === 0 ? "true" : "false") + '">' +
+              '<span>' + r.id + '</span>' +
+              '<span class="tag ' + r.tagClass + '">' + r.tier + '</span>' +
+            '</button>'
+          );
+        }).join("");
+        return (
+          '<div class="slide-head">' +
+            '<div>' +
+              '<h1 class="h1">Cross-Family Role Routing &amp; Cheap Compaction</h1>' +
+              '<p class="lead">Select a <code>DEFAULT_ROLES</code> entry to inspect its model tier, turn budget, and guardrails.</p>' +
+            '</div>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<div class="role-layout">' +
+              '<div class="role-list" id="role-list">' + btns + '</div>' +
+              '<div class="role-detail" id="role-detail"></div>' +
+            '</div>' +
+            '<div class="econ-strip">' +
+              '<div class="econ-cell"><strong>Cheap-Model Compaction (+ 4 KB Snapshot)</strong><span>Conversation compaction summarization is offloaded to <code>DeepSeek 4.1 Flash</code> with a <strong>4 KB post-compaction snapshot</strong>, avoiding frontier billing for history summaries.</span></div>' +
+              '<div class="econ-cell"><strong>Independent Cross-Family Audit</strong><span>Gemini codes; <code>Opus 5.5</code> (<code>reviewer</code> / <code>security-reviewer</code>) independently audits high-risk diffs (<code>&ge; 3 files</code>, <code>&ge; 80 lines</code>, or security patterns).</span></div>' +
+            '</div>' +
+          '</div>'
+        );
+      },
+      onMount: function (stageEl) {
+        var list = stageEl.querySelector("#role-list");
+        var detail = stageEl.querySelector("#role-detail");
+        if (!list || !detail) return null;
+
+        function showRole(idx) {
+          var r = ROLES[idx] || ROLES[0];
+          var buttons = list.querySelectorAll(".role-btn");
+          for (var i = 0; i < buttons.length; i++) {
+            var active = i === idx;
+            buttons[i].classList.toggle("is-active", active);
+            buttons[i].setAttribute("aria-pressed", String(active));
+          }
+          detail.innerHTML =
+            '<div>' +
+              '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;">' +
+                '<div style="font-family:var(--mono);font-size:var(--t-large);font-weight:600;line-height:1.1;color:var(--ink);">' + r.id + '</div>' +
+                '<span class="tag ' + r.tagClass + '">' + r.tier + '</span>' +
+              '</div>' +
+              '<p style="margin:0;font-size:var(--t-body);line-height:1.5;color:var(--ink-2);max-width:var(--measure);">' + r.purpose + '</p>' +
+            '</div>' +
+            '<div class="role-meta-grid">' +
+              '<div class="meta-box"><div class="meta-k">Default Model</div><div class="meta-v">' + r.model + '</div></div>' +
+              '<div class="meta-box"><div class="meta-k">Thinking &amp; Turn Cap</div><div class="meta-v">' + r.thinking + ' &middot; ' + r.maxTurns + '</div></div>' +
+              '<div class="meta-box" style="grid-column:1 / -1;"><div class="meta-k">Tool Allowlist</div><div class="meta-v">' + r.tools + '</div></div>' +
+            '</div>' +
+            '<div style="padding-top:12px;border-top:1px solid var(--rule);font-size:var(--t-small);line-height:1.5;color:var(--ink-2);"><strong style="color:var(--ink);">Enforcement: </strong>' + r.guard + '</div>';
+        }
+
+        list.addEventListener("click", function (ev) {
+          var btn = ev.target.closest(".role-btn");
+          if (!btn) return;
+          showRole(Number(btn.getAttribute("data-role-idx")));
+        });
+        showRole(0);
+        return null;
+      }
+    },
+    {
+      id: 8,
+      chapter: "Cost Lever 2",
+      time: "3.0 min",
+      title: "Lever 2: codemode, tool_search, and Prompt / KV Caching",
+      notes: {
+        hook: "Model tiering cuts unit price; codemode, tool_search, and KV prompt caching cut how many tokens you pay full price for.",
+        points: [
+          "Explain tool_search vs codemode clearly: tool_search discovers and loads tool definitions on demand; codemode lets the model write a small JS snippet to chain, batch, and filter multiple tool calls in a single turn.",
+          "Together, deferred tool exposure saves ~890 tokens/request by omitting unused management tool schemas.",
+          "Explain Prompt Caching & KV Cache: LLMs re-read the entire conversation prefix every turn. Byte-identical prefixes reuse cached Key-Value attention state (up to ~90% cheaper + lower latency). Mid-session system prompt edits bust the cache."
+        ],
+        figures: ["~890 tok/req schema savings", "N-to-1 JS tool batching", "Up to ~90% cheaper cached input", "notices.cacheMisses: true"]
+      },
+      render: function () {
+        return (
+          '<div class="slide-head">' +
+            '<div>' +
+              '<h1 class="h1"><code>codemode</code>, <code>tool_search</code> &amp; Prompt / KV Caching</h1>' +
+              '<p class="lead">Lean tool schemas, single-turn JS batching, and byte-stable prompt prefixes slash token volume and latency.</p>' +
+            '</div>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<div class="two-col" style="margin-bottom:18px;height:auto;">' +
+              '<div class="card">' +
+                '<h2 class="card-title is-compact">What <code>codemode</code> Is vs <code>tool_search</code></h2>' +
+                '<p class="card-body"><code>tool_search</code> discovers and loads tool definitions only when needed, keeping prompts lean. <code>codemode</code> goes further: the model writes a small JS snippet to chain, batch, and filter multiple tool calls in one turn instead of <em>N</em> round-trips. Deferred exposure saves <strong>~890 tokens/request</strong>.</p>' +
+              '</div>' +
+              '<div class="card">' +
+                '<h2 class="card-title is-compact">Why Prompt Caching &amp; KV Cache Save Real Money</h2>' +
+                '<p class="card-body">LLMs re-read the entire conversation prefix on every turn. When the prefix stays byte-identical, providers reuse the cached Key-Value (KV) attention state at up to <strong>~90% lower input cost</strong> and faster latency. Changing system prompts mid-session busts the KV cache.</p>' +
+              '</div>' +
+            '</div>' +
+            '<div class="grid-3">' +
+              '<div class="mini-cell">' +
+                '<h3>Schema Diet (~890 tok/req)</h3>' +
+                '<p>Hiding 6 subagent management schemas behind <code>tool_search</code> saves ~53k schema tokens across a 60-turn session.</p>' +
+              '</div>' +
+              '<div class="mini-cell">' +
+                '<h3>N-to-1 JS Batching</h3>' +
+                '<p><code>codemode</code> runs loops, filters, and multi-file inspections in 1 turn, cutting intermediate LLM round-trips and latency.</p>' +
+              '</div>' +
+              '<div class="mini-cell">' +
+                '<h3>Static Prefix Protection</h3>' +
+                '<p>Our harness keeps <code>sections.delegation</code> static, pushes dynamic state to the tail, and surfaces <code>notices.cacheMisses</code> alerts.</p>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+    },
+    {
+      id: 9,
+      chapter: "Cost Lever 3",
+      time: "2.5 min",
+      title: "Lever 3: Zero-Waste Verification (Explained Simply)",
+      notes: {
+        hook: "How many times does an agent re-run the exact same test suite three times just to prove it passed? Think of our verification cache like a tamper-proof QC inspection seal.",
+        points: [
+          "Use the Tamper-Proof QC Inspection Seal analogy: once code passes lint, syntax, and tests, we stamp it with a unique fingerprint of the exact files.",
+          "As long as not a single line changes, every downstream check (commit gate, reviewer handoff) trusts the valid seal and skips re-running the whole test suite.",
+          "Change one line, and the seal breaks automatically, triggering a fresh check.",
+          "Technical footnote: powered by git tree-hash receipts per worktree via tools/quality-gate.mjs and .agent/quality.yaml."
+        ],
+        figures: ["Tamper-proof QC seal analogy", "Instant cache hit if unchanged", "Auto-invalidates on 1-line edit", "Git tree-hash receipts per worktree"]
+      },
+      render: function () {
+        return (
+          '<div class="slide-head">' +
+            '<div>' +
+              '<h1 class="h1">Zero-Waste Verification (Explained Simply)</h1>' +
+              '<p class="lead">Think of a <strong>Tamper-Proof QC Inspection Seal</strong>: verify once, stamp the exact files, and skip redundant re-runs.</p>' +
+            '</div>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<figure class="fig" style="margin:0 0 22px;">' +
+              '<div class="fig-plate">' +
+                '<svg viewBox="0 0 1360 190" style="width:100%;height:auto;display:block;" role="img" aria-label="Tamper-proof QC inspection seal verification flow">' +
+                  '<defs>' +
+                    '<marker id="qg-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="var(--ink)"/></marker>' +
+                  '</defs>' +
+                  '<line x1="10" y1="172" x2="1350" y2="172" stroke="var(--ink-3)" stroke-width="0.8" stroke-dasharray="3 4"/>' +
+
+                  '<rect x="10" y="22" width="275" height="130" fill="var(--paper)" stroke="var(--ink)" stroke-width="1"/>' +
+                  '<rect x="26" y="13" width="130" height="18" fill="var(--paper-3)"/>' +
+                  '<text x="32" y="22" dominant-baseline="central" fill="var(--ink-3)" font-family="var(--mono)" font-size="12" font-weight="500" letter-spacing="0.08em">1. INSPECT ONCE</text>' +
+                  '<text x="28" y="66" fill="var(--ink)" font-family="var(--sans)" font-size="21" font-weight="650">Run Quality Checks</text>' +
+                  '<text x="28" y="99" fill="var(--ink-2)" font-family="var(--sans)" font-size="17">Lint, syntax, and unit tests</text>' +
+                  '<text x="28" y="125" fill="var(--ink-2)" font-family="var(--sans)" font-size="17">pass on the current code</text>' +
+
+                  '<line x1="285" y1="87" x2="345" y2="87" stroke="var(--ink)" stroke-width="1.25" marker-end="url(#qg-a)"/>' +
+                  '<circle cx="285" cy="87" r="4" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.25"/>' +
+
+                  '<rect x="352" y="22" width="305" height="130" fill="var(--paper)" stroke="var(--ink)" stroke-width="1"/>' +
+                  '<rect x="368" y="13" width="176" height="18" fill="var(--paper-3)"/>' +
+                  '<text x="374" y="22" dominant-baseline="central" fill="var(--ink-3)" font-family="var(--mono)" font-size="12" font-weight="500" letter-spacing="0.08em">2. STAMP THE PACKAGE</text>' +
+                  '<text x="370" y="66" fill="var(--ink)" font-family="var(--sans)" font-size="21" font-weight="650">Unique File Fingerprint</text>' +
+                  '<text x="370" y="99" fill="var(--ink-2)" font-family="var(--sans)" font-size="17">We seal the passing result</text>' +
+                  '<text x="370" y="125" fill="var(--ink-2)" font-family="var(--sans)" font-size="17">to the exact file contents</text>' +
+
+                  '<line x1="657" y1="87" x2="717" y2="87" stroke="var(--ink)" stroke-width="1.25" marker-end="url(#qg-a)"/>' +
+                  '<circle cx="657" cy="87" r="4" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.25"/>' +
+
+                  '<rect x="724" y="22" width="305" height="130" fill="var(--paper)" stroke="var(--ink)" stroke-width="1"/>' +
+                  '<rect x="740" y="13" width="176" height="18" fill="var(--paper-3)"/>' +
+                  '<text x="746" y="22" dominant-baseline="central" fill="var(--ink-3)" font-family="var(--mono)" font-size="12" font-weight="500" letter-spacing="0.08em">3. TRUST VALID SEALS</text>' +
+                  '<text x="742" y="66" fill="var(--ink)" font-family="var(--sans)" font-size="21" font-weight="650">Skip Re-Running Tests</text>' +
+                  '<text x="742" y="99" fill="var(--ink-2)" font-family="var(--sans)" font-size="17">Commit gate &amp; reviewer trust</text>' +
+                  '<text x="742" y="125" fill="var(--ink-2)" font-family="var(--sans)" font-size="17">the seal if 0 lines changed</text>' +
+
+                  '<line x1="1029" y1="87" x2="1089" y2="87" stroke="var(--ink)" stroke-width="1.25" marker-end="url(#qg-a)"/>' +
+                  '<circle cx="1029" cy="87" r="4" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.25"/>' +
+
+                  '<rect x="1096" y="22" width="254" height="130" fill="var(--paper)" stroke="var(--accent)" stroke-width="1.25"/>' +
+                  '<rect x="1112" y="13" width="168" height="18" fill="var(--paper-3)"/>' +
+                  '<text x="1118" y="22" dominant-baseline="central" fill="var(--accent)" font-family="var(--mono)" font-size="12" font-weight="500" letter-spacing="0.08em">4. EDIT BREAKS SEAL</text>' +
+                  '<text x="1114" y="66" fill="var(--ink)" font-family="var(--sans)" font-size="21" font-weight="650">Auto-Recheck</text>' +
+                  '<text x="1114" y="99" fill="var(--ink-2)" font-family="var(--sans)" font-size="17">Change even 1 line and</text>' +
+                  '<text x="1114" y="125" fill="var(--ink-2)" font-family="var(--sans)" font-size="17">a fresh check runs</text>' +
+                '</svg>' +
+              '</div>' +
+              '<figcaption class="figcap"><b>Figure 2.</b> Tamper-proof QC inspection seal verification flow</figcaption>' +
+            '</figure>' +
+            '<div class="grid-3">' +
+              '<div class="mini-cell"><h3>Zero Wasted Minutes</h3><p>Downstream handoffs and commit gates never re-run a 2-minute suite when the code has not changed.</p></div>' +
+              '<div class="mini-cell"><h3>Tamper-Proof by Design</h3><p>Touching a single line or adding an untracked file breaks the seal automatically, forcing fresh verification.</p></div>' +
+              '<div class="mini-cell"><h3>Technical Footnote</h3><p>Powered by deterministic git tree-hash receipts per worktree via <code>tools/quality-gate.mjs</code> and <code>.agent/quality.yaml</code>.</p></div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+    },
+    {
+      id: 10,
+      chapter: "Economics",
+      time: "2.0 min",
+      title: "Interactive Cost-to-Efficiency Calculator",
+      notes: {
+        hook: "Let's look at how the three cost levers compound across a small fix, a multi-file feature, and a large refactor.",
+        points: [
+          "Toggle between Small Fix, Multi-File Feature, and Large Refactor to show where frontier spend actually goes.",
+          "Be transparent: these are illustrative model-tier calculations, to be calibrated with our upcoming fresh benchmark suite on Slide 15."
+        ],
+        figures: ["3 task sizes", "5 cost phases", "Illustrative model-tier calculations"]
+      },
+      render: function () {
+        return (
+          '<div class="slide-head">' +
+            '<div>' +
+              '<h1 class="h1">Interactive Cost-to-Efficiency Calculator</h1>' +
+              '<p class="lead">Compare a Single Frontier Model baseline against our Tiered Harness across all 5 execution phases.</p>' +
+            '</div>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<div class="calc-controls">' +
+              '<div class="seg-group" id="calc-size-group">' +
+                '<button type="button" class="seg-btn" data-size="small" aria-pressed="false">Small Fix (1-2f)</button>' +
+                '<button type="button" class="seg-btn is-active" data-size="feature" aria-pressed="true">Multi-File Feature (4-6f)</button>' +
+                '<button type="button" class="seg-btn" data-size="refactor" aria-pressed="false">Large Refactor (10+f)</button>' +
+              '</div>' +
+              '<span class="legend-wrap">Legend: <span class="legend-item"><span class="legend-swatch is-crimson" aria-hidden="true"></span> Single Frontier</span><span class="legend-item"><span class="legend-swatch is-mint" aria-hidden="true"></span> Tiered Harness</span></span>' +
+            '</div>' +
+            '<div class="calc-grid">' +
+              '<div class="calc-bars" id="calc-bars"></div>' +
+              '<div class="calc-summary" id="calc-summary"></div>' +
+            '</div>' +
+            '<div class="footnote">* Illustrative model-tier calculations (DeepSeek Flash, Gemini Hydrogen, Opus 5.5, codemode / tool_search, and cached receipts), to be calibrated with our upcoming fresh benchmark suite.</div>' +
+          '</div>'
+        );
+      },
+      onMount: function (stageEl) {
+        var sizeGroup = stageEl.querySelector("#calc-size-group");
+        var barsEl = stageEl.querySelector("#calc-bars");
+        var sumEl = stageEl.querySelector("#calc-summary");
+        if (!sizeGroup || !barsEl || !sumEl) return null;
+
+        function renderCalc(key) {
+          var sc = CALC_SCENARIOS[key] || CALC_SCENARIOS.feature;
+          var btns = sizeGroup.querySelectorAll(".seg-btn");
+          for (var i = 0; i < btns.length; i++) {
+            var active = btns[i].getAttribute("data-size") === key;
+            btns[i].classList.toggle("is-active", active);
+            btns[i].setAttribute("aria-pressed", String(active));
+          }
+
+          var maxVal = 0;
+          var totBase = 0;
+          var totV4 = 0;
+          sc.phases.forEach(function (p) {
+            totBase += p.base;
+            totV4 += p.v4;
+            if (p.base > maxVal) maxVal = p.base;
+            if (p.v4 > maxVal) maxVal = p.v4;
+          });
+
+          barsEl.innerHTML = sc.phases.map(function (p) {
+            var wBase = Math.max(2, (p.base / maxVal) * 100).toFixed(1);
+            var wV4 = Math.max(0, (p.v4 / maxVal) * 100).toFixed(1);
+            return (
+              '<div class="bar-row">' +
+                '<div class="bar-head">' +
+                  '<span class="bar-name">' + p.name + ' <span class="bar-detail">(' + p.detail + ')</span></span>' +
+                  '<span class="bar-nums"><span style="color:var(--ink-3);">$' + p.base.toFixed(3) + '</span> &rarr; <span style="color:var(--accent);">$' + p.v4.toFixed(3) + '</span></span>' +
+                '</div>' +
+                '<div class="bar-track">' +
+                  '<div class="bar-fill-base" style="width:' + wBase + '%;"></div>' +
+                  '<div class="bar-fill-v4" style="width:' + wV4 + '%;"></div>' +
+                '</div>' +
+              '</div>'
+            );
+          }).join("");
+
+          var savedPct = Math.round(((totBase - totV4) / totBase) * 100);
+          sumEl.innerHTML =
+            '<div>' +
+              '<div class="summary-label">Estimated Savings</div>' +
+              '<div class="calc-big">&minus;' + savedPct + '%</div>' +
+              '<div style="margin-top:14px;font-size:var(--t-small);line-height:1.6;color:var(--ink-2);font-variant-numeric:tabular-nums;">' +
+                'Single Frontier: <strong style="color:var(--ink-3);">$' + totBase.toFixed(2) + '</strong><br>' +
+                'Tiered Harness: <strong style="color:var(--accent);">$' + totV4.toFixed(2) + '</strong>' +
+              '</div>' +
+            '</div>' +
+            '<div class="card-foot"><div class="meta-k">Scenario Profile</div><div>' + sc.notes + '</div></div>' +
+            '<div style="font-size:var(--t-label);line-height:1.45;color:var(--ink-3);">Plus: independent Opus 5.5 reviewer included in multi-file &amp; refactor totals.</div>';
+        }
+
+        sizeGroup.addEventListener("click", function (ev) {
+          var b = ev.target.closest(".seg-btn");
+          if (!b) return;
+          renderCalc(b.getAttribute("data-size"));
+        });
+        renderCalc("feature");
+        return null;
+      }
+    },
+    {
+      id: 11,
+      chapter: "Core Concepts",
+      time: "2.5 min",
+      title: "Harness Concepts: How Extensions & Skills Work Together",
+      notes: {
+        hook: "Instead of a wall of command names, here is the simple mental model: Extensions enforce invariants in code, while Skills supply reusable engineering know-how on demand.",
+        points: [
+          "Extensions (8 runtime modules) handle deterministic guardrails, lifecycle hooks, subagent supervision, cost telemetry, and git checkpoints over an 8-channel event bus.",
+          "Skills (31 modular playbooks) load on demand: 15 explicit workflows triggered by the engineer for structured phases, and 16 engineering disciplines loaded automatically by the agent.",
+          "Together, code handles enforcement while skills keep context lean until needed."
+        ],
+        figures: ["8 runtime extensions", "8-channel event bus", "15 explicit workflows + 16 engineering disciplines"]
+      },
+      render: function () {
+        return (
+          '<div class="slide-head">' +
+            '<div>' +
+              '<h1 class="h1">How Extensions &amp; Skills Work Together</h1>' +
+              '<p class="lead">Code-enforced runtime guardrails pair with on-demand engineering playbooks for a clean separation of concerns.</p>' +
+            '</div>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<div class="two-col">' +
+              '<div class="card">' +
+                '<div>' +
+                  '<div class="card-head"><h2 class="card-title">Enforce Outcomes in Code</h2><span class="card-meta-tag">Extensions (8 Modules)</span></div>' +
+                  '<p class="card-body">Wired over an <strong>8-channel typed event bus</strong>, extensions run deterministically outside the prompt so rules cannot be forgotten as context grows.</p>' +
+                  '<div class="num-list num-compact" style="margin-top:10px;">' +
+                    '<div class="num-row"><div class="num-title">Guardrails &amp; Lifecycle Hooks</div><p class="num-desc">Orchestration caps, turn budgets, and independent code/security review gates.</p></div>' +
+                    '<div class="num-row"><div class="num-title">Subagent Supervision &amp; Checkpoints</div><p class="num-desc">Isolated worker processes, task DAGs, and automatic pre-turn git snapshots.</p></div>' +
+                    '<div class="num-row"><div class="num-title">Telemetry &amp; External Integrations</div><p class="num-desc">Real-time session cost tracking, Jira tickets, and MCP tool bridges.</p></div>' +
+                  '</div>' +
+                '</div>' +
+                '<div class="bus-strip" style="margin-top:20px;">Event Bus: <code>run-started</code> &middot; <code>run-settled</code> &middot; <code>gate-decided</code> &middot; <code>subagent-dispatch</code> <span style="white-space:nowrap">(+4 channels)</span></div>' +
+              '</div>' +
+              '<div class="stack-col" style="gap:32px;justify-content:flex-start;">' +
+                '<div class="card">' +
+                  '<div class="card-head"><h2 class="card-title">15 Explicit Workflows</h2><span class="card-meta-tag">Skills &middot; Part 1</span></div>' +
+                  '<p class="card-body">Triggered directly by the engineer when structured multi-step rigor is needed: turning ideas into specs, slicing tickets, running parallel implementations, competing solutions, verifications, and retrospectives.</p>' +
+                '</div>' +
+                '<div class="card">' +
+                  '<div class="card-head"><h2 class="card-title">16 Engineering Disciplines</h2><span class="card-meta-tag">Skills &middot; Part 2</span></div>' +
+                  '<p class="card-body">Loaded automatically by the agent only when context matches: TDD, systematic debugging, blast-radius analysis, idempotency, regression proof, and adversarial security audits. Trivial edits skip all ceremony.</p>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+    },
+    {
+      id: 12,
+      chapter: "Ergonomics",
+      time: "2.5 min",
+      title: "Strict on Outcomes, Ergonomic on Paths",
+      notes: {
+        hook: "Engineers reject tools that nag them on small edits. Here is how the harness balances hard outcome guarantees with smooth developer flow.",
+        points: [
+          "Left column (Strict on Outcomes): independent Opus 5.5 review at >= 3 files or >= 80 lines, mandatory security-reviewer on sensitive paths, cached quality-gate verification, and loop-breakers.",
+          "Right column (Ergonomic on Paths): generous 3 files / 60 lines parent budget, doc-only writes allowed directly, softFirstOffense: true, and adaptive discovery budgets.",
+          "Bottom strip: smooth warn -> enforce onboarding ladder plus instant git-checkpoint /undo and !direct escape hatch."
+        ],
+        figures: ["Strict outcome gates", "3f / 60L ergonomic parent cap", "warn -> enforce ladder", "/undo + !direct safety net"]
+      },
+      render: function () {
+        return (
+          '<div class="slide-head">' +
+            '<div>' +
+              '<h1 class="h1">Strict on Outcomes, Ergonomic on Paths</h1>' +
+              '<p class="lead">Hard gates protect quality at the exit; flexible paths keep daily engineering fast and frustration-free.</p>' +
+            '</div>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<div class="two-col" style="height:auto;">' +
+              '<div class="card">' +
+                '<h2 class="card-title">Strict on Outcomes</h2>' +
+                '<div class="num-list num-compact" style="margin-top:4px;">' +
+                  '<div class="num-row"><div class="num-title">Independent Code Audit</div><p class="num-desc">Opus 5.5 <code>reviewer</code> arms automatically at <strong>&ge; 3 files</strong> or <strong>&ge; 80 lines</strong>.</p></div>' +
+                  '<div class="num-row"><div class="num-title">Mandatory Security Routing</div><p class="num-desc">Changes touching <code>auth</code>, <code>crypto</code>, <code>policy</code>, <code>credentials</code>, or <code>migrations</code> route to <code>security-reviewer</code>.</p></div>' +
+                  '<div class="num-row"><div class="num-title">Verified Exit &amp; Loop-Breakers</div><p class="num-desc">Cached quality receipts before settlement; repeated identical errors halt infinite retry burn.</p></div>' +
+                '</div>' +
+              '</div>' +
+              '<div class="card">' +
+                '<h2 class="card-title">Ergonomic on Paths</h2>' +
+                '<div class="num-list num-compact" style="margin-top:4px;">' +
+                  '<div class="num-row"><div class="num-title">Generous Surgical Cap</div><p class="num-desc">Direct parent edits allowed up to <strong>3 files / 60 lines</strong>, plus direct doc-only writes.</p></div>' +
+                  '<div class="num-row"><div class="num-title">Soft First Offense</div><p class="num-desc"><code>softFirstOffense: true</code> warns once per turn instead of burning a denied round-trip.</p></div>' +
+                  '<div class="num-row"><div class="num-title">Adaptive Turn Budgets</div><p class="num-desc">Discovery budgets scale by intent: <code>security: 4</code>, <code>implement: 6</code>, <code>debug: 8</code>, <code>qa: 12</code>.</p></div>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="bottom-strip">' +
+              '<div class="econ-cell"><strong>Onboarding Ladder: <code>warn</code> &rarr; <code>enforce</code></strong><span>Zero hard blocks on Day 1 in default <code>warn</code> mode; teams opt into <code>/delegation enforce</code> when ready.</span></div>' +
+              '<div class="econ-cell"><strong>Instant Safety Net: <code>git-checkpoint</code> + <code>!direct</code></strong><span>20-entry pre-turn ring gives instant <code>/undo</code> &amp; <code>/fork</code>; prefix <code>!direct</code> for a 1-turn bypass anytime.</span></div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+    },
+    {
+      id: 13,
+      chapter: "Parallel Scale",
+      time: "2.0 min",
+      title: "Up to 8x Parallel Scale: Isolation & Swarm Memory",
+      notes: {
+        hook: "When a spec has 5 independent slices, serial execution leaves 80% of your throughput on the table.",
+        points: [
+          "subagent supervises up to 8x RPC workers in linked .worktrees/<slug> with lockScope: worktree and zero-wake completions.",
+          "/implement-spec executes vertical-slice YAML tickets respecting blocked-by edges; /arena runs competing implementations.",
+          "Ephemeral swarm worklog under <git-common-dir>/pi-agents/worklog/ shares discoveries, dead_ends, and interface_changes without touching git history."
+        ],
+        figures: ["Up to 8x RPC workers", "lockScope: worktree", "Zero-wake completions", "Ephemeral swarm worklog"]
+      },
+      render: function () {
+        return (
+          '<div class="slide-head">' +
+            '<div>' +
+              '<h1 class="h1">Up to 8x Parallel Scale: Isolation &amp; Swarm Memory</h1>' +
+              '<p class="lead">Isolated <code>.worktrees/</code> prevent merge collisions while an ephemeral blackboard stops workers from repeating dead ends.</p>' +
+            '</div>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<div class="grid-2x2">' +
+              '<div class="card card-spacious">' +
+                '<h2 class="card-title">Up to 8x Workers in <code>.worktrees/&lt;slug&gt;</code></h2>' +
+                '<p class="card-body">Concurrent RPC-supervised subagents run in linked git worktrees with <code>lockScope: worktree</code> and zero-wake completions (no parent polling burn).</p>' +
+              '</div>' +
+              '<div class="card card-spacious">' +
+                '<h2 class="card-title"><code>/implement-spec</code> Fan-Out</h2>' +
+                '<p class="card-body">Slices specs into vertical YAML tickets with <code>blocked-by</code> edges, dispatching all unblocked frontier tickets concurrently across worktrees.</p>' +
+              '</div>' +
+              '<div class="card card-spacious">' +
+                '<h2 class="card-title"><code>/arena</code> Blind Evaluation</h2>' +
+                '<p class="card-body">Spawns isolated candidates in <code>.worktrees/arena-*</code> for <code>best-of</code> (blind rubric judge) or <code>first-pass</code> races with clean-tree hygiene.</p>' +
+              '</div>' +
+              '<div class="card card-spacious">' +
+                '<h2 class="card-title">Ephemeral Swarm Worklog</h2>' +
+                '<p class="card-body">Lock-free log under <code>&lt;git-common-dir&gt;/pi-agents/worklog/</code> shares <code>discovery</code>, <code>dead_end</code>, and <code>interface_change</code> notes, then auto-cleans on settle.</p>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+    },
+    {
+      id: 14,
+      chapter: "Live Demo",
+      time: "12.0 min",
+      title: "Live Demo (12 min) with Interactive Simulator Fallback",
+      notes: {
+        hook: "Time for a 12-minute live walkthrough of the harness in action. If terminal or network hiccups occur, click 'Open Interactive Simulator (Fallback)' in the top-right.",
+        points: [
+          "Act A (4m): Run a real multi-file task in enforce mode; point out DeepSeek explore -> Gemini coder -> Opus 5.5 reviewer and live session-cost footer.",
+          "Act B (4m): Run quality gate once (fresh check), re-run immediately (instant cache hit), and show commit gate blocking an unverified change.",
+          "Act C (4m): Show /delegation status (warn vs enforce) and demonstrate /checkpoint + /undo rolling back a bad turn cleanly."
+        ],
+        figures: ["12 min live demo", "3 structured acts (4m each)", "5-step simulator fallback"]
+      },
+      render: function () {
+        return (
+          '<div class="slide-head" style="margin-bottom:20px;">' +
+            '<div>' +
+              '<h1 class="h1" id="demo-heading">Live Demo Runbook</h1>' +
+            '</div>' +
+            '<button type="button" class="btn btn-primary" id="btn-toggle-sim">Open Interactive Simulator (Fallback)</button>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<div id="demo-runbook-view" class="grid-3">' +
+              '<div class="card">' +
+                '<div class="card-head"><h2 class="card-title">Tiered Delegation &amp; Live Cost Telemetry</h2><span class="card-meta-tag">Act A &middot; 4 min</span></div>' +
+                '<div class="demo-act-row"><div class="demo-act-k">Goal</div><div class="demo-act-v">Show cross-family routing cutting discovery cost while keeping frontier quality on review.</div></div>' +
+                '<div class="demo-act-row"><div class="demo-act-k">What to Run / Show</div><div class="demo-act-v">Run a real multi-file task in <code>enforce</code> mode: watch <code>explore</code> (DeepSeek Flash) &rarr; <code>coder</code> (Gemini Hydrogen) &rarr; <code>reviewer</code> (Opus 5.5).</div></div>' +
+                '<div class="demo-act-row"><div class="demo-act-k">What to Watch For</div><div class="demo-act-v">Live <code>session-cost</code> footer showing pennies spent on discovery vs total run spend.</div></div>' +
+              '</div>' +
+              '<div class="card">' +
+                '<div class="card-head"><h2 class="card-title">Deterministic Quality Gate &amp; Seal Cache Hit</h2><span class="card-meta-tag">Act B &middot; 4 min</span></div>' +
+                '<div class="demo-act-row"><div class="demo-act-k">Goal</div><div class="demo-act-v">Prove that unchanged code skips redundant test runs while unverified edits are blocked.</div></div>' +
+                '<div class="demo-act-row"><div class="demo-act-k">What to Run / Show</div><div class="demo-act-v">Run <code>node tools/quality-gate.mjs</code> once (fresh check), run again immediately (cache hit), then attempt a commit on an unverified edit.</div></div>' +
+                '<div class="demo-act-row"><div class="demo-act-k">What to Watch For</div><div class="demo-act-v">Instant fingerprint cache hit on re-run, and the commit gate blocking until checks pass.</div></div>' +
+              '</div>' +
+              '<div class="card">' +
+                '<div class="card-head"><h2 class="card-title">Ergonomics &amp; Safety Net</h2><span class="card-meta-tag">Act C &middot; 4 min</span></div>' +
+                '<div class="demo-act-row"><div class="demo-act-k">Goal</div><div class="demo-act-v">Demonstrate smooth adoption controls and zero-cost recovery from a bad turn.</div></div>' +
+                '<div class="demo-act-row"><div class="demo-act-k">What to Run / Show</div><div class="demo-act-v">Show <code>/delegation</code> status (<code>warn</code> vs <code>enforce</code>), make an unwanted change, and run <code>/checkpoint</code> + <code>/undo</code>.</div></div>' +
+                '<div class="demo-act-row"><div class="demo-act-k">What to Watch For</div><div class="demo-act-v">Clean instant rollback to the pre-turn snapshot instead of burning tokens to repair it.</div></div>' +
+              '</div>' +
+            '</div>' +
+            '<div id="demo-sim-view" class="sim-wrap" tabindex="-1" style="display:none;"></div>' +
+          '</div>'
+        );
+      },
+      onMount: function (stageEl) {
+        var toggleBtn = stageEl.querySelector("#btn-toggle-sim");
+        var runbookEl = stageEl.querySelector("#demo-runbook-view");
+        var simViewEl = stageEl.querySelector("#demo-sim-view");
+        var headingEl = stageEl.querySelector("#demo-heading");
+        if (!toggleBtn || !runbookEl || !simViewEl) return null;
+
+        var simMounted = false;
+        var showingSim = false;
+        var dead = false;
+        var timer = null;
+        var pauseSimulator = null;
+        var prefersReducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+        function clearT() { if (timer) { clearTimeout(timer); timer = null; } }
+
+        function mountSimulator() {
+          if (simMounted) return;
+          simMounted = true;
+          var tabsHtml = SIM_STEPS.map(function (s, idx) {
+            return (
+              '<button type="button" role="tab" aria-selected="' + (idx === 0 ? "true" : "false") + '" class="sim-tab' + (idx === 0 ? " is-active" : "") + '" data-step="' + idx + '">' +
+                '<span class="sim-tab-num">STEP ' + s.num + '</span>' +
+                '<span class="sim-tab-lbl">' + s.label + '</span>' +
+              '</button>'
+            );
+          }).join("");
+
+          simViewEl.innerHTML =
+            '<div class="sim-tabs" id="sim-tabs" role="tablist" aria-label="Simulator steps">' + tabsHtml + '</div>' +
+            '<div class="sim-main">' +
+              '<div class="sim-term">' +
+                '<div class="sim-term-bar"><span style="display:inline-flex;align-items:center;gap:12px;"><span class="dots" aria-hidden="true"><span></span><span></span><span></span></span><span id="sim-cmd"></span></span><span id="sim-step-ind">1 / 5</span></div>' +
+                '<div class="sim-term-log" id="sim-log"></div>' +
+              '</div>' +
+              '<div class="sim-sidebar">' +
+                '<div class="col-head" style="margin-bottom:2px;">Live Harness State</div>' +
+                '<div class="gate-row"><span class="gate-k">turnMode</span><span class="gate-v" id="g-mode"></span></div>' +
+                '<div class="gate-row"><span class="gate-k">discovery</span><span class="gate-v" id="g-disc"></span></div>' +
+                '<div class="gate-row"><span class="gate-k">qualityGate</span><span class="gate-v" id="g-tests"></span></div>' +
+                '<div class="gate-row"><span class="gate-k">reviewGate</span><span class="gate-v" id="g-rev"></span></div>' +
+                '<div class="gate-row"><span class="gate-k">checkpoint</span><span class="gate-v" id="g-wl"></span></div>' +
+                '<div class="gate-row"><span class="gate-k">session-cost</span><span class="gate-v" id="g-cost"></span></div>' +
+                '<div style="margin-top:auto;font-size:13px;line-height:1.45;color:var(--ink-3);">Interactive fallback trace: 3f/60L cap, quality-gate receipt, independent Opus 5.5 reviewer, cheap compaction.</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="sim-controls">' +
+              '<div class="btn-group">' +
+                '<button type="button" class="btn btn-primary" id="sim-play">Play</button>' +
+                '<button type="button" class="btn" id="sim-prev">Prev Step</button>' +
+                '<button type="button" class="btn" id="sim-next">Next Step</button>' +
+                '<button type="button" class="btn" id="sim-speed">Speed: 1&times;</button>' +
+              '</div>' +
+              '<span style="font-size:var(--t-label);color:var(--ink-3);">Tip: Space inside simulator won&rsquo;t advance slide</span>' +
+            '</div>';
+
+          var tabsEl = simViewEl.querySelector("#sim-tabs");
+          var logEl = simViewEl.querySelector("#sim-log");
+          var cmdEl = simViewEl.querySelector("#sim-cmd");
+          var indEl = simViewEl.querySelector("#sim-step-ind");
+          var playBtn = simViewEl.querySelector("#sim-play");
+          var prevBtn = simViewEl.querySelector("#sim-prev");
+          var nextBtn = simViewEl.querySelector("#sim-next");
+          var speedBtn = simViewEl.querySelector("#sim-speed");
+
+          var gMode = simViewEl.querySelector("#g-mode");
+          var gDisc = simViewEl.querySelector("#g-disc");
+          var gTests = simViewEl.querySelector("#g-tests");
+          var gRev = simViewEl.querySelector("#g-rev");
+          var gWl = simViewEl.querySelector("#g-wl");
+          var gCost = simViewEl.querySelector("#g-cost");
+
+          var speeds = [1, 1.5, 2];
+          var speedIdx = 0;
+          var stepIdx = 0;
+          var lineIdx = 0;
+          var playing = false;
+
+          function setGate(el, pair) {
+            el.textContent = pair[0];
+            el.style.color = pair[1];
+          }
+
+          function appendLine(item) {
+            var row = document.createElement("div");
+            row.className = "sim-line";
+            var b = document.createElement("span");
+            b.className = "sim-badge sb-" + item.b;
+            b.textContent = item.b;
+            var t = document.createElement("span");
+            t.style.color = item.b === "block" ? "var(--term-red)" : item.b === "pass" ? "var(--term-green)" : item.b === "warn" ? "var(--term-amber)" : "var(--term-ink)";
+            t.textContent = item.t;
+            row.appendChild(b);
+            row.appendChild(t);
+            logEl.appendChild(row);
+            logEl.scrollTop = logEl.scrollHeight;
+          }
+
+          function updateChrome() {
+            var step = SIM_STEPS[stepIdx];
+            cmdEl.textContent = step.cmd;
+            indEl.textContent = (stepIdx + 1) + " / " + SIM_STEPS.length;
+            setGate(gMode, step.gates.mode);
+            setGate(gDisc, step.gates.discovery);
+            setGate(gTests, step.gates.tests);
+            setGate(gRev, step.gates.review);
+            setGate(gWl, step.gates.checkpoint);
+            setGate(gCost, step.gates.cost);
+
+            var tabs = tabsEl.querySelectorAll(".sim-tab");
+            for (var i = 0; i < tabs.length; i++) {
+              var active = i === stepIdx;
+              tabs[i].classList.toggle("is-active", active);
+              tabs[i].classList.toggle("is-done", i < stepIdx);
+              tabs[i].setAttribute("aria-selected", String(active));
+            }
+            playBtn.textContent = playing ? "Pause" : "Play";
+            prevBtn.disabled = stepIdx === 0;
+            nextBtn.disabled = stepIdx === SIM_STEPS.length - 1;
+            speedBtn.textContent = "Speed: " + speeds[speedIdx] + "x";
+          }
+
+          function tick() {
+            clearT();
+            if (dead || !playing) return;
+            var step = SIM_STEPS[stepIdx];
+            if (lineIdx < step.lines.length) {
+              timer = setTimeout(function () {
+                if (dead || !playing) return;
+                appendLine(step.lines[lineIdx++]);
+                tick();
+              }, Math.round(520 / speeds[speedIdx]));
+            } else if (stepIdx < SIM_STEPS.length - 1) {
+              timer = setTimeout(function () {
+                if (dead || !playing) return;
+                stepIdx++;
+                lineIdx = 0;
+                logEl.innerHTML = "";
+                updateChrome();
+                tick();
+              }, Math.round(1100 / speeds[speedIdx]));
+            } else {
+              playing = false;
+              updateChrome();
+            }
+          }
+
+          function goStep(idx, auto) {
+            clearT();
+            stepIdx = Math.max(0, Math.min(idx, SIM_STEPS.length - 1));
+            logEl.innerHTML = "";
+            if (auto && !prefersReducedMotion) {
+              lineIdx = 0;
+              playing = true;
+              updateChrome();
+              tick();
+            } else {
+              playing = false;
+              SIM_STEPS[stepIdx].lines.forEach(appendLine);
+              lineIdx = SIM_STEPS[stepIdx].lines.length;
+              updateChrome();
+            }
+          }
+
+          tabsEl.addEventListener("click", function (ev) {
+            var t = ev.target.closest(".sim-tab");
+            if (t) goStep(Number(t.getAttribute("data-step")), false);
+          });
+          playBtn.addEventListener("click", function () {
+            if (playing) { playing = false; clearT(); updateChrome(); }
+            else {
+              if (stepIdx === SIM_STEPS.length - 1 && lineIdx >= SIM_STEPS[stepIdx].lines.length) {
+                goStep(0, true);
+              } else {
+                if (lineIdx >= SIM_STEPS[stepIdx].lines.length) { logEl.innerHTML = ""; lineIdx = 0; }
+                playing = true; updateChrome(); tick();
+              }
+            }
+          });
+          prevBtn.addEventListener("click", function () { goStep(stepIdx - 1, false); });
+          nextBtn.addEventListener("click", function () { goStep(stepIdx + 1, false); });
+          speedBtn.addEventListener("click", function () {
+            speedIdx = (speedIdx + 1) % speeds.length;
+            updateChrome();
+            if (playing) tick();
+          });
+
+          pauseSimulator = function () {
+            playing = false;
+            clearT();
+            updateChrome();
+          };
+
+          goStep(0, false);
+        }
+
+        toggleBtn.addEventListener("click", function () {
+          showingSim = !showingSim;
+          if (showingSim) {
+            mountSimulator();
+            runbookEl.style.display = "none";
+            simViewEl.style.display = "flex";
+            headingEl.textContent = "Interactive Simulator (Fallback)";
+            toggleBtn.textContent = "Back to Live Demo Guide";
+            toggleBtn.classList.remove("btn-primary");
+            var playEl = simViewEl.querySelector("#sim-play");
+            if (playEl) playEl.focus();
+            else simViewEl.focus();
+          } else {
+            if (pauseSimulator) pauseSimulator();
+            else clearT();
+            simViewEl.style.display = "none";
+            runbookEl.style.display = "grid";
+            headingEl.textContent = "Live Demo Runbook";
+            toggleBtn.textContent = "Open Interactive Simulator (Fallback)";
+            toggleBtn.classList.add("btn-primary");
+          }
+        });
+
+        return function () { dead = true; clearT(); };
+      }
+    },
+    {
+      id: 15,
+      chapter: "Proof & Bench",
+      time: "2.0 min",
+      title: "Benchmark Methodology: Tasks, Arms & Cross-Family Judging",
+      notes: {
+        hook: "Before showing numbers, here is why you can trust them: 5 harnesses tested in identical isolated worktrees on 3 realistic AgentOps tasks, scored blindly by two competing frontier model families.",
+        points: [
+          "5 Tested Arms on identical Opus 5.5 parent & isolated git worktrees: Vanilla pi (single-agent baseline), pi + Harness (warn), pi + Harness (enforce), Vanilla Claude Code (built-in subagents), and Vanilla Copilot CLI (built-in task subagents).",
+          "Plus a 4-arm Gemini 4 Neon validation run confirming the exact same token-efficiency ratios across model families.",
+          "3 Real AgentOps Tasks written as realistic Jira tickets with zero hand-holding: T1 Blast-Radius Security Audit (5 ungated BYPASS_AUTH routers + hidden sibling test stub checks), T2 Auth Log Redaction (format_auth_failure_log + hidden runtime leak probes), and T3 4-Track Parallel Swarm Epic (9+ files across 4 disjoint domains).",
+          "Unbiased Cross-Family Judging: every diff is rebuilt in clean git trees, run against sibling suites + 7 runtime security probes + mutation tests, and scored independently by BOTH Opus 5.5 high and Gemini 4 Neon high."
+        ],
+        figures: ["5 Opus 5.5 arms + 4 Neon arms", "3 real AgentOps tasks", "7 runtime security probes", "Dual judges: Opus 5.5 + Neon high"]
+      },
+      render: function () {
+        return (
+          '<div class="slide-head" style="margin-bottom:16px;">' +
+            '<div>' +
+              '<h1 class="h1">Benchmark Methodology: Tasks, Arms &amp; Judging</h1>' +
+              '<p class="lead">Same real repo, isolated git worktrees, realistic Jira tickets (no hand-holding), and dual cross-family judges.</p>' +
+            '</div>' +
+            '<span class="tag tag-mint">5 Arms &middot; 3 Tasks &middot; 2 Judges</span>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<div class="two-col" style="gap:24px;">' +
+              '<div class="stack-col" style="gap:8px;">' +
+                '<div class="col-head">The 5 Tested Arms (Same Opus 5.5 Parent)</div>' +
+                '<div class="num-list num-compact">' +
+                  '<div class="num-row" style="padding:5px 0;"><div class="num-title"><code>Vanilla pi</code></div><p class="num-desc">Single-agent baseline (no subagent orchestration).</p></div>' +
+                  '<div class="num-row" style="padding:5px 0;"><div class="num-title"><code>pi + Harness (warn)</code></div><p class="num-desc">Default ergonomic mode: tiered roles &amp; natural delegation.</p></div>' +
+                  '<div class="num-row" style="padding:5px 0;"><div class="num-title"><code>pi + Harness (enforce)</code></div><p class="num-desc">Strict mode: mandatory verification &amp; <code>security-reviewer</code> gates.</p></div>' +
+                  '<div class="num-row" style="padding:5px 0;"><div class="num-title"><code>Vanilla Claude Code</code></div><p class="num-desc">Built-in subagents enabled on identical repo &amp; worktrees.</p></div>' +
+                  '<div class="num-row" style="padding:5px 0 0;"><div class="num-title"><code>Vanilla Copilot CLI</code></div><p class="num-desc">Built-in <code>task</code> subagents enabled on identical repo &amp; worktrees.</p></div>' +
+                '</div>' +
+              '</div>' +
+              '<div class="stack-col" style="gap:10px;">' +
+                '<div class="col-head">The 3 Real AgentOps Tasks (No Hand-Holding)</div>' +
+                '<div class="mini-cell" style="padding:9px 14px;gap:3px;">' +
+                  '<h3>T1 &middot; Blast-Radius Security Audit</h3>' +
+                  '<p>Migrate all 5 ungated <code>BYPASS_AUTH</code> routers in <code>functions/api/</code>; hidden check on <code>conftest.py</code> stubs.</p>' +
+                '</div>' +
+                '<div class="mini-cell" style="padding:9px 14px;gap:3px;">' +
+                  '<h3>T2 &middot; Auth Log Redaction</h3>' +
+                  '<p>Add <code>format_auth_failure_log</code> in <code>security.py</code>; probes test short tokens, PII, exceptions &amp; ANSI/NUL.</p>' +
+                '</div>' +
+                '<div class="mini-cell" style="padding:9px 14px;gap:3px;">' +
+                  '<h3>T3 &middot; 4-Track Parallel Swarm Epic</h3>' +
+                  '<p>9+ files across 4 disjoint domains; subagent harnesses instructed to spawn 4 parallel workers.</p>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="econ-strip" style="margin-top:12px;">' +
+              '<div class="econ-cell" style="padding:9px 14px;"><strong>Clean-Tree Probes &amp; Cross-Model Run</strong><span>Rebuilt in clean git trees; 7 security probes + sibling suites + 4-arm <code>Gemini 4 Neon</code> validation run.</span></div>' +
+              '<div class="econ-cell" style="padding:9px 14px;"><strong>Unbiased Cross-Family Judging</strong><span>Scored independently by <strong>Opus 5.5 <code>high</code> and Gemini 4 Neon <code>high</code></strong> (zero single-vendor bias).</span></div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+    },
+    {
+      id: 16,
+      chapter: "Proof & Bench",
+      time: "3.0 min",
+      title: "Benchmark Results: Efficiency & #1 AgentOps Quality",
+      notes: {
+        hook: "Across 3 real AgentOps tasks judged independently by Opus 5.5 high and Gemini 4 Neon high, pi + Harness (warn, default mode) wins unanimous #1 quality (8.70/10) with 8.75/10 T2 auth security (0 leaks), 0 sibling-suite regressions, and 100% independent security audit coverage.",
+        points: [
+          "Unanimous #1 AgentOps Quality: pi + Harness scores 8.70/10 (Opus 8.50 + Neon 8.90), ahead of Vanilla pi (8.10/10), Claude Code (7.69/10, +1.01 lead), and Copilot CLI (6.39/10, +2.31 lead), with 0 of 5 sibling suites broken.",
+          "T2 Auth Security (+31% vs Vanilla): pi + Harness scores 8.75/10 (0 leaks), beating Vanilla pi (6.70/10), Claude Code (5.65/10 with token, exception, and ANSI leaks), and Copilot CLI (4.75/10 with PII, token, and exception leaks).",
+          "4-Track Swarm Efficiency: pi + Harness runs 4 parallel coders plus security review in 1.20M swarm tokens, 39% fewer than Copilot CLI (1.97M with 4 agents), while Vanilla pi uses 0.57M swarm tokens (and 2.4x-3.4x fewer total tokens than Claude Code 3.00M and Copilot CLI 4.31M).",
+          "100% Security Audit Coverage: pi + Harness completes 3 independent security audits (100% of tasks) and 10 subagents for $3.97 total, vs $1.78 for Vanilla pi (0 audits) and $2.64 for Claude Code (0 audits)."
+        ],
+        figures: ["8.70/10 #1 AgentOps Quality", "8.75/10 T2 Auth Security (0 leaks)", "0 sibling-suite regressions", "1.20M vs 1.97M Copilot swarm tok (-39%)", "3/3 tasks security-audited ($3.97)"]
+      },
+      render: function () {
+        var isPending = BENCH_DATA.status === "pending_run";
+        var allMetricsPopulated = BENCH_DATA.metrics.every(function (m) {
+          return typeof m.vanilla === "number" && typeof m.harness === "number";
+        });
+        var isVerified = BENCH_DATA.status === "verified" && allMetricsPopulated;
+        var badgeClass = isVerified ? "tag-mint" : "tag-amber";
+        var badgeText = isVerified
+          ? "#1 Quality & Efficiency"
+          : (isPending ? BENCH_DATA.label : "Partial / Unverified");
+
+        return (
+          '<div class="slide-head" style="margin-bottom:24px;">' +
+            '<div>' +
+              '<h1 class="h1">Benchmark Results: Efficiency &amp; #1 AgentOps Quality</h1>' +
+              '<p class="lead">Controlled A/B (<code>Vanilla pi</code> vs <code>pi + Harness</code>) &amp; Cross-Harness comparison on 3-Task AgentOps Suite (Opus 5.5 + Neon Judges).</p>' +
+            '</div>' +
+            '<span class="tag ' + badgeClass + '">' + badgeText + '</span>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<div class="bench-controls" style="margin-bottom:12px;">' +
+              '<div class="seg-group" id="bench-view-group">' +
+                '<button type="button" class="seg-btn is-active" data-view="ab" aria-pressed="true">Controlled A/B (Vanilla pi vs pi + Harness)</button>' +
+                '<button type="button" class="seg-btn" data-view="cross" aria-pressed="false">Cross-Harness (Copilot CLI vs Claude Code vs pi + Harness)</button>' +
+              '</div>' +
+              '<span style="font-size:var(--t-label);color:var(--ink-3);">' + BENCH_DATA.label + '</span>' +
+            '</div>' +
+            '<div id="bench-view-body"></div>' +
+            '<div class="econ-strip" style="margin-top:8px;">' +
+              '<div class="econ-cell" style="padding:8px 14px;"><strong>Unanimous #1 Quality (<code>8.70/10</code>)</strong><span>Ranked #1 by both Opus 5.5 <code>high</code> (<code>8.50</code>) and Gemini 4 Neon <code>high</code> (<code>8.90</code>), beating Claude Code (<code>+1.01</code>) and Copilot CLI (<code>+2.31</code>) with zero leaks and zero regressions.</span></div>' +
+              '<div class="econ-cell" style="padding:8px 14px;"><strong>Runtime &amp; Swarm Efficiency</strong><span><code>Vanilla pi</code> uses 2.4x-3.4x fewer tokens than Claude Code (<code>3.00M</code>) and Copilot CLI (<code>4.31M</code>); <code>pi + Harness</code> runs 4 parallel coders + security review in 39% fewer swarm tokens than Copilot (<code>1.20M</code> vs <code>1.97M</code>).</span></div>' +
+            '</div>' +
+          '</div>'
+        );
+      },
+      onMount: function (stageEl) {
+        var groupEl = stageEl.querySelector("#bench-view-group");
+        var bodyEl = stageEl.querySelector("#bench-view-body");
+        if (!groupEl || !bodyEl) return null;
+
+        function fmtBenchVal(val, unit) {
+          if (unit === "$") return "$" + val.toFixed(2);
+          var numStr = Number.isInteger(val) ? String(val) : val.toFixed(2);
+          if (unit === "%") return numStr + "%";
+          var sep = (unit === "/10" || unit === "/7" || unit === "M tok") ? "" : " ";
+          return numStr + sep + '<span style="font-size:var(--t-label);color:var(--ink-2);">' + unit + '</span>';
+        }
+        function fmtBenchInline(val, unit) {
+          if (val === null || val === undefined) return "--";
+          if (unit === "$") return "$" + val.toFixed(2);
+          var numStr = Number.isInteger(val) ? String(val) : val.toFixed(2);
+          if (unit === "%" || unit === "/10" || unit === "/7" || unit === "M tok") return numStr + unit;
+          return numStr + " " + unit;
+        }
+
+        function renderAB() {
+          var isPending = BENCH_DATA.status === "pending_run";
+          var cards = BENCH_DATA.metrics.map(function (m) {
+            var hasNums = typeof m.vanilla === "number" && typeof m.harness === "number";
+            if (!hasNums || isPending) {
+              return (
+                '<div class="bench-card is-pending">' +
+                  '<div class="bench-metric">' + m.label + '</div>' +
+                  '<div class="bench-vals">' +
+                    '<span class="bench-num" style="color:var(--ink-3);">--</span>' +
+                    '<span style="font-size:var(--t-label);color:var(--ink-3);">' + BENCH_DATA.label + '</span>' +
+                  '</div>' +
+                  '<div class="bar-track"></div>' +
+                  '<div style="font-size:var(--t-label);color:var(--ink-3);">Vanilla pi vs pi + Harness (' + m.unit + ')</div>' +
+                '</div>'
+              );
+            }
+            var maxV = Math.max(m.vanilla, m.harness, 0.0001);
+            var wV = ((m.vanilla / maxV) * 100).toFixed(1);
+            var wH = ((m.harness / maxV) * 100).toFixed(1);
+            var diff = m.harness - m.vanilla;
+            var deltaText;
+            if (m.vanilla === 0) {
+              deltaText = diff === 0 ? "0 regressions" : "+" + m.harness + " " + m.unit + " vs vanilla";
+            } else {
+              var pct = Math.round((diff / m.vanilla) * 100);
+              var sign = pct > 0 ? "+" : "";
+              deltaText = sign + pct + "% vs vanilla";
+            }
+            var good = m.higherIsBetter ? diff >= 0 : diff <= 0;
+            var baseBar = m.vanilla > 0
+              ? '<div class="bar-fill-base" style="width:' + wV + '%;"></div>'
+              : "";
+            var noteLine = m.note
+              ? '<div style="font-size:var(--t-label);color:var(--ink-3);margin-top:2px;">' + m.note + '</div>'
+              : "";
+            var hLabel = m.harnessLabel || "Harness (warn)";
+            return (
+              '<div class="bench-card">' +
+                '<div class="bench-metric">' + m.label + '</div>' +
+                '<div class="bench-vals">' +
+                  '<span class="bench-num">' + fmtBenchVal(m.harness, m.unit) + '</span>' +
+                  '<span class="bench-delta" style="color:' + (good ? "var(--ink)" : "var(--accent)") + ';">' + deltaText + '</span>' +
+                '</div>' +
+                '<div class="bar-track">' +
+                  baseBar +
+                  '<div class="bar-fill-v4" style="width:' + wH + '%;"></div>' +
+                '</div>' +
+                '<div style="font-size:var(--t-label);color:var(--ink-2);font-variant-numeric:tabular-nums;">Vanilla pi: ' + fmtBenchInline(m.vanilla, m.unit) + ' &middot; ' + hLabel + ': ' + fmtBenchInline(m.harness, m.unit) + '</div>' +
+                noteLine +
+              '</div>'
+            );
+          }).join("");
+          bodyEl.innerHTML = '<div class="bench-grid">' + cards + '</div>';
+        }
+
+        function renderCross() {
+          var isPending = BENCH_DATA.status === "pending_run";
+          var rows = BENCH_DATA.crossHarness.map(function (r) {
+            var hasVals = !isPending && r.copilot !== null && r.claudeCode !== null && r.piHarness !== null;
+            var fmtCell = function (val) {
+              if (!hasVals) return '<span style="color:var(--ink-3);">-- (' + BENCH_DATA.label + ')</span>';
+              return typeof val === "number" ? fmtBenchInline(val, r.unit || "") : String(val);
+            };
+            var copilotCell = fmtCell(r.copilot);
+            var claudeCell = fmtCell(r.claudeCode);
+            var piCell = hasVals
+              ? '<strong>' + fmtCell(r.piHarness) + '</strong>' + (r.note ? ' <span style="font-size:var(--t-label);color:var(--ink-3);">(' + r.note + ')</span>' : '')
+              : '<span style="color:var(--ink-3);">' + BENCH_DATA.label + '</span>';
+            return (
+              '<tr>' +
+                '<td class="dim-col" style="padding:7px 12px;">' + r.label + '</td>' +
+                '<td style="padding:7px 12px;">' + copilotCell + '</td>' +
+                '<td style="padding:7px 12px;">' + claudeCell + '</td>' +
+                '<td class="col-harness" style="padding:7px 12px;">' + piCell + '</td>' +
+              '</tr>'
+            );
+          }).join("");
+
+          bodyEl.innerHTML =
+            '<table class="cmp-table">' +
+              '<thead>' +
+                '<tr>' +
+                  '<th style="padding:7px 12px;">Benchmark Metric (Opus 5.5, 3-Task AgentOps)</th>' +
+                  '<th style="padding:7px 12px;">GitHub Copilot CLI</th>' +
+                  '<th style="padding:7px 12px;">Claude Code</th>' +
+                  '<th class="col-harness" style="padding:7px 12px;">pi + Harness (warn)</th>' +
+                '</tr>' +
+              '</thead>' +
+              '<tbody>' + rows + '</tbody>' +
+            '</table>';
+        }
+
+        function setView(view) {
+          var btns = groupEl.querySelectorAll(".seg-btn");
+          for (var i = 0; i < btns.length; i++) {
+            var active = btns[i].getAttribute("data-view") === view;
+            btns[i].classList.toggle("is-active", active);
+            btns[i].setAttribute("aria-pressed", String(active));
+          }
+          if (view === "cross") renderCross();
+          else renderAB();
+        }
+
+        groupEl.addEventListener("click", function (ev) {
+          var btn = ev.target.closest(".seg-btn");
+          if (!btn) return;
+          setView(btn.getAttribute("data-view"));
+        });
+        setView("ab");
+        return null;
+      }
+    },
+    {
+      id: 17,
+      chapter: "Adoption & Q&A",
+      time: "3.0 min",
+      title: "Adopting Across Projects & Teams: 30-Day Rollout + Q&A",
+      notes: {
+        hook: "Adoption doesn't require a big-bang migration. Teams can start in 5 minutes on Day 1 in zero-friction warn mode.",
+        points: [
+          "Day 1 (5 min): pi install + add .agent/quality.yaml.",
+          "Week 1 (warn mode): immediate session-cost visibility, git-checkpoint /undo, and quality-gate.mjs receipts.",
+          "Weeks 2 to 4: opt into /delegation enforce, run tools/bench/ baselines, and compound team learnings via /retro & /prevent-recurrence.",
+          "Open the floor for 9 minutes of Q&A."
+        ],
+        figures: ["5-min Day 1 install", "30-day progressive rollout", "3 Manager Takeaways", "9 min Q&A"]
+      },
+      render: function () {
+        return (
+          '<div class="slide-head">' +
+            '<div>' +
+              '<h1 class="h1">Adopting Across Projects &amp; Teams (30-Day Rollout)</h1>' +
+            '</div>' +
+          '</div>' +
+          '<div class="slide-body">' +
+            '<div class="two-col">' +
+              '<div class="stack-col">' +
+                '<div class="col-head">30-Day Progressive Rollout</div>' +
+                '<div class="mini-cell">' +
+                  '<h3>Day 1 (5 min): Install &amp; Contract</h3>' +
+                  '<p>Run <code>pi install</code> and add a repo-local <code>.agent/quality.yaml</code> for your lint, typecheck, and test commands.</p>' +
+                '</div>' +
+                '<div class="mini-cell">' +
+                  '<h3>Week 1: <code>warn</code> Mode (Zero Friction)</h3>' +
+                  '<p>Engineers get live <code>session-cost</code> telemetry, automatic <code>git-checkpoint</code> <code>/undo</code>, and <code>quality-gate.mjs</code> receipts with zero hard blocks.</p>' +
+                '</div>' +
+                '<div class="mini-cell">' +
+                  '<h3>Weeks 2 to 4: <code>enforce</code> + <code>tools/bench/</code> + <code>/retro</code></h3>' +
+                  '<p>Opt into <code>/delegation enforce</code> on shared repos, baseline cost-per-pass via <code>tools/bench/</code>, and encode recurring fixes via <code>/prevent-recurrence</code>.</p>' +
+                '</div>' +
+                '<div class="code-cmd" data-copy="pi install git:github-ct.int.automotive-wan.com/uih00686/advanced-harness-engineering">pi install git:github-ct.int.automotive-wan.com/<wbr>uih00686/<wbr><span style="white-space:nowrap">advanced-harness-engineering</span><button type="button" class="copy-btn">Copy</button></div>' +
+              '</div>' +
+              '<div class="stack-col">' +
+                '<div class="col-head">Manager Takeaways &amp; Discussion</div>' +
+                '<div class="card">' +
+                  '<h2 class="card-title">Portable Standards Across Repos</h2>' +
+                  '<p class="card-body"><code>.agent/quality.yaml</code>, 8 extensions, and 31 skills live in git. Onboarding a new engineer or repo takes 5 minutes.</p>' +
+                '</div>' +
+                '<div class="card">' +
+                  '<h2 class="card-title">Zero Single-Vendor Lock-In</h2>' +
+                  '<p class="card-body">Cross-family routing (DeepSeek + Gemini + Opus 5.5) lets us swap models per role as pricing and capabilities evolve.</p>' +
+                '</div>' +
+                '<div class="card">' +
+                  '<h2 class="card-title">Measurable ROI</h2>' +
+                  '<p class="card-body">Live <code>session-cost</code> + <code>tools/bench/</code> A/B comparisons give clear cost-per-passing-task metrics before scaling.</p>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      },
+      onMount: function (stageEl) {
+        function fallbackCopy(text) {
+          var ta = document.createElement("textarea");
+          ta.value = text;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.left = "-9999px";
+          document.body.appendChild(ta);
+          ta.select();
+          var ok = false;
+          try { ok = document.execCommand("copy"); } catch (_e) { ok = false; }
+          document.body.removeChild(ta);
+          return ok;
+        }
+        var btns = stageEl.querySelectorAll(".copy-btn");
+        for (var i = 0; i < btns.length; i++) {
+          btns[i].addEventListener("click", function (ev) {
+            var b = ev.currentTarget;
+            var box = b.closest(".code-cmd");
+            var txt = box ? box.getAttribute("data-copy") : "";
+            function showStatus(label) {
+              b.textContent = label;
+              setTimeout(function () { b.textContent = "Copy"; }, 1400);
+            }
+            if (!txt) { showStatus("Copy failed"); return; }
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(txt).then(
+                function () { showStatus("Copied"); },
+                function () { showStatus(fallbackCopy(txt) ? "Copied" : "Copy failed"); }
+              );
+            } else {
+              showStatus(fallbackCopy(txt) ? "Copied" : "Copy failed");
+            }
+          });
+        }
+        return null;
+      }
+    }
+  ];
+
+  var state = { idx: 0, notes: false, overview: false, startMs: Date.now(), cleanup: null, prevFocus: null };
+  var els = {};
+
+  function $(id) { return document.getElementById(id); }
+
+  function pad2(n) { return String(n).padStart(2, "0"); }
+
+  function updateScale() {
+    var r = els.viewport.getBoundingClientRect();
+    var padX = 40, padY = state.notes ? 266 : 80;
+    var s = Math.min(Math.max(320, r.width - padX) / 1600, Math.max(180, r.height - padY) / 900);
+    els.scaler.style.transform = "scale(" + Math.max(0.2, Math.min(s, 1.25)).toFixed(4) + ")";
+  }
+
+  function renderNotes(slide) {
+    els.notesTitle.textContent = "Speaker Notes · Slide " + pad2(slide.id) + " (" + slide.time + "): " + slide.title;
+    var n = slide.notes;
+    var pts = (n.points || []).map(function (p) { return "<li>" + p + "</li>"; }).join("");
+    var figs = (n.figures || []).map(function (f) { return "<li>" + f + "</li>"; }).join("");
+    els.notesCols.innerHTML =
+      '<div><h4>Hook</h4><p>' + (n.hook || "") + '</p></div>' +
+      '<div><h4>Talking Points</h4><ul>' + pts + '</ul></div>' +
+      '<div><h4>Key Figures</h4><ul>' + figs + '</ul></div>';
+  }
+
+  function renderOverview() {
+    els.ovGrid.innerHTML = SLIDES.map(function (s, i) {
+      var isCur = i === state.idx;
+      return (
+        '<button type="button" class="ov-card' + (isCur ? " is-current" : "") + '"' + (isCur ? ' aria-current="true"' : "") + ' data-i="' + i + '">' +
+          '<div class="ov-meta"><span>SLIDE ' + pad2(s.id) + '</span><span>' + s.time + '</span></div>' +
+          '<div class="ov-chapter">' + s.chapter + '</div>' +
+          '<div class="ov-title">' + s.title + '</div>' +
+        '</button>'
+      );
+    }).join("");
+  }
+
+  function renderSlide() {
+    if (typeof state.cleanup === "function") {
+      try { state.cleanup(); } catch (_e) {}
+      state.cleanup = null;
+    }
+    var slide = SLIDES[state.idx];
+    els.stage.innerHTML =
+      '<div class="runhead">' +
+        '<span>Advanced Harness Engineering</span>' +
+        '<span>' + slide.chapter + '</span>' +
+        '<span>' + pad2(state.idx + 1) + ' / ' + pad2(SLIDES.length) + '</span>' +
+      '</div>' +
+      '<div class="slide-content">' + slide.render() + '</div>';
+    els.counter.textContent = pad2(state.idx + 1) + " / " + pad2(SLIDES.length);
+    els.chapter.textContent = slide.chapter + " · " + slide.time;
+    els.progress.style.width = (((state.idx + 1) / SLIDES.length) * 100).toFixed(2) + "%";
+    els.btnPrev.disabled = state.idx === 0;
+    els.btnNext.disabled = state.idx === SLIDES.length - 1;
+    if (els.announcer) {
+      els.announcer.textContent = "Slide " + slide.id + " of " + SLIDES.length + ": " + slide.title;
+    }
+    renderNotes(slide);
+    if (state.overview) renderOverview();
+    try { history.replaceState(null, "", "#slide-" + slide.id); } catch (_e) {}
+    if (typeof slide.onMount === "function") {
+      var c = slide.onMount(els.stage);
+      if (typeof c === "function") state.cleanup = c;
+    }
+  }
+
+  function go(i) {
+    var clamped = Math.max(0, Math.min(i, SLIDES.length - 1));
+    if (clamped === state.idx && els.stage.innerHTML !== "") return;
+    state.idx = clamped;
+    renderSlide();
+  }
+
+  function setNotes(open) {
+    state.notes = Boolean(open);
+    els.root.classList.toggle("notes-open", state.notes);
+    els.notesDrawer.classList.toggle("is-open", state.notes);
+    els.notesDrawer.setAttribute("aria-hidden", String(!state.notes));
+    if (state.notes) els.notesDrawer.removeAttribute("inert");
+    else els.notesDrawer.setAttribute("inert", "");
+    els.btnNotes.classList.toggle("is-active", state.notes);
+    updateScale();
+  }
+
+  function setOverview(open) {
+    var nextOpen = Boolean(open);
+    if (nextOpen === state.overview) return;
+    state.overview = nextOpen;
+    if (state.overview) {
+      state.prevFocus = document.activeElement;
+      renderOverview();
+      els.root.classList.add("overview-open");
+      els.overview.setAttribute("aria-hidden", "false");
+      els.btnOverview.classList.add("is-active");
+      var curCard = els.ovGrid.querySelector(".ov-card.is-current");
+      if (curCard) curCard.focus();
+      else els.btnOvClose.focus();
+    } else {
+      els.root.classList.remove("overview-open");
+      els.overview.setAttribute("aria-hidden", "true");
+      els.btnOverview.classList.remove("is-active");
+      if (state.prevFocus && typeof state.prevFocus.focus === "function") {
+        state.prevFocus.focus();
+      }
+      state.prevFocus = null;
+    }
+  }
+
+  function syncFromHash() {
+    var m = (location.hash || "").match(/^#slide-(\d+)$/i);
+    if (m) {
+      var target = Number(m[1]) - 1;
+      if (target >= 0 && target < SLIDES.length) return target;
+    }
+    return null;
+  }
+
+  function init() {
+    els.root = $("deck-root");
+    els.viewport = $("viewport");
+    els.scaler = $("scaler");
+    els.stage = $("stage");
+    els.announcer = $("slide-announcer");
+    els.progress = $("top-progress-fill");
+    els.counter = $("hud-counter");
+    els.chapter = $("hud-chapter");
+    els.btnPrev = $("btn-prev");
+    els.btnNext = $("btn-next");
+    els.btnTimer = $("btn-timer");
+    els.btnNotes = $("btn-notes");
+    els.btnNotesClose = $("btn-notes-close");
+    els.btnOverview = $("btn-overview");
+    els.btnOvClose = $("btn-ov-close");
+    els.notesDrawer = $("notes-drawer");
+    els.notesTitle = $("notes-title");
+    els.notesCols = $("notes-cols");
+    els.overview = $("overview");
+    els.ovGrid = $("ov-grid");
+
+    var initialIdx = syncFromHash();
+    if (initialIdx !== null) state.idx = initialIdx;
+
+    window.addEventListener("resize", updateScale);
+    window.addEventListener("hashchange", function () {
+      var h = syncFromHash();
+      if (h !== null) go(h);
+    });
+    els.btnPrev.addEventListener("click", function () { go(state.idx - 1); });
+    els.btnNext.addEventListener("click", function () { go(state.idx + 1); });
+    els.btnNotes.addEventListener("click", function () { setNotes(!state.notes); });
+    els.btnNotesClose.addEventListener("click", function () { setNotes(false); });
+    els.btnOverview.addEventListener("click", function () { setOverview(!state.overview); });
+    els.btnOvClose.addEventListener("click", function () { setOverview(false); });
+    els.btnTimer.addEventListener("click", function () { state.startMs = Date.now(); els.btnTimer.textContent = "00:00"; });
+    els.ovGrid.addEventListener("click", function (ev) {
+      var card = ev.target.closest(".ov-card");
+      if (card) { setOverview(false); go(Number(card.getAttribute("data-i"))); }
+    });
+
+    window.addEventListener("keydown", function (ev) {
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      var k = ev.key;
+      if (k === "Escape") {
+        if (state.overview) { ev.preventDefault(); setOverview(false); }
+        else if (state.notes) { ev.preventDefault(); setNotes(false); }
+        return;
+      }
+      if (state.overview && k === "Tab") {
+        var focusables = els.overview.querySelectorAll('button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])');
+        if (focusables.length) {
+          var first = focusables[0];
+          var last = focusables[focusables.length - 1];
+          if (ev.shiftKey && document.activeElement === first) {
+            ev.preventDefault();
+            last.focus();
+          } else if (!ev.shiftKey && document.activeElement === last) {
+            ev.preventDefault();
+            first.focus();
+          }
+        }
+        return;
+      }
+      if (k === "s" || k === "S") { ev.preventDefault(); setNotes(!state.notes); return; }
+      if (k === "o" || k === "O") { ev.preventDefault(); setOverview(!state.overview); return; }
+      if (state.overview) return;
+      if (k === "ArrowRight" || k === "PageDown") { ev.preventDefault(); go(state.idx + 1); }
+      else if (k === "ArrowLeft" || k === "PageUp") { ev.preventDefault(); go(state.idx - 1); }
+      else if (k === "Home") { ev.preventDefault(); go(0); }
+      else if (k === "End") { ev.preventDefault(); go(SLIDES.length - 1); }
+      else if (k === " ") {
+        var el = document.activeElement;
+        if (el && (/^(BUTTON|INPUT|A)$/.test(el.tagName) || (el.closest && el.closest(".sim-wrap")))) return;
+        ev.preventDefault(); go(state.idx + 1);
+      }
+    });
+
+    setInterval(function () {
+      var sec = Math.floor((Date.now() - state.startMs) / 1000);
+      els.btnTimer.textContent = pad2(Math.floor(sec / 60)) + ":" + pad2(sec % 60);
+    }, 1000);
+
+    updateScale();
+    renderSlide();
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
+})();
+</script>
+</body>
+</html>

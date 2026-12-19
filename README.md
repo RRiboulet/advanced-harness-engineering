@@ -1,0 +1,174 @@
+# advanced-harness-engineering
+
+Harness engineering setup for the **`pi` coding agent**, hosted at `https://github-ct.int.automotive-wan.com/uih00686/advanced-harness-engineering`.
+
+This repository provides **31 canonical Agent Skills** ([`skills/`](skills/)), **8 `pi` extensions** (`.pi/extensions/`), and devcontainer/worktree isolation tooling (`bin/`, [`.devcontainer/`](.devcontainer/devcontainer.json)).
+
+---
+
+## Quick Start
+
+### Without a local checkout (external repositories)
+
+Install the package either globally **or** project-locally (no `bash scripts/install.sh` needed):
+
+```bash
+# Global install (available in all repos):
+pi install git:github-ct.int.automotive-wan.com/uih00686/advanced-harness-engineering
+
+# OR project-local install (inside one target repo only):
+pi install -l git:github-ct.int.automotive-wan.com/uih00686/advanced-harness-engineering
+```
+
+> **Never mix user-level (`pi install ...`) and project-local (`pi install -l ...`) installs** of this package—`pi` loads both copies and exits on duplicate tool registration.
+
+### With a local checkout (working on this repo)
+
+```bash
+git clone https://github-ct.int.automotive-wan.com/uih00686/advanced-harness-engineering.git
+pi install /path/to/advanced-harness-engineering
+
+# Optional: install shared global skill routing instructions
+bash scripts/install.sh --instructions-only ~/.pi/agent/AGENTS.md
+```
+
+- [`package.json`](package.json) declares all 8 entry points in `.pi/extensions/` and all 31 skills in `skills/`.
+- Use `--instructions-only` (rather than `--instructions`) so `scripts/install.sh` does not also link skills into `~/.agents/skills/`, which would collide with `pi install`.
+- **Isolated checkouts and linked worktrees:** Never combine a `git:` install with a working checkout of this repo—`pi` treats duplicate tool registration as a hard load error. See [One copy of the extensions, never two](#one-copy-of-the-extensions-never-two) below.
+
+### One copy of the extensions, never two
+
+`pi` discovers extensions from the project's `.pi/extensions/` **and** from every installed package—and this package's resources are those exact directories. When a working checkout (or linked `.worktrees/<slug>` worktree) also has this repository installed as a package under a different path, `pi` loads each extension twice and exits `1` on duplicate tool or flag registration (for example `Tool "todo" conflicts with .../.pi/extensions/todos.ts`).
+
+Both host worktrees and the devcontainer therefore keep the working tree's `.pi/` as the single source of extensions and skills:
+
+- **Single-checkout host:** Remove any `git:` package entry and install by local path (`pi install /path/to/advanced-harness-engineering`) so `pi` dedupes against project discovery.
+- **Host with linked worktrees (`.worktrees/<slug>`):** A worktree's `.pi/extensions/` resolves to a different path than a local-path package pointing at the main checkout, so [`bin/pi-agent-dir`](bin/pi-agent-dir) creates a dedicated, package-free `PI_CODING_AGENT_DIR` (`~/.pi/agent-<main checkout directory name>`, seeded from base settings without `.packages` and trusting the main checkout). Use `bin/pi-agent-dir --shell` for interactive shells, and [`bin/pi-wrapped`](bin/pi-wrapped) for non-login launchers (tmux, CI, editor tasks).
+- **This repo's devcontainer:** [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) sets a dedicated `PI_CODING_AGENT_DIR` on a private volume (`advanced-harness-engineering-pi-config`), and [`.devcontainer/postCreate.sh`](.devcontainer/postCreate.sh) initializes it from [`.devcontainer/pi/settings.json`](.devcontainer/pi/settings.json) with no `.packages` and adds `/workspace` to `trust.json`.
+
+---
+
+## Engineering Workflow
+
+The skill stack enforces a small, composable lifecycle from intent to verified change:
+
+```text
+in-your-own-words ──► grilling (if coupled decisions remain)
+        │
+        ▼
+    /to-spec ──► /to-tickets
+                      │
+                      ▼
+       /implement  │  /implement-spec
+                      │
+                      ▼
+        review-change / interrogate (when requested or gated)
+                      │
+                      ▼
+               prove-it-works
+```
+
+1. **Frame & design:** `in-your-own-words` plays back goal, scope, and assumptions; `grilling` interviews through coupled design trees; `architect`, `blast-radius`, and `idempotent-operations` check boundaries and convergence.
+2. **Spec & ticketize:** `/to-spec` captures test seams and acceptance criteria; `/to-tickets` breaks work into vertical-slice tickets with `blocked-by` YAML frontmatter shared by `/implement` and `/implement-spec`.
+3. **Execute:** `/implement` (single ticket or bounded task), `/implement-spec` (parallel worktree DAG runner), and `/arena` (competing parallel implementations in isolated worktrees) build one verified vertical slice at a time with `tdd` or `diagnosing-bugs` (with Pragmatic Orchestrator delegation routing edits/tests to `coder` subagents when in `enforce` mode).
+4. **Review & prove:** `review-change` and `interrogate` provide adversarial/spec review; `prove-it-works` exercises the real artifact, runs the quality gate, and verifies a revert turns the covering test red.
+5. **Maintain & continue:** `prevent-recurrence` turns repeated mistakes into enforced checks (`AGENTS.md` rule table); `retro` improves harness layers; `/handoff` and `/recall` bridge sessions; `/verify-app` maintains E2E app verification skills.
+
+> **User-invoked vs. model-invoked:** Only you start the 15 user-invoked skills (such as `/skill:arena`, `/skill:handoff`, `/skill:implement`, `/skill:implement-spec`, `/skill:recall`, `/skill:to-spec`, `/skill:to-tickets`, `/skill:verify-app` — see the full list below). All 16 model-invoked skills load automatically when their trigger matches (and can also be invoked manually).
+
+---
+
+## Architecture & Contents
+
+| Path | What it is |
+|---|---|
+| `docs/harness/` | `pi` deep dives: [`branches.md`](docs/harness/branches.md), [`extensions.md`](docs/harness/extensions.md), [`github-auth.md`](docs/harness/github-auth.md), [`pi-local-setup.md`](docs/harness/pi-local-setup.md), [`reviews.md`](docs/harness/reviews.md), [`skills.md`](docs/harness/skills.md), [`subagents.md`](docs/harness/subagents.md), [`testing.md`](docs/harness/testing.md), [`workflow-schema.md`](docs/harness/workflow-schema.md) |
+| [`skills/`](skills/) | 31 canonical Agent Skills (15 user-invoked, 16 model-invoked) |
+| `.pi/extensions/` | 8 `pi` extensions: `subagent`, `orchestrator`, `review`, `todos`, `jira`, `session-cost`, `mcp-servers`, `git-checkpoint` (file-level `/checkpoint`, `/undo`, and `/fork` restore) |
+| [`.pi/settings.json`](.pi/settings.json) | Default `pi` tool config (`+codemode`, `codemode.mode: "on"`) |
+| [`instructions/AGENTS.md`](instructions/AGENTS.md) | Shared global instruction snippet injected by `scripts/install.sh --instructions-only` |
+| `bin/` | Host & container wrappers: [`devc`](bin/devc), [`pi-agent-dir`](bin/pi-agent-dir), [`pi-wrapped`](bin/pi-wrapped) |
+| [`scripts/`](scripts/install.sh) | [`install.sh`](scripts/install.sh), skill/manifest [`validate.py`](scripts/validate.py), and [`test.sh`](scripts/test.sh) |
+| `tools/` | Node stdlib repo checkers and tooling (`skills-index.mjs`, `branch-base.mjs`, `quality-gate.mjs`, `bench/`) |
+| [`AGENTS.md`](AGENTS.md) & [`REVIEW_GUIDELINES.md`](REVIEW_GUIDELINES.md) | Repository workflow invariants, rule-enforcement table, and review rubric |
+| [`NOTICE.md`](NOTICE.md) & [`licenses/`](licenses/NOTICE.md) | Upstream attributions and license texts |
+
+### Bundled MCP Servers (`mcp-servers.ts`)
+
+`.pi/extensions/mcp-servers.ts` registers 4 MCP servers with `exposure: "codemode"` via `pi.registerMcpServer`:
+
+- `playwright` (`@playwright/mcp@0.0.86 --headless --browser chromium`) — disabled by default (`enabled: false`; toggle with `/mcp` or override in `mcp.json`)
+- `chrome-devtools` (`chrome-devtools-mcp@1.15.0 --headless`) — disabled by default (`enabled: false`; toggle with `/mcp` or override in `mcp.json`)
+- `openapi` (`swagger-mcp@2.0.0`) — disabled by default (`enabled: false`; toggle with `/mcp` or override in `mcp.json`)
+- `docker` (`@hypnosis/docker-mcp-server@2.0.1`) — disabled by default (`enabled: false`; toggle with `/mcp` or override in `mcp.json`)
+
+Use `/mcp` inside a session for quick per-session enable/disable toggling. For persistent overrides in `~/.pi/agent/mcp.json` (user-level) or `.pi/mcp.json` (trusted project), define a **full server entry** (including `command` or `url`) with the same server name.
+
+---
+
+## Verification & Tests
+
+Run the repository checks (see [`AGENTS.md`](AGENTS.md) for CI parity details):
+
+```bash
+python3 scripts/validate.py
+bash scripts/test.sh
+bash .pi/extensions/subagent/test/setup-deps.sh               # once: link pi's packages
+node --test --test-concurrency=8 .pi/extensions/subagent/test/*.test.ts
+node --test skills/prevent-recurrence/scripts/test/*.test.mjs
+node skills/prevent-recurrence/scripts/rule-table.mjs check AGENTS.md
+node tools/skills-index.mjs --check
+node --test tools/bench/skills.test.mjs
+node --test tools/bench/run.test.mjs
+node --test tools/branch-base.test.mjs
+node --test tools/quality-gate.test.mjs
+```
+
+---
+
+## Skills and how they are invoked
+
+<!-- skills-index:begin — generated by tools/skills-index.mjs --write; do not edit by hand -->
+
+### User-invoked — 15: only you can start these, by typing `/skill:<name>`
+
+| Skill | What it does, and when to reach for it |
+|---|---|
+| [`/arena`](skills/arena/SKILL.md) | User-invoked /arena (pi: /skill:arena): run competing parallel implementations in isolated worktrees and synthesize or race to a verified winner. |
+| [`/benchmark-checklist`](skills/benchmark-checklist/SKILL.md) | Vet performance numbers for limiters, repeatability, and real work. |
+| [`/devcontainer`](skills/devcontainer/SKILL.md) | Build, run, and debug devcontainers. |
+| [`/handoff`](skills/handoff/SKILL.md) | User-invoked /handoff (pi: /skill:handoff): compact the session into a handoff document for a fresh agent. |
+| [`/implement`](skills/implement/SKILL.md) | User-invoked /implement (pi: /skill:implement): build a spec, ticket, ticket set, or plan end to end in small verified units. |
+| [`/implement-spec`](skills/implement-spec/SKILL.md) | User-invoked /implement-spec (pi: /skill:implement-spec): execute a multi-ticket spec in parallel worktrees by ready frontier. |
+| [`/prevent-recurrence`](skills/prevent-recurrence/SKILL.md) | Turn a repeated mistake into an enforced check. |
+| [`/recall`](skills/recall/SKILL.md) | User-invoked /recall (pi: /skill:recall): rebuild working context from recent sessions, git, and PRs into a brief. |
+| [`/retro`](skills/retro/SKILL.md) | Improve harness checks and agent docs after repeated friction. |
+| [`/show-me-your-work`](skills/show-me-your-work/SKILL.md) | Keep an append-only TSV decision trail, audit it, surface flags. |
+| [`/to-spec`](skills/to-spec/SKILL.md) | User-invoked /to-spec (pi: /skill:to-spec): turn the conversation into a written spec with test seams and acceptance criteria. |
+| [`/to-tickets`](skills/to-tickets/SKILL.md) | User-invoked /to-tickets (pi: /skill:to-tickets): break a spec or plan into vertical-slice tickets with blocked-by edges. |
+| [`/update-changelog`](skills/update-changelog/SKILL.md) | Update CHANGELOG.md or CHANGELOG to match repo conventions. |
+| [`/verify-app`](skills/verify-app/SKILL.md) | User-invoked /verify-app (pi: /skill:verify-app): create or audit a project-local E2E verification skill that drives the real app. |
+| [`/writing-for-agents`](skills/writing-for-agents/SKILL.md) | Author agent-consumed docs: skills, AGENTS.md, and pointer docs. |
+
+### Model-invoked — 16: you can type `/skill:<name>`, and the agent loads one itself when its description matches
+
+| Skill | What it does, and when to reach for it |
+|---|---|
+| [`architect`](skills/architect/SKILL.md) | Sketch interfaces, cut pass-throughs, keep one state owner. Use when: designing a module, reshaping boundaries, or picking abstractions. |
+| [`blast-radius`](skills/blast-radius/SKILL.md) | Prove what breaks beyond a diff. Use when: touching public APIs, schemas, wire formats, persistence, config, concurrency, or many files. |
+| [`commit`](skills/commit/SKILL.md) | Make a git commit following Conventional Commits format. Use when: committing current changes. |
+| [`delegation-playbook`](skills/delegation-playbook/SKILL.md) | Wave, review-brief, worker-tuning, and codemode/git-lock guidance. Use when: running multi-ticket waves, parallel workers, or review briefs. |
+| [`diagnosing-bugs`](skills/diagnosing-bugs/SKILL.md) | Find root cause of failures, flakes, or slowness. Use when: debugging, or something fails, flakes, is slow, or regresses. |
+| [`github`](skills/github/SKILL.md) | Work with GitHub via gh CLI. Use when: handling issues, pull requests, CI runs, releases, or any gh command in this repo. |
+| [`grilling`](skills/grilling/SKILL.md) | Stress-test a plan with numbered questions and recommended answers. Use when: asked to grill a plan or decisions interlock. |
+| [`idempotent-operations`](skills/idempotent-operations/SKILL.md) | Converge state across retries/crashes. Use when: retries, queues, webhooks, jobs, cron, backfills, migrations, setup scripts, or CLI commands. |
+| [`in-your-own-words`](skills/in-your-own-words/SKILL.md) | Play back goal, scope, and assumptions. Use when: a request is ambiguous, spans files, or touches state transitions, retries, migrations. |
+| [`interrogate`](skills/interrogate/SKILL.md) | Adversarial audit proving failures with code. Use when: stress-testing or before merging high-risk auth, security, concurrency, or migrations. |
+| [`librarian`](skills/librarian/SKILL.md) | Cache and refresh remote git repos under the pi agent dir. Use when: pointed to or encountering a remote git repo as reference. |
+| [`prove-it-works`](skills/prove-it-works/SKILL.md) | Verify the real artifact, run the quality gate, inspect the diff. Use when: finishing coding work, before committing/PR, or asked to verify. |
+| [`review-change`](skills/review-change/SKILL.md) | Review a diff on Spec, Correctness, and Standards with proof. Use when: reviewing a branch, PR, diff, or after a non-trivial change. |
+| [`tdd`](skills/tdd/SKILL.md) | Test-first: failing test at a public seam, then minimal code. Use when: changing behavior, adding a public API, writing a regression test, or TDD. |
+| [`tmux`](skills/tmux/SKILL.md) | Drive interactive CLIs over a private tmux socket. Use when: a persistent TTY is needed for interactive tools (python, gdb, psql). |
+| [`worktree`](skills/worktree/SKILL.md) | Create, list, review, and remove git worktrees. Use when: a task needs an isolated branch/checkout or parallel trees. |
+
+<!-- skills-index:end -->

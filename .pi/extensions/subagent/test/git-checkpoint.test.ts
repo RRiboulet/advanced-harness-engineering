@@ -1,0 +1,320 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import { test } from "node:test";
+import gitCheckpointExtension, { __test__ } from "../../git-checkpoint.ts";
+
+type Handler = (event: any, ctx: any) => Promise<any> | any;
+type CommandHandler = (args: string, ctx: any) => Promise<void> | void;
+
+function createMockPi() {
+	const events = new Map<string, Handler[]>();
+	const commands = new Map<string, { description?: string; handler: CommandHandler }>();
+
+	const pi = {
+		on(event: string, handler: Handler) {
+			const list = events.get(event) ?? [];
+			list.push(handler);
+			events.set(event, list);
+			return () => {};
+		},
+		registerCommand(name: string, options: { description?: string; handler: CommandHandler }) {
+			commands.set(name, options);
+		},
+	};
+
+	return {
+		pi: pi as any,
+		async emit(eventName: string, event: any, ctx: any) {
+			for (const handler of events.get(eventName) ?? []) {
+				await handler(event, ctx);
+			}
+		},
+		async runCommand(name: string, args: string, ctx: any) {
+			const cmd = commands.get(name);
+			assert.ok(cmd, `Expected command /${name} to be registered`);
+			await cmd.handler(args, ctx);
+		},
+	};
+}
+
+function createMockCtx(options: {
+	cwd: string;
+	hasUI?: boolean;
+	leafId?: string;
+	confirmResult?: boolean;
+	selectResult?: string | undefined;
+}) {
+	const notifications: Array<{ message: string; level?: string }> = [];
+	const confirms: Array<{ title: string; message: string }> = [];
+	const selects: Array<{ title: string; options: string[] }> = [];
+
+	const ctx = {
+		cwd: options.cwd,
+		hasUI: options.hasUI ?? true,
+		sessionManager: {
+			getLeafEntry: () => (options.leafId ? { id: options.leafId } : undefined),
+		},
+		ui: {
+			notify(message: string, level?: string) {
+				notifications.push({ message, level });
+			},
+			async confirm(title: string, message: string) {
+				confirms.push({ title, message });
+				return options.confirmResult ?? true;
+			},
+			async select(title: string, opts: string[]) {
+				selects.push({ title, options: opts });
+				return options.selectResult;
+			},
+		},
+	};
+
+	return { ctx: ctx as any, notifications, confirms, selects };
+}
+
+function git(cwd: string, ...args: string[]): string {
+	return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
+
+function createTempGitRepo(t: test.TestContext): string {
+	const dir = mkdtempSync(path.join(tmpdir(), "pi-git-checkpoint-test-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	git(dir, "init");
+	git(dir, "config", "user.email", "test@example.com");
+	git(dir, "config", "user.name", "Test User");
+	writeFileSync(path.join(dir, ".gitignore"), "ignored.log\n");
+	writeFileSync(path.join(dir, "tracked.txt"), "initial\n");
+	git(dir, "add", ".gitignore", "tracked.txt");
+	git(dir, "commit", "-m", "initial commit");
+	return dir;
+}
+
+function sha256File(filePath: string): string {
+	return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+test("captures tracked + untracked non-ignored files without modifying stash, HEAD, branches, or .git/index", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi);
+
+	const headBefore = git(repo, "rev-parse", "HEAD");
+	const branchBefore = git(repo, "branch", "--list");
+	const stashBefore = git(repo, "stash", "list");
+	const indexHashBefore = sha256File(path.join(repo, ".git", "index"));
+
+	// Modify tracked file, add untracked non-ignored file, add ignored file
+	writeFileSync(path.join(repo, "tracked.txt"), "modified-v1\n");
+	writeFileSync(path.join(repo, "untracked.txt"), "new-untracked-v1\n");
+	writeFileSync(path.join(repo, "ignored.log"), "should-be-ignored\n");
+
+	const { ctx, notifications } = createMockCtx({ cwd: repo, leafId: "entry-1" });
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: 0 }, ctx);
+
+	// Verify git repo metadata was untouched
+	assert.equal(git(repo, "rev-parse", "HEAD"), headBefore);
+	assert.equal(git(repo, "branch", "--list"), branchBefore);
+	assert.equal(git(repo, "stash", "list"), stashBefore);
+	assert.equal(sha256File(path.join(repo, ".git", "index")), indexHashBefore);
+	assert.equal(git(repo, "diff", "--cached", "--name-only"), "");
+
+	// Verify checkpoint was recorded and lists via /checkpoint
+	await harness.runCommand("checkpoint", "", ctx);
+	assert.equal(notifications.length, 1);
+	assert.match(notifications[0].message, /\[cp-1\] turn-0/);
+
+	// Verify consecutive identical tree SHA is deduplicated on next turn_start
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: 1 }, ctx);
+	await harness.runCommand("checkpoint", "list", ctx);
+	assert.match(notifications[1].message, /\[cp-1\] turn-0/);
+	assert.doesNotMatch(notifications[1].message, /cp-2/);
+
+	// Verify checkpoints survive agent_settled
+	await harness.emit("agent_settled", { type: "agent_settled" }, ctx);
+	await harness.runCommand("checkpoint", "list", ctx);
+	assert.match(notifications[2].message, /\[cp-1\] turn-0/);
+
+	// Verify ignored file was NOT captured in the snapshot tree
+	const cpShaMatch = /\(([0-9a-f]{7})\)/.exec(notifications[0].message);
+	assert.ok(cpShaMatch);
+	const filesInSnapshot = git(repo, "ls-tree", "-r", "--name-only", cpShaMatch[1]).split("\n");
+	assert.ok(filesInSnapshot.includes("tracked.txt"));
+	assert.ok(filesInSnapshot.includes("untracked.txt"));
+	assert.ok(!filesInSnapshot.includes("ignored.log"));
+});
+
+test("/checkpoint manual save and /undo restore tracked + untracked files with UI confirmation", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi);
+
+	writeFileSync(path.join(repo, "tracked.txt"), "state-1\n");
+	writeFileSync(path.join(repo, "untracked.txt"), "u-state-1\n");
+
+	const ctx1 = createMockCtx({ cwd: repo, leafId: "e-1", hasUI: true, confirmResult: true });
+	await harness.runCommand("checkpoint", "save before-refactor", ctx1.ctx);
+	assert.match(ctx1.notifications[0].message, /Checkpoint \[cp-1\] saved: before-refactor/);
+
+	// Create a second checkpoint
+	writeFileSync(path.join(repo, "tracked.txt"), "state-2\n");
+	await harness.runCommand("checkpoint", "mid-refactor", ctx1.ctx);
+	assert.match(ctx1.notifications[1].message, /Checkpoint \[cp-2\] saved: mid-refactor/);
+
+	// Further mutate tracked file, delete captured untracked file, and create a new post-checkpoint untracked file
+	writeFileSync(path.join(repo, "tracked.txt"), "broken-state\n");
+	rmSync(path.join(repo, "untracked.txt"));
+	writeFileSync(path.join(repo, "post-checkpoint.txt"), "keep-me\n");
+
+	// When !ctx.hasUI, /undo must never auto-restore
+	const nonUi = createMockCtx({ cwd: repo, hasUI: false });
+	await harness.runCommand("undo", "", nonUi.ctx);
+	assert.equal(readFileSync(path.join(repo, "tracked.txt"), "utf8"), "broken-state\n");
+
+	// When UI confirm returns false, /undo must not restore
+	const cancelled = createMockCtx({ cwd: repo, hasUI: true, confirmResult: false });
+	await harness.runCommand("undo", "", cancelled.ctx);
+	assert.equal(cancelled.confirms.length, 1);
+	assert.equal(readFileSync(path.join(repo, "tracked.txt"), "utf8"), "broken-state\n");
+
+	// When UI confirm returns true for /undo 1, restores cp-1 (both tracked and previously-captured untracked)
+	await harness.runCommand("undo", "1", ctx1.ctx);
+	assert.equal(readFileSync(path.join(repo, "tracked.txt"), "utf8"), "state-1\n");
+	assert.equal(readFileSync(path.join(repo, "untracked.txt"), "utf8"), "u-state-1\n");
+	// Post-checkpoint untracked file is left untouched
+	assert.equal(existsSync(path.join(repo, "post-checkpoint.txt")), true);
+});
+
+test("session_before_fork restores on UI confirm and skips when !ctx.hasUI or no matching entry", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi);
+
+	writeFileSync(path.join(repo, "tracked.txt"), "fork-point-content\n");
+	const { ctx } = createMockCtx({ cwd: repo, leafId: "entry-fork-target", hasUI: true });
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: 0 }, ctx);
+
+	// Mutate after turn_start
+	writeFileSync(path.join(repo, "tracked.txt"), "later-content\n");
+
+	// Non-matching entryId -> silent no-op
+	const unmatched = createMockCtx({ cwd: repo, hasUI: true, selectResult: "Yes, restore code to that point" });
+	await harness.emit("session_before_fork", { type: "session_before_fork", entryId: "unknown", position: "at" }, unmatched.ctx);
+	assert.equal(unmatched.selects.length, 0);
+	assert.equal(readFileSync(path.join(repo, "tracked.txt"), "utf8"), "later-content\n");
+
+	// !ctx.hasUI -> silent no-op
+	const nonUi = createMockCtx({ cwd: repo, hasUI: false, selectResult: "Yes, restore code to that point" });
+	await harness.emit("session_before_fork", { type: "session_before_fork", entryId: "entry-fork-target", position: "at" }, nonUi.ctx);
+	assert.equal(nonUi.selects.length, 0);
+	assert.equal(readFileSync(path.join(repo, "tracked.txt"), "utf8"), "later-content\n");
+
+	// UI declines -> no restore
+	const declined = createMockCtx({ cwd: repo, hasUI: true, selectResult: "No, keep current code" });
+	await harness.emit("session_before_fork", { type: "session_before_fork", entryId: "entry-fork-target", position: "at" }, declined.ctx);
+	assert.equal(declined.selects.length, 1);
+	assert.equal(readFileSync(path.join(repo, "tracked.txt"), "utf8"), "later-content\n");
+
+	// UI confirms -> restores
+	const confirmed = createMockCtx({ cwd: repo, hasUI: true, selectResult: "Yes, restore code to that point" });
+	await harness.emit("session_before_fork", { type: "session_before_fork", entryId: "entry-fork-target", position: "at" }, confirmed.ctx);
+	assert.equal(confirmed.selects.length, 1);
+	assert.equal(readFileSync(path.join(repo, "tracked.txt"), "utf8"), "fork-point-content\n");
+});
+
+test("gracefully no-ops in non-git dir, repo without HEAD, and clean working tree", async (t) => {
+	const nonGitDir = mkdtempSync(path.join(tmpdir(), "pi-non-git-"));
+	t.after(() => rmSync(nonGitDir, { recursive: true, force: true }));
+
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi);
+
+	// Non-git dir: turn_start and /checkpoint save no-op cleanly
+	const nonGitCtx = createMockCtx({ cwd: nonGitDir, hasUI: true });
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: 0 }, nonGitCtx.ctx);
+	await harness.runCommand("checkpoint", "save test", nonGitCtx.ctx);
+	assert.match(nonGitCtx.notifications[0].message, /Not in a git repository/);
+
+	// Empty git repo (no HEAD commit)
+	const emptyGitDir = mkdtempSync(path.join(tmpdir(), "pi-empty-git-"));
+	t.after(() => rmSync(emptyGitDir, { recursive: true, force: true }));
+	git(emptyGitDir, "init");
+	const emptyGitCtx = createMockCtx({ cwd: emptyGitDir, hasUI: true });
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: 0 }, emptyGitCtx.ctx);
+	await harness.runCommand("checkpoint", "save test", emptyGitCtx.ctx);
+	assert.match(emptyGitCtx.notifications[0].message, /Not in a git repository with a HEAD commit/);
+
+	// Clean working tree
+	const cleanRepo = createTempGitRepo(t);
+	const cleanCtx = createMockCtx({ cwd: cleanRepo, hasUI: true });
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: 0 }, cleanCtx.ctx);
+	await harness.runCommand("checkpoint", "save test", cleanCtx.ctx);
+	assert.match(cleanCtx.notifications[0].message, /Working tree is clean/);
+});
+
+test("bounded ring caps at 20 checkpoints and session_start/session_shutdown clear state", async (t) => {
+	const ring = __test__.createCheckpointRing();
+	for (let i = 1; i <= 25; i++) {
+		ring.push({
+			id: ring.nextId(),
+			sha: `sha-${i}`,
+			treeSha: `tree-${i}`,
+			entryId: `entry-${i}`,
+			label: `cp-${i}`,
+			createdAt: new Date().toISOString(),
+		});
+	}
+	const list = ring.list();
+	assert.equal(list.length, 20);
+	assert.equal(list[0].id, "cp-6");
+	assert.equal(list[19].id, "cp-25");
+
+	// Also verify session_start / session_shutdown clear checkpoints in the extension
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi);
+	writeFileSync(path.join(repo, "tracked.txt"), "dirty\n");
+	const { ctx, notifications } = createMockCtx({ cwd: repo, hasUI: true });
+	await harness.runCommand("checkpoint", "save one", ctx);
+	await harness.emit("session_shutdown", { type: "session_shutdown", reason: "new" }, ctx);
+	await harness.runCommand("checkpoint", "list", ctx);
+	assert.match(notifications[1].message, /No checkpoints recorded/);
+});
+
+test("restoreSnapshot reports errors cleanly when git checkout fails", async (t) => {
+	const repo = createTempGitRepo(t);
+	const res = await __test__.restoreSnapshot(repo, "0000000000000000000000000000000000000000");
+	assert.equal(res.ok, false);
+	assert.ok(res.error && res.error.length > 0);
+});
+
+test("restoreSnapshot preserves .git/index and restores root files from a subdirectory", async (t) => {
+	const repo = createTempGitRepo(t);
+	const subDir = path.join(repo, "nested", "sub");
+	mkdirSync(subDir, { recursive: true });
+	writeFileSync(path.join(repo, "tracked.txt"), "checkpoint-root\n");
+	writeFileSync(path.join(subDir, "sub.txt"), "checkpoint-sub\n");
+
+	const cap = await __test__.captureShadowSnapshot({
+		cwd: repo,
+		label: "subdir-test",
+		nextId: () => "cp-1",
+	});
+	assert.equal(cap.status, "created");
+
+	// Mutate both root and subdir files, record .git/index hash before restore
+	writeFileSync(path.join(repo, "tracked.txt"), "mutated-root\n");
+	writeFileSync(path.join(subDir, "sub.txt"), "mutated-sub\n");
+	const indexHashBefore = sha256File(path.join(repo, ".git", "index"));
+
+	// Restore from subdirectory
+	const res = await __test__.restoreSnapshot(subDir, cap.checkpoint.sha);
+	assert.equal(res.ok, true);
+	assert.equal(readFileSync(path.join(repo, "tracked.txt"), "utf8"), "checkpoint-root\n");
+	assert.equal(readFileSync(path.join(subDir, "sub.txt"), "utf8"), "checkpoint-sub\n");
+	assert.equal(sha256File(path.join(repo, ".git", "index")), indexHashBefore);
+	assert.equal(git(repo, "diff", "--cached", "--name-only"), "");
+});

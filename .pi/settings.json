@@ -1,0 +1,14 @@
+{
+  "defaultTools": [
+    "+codemode"
+  ],
+  "codemode": {
+    "mode": "on"
+  },
+  "notices": {
+    "cacheMisses": true
+  },
+  "skills": [
+    "../skills"
+  ]
+}
