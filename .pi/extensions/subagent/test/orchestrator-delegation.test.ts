@@ -182,6 +182,27 @@ async function fireBoundary(
 
 // --- 1. Config loading & precedence ----------------------------------------
 
+function assertDefaultRoleRouting(roles: DelegationConfig["roles"], source: string) {
+	const thinking = {
+		explore: "medium",
+		research: "low",
+		oracle: "high",
+		coder: "high",
+		reviewer: "high",
+		"security-reviewer": "medium",
+	};
+	assert.deepEqual(Object.keys(roles).sort(), Object.keys(thinking).sort(), source);
+	for (const [name, level] of Object.entries(thinking)) {
+		const role = roles[name];
+		const label = `${source}: ${name}`;
+		assert.equal(role.inheritModel, true, label);
+		assert.equal(role.provider, undefined, label);
+		assert.equal(role.model, undefined, label);
+		assert.equal(role.thinking, level, label);
+		assert.deepEqual(role.tools, name === "coder" ? undefined : ["read", "grep", "find", "ls", "bash"], label);
+	}
+}
+
 test("readDelegationConfig uses warn default and merges global, trusted project, and env layers", async () => {
 	await withTempDir(async (root) => {
 		const agentDir = path.join(root, "agent");
@@ -195,10 +216,8 @@ test("readDelegationConfig uses warn default and merges global, trusted project,
 		const baseline = readDelegationConfig(projectDir, { trusted: true, agentDir, env: {} });
 		assert.equal(baseline.config.mode, "warn");
 		assert.equal(baseline.warnings.length, 0);
+		assertDefaultRoleRouting(baseline.config.roles, "built-in defaults");
 		for (const [name, role] of Object.entries(baseline.config.roles)) {
-			assert.equal(role.inheritModel, true, name);
-			assert.equal(role.provider, undefined, name);
-			assert.equal(role.model, undefined, name);
 			assert.equal(role.configuredByUser, false, name);
 		}
 
@@ -7243,11 +7262,7 @@ test("shipped example orchestrator configs load cleanly without pinning subagent
 
 			const loaded = readDelegationConfig(tmpDir);
 			assert.deepEqual(loaded.warnings, [], `expected no warnings loading ${filePath}`);
-			for (const [name, role] of Object.entries(loaded.config.roles)) {
-				assert.equal(role.inheritModel, true, `${filePath}: ${name}`);
-				assert.equal(role.provider, undefined, `${filePath}: ${name}`);
-				assert.equal(role.model, undefined, `${filePath}: ${name}`);
-			}
+			assertDefaultRoleRouting(loaded.config.roles, filePath);
 
 			const host = await startOrchestrator(tmpDir, {
 				modelRegistry: { getProviderAuthStatus: () => ({ configured: true }) },

@@ -1347,7 +1347,7 @@
                     '<line x1="154" y1="263" x2="224.5" y2="263" stroke="var(--ink)" stroke-width="1.25" marker-end="url(#hero-arr)" pathLength="100" class="hero-draw" style="animation-delay:40ms;"/>' +
                     '<circle cx="154" cy="263" r="3.5" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.25"/>' +
                     '<text x="144" y="259" text-anchor="end" fill="var(--ink)" font-family="var(--mono)" font-size="13" font-weight="600" letter-spacing="0.06em">ROLES</text>' +
-                    '<text x="144" y="275" text-anchor="end" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">DEFAULT_ROLES</text>' +
+                    '<text x="144" y="275" text-anchor="end" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">example overrides</text>' +
 
                     '<rect x="225" y="34" width="290" height="276" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.25"/>' +
                     '<text x="370" y="68" text-anchor="middle" fill="var(--ink)" font-family="var(--sans)" font-size="22" font-weight="650" letter-spacing="-0.015em">pi + Harness</text>' +
@@ -1406,7 +1406,7 @@
               '<div><div class="stat-val">8</div><div class="stat-lbl">Extensions<br><span style="color:var(--ink-3)">Wired via 8 event channels</span></div></div>' +
               '<div><div class="stat-val">31</div><div class="stat-lbl">Skills<br><span style="color:var(--ink-3)">15 explicit workflows &middot; 16 disciplines</span></div></div>' +
               '<div><div class="stat-val">Up to 8x</div><div class="stat-lbl">Parallel Workers<br><span style="color:var(--ink-3)">Isolated .worktrees/ execution</span></div></div>' +
-              '<div><div class="stat-val">3-Tier</div><div class="stat-lbl">Model Routing<br><span style="color:var(--ink-3)">DeepSeek &rarr; Gemini &rarr; Opus 5.5</span></div></div>' +
+              '<div><div class="stat-val">3-Tier</div><div class="stat-lbl">Routing Example<br><span style="color:var(--ink-3)">DeepSeek &rarr; Gemini &rarr; Opus 5.5</span></div></div>' +
             '</div>' +
           '</div>'
         );
@@ -1576,7 +1576,7 @@
                   '<td class="dim-col">Multi-Model Cost Tiering</td>' +
                   '<td>Single model per turn; no automated per-role tiering or cheap history compaction.</td>' +
                   '<td>Single-vendor (Anthropic); routine codebase searches still pay frontier rates.</td>' +
-                  '<td class="col-harness"><strong>3-tier cross-family routing:</strong> fast low-cost discovery &amp; compaction, mid-tier coding, frontier auditing.</td>' +
+                  '<td class="col-harness"><strong>Example routing:</strong> fast low-cost discovery &amp; compaction, mid-tier coding, frontier auditing.</td>' +
                 '</tr>' +
                 '<tr>' +
                   '<td class="dim-col">Deterministic Quality Checks</td>' +
@@ -1588,7 +1588,7 @@
                   '<td class="dim-col">Independent Review</td>' +
                   '<td>Human PR review later or same-session self-check.</td>' +
                   '<td>Same-family subagent; no mandatory security-boundary escalation.</td>' +
-                  '<td class="col-harness"><strong>Cross-family code &amp; security review:</strong> independent Opus 5.5 audit on multi-file diffs and sensitive paths.</td>' +
+                  '<td class="col-harness"><strong>Optional cross-family review:</strong> e.g. an Opus 5.5 audit on multi-file diffs and sensitive paths.</td>' +
                 '</tr>' +
                 '<tr>' +
                   '<td class="dim-col">Parallel Workers &amp; Isolation</td>' +
@@ -1673,14 +1673,14 @@
       time: "3.0 min",
       title: "Lever 1: Cross-Family Role Routing & Cheap Compaction",
       notes: {
-        hook: "Click any role on the left to inspect its exact model tier, turn cap, and read-only enforcement.",
+        hook: "Roles inherit the parent model by default. Click a role to see an example override, turn cap, and tool restrictions.",
         points: [
           "explore and research run on DeepSeek 4.1 Flash (20 turns, read-only).",
           "coder runs on Gemini 4 Hydrogen (30 turns, full toolset in worktree).",
           "oracle, reviewer, and security-reviewer run on cross-family frontier Opus 5.5 for independent judgment.",
           "Cheap-model compaction offloads conversation summarization to DeepSeek 4.1 Flash and injects a 4 KB post-compaction snapshot."
         ],
-        figures: ["6 DEFAULT_ROLES", "20 / 30 turn caps", "Opus 5.5 independent audit", "Cheap compaction + 4 KB snapshot"]
+        figures: ["6 example overrides", "20 / 30 turn caps", "Opus 5.5 independent audit", "Cheap compaction + 4 KB snapshot"]
       },
       render: function () {
         var btns = ROLES.map(function (r, idx) {
@@ -1732,7 +1732,7 @@
               '<p style="margin:0;font-size:var(--t-body);line-height:1.5;color:var(--ink-2);max-width:var(--measure);">' + r.purpose + '</p>' +
             '</div>' +
             '<div class="role-meta-grid">' +
-              '<div class="meta-box"><div class="meta-k">Default Model</div><div class="meta-v">' + r.model + '</div></div>' +
+              '<div class="meta-box"><div class="meta-k">Example Model</div><div class="meta-v">' + r.model + '</div></div>' +
               '<div class="meta-box"><div class="meta-k">Thinking &amp; Turn Cap</div><div class="meta-v">' + r.thinking + ' &middot; ' + r.maxTurns + '</div></div>' +
               '<div class="meta-box" style="grid-column:1 / -1;"><div class="meta-k">Tool Allowlist</div><div class="meta-v">' + r.tools + '</div></div>' +
             '</div>' +
@@ -2042,7 +2042,7 @@
       notes: {
         hook: "Engineers reject tools that nag them on small edits. Here is how the harness balances hard outcome guarantees with smooth developer flow.",
         points: [
-          "Left column (Strict on Outcomes): independent Opus 5.5 review at >= 3 files or >= 80 lines, mandatory security-reviewer on sensitive paths, cached quality-gate verification, and loop-breakers.",
+          "Left column (Strict on Outcomes): independent review at >= 3 files or >= 80 lines, mandatory security-reviewer on sensitive paths, cached quality-gate verification, and loop-breakers.",
           "Right column (Ergonomic on Paths): generous 3 files / 60 lines parent budget, doc-only writes allowed directly, softFirstOffense: true, and adaptive discovery budgets.",
           "Bottom strip: smooth warn -> enforce onboarding ladder plus instant git-checkpoint /undo and !direct escape hatch."
         ],
@@ -2061,7 +2061,7 @@
               '<div class="card">' +
                 '<h2 class="card-title">Strict on Outcomes</h2>' +
                 '<div class="num-list num-compact" style="margin-top:4px;">' +
-                  '<div class="num-row"><div class="num-title">Independent Code Audit</div><p class="num-desc">Opus 5.5 <code>reviewer</code> arms automatically at <strong>&ge; 3 files</strong> or <strong>&ge; 80 lines</strong>.</p></div>' +
+                  '<div class="num-row"><div class="num-title">Independent Code Audit</div><p class="num-desc">The <code>reviewer</code> gate arms automatically at <strong>&ge; 3 files</strong> or <strong>&ge; 80 lines</strong>.</p></div>' +
                   '<div class="num-row"><div class="num-title">Mandatory Security Routing</div><p class="num-desc">Changes touching <code>auth</code>, <code>crypto</code>, <code>policy</code>, <code>credentials</code>, or <code>migrations</code> route to <code>security-reviewer</code>.</p></div>' +
                   '<div class="num-row"><div class="num-title">Verified Exit &amp; Loop-Breakers</div><p class="num-desc">Cached quality receipts before settlement; repeated identical errors halt infinite retry burn.</p></div>' +
                 '</div>' +
@@ -2136,7 +2136,7 @@
       notes: {
         hook: "Time for a 12-minute live walkthrough of the harness in action. If terminal or network hiccups occur, click 'Open Interactive Simulator (Fallback)' in the top-right.",
         points: [
-          "Act A (4m): Run a real multi-file task in enforce mode; point out DeepSeek explore -> Gemini coder -> Opus 5.5 reviewer and live session-cost footer.",
+          "Act A (4m): Configure the example role overrides and run a multi-file task in enforce mode; point out DeepSeek explore -> Gemini coder -> Opus 5.5 reviewer and live session-cost footer.",
           "Act B (4m): Run quality gate once (fresh check), re-run immediately (instant cache hit), and show commit gate blocking an unverified change.",
           "Act C (4m): Show /delegation status (warn vs enforce) and demonstrate /checkpoint + /undo rolling back a bad turn cleanly."
         ],
@@ -2155,7 +2155,7 @@
               '<div class="card">' +
                 '<div class="card-head"><h2 class="card-title">Tiered Delegation &amp; Live Cost Telemetry</h2><span class="card-meta-tag">Act A &middot; 4 min</span></div>' +
                 '<div class="demo-act-row"><div class="demo-act-k">Goal</div><div class="demo-act-v">Show cross-family routing cutting discovery cost while keeping frontier quality on review.</div></div>' +
-                '<div class="demo-act-row"><div class="demo-act-k">What to Run / Show</div><div class="demo-act-v">Run a real multi-file task in <code>enforce</code> mode: watch <code>explore</code> (DeepSeek Flash) &rarr; <code>coder</code> (Gemini Hydrogen) &rarr; <code>reviewer</code> (Opus 5.5).</div></div>' +
+                '<div class="demo-act-row"><div class="demo-act-k">What to Run / Show</div><div class="demo-act-v">With the example model overrides, run a multi-file task in <code>enforce</code> mode: watch <code>explore</code> (DeepSeek Flash) &rarr; <code>coder</code> (Gemini Hydrogen) &rarr; <code>reviewer</code> (Opus 5.5).</div></div>' +
                 '<div class="demo-act-row"><div class="demo-act-k">What to Watch For</div><div class="demo-act-v">Live <code>session-cost</code> footer showing pennies spent on discovery vs total run spend.</div></div>' +
               '</div>' +
               '<div class="card">' +
@@ -2688,7 +2688,7 @@
                 '</div>' +
                 '<div class="card">' +
                   '<h2 class="card-title">Zero Single-Vendor Lock-In</h2>' +
-                  '<p class="card-body">Cross-family routing (DeepSeek + Gemini + Opus 5.5) lets us swap models per role as pricing and capabilities evolve.</p>' +
+                  '<p class="card-body">Optional cross-family routing (e.g. DeepSeek + Gemini + Opus 5.5) lets us swap models per role as pricing and capabilities evolve.</p>' +
                 '</div>' +
                 '<div class="card">' +
                   '<h2 class="card-title">Measurable ROI</h2>' +
