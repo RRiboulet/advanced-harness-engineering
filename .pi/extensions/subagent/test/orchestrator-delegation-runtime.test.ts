@@ -386,11 +386,11 @@ test("RB-7: nested codemode subagent enforces mandatory role/fork gating and app
 		assert.equal(forkBlocked?.block, true);
 		assert.match(forkBlocked?.reason ?? "", /fork/i);
 
-		// Nested subagent with role: "explore" patches provider/model/thinking/tools in-place
+		// Nested subagent with role: "explore" inherits the model and patches thinking/tools in-place
 		const exploreInput: Record<string, unknown> = { role: "explore", task: "search routes" };
 		assert.equal(await host.fire("tool_call", nestedCall("cm-s", 3, "subagent", exploreInput)), undefined);
-		assert.equal(exploreInput.provider, "dbx");
-		assert.equal(exploreInput.model, "model_service.models.1adp-deepseek-4-1-flash");
+		assert.equal(exploreInput.provider, undefined);
+		assert.equal(exploreInput.model, undefined);
 		assert.equal(exploreInput.thinking, "medium");
 		assert.deepEqual(exploreInput.tools, ["read", "grep", "find", "ls", "bash"]);
 
@@ -403,11 +403,11 @@ test("RB-7: nested codemode subagent enforces mandatory role/fork gating and app
 		};
 		assert.equal(await host.fire("tool_call", nestedCall("cm-s", 4, "subagent", fanoutInput)), undefined);
 		const steps = fanoutInput.tasks as Record<string, unknown>[];
-		assert.equal(steps[0]?.provider, "dbx");
-		assert.equal(steps[0]?.model, "model_service.models.1adp-deepseek-4-1-flash");
+		assert.equal(steps[0]?.provider, undefined);
+		assert.equal(steps[0]?.model, undefined);
 		assert.equal(steps[0]?.thinking, "low");
-		assert.equal(steps[1]?.provider, "dbx");
-		assert.equal(steps[1]?.model, "model_service.models.1adp-gemini-4-hydrogen");
+		assert.equal(steps[1]?.provider, undefined);
+		assert.equal(steps[1]?.model, undefined);
 		assert.equal(steps[1]?.thinking, "high");
 	});
 });
@@ -2894,7 +2894,7 @@ test("PR #22 Ticket 03: disabled-role enforcement across enforce, warn, off, !di
 			await host.fire("tool_call", nestedCall("cm-dis", 3, "subagent", nestedSubagentWarnInput)),
 			undefined,
 		);
-		assert.equal(nestedSubagentWarnInput.provider, "dbx-claude");
+		assert.equal(nestedSubagentWarnInput.thinking, "high");
 		assert.ok(host.notifications.some((n) => n.type === "warning" && /oracle/i.test(n.message)));
 
 		host.notifications.length = 0;
@@ -2912,7 +2912,7 @@ test("PR #22 Ticket 03: disabled-role enforcement across enforce, warn, off, !di
 			await host.fire("tool_call", nestedCall("cm-dis", 5, "subagent", nestedSubagentOffInput)),
 			undefined,
 		);
-		assert.equal(nestedSubagentOffInput.provider, "dbx-claude");
+		assert.equal(nestedSubagentOffInput.thinking, "high");
 		assert.equal(
 			await host.fire("tool_call", nestedCall("cm-dis", 6, "subagent_resume", { id: "run-oracle-1", task: "Continue" })),
 			undefined,
@@ -2928,7 +2928,7 @@ test("PR #22 Ticket 03: disabled-role enforcement across enforce, warn, off, !di
 			await host.fire("tool_call", nestedCall("cm-dis", 7, "subagent", directSubagentInput)),
 			undefined,
 		);
-		assert.equal(directSubagentInput.provider, "dbx-claude");
+		assert.equal(directSubagentInput.thinking, "high");
 		assert.equal(
 			await host.fire("tool_call", nestedCall("cm-dis", 8, "subagent_resume", { id: "run-oracle-1", task: "Continue" })),
 			undefined,

@@ -1096,7 +1096,7 @@
     }
   };
 
-  /* Authoritative DEFAULT_ROLES */
+  /* Example configuration with per-role model overrides */
   var ROLES = [
     {
       id: "explore",
@@ -1695,7 +1695,7 @@
           '<div class="slide-head">' +
             '<div>' +
               '<h1 class="h1">Cross-Family Role Routing &amp; Cheap Compaction</h1>' +
-              '<p class="lead">Select a <code>DEFAULT_ROLES</code> entry to inspect its model tier, turn budget, and guardrails.</p>' +
+              '<p class="lead">All roles inherit the parent model by default. Select a role to see an example with per-role model overrides.</p>' +
             '</div>' +
           '</div>' +
           '<div class="slide-body">' +
@@ -2427,7 +2427,7 @@
                 '<div class="col-head">The 5 Tested Arms (Same Opus 5.5 Parent)</div>' +
                 '<div class="num-list num-compact">' +
                   '<div class="num-row" style="padding:5px 0;"><div class="num-title"><code>Vanilla pi</code></div><p class="num-desc">Single-agent baseline (no subagent orchestration).</p></div>' +
-                  '<div class="num-row" style="padding:5px 0;"><div class="num-title"><code>pi + Harness (warn)</code></div><p class="num-desc">Default ergonomic mode: tiered roles &amp; natural delegation.</p></div>' +
+                  '<div class="num-row" style="padding:5px 0;"><div class="num-title"><code>pi + Harness (warn)</code></div><p class="num-desc">Default warn mode with custom model tiers &amp; natural delegation.</p></div>' +
                   '<div class="num-row" style="padding:5px 0;"><div class="num-title"><code>pi + Harness (enforce)</code></div><p class="num-desc">Strict mode: mandatory verification &amp; <code>security-reviewer</code> gates.</p></div>' +
                   '<div class="num-row" style="padding:5px 0;"><div class="num-title"><code>Vanilla Claude Code</code></div><p class="num-desc">Built-in subagents enabled on identical repo &amp; worktrees.</p></div>' +
                   '<div class="num-row" style="padding:5px 0 0;"><div class="num-title"><code>Vanilla Copilot CLI</code></div><p class="num-desc">Built-in <code>task</code> subagents enabled on identical repo &amp; worktrees.</p></div>' +
