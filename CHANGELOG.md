@@ -6,6 +6,10 @@ Older releases are read from their tags with `git show vX.Y.Z:CHANGELOG.md` and 
 
 ## Unreleased
 
+Changed:
+
+- All six subagent roles now inherit the parent session’s model by default. Explicit model overrides still apply.
+
 ## [4.1.1] - 2026-12-17
 
 Added:

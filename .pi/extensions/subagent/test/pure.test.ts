@@ -108,11 +108,13 @@ test("isSameOrDescendant allows the base and its children only", () => {
 	assert.equal(isSameOrDescendant("/a/b", "/x/y"), false);
 });
 
-test("resolveModel inherits the parent provider and model", () => {
-	const ctx = { model: { provider: "dbx-claude", id: "model_service.models.1adp-sonnet-5-5" } } as never;
-	assert.deepEqual(resolveModel(ctx, undefined, undefined), {
-		provider: "dbx-claude",
-		model: "model_service.models.1adp-sonnet-5-5",
+test("resolveModel follows parent model changes without parsing inherited IDs", async () => {
+	await withEnv({ PI_SUBAGENT_PROVIDER: undefined, PI_SUBAGENT_MODEL: undefined }, async () => {
+		const ctx = { model: { provider: "first", id: "initial" } };
+		assert.deepEqual(resolveModel(ctx as never, undefined, undefined), { provider: "first", model: "initial" });
+
+		ctx.model = { provider: "second", id: "dbx/nested-id" };
+		assert.deepEqual(resolveModel(ctx as never, undefined, undefined), { provider: "second", model: "dbx/nested-id" });
 	});
 });
 
@@ -126,25 +128,20 @@ test("resolveModel prefers explicit overrides over inherited values", () => {
 
 test("resolveModel splits a dbx/ prefixed model only when it is an explicit override", () => {
 	const ctx = { model: { provider: "dbx-claude", id: "model_service.models.1adp-sonnet-5-5" } } as never;
-	// Inherited model id whose slash belongs to the id must survive intact.
-	assert.deepEqual(resolveModel(ctx, undefined, undefined), {
-		provider: "dbx-claude",
-		model: "model_service.models.1adp-sonnet-5-5",
-	});
-	// Explicit dbx/<id> with no provider selects dbx and strips it.
 	assert.deepEqual(resolveModel(ctx, undefined, "dbx/model_service.models.1adp-deepseek-4-1-flash"), {
 		provider: "dbx",
 		model: "model_service.models.1adp-deepseek-4-1-flash",
 	});
 });
 
-test("resolveModel honours environment overrides", async () => {
+test("resolveModel prefers call overrides over environment overrides over the parent", async () => {
 	const ctx = { model: { provider: "dbx-claude", id: "model_service.models.1adp-sonnet-5-5" } } as never;
 	await withEnv({ PI_SUBAGENT_PROVIDER: "dbx", PI_SUBAGENT_MODEL: "model_service.models.1adp-gemini-4-hydrogen" }, () => {
 		assert.deepEqual(resolveModel(ctx, undefined, undefined), {
 			provider: "dbx",
 			model: "model_service.models.1adp-gemini-4-hydrogen",
 		});
+		assert.deepEqual(resolveModel(ctx, "explicit", "custom"), { provider: "explicit", model: "custom" });
 	});
 	await withEnv({ PI_SUBAGENT_PROVIDER: "  ", PI_SUBAGENT_MODEL: "  " }, () => {
 		assert.deepEqual(resolveModel(ctx, undefined, undefined), {

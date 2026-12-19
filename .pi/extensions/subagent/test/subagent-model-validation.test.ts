@@ -103,19 +103,25 @@ test("subagent tasks plan rejects invalid model or auth on any step before creat
 	await withHarness(undefined, async (h) => {
 		h.ctx.modelRegistry = {
 			find: (provider: string, id: string) => (id === "missing-model" ? undefined : { provider, id }),
+			hasConfiguredAuth: (model: { id: string }) => model.id !== "no-auth",
 			getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test-key" }),
 		};
 
-		await assert.rejects(
-			() =>
-				h.call("subagent", {
-					tasks: [
-						{ id: "ok-step", task: "valid", provider: "dbx", model: "valid-model" },
-						{ id: "bad-step", task: "invalid", provider: "dbx", model: "missing-model" },
-					],
-				}),
-			/dbx\/missing-model/,
-		);
+		for (const [model, error] of [
+			["missing-model", /Unknown subagent model: dbx\/missing-model/],
+			["no-auth", /No credentials configured.*dbx\/no-auth/],
+		] as const) {
+			await assert.rejects(
+				() =>
+					h.call("subagent", {
+						tasks: [
+							{ id: "ok-step", task: "valid", provider: "dbx", model: "valid-model" },
+							{ id: "bad-step", task: "invalid", provider: "dbx", model },
+						],
+					}),
+				error,
+			);
+		}
 
 		assert.equal(h.spawnedRpc.length, 0);
 		assert.deepEqual(await h.readPlans(), []);

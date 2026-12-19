@@ -2,42 +2,28 @@
   "mode": "warn",
   "roles": {
     "explore": {
-      "provider": "gateway-chat",
-      "model": "fast-search-model",
       "thinking": "medium",
-      "tools": ["read", "grep", "find", "ls", "bash"],
-      "description": "Fast/cheap read-only codebase search and discovery"
+      "tools": ["read", "grep", "find", "ls", "bash"]
     },
     "research": {
-      "provider": "gateway-chat",
-      "model": "fast-search-model",
       "thinking": "low",
-      "tools": ["read", "grep", "find", "ls", "bash"],
-      "description": "Fast/cheap read-only docs and reference lookup"
+      "tools": ["read", "grep", "find", "ls", "bash"]
     },
     "oracle": {
       "thinking": "high",
       "tools": ["read", "grep", "find", "ls", "bash"],
-      "enabled": true,
-      "description": "Cross-family frontier second opinion for high-risk/complex planning, architecture tradeoffs, spec stress-testing, and post-stall diagnosis (omit provider/model to preserve built-in auth fallback to parent model; set explicit provider/model to pin a model, or set enabled: false to disable)"
+      "enabled": true
     },
     "coder": {
-      "provider": "gateway-chat",
-      "model": "coder-model",
-      "thinking": "high",
-      "description": "Mid-tier implementation, multi-file edits, and running tests/linters"
+      "thinking": "high"
     },
     "reviewer": {
-      "inheritModel": true,
       "thinking": "high",
-      "tools": ["read", "grep", "find", "ls", "bash"],
-      "description": "Frontier-model independent code review"
+      "tools": ["read", "grep", "find", "ls", "bash"]
     },
     "security-reviewer": {
-      "inheritModel": true,
-      "thinking": "high",
-      "tools": ["read", "grep", "find", "ls", "bash"],
-      "description": "Frontier-model security and vulnerability audit"
+      "thinking": "medium",
+      "tools": ["read", "grep", "find", "ls", "bash"]
     }
   }
 }
