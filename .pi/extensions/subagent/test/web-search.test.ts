@@ -138,6 +138,243 @@ test("web_search counts only usable results toward max and clips only displayed 
 	assert.equal(result.content[0].text, `2 result(s) for "hello":\n\n1. Two\n   https://example.org/2\n   ${snippet}…[truncated]\n\n2. One\n   http://example.org/1`);
 });
 
+test("web_search caps retained fields and displayed snippets without splitting surrogate pairs", async (t) => {
+	const marker = "…[truncated]";
+	const unicodeTitle = `T${"🌍".repeat(130)}`;
+	const unicodeContent = `x${"🌍".repeat(1100)}`;
+	t.mock.method(globalThis, "fetch", async () => Response.json({ web: { results: [
+		{ title: "T".repeat(300), url: "https://example.org/1", description: unicodeContent },
+		{ title: unicodeTitle, url: "https://example.org/2", description: "short" },
+	] } }));
+	const host = await start();
+	const result = await host.callTool("web_search", { query: "hello", max: 2 });
+	const firstTitle = `${"T".repeat(244)}${marker}`;
+	const firstContent = `x${"🌍".repeat(1017)}${marker}`;
+	const secondTitle = `T${"🌍".repeat(121)}${marker}`;
+	assert.deepEqual(result.details, [
+		{ title: firstTitle, url: "https://example.org/1", content: firstContent },
+		{ title: secondTitle, url: "https://example.org/2", content: "short" },
+	]);
+	assert.equal(firstTitle.length, 256);
+	assert.equal(firstContent.length, 2047); // One UTF-16 slot cannot hold half a surrogate pair.
+	assert.equal(secondTitle.length, 255);
+	assert.equal(result.content[0].text, `2 result(s) for "hello":\n\n1. ${firstTitle}\n   https://example.org/1\n   x${"🌍".repeat(199)}${marker}\n\n2. ${secondTitle}\n   https://example.org/2\n   short`);
+});
+
+const braveBudget = 1024 * 1024;
+const invalidBrave = { message: "Invalid Brave Search response" };
+
+function paddedBraveBody(extra = 0) {
+	const raw = Buffer.from(JSON.stringify({ web: { results: [
+		{ title: "Bounded", url: "https://example.org/", description: "ok" },
+	] } }));
+	return Buffer.concat([raw, Buffer.alloc(braveBudget + extra - raw.length, 0x20)]);
+}
+
+function braveStream(chunks: Uint8Array[], trace: string[], onCancel?: () => void | Promise<void>) {
+	let pulls = 0;
+	return new ReadableStream<Uint8Array>({
+		pull(controller) {
+			trace.push("pull");
+			const chunk = chunks[pulls++];
+			if (chunk) controller.enqueue(chunk);
+			else controller.close();
+		},
+		cancel() {
+			trace.push("cancel");
+			return onCancel?.();
+		},
+	}, { highWaterMark: 0 });
+}
+
+function mockBraveParse(t: TestContext, trace: string[]) {
+	const original = JSON.parse;
+	return t.mock.method(JSON, "parse", (text: string) => {
+		trace.push("parse");
+		return original(text);
+	});
+}
+
+test("web_search parses an exact 1 MiB Brave body after observing EOF", async (t) => {
+	const trace: string[] = [];
+	const body = braveStream([paddedBraveBody()], trace);
+	t.mock.method(globalThis, "fetch", async () => new Response(body));
+	const host = await start();
+	const result = await host.callTool("web_search", { query: "hello" });
+	assert.deepEqual(result.details, [{ title: "Bounded", url: "https://example.org/", content: "ok" }]);
+	assert.equal(result.content[0].text, '1 result(s) for "hello":\n\n1. Bounded\n   https://example.org/\n   ok');
+	assert.equal(trace.filter(entry => entry === "pull").length, 2); // Data plus the EOF check.
+	assert.ok(!trace.includes("cancel"));
+	assert.equal(body.locked, false);
+});
+
+test("web_search decodes split UTF-8 in a Brave stream before parsing", async (t) => {
+	const raw = Buffer.from(JSON.stringify({ web: { results: [
+		{ title: "Unicode", url: "https://example.org/", description: "A🌍B" },
+	] } }));
+	const split = raw.indexOf(Buffer.from("🌍")) + 2;
+	const trace: string[] = [];
+	const body = braveStream([raw.subarray(0, split), raw.subarray(split)], trace);
+	t.mock.method(globalThis, "fetch", async () => new Response(body));
+	const host = await start();
+	const result = await host.callTool("web_search", { query: "hello" });
+	assert.deepEqual(result.details, [{ title: "Unicode", url: "https://example.org/", content: "A🌍B" }]);
+	assert.ok(result.content[0].text!.endsWith("A🌍B"));
+	assert.ok(!trace.includes("cancel"));
+	assert.equal(body.locked, false);
+});
+
+test("web_search cancels at limit-plus-one before any JSON parse", async (t) => {
+	const bytes = paddedBraveBody(1);
+	const trace: string[] = [];
+	const body = braveStream([bytes.subarray(0, braveBudget), bytes.subarray(braveBudget)], trace);
+	const parse = mockBraveParse(t, trace);
+	let requestSignal: AbortSignal | undefined;
+	t.mock.method(globalThis, "fetch", async (_input, init) => {
+		requestSignal = init?.signal as AbortSignal;
+		return new Response(body);
+	});
+	const host = await start();
+	await assert.rejects(host.callTool("web_search", { query: "hello" }), invalidBrave);
+	assert.equal(parse.mock.callCount(), 0);
+	assert.equal(trace.at(-1), "cancel");
+	assert.ok(!trace.includes("parse"));
+	assert.equal(body.locked, false);
+	assert.deepEqual(getEventListeners(requestSignal!, "abort"), []);
+});
+
+for (const [cleanup, onCancel] of [
+	["rejected", () => Promise.reject(new Error("private cleanup: test-token"))],
+	["pending", () => new Promise<void>(() => {})],
+] as const) {
+	test(`web_search safely cancels an over-budget Brave chunk with ${cleanup} cleanup`, { timeout: 2000 }, async (t) => {
+		const trace: string[] = [];
+		const body = braveStream([paddedBraveBody(1)], trace, onCancel);
+		const parse = mockBraveParse(t, trace);
+		t.mock.method(globalThis, "fetch", async () => new Response(body));
+		const host = await start();
+		await assert.rejects(host.callTool("web_search", { query: "hello" }), invalidBrave);
+		assert.equal(parse.mock.callCount(), 0);
+		assert.equal(trace.at(-1), "cancel");
+		assert.equal(body.locked, false);
+	});
+}
+
+test("web_search rejects a missing Brave body without parsing", async (t) => {
+	const trace: string[] = [];
+	const parse = mockBraveParse(t, trace);
+	t.mock.method(globalThis, "fetch", async () => new Response(null));
+	const host = await start();
+	await assert.rejects(host.callTool("web_search", { query: "hello" }), invalidBrave);
+	assert.equal(parse.mock.callCount(), 0);
+});
+
+test("web_search hides malformed Brave JSON and provider diagnostics", async (t) => {
+	t.mock.method(globalThis, "fetch", async () => new Response('{"web":test-token/private'));
+	const host = await start();
+	await assert.rejects(host.callTool("web_search", { query: "hello" }), invalidBrave);
+});
+
+test("web_search turns a Brave stream read failure into only the safe error", async (t) => {
+	const trace: string[] = [];
+	const body = new ReadableStream<Uint8Array>({
+		pull(controller) {
+			trace.push("pull");
+			controller.error(new Error("private read failure: test-token"));
+		},
+		cancel() { trace.push("cancel"); },
+	}, { highWaterMark: 0 });
+	const parse = mockBraveParse(t, trace);
+	t.mock.method(globalThis, "fetch", async () => new Response(body));
+	const host = await start();
+	await assert.rejects(host.callTool("web_search", { query: "hello" }), invalidBrave);
+	assert.equal(parse.mock.callCount(), 0);
+	assert.equal(body.locked, false);
+});
+
+for (const failure of ["abort", "timeout"] as const) {
+	test(`web_search preserves Brave ${failure} without parsing or fallback`, { timeout: 2000 }, async (t) => {
+		const caller = new AbortController();
+		if (failure === "timeout") process.env.WEBSEARCH_TIMEOUT_MS = "20";
+		const trace: string[] = [];
+		const body = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				trace.push("pull");
+				const timer = setTimeout(() => controller.error(new Error("late private read: test-token")), 1000);
+				t.after(() => clearTimeout(timer));
+				if (failure === "abort") queueMicrotask(() => caller.abort());
+			},
+			cancel() {
+				trace.push("cancel");
+				return new Promise<void>(() => {});
+			},
+		}, { highWaterMark: 0 });
+		const parse = mockBraveParse(t, trace);
+		const request = t.mock.method(globalThis, "fetch", async () => new Response(body));
+		const host = await start(caller.signal);
+		await assert.rejects(host.callTool("web_search", { query: "hello" }), { name: failure === "abort" ? "AbortError" : "TimeoutError" });
+		assert.equal(request.mock.callCount(), 1);
+		assert.equal(parse.mock.callCount(), 0);
+		assert.ok(trace.includes("cancel"));
+		assert.equal(body.locked, false);
+		assert.deepEqual(getEventListeners(request.mock.calls[0].arguments[1]!.signal!, "abort"), []);
+	});
+}
+
+test("web_search rejects unsafe destinations before counting max and emits parsed URLs", async (t) => {
+	const origin = "https://example.org/";
+	const exact = origin + "x".repeat(2048 - origin.length);
+	const tooLong = exact + "x";
+	const valid = "HTTPS://EXAMPLE.ORG:443/valid";
+	const rejected = [
+		"https://user@example.org/",
+		"https://:pass@example.org/",
+		"https://user:pass@example.org/",
+		"https://[",
+		"file:///tmp/private",
+		"javascript:alert(1)",
+		"/relative",
+		tooLong,
+	];
+	assert.equal(new URL(exact).href.length, 2048);
+	assert.equal(new URL(tooLong).href.length, 2049);
+	const request = t.mock.method(globalThis, "fetch", async () => Response.json({
+		web: { results: [
+			...rejected.map(url => ({ title: "Rejected", url })),
+			{ title: "Exact", url: exact },
+			{ title: "Valid", url: valid },
+			{ title: "Extra", url: "https://example.org/extra" },
+		] },
+	}));
+	const host = await start();
+	const result = await host.callTool("web_search", { query: "hello", max: 2 });
+	assert.equal(request.mock.callCount(), 1);
+	assert.deepEqual(result.details, [
+		{ title: "Exact", url: exact, content: "" },
+		{ title: "Valid", url: "https://example.org/valid", content: "" },
+	]);
+	const text = result.content[0].text!;
+	for (const url of rejected) assert.ok(!text.includes(url), `leaked ${url}`);
+	assert.ok(text.includes(exact));
+	assert.ok(text.includes("https://example.org/valid"));
+});
+
+test("web_search treats an array containing only unsafe destinations as empty", async (t) => {
+	const request = t.mock.method(globalThis, "fetch", async () => Response.json({
+		web: { results: [
+			{ url: "https://user:pass@example.org/" },
+			{ url: "https://[" },
+			{ url: "file:///tmp/private" },
+			{ url: "https://example.org/" + "x".repeat(2048) },
+		] },
+	}));
+	const host = await start();
+	const result = await host.callTool("web_search", { query: "hello" });
+	assert.equal(request.mock.callCount(), 1);
+	assert.equal(result.content[0].text, "No web results for: hello");
+	assert.deepEqual(result.details, []);
+});
+
 test("web_fetch stays keyless and falls back from Jina to the original URL without Brave headers", async (t) => {
 	delete process.env.BRAVE_API_KEY;
 	const request = t.mock.method(globalThis, "fetch", async () => new Response("", { status: 503 }));
@@ -477,6 +714,224 @@ for (const provider of ["direct", "jina"]) {
 		assert.deepEqual(request.mock.calls.map(({ arguments: [input] }) => String(input)), [provider === "jina" ? reader : target]);
 	});
 }
+
+for (const provider of ["direct", "jina"] as const) {
+	test(`web_fetch rejects unsafe ${provider} Markdown destinations but retains labels and ordinary text`, async (t) => {
+		const origin = "https://example.org/";
+		const exact = origin + "x".repeat(2048 - origin.length);
+		const tooLong = exact + "x";
+		const safe = "https://safe.example/ok";
+		const angle = "https://angle.example/?a=1&amp;b=2";
+		const headingDestination = "https://heading:secret@example.org/";
+		const rejected: Array<[string, string]> = [
+			["Username", "https://user@example.org/"],
+			["Password", "https://:pass@example.org/"],
+			["Both", "https://user:pass@example.org/"],
+			["Malformed", "https://["],
+			["File", "file:///tmp/private"],
+			["Javascript", "javascript:alert(1)"],
+			["Relative", "/relative"],
+			["Too long", tooLong],
+		];
+		const ordinary = [
+			"Prose (https://user:pass@prose.example/) and https://user:pass@bare.example/",
+			"`[Code](https://user:pass@code.example/)`",
+			"```md\n[Fenced](https://user:pass@fenced.example/)\n```",
+			"![Image](https://user:pass@image.example/)",
+			"[Reference][id]",
+			"<https://user:pass@autolink.example/>",
+		];
+		const raw = `# [Heading](${headingDestination})\n${rejected.map(([label, url]) => `[${label}](${url})`).join("\n")}\n[Valid](${safe})\n[Exact](${exact})\n[Angle](<${angle}> \"Title\")\n${ordinary.join("\n")}`;
+		const request = t.mock.method(globalThis, "fetch", async () => new Response(raw));
+		const host = await start();
+		const result = await host.callTool("web_fetch", { url: target, provider });
+		const page = result.details as { title: string; content: string; links: string[] };
+		const text = result.content[0].text!;
+		assert.equal(request.mock.callCount(), 1);
+		assert.equal(String(request.mock.calls[0].arguments[0]), provider === "jina" ? reader : target);
+		assert.equal(page.title, "Heading");
+		assert.deepEqual(page.links, [safe, exact, "https://angle.example/?a=1&b=2"]);
+		for (const [label, url] of rejected) {
+			assert.ok(page.content.includes(label), `missing label ${label}`);
+			assert.ok(!page.content.includes(url), `leaked ${url} in content`);
+			assert.ok(!text.includes(url), `leaked ${url} in text`);
+		}
+		assert.ok(!page.content.includes(headingDestination));
+		assert.ok(!text.includes(headingDestination));
+		assert.ok(page.content.includes(`[Valid](${safe})`));
+		assert.ok(page.content.includes(`[Exact](${exact})`));
+		assert.ok(page.content.includes(`[Angle](<${angle}> \"Title\")`));
+		for (const text of ordinary) assert.ok(page.content.includes(text), `changed ordinary text: ${text}`);
+		assert.ok(text.endsWith(`Linked pages:\n- ${[safe, exact, "https://angle.example/?a=1&b=2"].join("\n- ")}`));
+	});
+
+	test(`web_fetch rejected ${provider} Markdown destinations do not consume link slots`, async (t) => {
+		const links = Array.from({ length: 20 }, (_, i) => `https://example.org/${i}`);
+		const credential = "https://user:pass@example.org/";
+		const raw = `[Bad](${credential})\n${links.map(url => `[Link](${url})`).join("\n")}\n[Extra](https://example.org/extra)`;
+		const request = t.mock.method(globalThis, "fetch", async () => new Response(raw));
+		const host = await start();
+		const result = await host.callTool("web_fetch", { url: target, provider });
+		const page = result.details as { content: string; links: string[] };
+		assert.equal(request.mock.callCount(), 1);
+		assert.deepEqual(page.links, links);
+		assert.ok(page.content.includes("Bad"));
+		assert.ok(!page.content.includes(credential));
+		assert.ok(result.content[0].text!.endsWith(`Linked pages:\n- ${links.join("\n- ")}`));
+	});
+}
+
+for (const provider of ["direct", "jina"] as const) {
+	test(`web_fetch normalizes ${provider} Markdown punctuation escapes before URL validation`, async (t) => {
+		const escapedCredential = String.raw`https://user\:pass@example.org/`;
+		const escapedAt = String.raw`https://user:pass\@example.org/`;
+		const escapedSafe = String.raw`https://safe.example/a\?b=1`;
+		const raw = `[Bad](${escapedCredential})\n[Also bad](${escapedAt})\n[Good](${escapedSafe})`;
+		const request = t.mock.method(globalThis, "fetch", async () => new Response(raw));
+		const host = await start();
+		const result = await host.callTool("web_fetch", { url: target, provider });
+		const page = result.details as { content: string; links: string[] };
+		const text = result.content[0].text!;
+		assert.equal(request.mock.callCount(), 1);
+		assert.deepEqual(page.links, ["https://safe.example/a?b=1"]);
+		assert.equal(page.content, `Bad\nAlso bad\n[Good](${escapedSafe})`);
+		for (const rejected of [escapedCredential, escapedAt, "https://user:pass@example.org/"]) {
+			assert.ok(!page.content.includes(rejected), `leaked ${rejected} in content`);
+			assert.ok(!text.includes(rejected), `leaked ${rejected} in text`);
+		}
+	});
+
+	test(`web_fetch never creates ${provider} links from a rewritten label`, async (t) => {
+		const inner = "[Inner](https://inner.example/)";
+		const credential = "https://user:pass@outer.example/";
+		const after = "https://after.example/";
+		const raw = `[ ${inner} ](${credential})\n[After](${after})`;
+		t.mock.method(globalThis, "fetch", async () => new Response(raw));
+		const host = await start();
+		const result = await host.callTool("web_fetch", { url: target, provider });
+		const page = result.details as { content: string; links: string[] };
+		assert.deepEqual(page.links, [after]);
+		assert.ok(page.content.includes(inner));
+		assert.ok(!page.content.includes(credential));
+		assert.ok(!result.content[0].text!.includes(credential));
+	});
+
+	test(`web_fetch distinguishes ${provider} multi-backtick spans from fences`, async (t) => {
+		const raw = "```[Code](https://code.example/)```\n[After](https://after.example/)";
+		t.mock.method(globalThis, "fetch", async () => new Response(raw));
+		const host = await start();
+		const result = await host.callTool("web_fetch", { url: target, provider });
+		assert.deepEqual(result.details, { title: "example.org", content: raw, links: ["https://after.example/"] });
+	});
+
+	test(`web_fetch does not pair ${provider} code spans across paragraph blocks`, async (t) => {
+		const credential = "https://user:pass@code.example/";
+		const raw = "`Unclosed\n\n[Bad](" + credential + ")\n\n`";
+		t.mock.method(globalThis, "fetch", async () => new Response(raw));
+		const host = await start();
+		const result = await host.callTool("web_fetch", { url: target, provider });
+		assert.deepEqual(result.details, { title: "example.org", content: "`Unclosed\n\nBad\n\n`", links: [] });
+		assert.ok(!result.content[0].text!.includes(credential));
+	});
+
+	for (const [lineEnding, eol] of [["LF", "\n"], ["CRLF", "\r\n"], ["lone CR", "\r"]] as const) {
+		test(`web_fetch does not pair ${provider} code spans across ${lineEnding} heading or fence blocks`, async (t) => {
+			const headingCredential = "https://user:pass@heading.example/";
+			const fenceCredential = "https://user:pass@fence.example/";
+			const raw = ["`Unclosed", "# Heading", `[Bad](${headingCredential})`, "`", "",
+				"`Unclosed", "```md", "code", "```", `[Also bad](${fenceCredential})`, "`"].join(eol);
+			t.mock.method(globalThis, "fetch", async () => new Response(raw));
+			const host = await start();
+			const result = await host.callTool("web_fetch", { url: target, provider });
+			const content = ["`Unclosed", "# Heading", "Bad", "`", "",
+				"`Unclosed", "```md", "code", "```", "Also bad", "`"].join(eol);
+			assert.deepEqual(result.details, { title: "Heading", content, links: [] });
+			assert.ok(!result.content[0].text!.includes(headingCredential));
+			assert.ok(!result.content[0].text!.includes(fenceCredential));
+		});
+	}
+
+	for (const [lineEnding, eol] of [["LF", "\n"], ["CRLF", "\r\n"], ["lone CR", "\r"]] as const) {
+		test(`web_fetch preserves ${provider} indented code and parses following links with ${lineEnding} endings`, async (t) => {
+			const code = "    [Code](https://user:pass@code.example/)";
+			const badUrl = "https://user:pass@after-code.example/";
+			const goodUrl = "https://good.example/";
+			const afterUrl = "https://after.example/";
+			const good = `[Good](${goodUrl} ${eol}"Title")`;
+			const raw = ["# Heading", code, `[Bad](${badUrl})`, good, `[After](${afterUrl})`].join(eol);
+			const request = t.mock.method(globalThis, "fetch", async () => new Response(raw));
+			const host = await start();
+			const result = await host.callTool("web_fetch", { url: target, provider });
+			const content = ["# Heading", code, "Bad", good, `[After](${afterUrl})`].join(eol);
+			assert.deepEqual(result.details, { title: "Heading", content, links: [goodUrl, afterUrl] });
+			const text = result.content[0].text!;
+			assert.ok(text.includes(code), "changed the indented-code literal");
+			assert.ok(!text.includes(badUrl), "leaked a rejected destination after indented code");
+			assert.ok(text.endsWith(`Linked pages:\n- ${[goodUrl, afterUrl].join("\n- ")}`));
+			assert.equal(request.mock.callCount(), 1);
+		});
+
+		test(`web_fetch strips ${provider} oversized Markdown heading trailers with ${lineEnding} endings`, async (t) => {
+			process.env.WEB_FETCH_MAX_CHARS = "100";
+			const heading = "T".repeat(101);
+			t.mock.method(globalThis, "fetch", async () => new Response(`# ${heading}${eol}Useful paragraph`));
+			const host = await start();
+			const result = await host.callTool("web_fetch", { url: target, provider });
+			assert.deepEqual(result.details, { title: heading, content: "Useful paragraph", links: [] });
+			assert.equal(result.content[0].text, `# ${heading}\n\nUseful paragraph`);
+		});
+	}
+
+	test(`web_fetch treats ${provider} backslashes literally inside code spans`, async (t) => {
+		const raw = "`\\` `[Code](https://code.example/)`";
+		t.mock.method(globalThis, "fetch", async () => new Response(raw));
+		const host = await start();
+		const result = await host.callTool("web_fetch", { url: target, provider });
+		assert.deepEqual(result.details, { title: "example.org", content: raw, links: [] });
+	});
+
+	for (const [kind, raw, preview] of [
+		["code span", "`[Code](https://code.example/)`\n[After](https://after.example/)", "`[Code](https://code.example/)"],
+		["fenced code", "```md\n[Code](https://code.example/)\n```\n[After](https://after.example/)", "```md\n[Code](https://code.example/)"],
+	] as const) {
+		test(`web_fetch preserves a clipped ${provider} Markdown ${kind}`, async (t) => {
+			process.env.WEB_FETCH_MAX_CHARS = String(preview.length);
+			t.mock.method(globalThis, "fetch", async () => new Response(raw));
+			const host = await start();
+			const result = await host.callTool("web_fetch", { url: target, provider });
+			assert.deepEqual(result.details, { title: "example.org", content: `${preview}\n…[truncated]`, links: [] });
+			assert.equal(result.content[0].text, `# example.org\n\n${preview}\n…[truncated]`);
+		});
+	}
+}
+
+const malformedPages = [
+	["brackets", "[".repeat(pageBudget + 1)],
+	["backticks", "`".repeat(pageBudget + 1)],
+	["nested parentheses", "[x](".repeat(Math.ceil((pageBudget + 1) / 4)).slice(0, pageBudget + 1)],
+	["malformed angle destinations", "[a](<".repeat(Math.ceil(pageBudget / 5)).slice(0, pageBudget - 2) + ">z"],
+] as const;
+for (const provider of ["direct", "jina"] as const) {
+	for (const [kind, raw] of malformedPages) {
+		test(`web_fetch bounds large ordinary malformed ${provider} Markdown with ${kind}`, { timeout: 10_000 }, async (t) => {
+			const request = t.mock.method(globalThis, "fetch", async () => new Response(raw));
+			const host = await start();
+			const result = await host.callTool("web_fetch", { url: target, provider });
+			const content = `${raw.slice(0, 12_000)}\n…[truncated]`;
+			assert.deepEqual(result.details, { title: "example.org", content, links: [] });
+			assert.equal(result.content[0].text, `# example.org\n\n${content}`);
+			assert.equal(request.mock.callCount(), 1);
+		});
+	}
+}
+
+test("web_fetch rejects an overlong destination target before I/O", async (t) => {
+	const request = t.mock.method(globalThis, "fetch", async () => new Response("page body"));
+	const host = await start();
+	const url = "https://example.org/" + "x".repeat(2048);
+	await assert.rejects(host.callTool("web_fetch", { url, provider: "direct" }), /HTTP\(S\)/);
+	assert.equal(request.mock.callCount(), 0);
+});
 
 function failedResponse(status: number, trace: string[], onCancel: (() => void | Promise<void>) | null) {
 	if (!onCancel) return new Response(null, { status });
