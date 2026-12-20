@@ -311,6 +311,19 @@ for (const failure of ["abort", "timeout", "read error"]) {
 }
 
 for (const provider of ["direct", "jina"]) {
+	for (const length of [53_000, 101]) {
+		test(`web_fetch reserves a small ${provider} body budget after a ${length}-character Markdown heading`, async (t) => {
+			process.env.WEB_FETCH_MAX_CHARS = "100";
+			const heading = "T".repeat(length);
+			t.mock.method(globalThis, "fetch", async () => new Response(`# ${heading}\nUseful paragraph`));
+			const host = await start();
+			const result = await host.callTool("web_fetch", { url: target, provider });
+			const title = heading.slice(0, 256);
+			assert.deepEqual(result.details, { title, content: "Useful paragraph", links: [] });
+			assert.equal(result.content[0].text, `# ${title}\n\nUseful paragraph`);
+		});
+	}
+
 	test(`web_fetch keeps a readable ${provider} preview after a 53,000-character title`, async (t) => {
 		const title = "T".repeat(53_000);
 		const raw = provider === "direct" ? `<html><title>${title}</title><p>Useful paragraph</p>`
@@ -421,6 +434,16 @@ test("web_fetch keeps all 20 HTML links visible alongside a large multibyte prev
 	assert.match(page.content, /^文+\n…\[truncated\]$/);
 });
 
+test("web_fetch keeps all 20 Markdown heading links visible alongside a large preview", async (t) => {
+	const links = Array.from({ length: 20 }, (_, i) => `${target}/${i}/`.padEnd(2048, "x"));
+	const heading = links.map(url => `[Link](${url})`).join(" ");
+	t.mock.method(globalThis, "fetch", async () => new Response(`# ${heading}\n${"文".repeat(12_000)}`));
+	const host = await start();
+	const result = await host.callTool("web_fetch", { url: target, provider: "jina" });
+	assert.deepEqual((result.details as { links: string[] }).links, links);
+	assert.ok(result.content[0].text!.endsWith(`Linked pages:\n- ${links.join("\n- ")}`));
+});
+
 test("web_fetch extracts only complete anchors in the bounded HTML prefix", async (t) => {
 	const raw = '<a href="before">Before</a>'.padEnd(pageBudget - 16, " ") + '<a href="broken" title="cut"><a href="after">';
 	const page = await checkHtmlLinks(t, raw, ["https://example.org/before"]);
@@ -428,6 +451,21 @@ test("web_fetch extracts only complete anchors in the bounded HTML prefix", asyn
 });
 
 for (const provider of ["direct", "jina"]) {
+	test(`web_fetch keeps complete ${provider} Markdown heading links before body links`, async (t) => {
+		const paper = target.padEnd(302, "x");
+		const second = `${target}/second`;
+		const body = `Useful paragraph\n[Second](${second})`;
+		t.mock.method(globalThis, "fetch", async () => new Response(`# [Full paper](${paper})\n${body}`));
+		const host = await start();
+		const result = await host.callTool("web_fetch", { url: target, provider });
+		const page = result.details as { title: string; content: string; links: string[] };
+		assert.deepEqual(page.links, [paper, second]);
+		assert.match(page.title, /Full paper/);
+		assert.doesNotMatch(page.title, /https:/);
+		assert.equal(page.content, body);
+		assert.equal(result.content[0].text, `# ${page.title}\n\n${body}\n\nLinked pages:\n- ${paper}\n- ${second}`);
+	});
+
 	test(`web_fetch preserves ${provider} Markdown links`, async (t) => {
 		const raw = '[Link](https://other.example/?a=1&amp;b=2) <a href="ignored">';
 		const request = t.mock.method(globalThis, "fetch", async () => new Response(raw));

@@ -242,19 +242,24 @@ function markdownLinks(content: string) {
 	return [...links];
 }
 
-function markdownPage(raw: string) {
-	let title = "";
+function markdownPage(raw: string, limit: number) {
 	// Omit oversized Markdown destinations before they can crowd out the text or be clipped.
-	const markdown = raw.replace(/\((https?:\/\/[^)\s]+)\)?/g, (match, href) => {
+	const destination = /\((https?:\/\/[^)\s]+)\)?/g;
+	const markdown = raw.replace(destination, (match, href) => {
 		const url = markdownUrl(href);
 		return url && url.href.length > MAX_LINK_CHARS ? "" : match;
 	});
-	const body = markdown.replace(/^#[ \t]+(.+)$/m, (heading, text) => {
-		title = text.trim();
-		// Keep ordinary Markdown intact, but don't repeat an oversized heading in full.
-		return heading.length > MAX_TITLE_CHARS + 2 ? `# ${prefix(title, MAX_TITLE_CHARS)}…[truncated]` : heading;
-	});
-	return { title, body };
+	const heading = /^#[ \t](.+)(?:\r?\n)?/m.exec(markdown);
+	const title = heading?.[1].trim() ?? "";
+	// Keep ordinary Markdown intact unless repeating the heading would crowd out the body.
+	if (heading && (heading[1].length > MAX_TITLE_CHARS || heading[0].length >= limit)) {
+		const body = markdown.slice(0, heading.index) + markdown.slice(heading.index + heading[0].length);
+		// Scan the same preview in document order, including the complete omitted heading.
+		const end = heading.index < limit ? limit + heading[0].length : limit;
+		const links = markdownLinks(markdown.slice(0, end));
+		return { title: title.replace(destination, ""), body, links };
+	}
+	return { title, body: markdown, links: markdownLinks(markdown.slice(0, limit)) };
 }
 
 function formatPage({ title, content, links }: FetchResult) {
@@ -267,15 +272,15 @@ async function fetchPage(target: URL, reader: boolean, signal: AbortSignal): Pro
 	checkHttpStatus(response, reader ? "Jina Reader" : "Direct fetch");
 	const { raw, truncated } = await readPage(response.body, signal);
 	const html = !reader && (/html/i.test(response.headers.get("content-type") ?? "") || /<html[\s>]/i.test(raw));
-	const parsed = html ? htmlPage(raw) : markdownPage(raw);
-	const { title, body } = parsed;
 	const limit = Math.min(12_000, positiveInt(process.env.WEB_FETCH_MAX_CHARS, 12_000));
+	const parsed = html ? htmlPage(raw) : markdownPage(raw, limit);
+	const { title, body } = parsed;
 	const marker = "\n…[truncated]";
 	const content = truncated || body.length > limit ? prefix(body, limit) + marker : body;
-	const links = "anchors" in parsed ? htmlLinks(parsed, response.url || target) : markdownLinks(content);
+	const links = "anchors" in parsed ? htmlLinks(parsed, response.url || target) : parsed.links;
 	const page = { title: prefix(title || target.hostname, MAX_TITLE_CHARS), content, links };
-	// Reserve space for every HTML link rather than losing the last ones to truncateHead.
-	if (html && Buffer.byteLength(formatPage(page)) > DEFAULT_MAX_BYTES) {
+	// Reserve space for every link rather than losing the last ones to truncateHead.
+	if (Buffer.byteLength(formatPage(page)) > DEFAULT_MAX_BYTES) {
 		const budget = DEFAULT_MAX_BYTES - Buffer.byteLength(formatPage({ ...page, content: marker }));
 		page.content = new TextDecoder().decode(Buffer.from(content).subarray(0, budget), { stream: true }) + marker;
 	}
