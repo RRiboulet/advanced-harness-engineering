@@ -16,7 +16,8 @@
       ".pi/extensions/review.ts",
       ".pi/extensions/session-cost/index.ts",
       ".pi/extensions/todos.ts",
-      ".pi/extensions/subagent/index.ts"
+      ".pi/extensions/subagent/index.ts",
+      ".pi/extensions/web-search.ts"
     ],
     "skills": [
         "skills/architect",
