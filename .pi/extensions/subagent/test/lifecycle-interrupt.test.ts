@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { ORCHESTRATION_EVENTS, subscribeOrchestrationEvent } from "../../orchestrator/events.ts";
 import { type RunRecord } from "../index.ts";
 import { waitFor } from "./helpers.ts";
-import { withHarness } from "./lifecycle-harness.ts";
+import { waitForRunStatus, withHarness } from "./lifecycle-harness.ts";
 
 test("subagent_interrupt sends RPC abort and records interruptRequestedAt when unconfirmed", async () => {
 	await withHarness({ interruptConfirmMs: "200" }, async (h) => {
@@ -48,7 +48,7 @@ test("subagent_interrupt confirms once the RPC child emits agent_settled(aborted
 		assert.match(interrupted.text, new RegExp(`Subagent ${run.id} interrupted\\.`));
 		assert.match(interrupted.text, /subagent_cancel/);
 
-		const stored = (await h.readRuns())[0];
+		const stored = await waitForRunStatus(h, "interrupted");
 		assert.equal(stored.status, "interrupted");
 		assert.equal(stored.interrupts, 1);
 		assert.ok(stored.interruptedAt);

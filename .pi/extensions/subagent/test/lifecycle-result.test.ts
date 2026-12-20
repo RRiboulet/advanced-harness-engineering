@@ -107,9 +107,11 @@ test("settling a run emits ORCHESTRATION_EVENTS.runSettled with status and usage
 		});
 		await h.completeRun(run, { output: "done" });
 
-		const settledEvent = h.events.find(
+		const findSettledEvent = () => h.events.find(
 			(ev) => ev.channel === ORCHESTRATION_EVENTS.runSettled && (ev.data as RunSettledPayload).runId === run.id,
 		);
+		await waitFor(() => findSettledEvent() !== undefined);
+		const settledEvent = findSettledEvent();
 		assert.ok(settledEvent, "runSettled event must be emitted");
 		const payload = settledEvent.data as RunSettledPayload;
 		assert.equal(payload.status, "completed");

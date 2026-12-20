@@ -319,8 +319,8 @@ test("auto-capture posts checkpoint and blocker entries on runSettled, planSettl
 		},
 	});
 
-	// Allow async postWorklogEntry promises triggered by synchronous event emit to settle.
-	await new Promise((resolve) => setTimeout(resolve, 50));
+	// Session shutdown drains the capture queue without deleting persisted entries.
+	await host.fire("session_shutdown", {});
 
 	const read = await readWorklogEntries(registryDir, { runId: "run-auto", peek: true });
 	assert.equal(read.entries.length, 4);
