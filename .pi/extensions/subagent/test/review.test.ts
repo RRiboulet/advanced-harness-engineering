@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
+import { DELEGATION_CONFIG_ENV, DELEGATION_ENV } from "../../orchestrator/delegation.ts";
 import {
 	ORCHESTRATION_EVENTS,
 	publishOrchestrationEvent,
@@ -31,7 +32,7 @@ import {
 } from "../../orchestrator/events.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
 import { createFakeHost } from "./fake-pi.ts";
-import { waitFor } from "./helpers.ts";
+import { waitFor, withEnv } from "./helpers.ts";
 import { waitForRunStatus, withHarness } from "./lifecycle-harness.ts";
 
 const SPECIFIER = new URL("../../review.ts", import.meta.url).href;
@@ -393,7 +394,11 @@ test("/review notifies with an error when no subagent dispatcher is registered",
 
 test("reviewExtension + orchestrator delegation marks reviewVerified when dispatched reviewer run settles", async () => {
 	const reviewExtension = await loadReviewExtension();
-	await withTempDir(async (cwd) => {
+	await withTempDir((cwd) => withEnv({
+		PI_CODING_AGENT_DIR: path.join(cwd, ".test-agent-dir"),
+		[DELEGATION_CONFIG_ENV]: undefined,
+		[DELEGATION_ENV]: "enforce",
+	}, async () => {
 		await mkdir(path.join(cwd, ".pi"), { recursive: true });
 		const host = createFakeHost({
 			cwd,
@@ -522,7 +527,7 @@ test("reviewExtension + orchestrator delegation marks reviewVerified when dispat
 			await host.fire("tool_call", { toolName: "bash", input: { command: "git commit -m 'follow-up'" } }),
 			undefined,
 		);
-	});
+	}));
 });
 
 test("subagent extension handles ORCHESTRATION_EVENTS.subagentDispatch and emits runStarted/runSettled", async () => {
