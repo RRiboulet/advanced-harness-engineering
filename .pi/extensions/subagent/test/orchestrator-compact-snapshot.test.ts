@@ -30,7 +30,7 @@ import { todoDirectory } from "../../orchestrator/todo-state.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
 import { WORKLOG_TOOL } from "../../orchestrator/worklog-runtime.ts";
 import { createFakeHost } from "./fake-pi.ts";
-import { withEnv } from "./helpers.ts";
+import { withEnv, withTempAgentDir } from "./helpers.ts";
 
 type Entry = Record<string, unknown>;
 
@@ -231,7 +231,7 @@ test("session_before_compact and session_compact handlers are registered", async
 });
 
 test("session_before_compact invokes the configured explore model with compact-snapshot state and records usage", async () => {
-	await withTempDir(async (cwd) => {
+	await withTempAgentDir(() => withTempDir(async (cwd) => {
 		const todosDir = path.join(cwd, "todos");
 		await mkdir(todosDir, { recursive: true });
 		await writeTodo(todosDir, "bbbbbbbb", "wire cheap compaction");
@@ -314,7 +314,7 @@ test("session_before_compact invokes the configured explore model with compact-s
 			assert.equal(host.usageEntries[0]!.model, "model_service.models.1adp-deepseek-4-1-flash");
 			assert.deepEqual(host.usageEntries[0]!.usage, fakeUsage);
 		});
-	});
+	}));
 });
 
 test("session_before_compact returns undefined when the cheap model is missing or completion throws", async () => {

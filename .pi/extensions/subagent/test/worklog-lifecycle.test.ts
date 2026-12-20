@@ -30,7 +30,7 @@ import {
 	registerWorklogRuntime,
 } from "../../orchestrator/worklog-runtime.ts";
 import { createFakeHost } from "./fake-pi.ts";
-import { withEnv } from "./helpers.ts";
+import { waitFor, withEnv } from "./helpers.ts";
 
 function gitIn(dir: string, ...args: string[]): string {
 	return execFileSync("git", args, { cwd: dir, encoding: "utf8" });
@@ -470,7 +470,7 @@ test("seenTaggedTodo latch via todo-changed and tag-scoped filtering ignores unr
 		id: "tagged-1",
 		status: "open",
 	});
-	await new Promise((resolve) => setTimeout(resolve, 30));
+	await waitFor(async () => (await getWorklogMeta(registryDir, "run-tagged"))?.seenTaggedTodo === true);
 
 	const metaAfterCreate = await getWorklogMeta(registryDir, "run-tagged");
 	assert.equal(metaAfterCreate?.seenTaggedTodo, true);

@@ -16,12 +16,40 @@
 
 set -euo pipefail
 
-PI_ROOT="${PI_GLOBAL_ROOT:-$(npm root -g)}/@earendil-works/pi-coding-agent"
+GLOBAL_ROOT="${PI_GLOBAL_ROOT:-$(npm root -g)}"
+PI_ROOT="$GLOBAL_ROOT/@earendil-works/pi-coding-agent"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 
 if [[ ! -d "$PI_ROOT" ]]; then
 	echo "error: pi-coding-agent not found at $PI_ROOT" >&2
 	echo "       set PI_GLOBAL_ROOT to override 'npm root -g'" >&2
+	exit 1
+fi
+
+# npm may nest pi's dependencies inside pi-coding-agent or flatten them beside
+# it in the global root. Resolve every target before creating any links so an
+# incomplete installation cannot leave a partially linked, dangling tree.
+dependencies=(
+	"@earendil-works/pi-ai"
+	"@earendil-works/pi-tui"
+	"typebox"
+)
+targets=()
+missing=0
+for name in "${dependencies[@]}"; do
+	nested="$PI_ROOT/node_modules/$name"
+	flat="$GLOBAL_ROOT/$name"
+	if [[ -d "$nested" ]]; then
+		targets+=("$nested")
+	elif [[ -d "$flat" ]]; then
+		targets+=("$flat")
+	else
+		echo "error: $name not found at $nested or $flat" >&2
+		missing=1
+	fi
+done
+if (( missing )); then
+	echo "error: no links created; complete the global pi installation or set PI_GLOBAL_ROOT" >&2
 	exit 1
 fi
 
@@ -34,6 +62,6 @@ link() {
 }
 
 link "$PI_ROOT" "@earendil-works/pi-coding-agent"
-link "$PI_ROOT/node_modules/@earendil-works/pi-ai" "@earendil-works/pi-ai"
-link "$PI_ROOT/node_modules/@earendil-works/pi-tui" "@earendil-works/pi-tui"
-link "$PI_ROOT/node_modules/typebox" "typebox"
+for i in "${!dependencies[@]}"; do
+	link "${targets[$i]}" "${dependencies[$i]}"
+done
