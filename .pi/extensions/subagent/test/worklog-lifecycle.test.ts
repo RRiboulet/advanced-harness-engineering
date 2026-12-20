@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 
+import { DELEGATION_CONFIG_ENV, DELEGATION_ENV } from "../../orchestrator/delegation.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
 import { ORCHESTRATION_EVENTS } from "../../orchestrator/events.ts";
 import { resolveWorkspaceScope } from "../../orchestrator/workspace.ts";
@@ -29,6 +30,7 @@ import {
 	registerWorklogRuntime,
 } from "../../orchestrator/worklog-runtime.ts";
 import { createFakeHost } from "./fake-pi.ts";
+import { waitFor, withEnv } from "./helpers.ts";
 
 function gitIn(dir: string, ...args: string[]): string {
 	return execFileSync("git", args, { cwd: dir, encoding: "utf8" });
@@ -317,8 +319,8 @@ test("auto-capture posts checkpoint and blocker entries on runSettled, planSettl
 		},
 	});
 
-	// Allow async postWorklogEntry promises triggered by synchronous event emit to settle.
-	await new Promise((resolve) => setTimeout(resolve, 50));
+	// Session shutdown drains the capture queue without deleting persisted entries.
+	await host.fire("session_shutdown", {});
 
 	const read = await readWorklogEntries(registryDir, { runId: "run-auto", peek: true });
 	assert.equal(read.entries.length, 4);
@@ -468,7 +470,7 @@ test("seenTaggedTodo latch via todo-changed and tag-scoped filtering ignores unr
 		id: "tagged-1",
 		status: "open",
 	});
-	await new Promise((resolve) => setTimeout(resolve, 30));
+	await waitFor(async () => (await getWorklogMeta(registryDir, "run-tagged"))?.seenTaggedTodo === true);
 
 	const metaAfterCreate = await getWorklogMeta(registryDir, "run-tagged");
 	assert.equal(metaAfterCreate?.seenTaggedTodo, true);
@@ -540,7 +542,11 @@ test("live subagent runs block worklog teardown until all liveRuns settle", asyn
 	assert.equal(existsSync(path.join(registryDir, "worklog", "run-live")), false);
 });
 
-test("dual-gate teardown blocks deletion when delegation completion gate or orchestrator gate blocks", async () => {
+test("dual-gate teardown blocks deletion when delegation completion gate or orchestrator gate blocks", () => withEnv({
+	PI_CODING_AGENT_DIR: path.join(tempBase, ".test-agent-dir"),
+	[DELEGATION_CONFIG_ENV]: undefined,
+	[DELEGATION_ENV]: "enforce",
+}, async () => {
 	const { host } = createGitHost({ sessionId: "parent-dual-gate" });
 	await host.fire("session_start", {});
 	await host.callTool(WORKLOG_TOOL, { action: "start", runId: "run-dual", closing: true });
@@ -549,7 +555,7 @@ test("dual-gate teardown blocks deletion when delegation completion gate or orch
 	await host.fire("agent_before_settle", { outcome: "aborted", entries: [] });
 	assert.equal(existsSync(path.join(registryDir, "worklog", "run-dual")), true);
 
-	// Trigger delegation review gate via a settled coder child editing >= 2 files.
+	// Trigger the delegation review gate via a settled coder child editing three files.
 	const settledAt = Date.now();
 	emitOrchestration(host, ORCHESTRATION_EVENTS.runStarted, {
 		runId: "child-coder-1",
@@ -591,7 +597,7 @@ test("dual-gate teardown blocks deletion when delegation completion gate or orch
 	// Now both gates allow settlement -> MUST delete.
 	await host.fire("agent_before_settle", { outcome: "completed", entries: [] });
 	assert.equal(existsSync(path.join(registryDir, "worklog", "run-dual")), false);
-});
+}));
 
 test("readOpenTodos error fails safe and does not delete worklog on settlement", async () => {
 	const { host } = createGitHost({ sessionId: "parent-todo-err" });

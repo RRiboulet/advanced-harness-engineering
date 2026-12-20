@@ -17,6 +17,12 @@ caught here.
 node --test .pi/extensions/subagent/test/*.test.ts
 ```
 
+`setup-deps.sh` accepts both npm layouts: dependencies nested inside
+`pi-coding-agent/node_modules` or flat beside `pi-coding-agent` in the global
+root. Set `PI_GLOBAL_ROOT` to override `npm root -g`. It resolves every package
+before creating `node_modules`, so an incomplete installation fails without
+leaving partial or dangling links.
+
 No `--test-force-exit` is needed: `session_shutdown` sets a `shuttingDown` flag
 that stops RPC settlement/widget timers cleanly, so the suite drains its event
 loop and exits on its own.
@@ -74,6 +80,7 @@ regression test.
 | `tmux-config.test.ts` | the truecolor claims in `.devcontainer/shell/tmux.conf` and the two skills that describe them: that the falsified `terminal-features` sentence stays gone, that `setenv -g` is named as what flips pi, and that both skills say a config edit needs a server restart and what that restart kills |
 | `fake-pi.ts` | the fake extension host: records flags/tools/commands/shortcuts in order, dispatches events in registration order over one mutable event object (later handlers see earlier mutations; the last non-undefined result is what the double returns), records messages with delivery options and appended session entries, runs a registered tool with the host context, records `sessionManager.appendUsage` (the session's usage accounting), `pi.setModel` and `pi.setThinkingLevel` rather than applying them, and implements `pi.exec` over a real `execFile` (a timeout kills the process; `killed`/`truncated`/`128 + signal` follow pi's contract) unless a test supplies its own `exec`. `ctx.modelRegistry` is whatever the test supplies and absent by default: a model call is never invented, so the test that expects one supplies `find`/`complete` and counts the calls. It deliberately does not model pi's chained-transform composition (`before_agent_start` system-prompt chaining, `context` feedback), boundary-proposal merging, `tool_result` chaining, provider hooks, argument validation or interactive UI answers |
 | `helpers.ts` | env/temp-dir isolation and polling helpers |
+| `setup-deps.test.ts` | `setup-deps.sh` against sandboxed nested and flat global installs, plus missing-package preflight proving no repository links are created; every run uses a temporary script/repository copy |
 
 The `lifecycle-*.test.ts` files drive the real extension factory with a fake
 `ExtensionAPI`; all tmux access goes through `pi.exec`, so no tmux server or
