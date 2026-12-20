@@ -21,6 +21,13 @@ function requestSignal(signal: AbortSignal | undefined, timeoutMs: number): Abor
 	return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
+function checkHttpStatus(response: Response, provider: string) {
+	if (response.ok) return;
+	// Start cleanup before fallback, but never wait for it or mask the status.
+	void response.body?.cancel().catch(() => {});
+	throw new Error(`${provider} HTTP ${response.status}`);
+}
+
 async function searchBrave(query: string, max: number, signal?: AbortSignal): Promise<SearchItem[]> {
 	if (!query.trim()) throw new Error("A non-empty search query is required.");
 	const key = process.env.BRAVE_API_KEY?.trim();
@@ -31,7 +38,7 @@ async function searchBrave(query: string, max: number, signal?: AbortSignal): Pr
 		redirect: "error", // Never forward the subscription token to a redirect target.
 		signal: requestSignal(signal, positiveInt(process.env.WEBSEARCH_TIMEOUT_MS ?? process.env.SEARCH_TIMEOUT_MS, 15_000)),
 	});
-	if (!response.ok) throw new Error(`Brave Search HTTP ${response.status}`);
+	checkHttpStatus(response, "Brave Search");
 	// JSON.parse errors can include the raw response in their message.
 	const data = await response.json().catch((error) => {
 		if (error instanceof SyntaxError) throw new Error("Invalid Brave Search response");
@@ -88,7 +95,7 @@ function textOf(html: string): string {
 
 async function fetchPage(target: URL, reader: boolean, signal: AbortSignal): Promise<FetchResult> {
 	const response = await fetch(reader ? `https://r.jina.ai/${target}` : target, { signal });
-	if (!response.ok) throw new Error(`${reader ? "Jina Reader" : "Direct fetch"} HTTP ${response.status}`);
+	checkHttpStatus(response, reader ? "Jina Reader" : "Direct fetch");
 	const raw = await response.text();
 	const html = !reader && (/html/i.test(response.headers.get("content-type") ?? "") || /<html[\s>]/i.test(raw));
 	const title = html ? textOf(/<title[^>]*>([\s\S]*?)<\/title>/i.exec(raw)?.[1] ?? "")

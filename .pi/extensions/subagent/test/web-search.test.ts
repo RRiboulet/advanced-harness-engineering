@@ -156,6 +156,72 @@ for (const provider of [undefined, "direct", "jina"]) {
 	});
 }
 
+function failedResponse(status: number, trace: string[], onCancel: (() => void | Promise<void>) | null) {
+	if (!onCancel) return new Response(null, { status });
+	const body = new ReadableStream<Uint8Array>({
+		pull(controller) {
+			trace.push("read");
+			controller.enqueue(new TextEncoder().encode("private error page: test-token"));
+			controller.close();
+		},
+		cancel() {
+			trace.push("cancel");
+			return onCancel();
+		},
+	}, { highWaterMark: 0 }); // Only an actual read should pull the error page.
+	return new Response(body, { status });
+}
+
+for (const [cleanup, onCancel] of [
+	["successful cancellation", () => {}],
+	["missing body", null],
+	["rejected cancellation", async () => { throw new Error("private cleanup error: test-token"); }],
+	["pending cancellation", () => new Promise<void>(() => {})],
+] as const) {
+	const cancellation = onCancel ? ["cancel"] : [];
+	for (const [tool, params, origin, provider, status] of [
+		["web_search", { query: "hello" }, "https://api.search.brave.com", "Brave Search", 429],
+		["web_fetch", { url: target, provider: "jina" }, "https://r.jina.ai", "Jina Reader", 503],
+		["web_fetch", { url: target, provider: "direct" }, "https://example.org", "Direct fetch", 404],
+	] as const) {
+		test(`${provider} reports only HTTP ${status} with ${cleanup}`, { timeout: 2000 }, async (t) => {
+			const trace: string[] = [];
+			t.mock.method(globalThis, "fetch", async (input) => {
+				trace.push(new URL(String(input)).origin);
+				return failedResponse(status, trace, onCancel);
+			});
+			const host = await start();
+			await assert.rejects(host.callTool(tool, params), { message: `${provider} HTTP ${status}` });
+			assert.deepEqual(trace, [origin, ...cancellation]);
+		});
+	}
+
+	test(`web_fetch handles Jina HTTP 503 before fallback with ${cleanup}`, { timeout: 2000 }, async (t) => {
+		const trace: string[] = [];
+		t.mock.method(globalThis, "fetch", async (input) => {
+			trace.push(String(input));
+			return String(input) === reader ? failedResponse(503, trace, onCancel) : new Response("direct page");
+		});
+		const host = await start();
+		const result = await host.callTool("web_fetch", { url: target });
+		assert.deepEqual(trace, [reader, ...cancellation, target]);
+		assert.equal(result.content[0].text, "# example.org\n\ndirect page");
+		assert.deepEqual(result.details, { title: "example.org", content: "direct page", links: [] });
+	});
+}
+
+test("web_fetch skips fallback if the caller aborts during Jina error cleanup", async (t) => {
+	const controller = new AbortController();
+	const trace: string[] = [];
+	t.mock.method(globalThis, "fetch", async (input) => {
+		trace.push(String(input));
+		return failedResponse(503, trace, () => controller.abort());
+	});
+	const host = await start(controller.signal);
+	await assert.rejects(host.callTool("web_fetch", { url: target }), { message: "Jina Reader HTTP 503" });
+	assert.deepEqual(trace, [reader, "cancel"]);
+});
+
 test("web_fetch never falls back after caller cancellation", async (t) => {
 	const controller = new AbortController();
 	const request = t.mock.method(globalThis, "fetch", async () => {
