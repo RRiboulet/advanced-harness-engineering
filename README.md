@@ -98,7 +98,9 @@ in-your-own-words ──► grilling (if coupled decisions remain)
 [Web search](.pi/extensions/web-search.ts) is bundled. Set `BRAVE_API_KEY` in the environment that launches Pi, then restart Pi. Don't put the key in repository settings.
 
 - `web_search({ query, max? })` sends the query only to Brave Search. It returns up to 5 results by default (1–20). Missing credentials and Brave errors don't trigger a search with another provider.
-- `web_fetch({ url, provider? })` works without a key. By default it sends the URL to Jina Reader, then tries a direct GET on failure. Use `provider: "direct"` or set `FETCH_PROVIDER=direct` to skip Jina.
+- `web_fetch({ url, provider? })` works without a key. Set `FETCH_PROVIDER=direct` to always skip Jina Reader, even when the caller requests `provider: "jina"`. Otherwise, an explicit `provider` (`"direct"` or `"jina"`) selects only that provider.
+
+Without a `provider` argument, `FETCH_PROVIDER=jina` uses Jina only. `FETCH_PROVIDER=auto` (also unset or blank) sends the URL to Jina first, then tries the original URL directly once on failure, never after cancellation. The setting ignores case and surrounding whitespace. Invalid settings fail before any request, even with an explicit `provider`.
 
 **Migrating from `@nbafrank/pi-webfetch`?** Existing tools take precedence. To use the bundled version, disable the standalone extension in `pi config` or run `pi remove npm:@nbafrank/pi-webfetch` in that profile, then reload Pi.
 

@@ -109,7 +109,7 @@ async function fetchPage(target: URL, reader: boolean, signal: AbortSignal): Pro
 const webFetch = defineTool({
 	name: "web_fetch",
 	label: "Web fetch",
-	description: "Read an HTTP(S) page (12,000 characters and 20 links). Defaults to Jina Reader with direct fallback.",
+	description: "Read an HTTP(S) page (12,000 characters and 20 links). Invalid FETCH_PROVIDER blocks requests. FETCH_PROVIDER=direct always skips Jina. Otherwise an explicit provider overrides the default without fallback. With no provider, jina uses Jina Reader only; auto (default) tries Jina, then direct once on failure unless cancelled.",
 	promptSnippet: "Fetch a URL as readable text or Markdown.",
 	parameters: Type.Object({
 		url: Type.String({ description: "Absolute HTTP(S) URL to read." }),
@@ -120,10 +120,11 @@ const webFetch = defineTool({
 		if (!target || !["http:", "https:"].includes(target.protocol) || target.username || target.password) {
 			throw new Error("Expected an absolute HTTP(S) URL without credentials.");
 		}
-		const provider = params.provider ?? (process.env.FETCH_PROVIDER?.trim().toLowerCase() || "auto");
-		if (!["auto", "jina", "direct"].includes(provider)) {
+		const configured = process.env.FETCH_PROVIDER?.trim().toLowerCase() || "auto";
+		if (!["auto", "jina", "direct"].includes(configured)) {
 			throw new Error("FETCH_PROVIDER must be auto, jina or direct.");
 		}
+		const provider = configured === "direct" ? "direct" : params.provider ?? configured;
 		const timeout = positiveInt(process.env.WEB_FETCH_TIMEOUT_MS ?? process.env.FETCH_TIMEOUT_MS, 30_000);
 		let page: FetchResult;
 		try {

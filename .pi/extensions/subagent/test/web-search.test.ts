@@ -110,12 +110,62 @@ test("web_fetch direct never contacts Jina and rejects non-web URLs", async (t) 
 	assert.ok(!new Headers(request.mock.calls[0].arguments[1]?.headers).has("X-Subscription-Token"));
 });
 
-test("a bad FETCH_PROVIDER setting never silently sends a URL to Jina", async (t) => {
-	process.env.FETCH_PROVIDER = "dircet";
-	const request = t.mock.method(globalThis, "fetch", async () => new Response("page body"));
-	const host = await start();
-	await assert.rejects(host.callTool("web_fetch", { url: "https://example.org/" }), /FETCH_PROVIDER/);
-	assert.equal(request.mock.callCount(), 0);
+const target = "https://example.org/a";
+const reader = "https://r.jina.ai/https://example.org/a";
+for (const [setting, omitted, direct, jina] of [
+	[undefined, [reader, target], [target], [reader]],
+	["  ", [reader, target], [target], [reader]],
+	[" AuTo ", [reader, target], [target], [reader]],
+	[" JiNa ", [reader], [target], [reader]],
+	["direct", [target], [target], [target]],
+	[" DiReCt ", [target], [target], [target]],
+] as const) {
+	for (const [provider, route] of [[undefined, omitted], ["direct", direct], ["jina", jina]] as const) {
+		test(`web_fetch routing: FETCH_PROVIDER=${JSON.stringify(setting)}, provider=${provider}`, async (t) => {
+			if (setting !== undefined) process.env.FETCH_PROVIDER = setting;
+			const request = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+			request.mock.mockImplementationOnce(async () => new Response("page body"));
+			const host = await start();
+			const params = provider ? { url: target, provider } : { url: target };
+			function assertRoute(expected: readonly string[]) {
+				assert.deepEqual(request.mock.calls.map(({ arguments: [input] }) => String(input)), expected);
+				for (const { arguments: [, init] } of request.mock.calls) {
+					assert.ok(!new Headers(init?.headers).has("X-Subscription-Token"));
+				}
+			}
+
+			await host.callTool("web_fetch", params);
+			assertRoute([route[0]]);
+			request.mock.resetCalls();
+			await assert.rejects(host.callTool("web_fetch", params), {
+				message: route.at(-1) === reader ? "Jina Reader HTTP 503" : "Direct fetch HTTP 503",
+			});
+			assertRoute(route);
+		});
+	}
+}
+
+for (const provider of [undefined, "direct", "jina"]) {
+	test(`web_fetch rejects invalid FETCH_PROVIDER before I/O with provider=${provider}`, async (t) => {
+		process.env.FETCH_PROVIDER = "dircet";
+		const request = t.mock.method(globalThis, "fetch", async () => new Response("page body"));
+		const host = await start();
+		const params = provider ? { url: target, provider } : { url: target };
+		await assert.rejects(host.callTool("web_fetch", params), /FETCH_PROVIDER/);
+		assert.equal(request.mock.callCount(), 0);
+	});
+}
+
+test("web_fetch never falls back after caller cancellation", async (t) => {
+	const controller = new AbortController();
+	const request = t.mock.method(globalThis, "fetch", async () => {
+		controller.abort();
+		throw controller.signal.reason;
+	});
+	const host = await start(controller.signal);
+	await assert.rejects(host.callTool("web_fetch", { url: target }), { name: "AbortError" });
+	assert.deepEqual(request.mock.calls.map(({ arguments: [input] }) => String(input)), [reader]);
+	assert.equal(request.mock.calls[0].arguments[1]?.signal?.aborted, true);
 });
 
 test("session_start leaves existing tools alone, including a standalone pi-webfetch install", async () => {
