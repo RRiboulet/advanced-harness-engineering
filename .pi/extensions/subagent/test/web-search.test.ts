@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { afterEach, beforeEach, test } from "node:test";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import webSearchExtension from "../../web-search.ts";
@@ -153,6 +154,151 @@ for (const provider of [undefined, "direct", "jina"]) {
 		const params = provider ? { url: target, provider } : { url: target };
 		await assert.rejects(host.callTool("web_fetch", params), /FETCH_PROVIDER/);
 		assert.equal(request.mock.callCount(), 0);
+	});
+}
+
+const pageBudget = 256 * 1024;
+for (const provider of ["direct", "auto"] as const) {
+	test(`web_fetch stops a 512 KiB ${provider} page before EOF without waiting for cleanup`, { timeout: 2000 }, async (t) => {
+		if (provider === "direct") process.env.WEB_FETCH_MAX_CHARS = "50000";
+		let pulls = 0;
+		let cancelled = false;
+		const chunk = new Uint8Array(64 * 1024).fill(97);
+		const body = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				controller.enqueue(chunk);
+				if (++pulls === 8) controller.close();
+			},
+			cancel() {
+				cancelled = true;
+				if (provider === "auto") return Promise.reject(new Error("cleanup failed"));
+				return new Promise<void>(() => {});
+			},
+		}, { highWaterMark: 0 });
+		const request = t.mock.method(globalThis, "fetch", async () => new Response(body));
+		const host = await start();
+		const params = provider === "auto" ? { url: target } : { url: target, provider };
+		const result = await host.callTool("web_fetch", params);
+		assert.equal(pulls, 5); // Four chunks plus one check for excess data.
+		assert.ok(cancelled);
+		assert.equal(body.locked, false);
+		assert.deepEqual(request.mock.calls.map(({ arguments: [url] }) => String(url)), [provider === "auto" ? reader : target]);
+		assert.deepEqual(getEventListeners(request.mock.calls[0].arguments[1]!.signal!, "abort"), []);
+		const content = `${"a".repeat(12_000)}\n…[truncated]`;
+		assert.deepEqual(result.details, { title: "example.org", content, links: [] });
+		assert.equal(result.content[0].text, `# example.org\n\n${content}`);
+	});
+}
+
+for (const excess of [false, true]) {
+	test(`web_fetch decodes split UTF-8 ${excess ? "up to a partial character" : "at exact EOF"} despite a wrong length`, async (t) => {
+		const prefix = "<html>π";
+		const padding = " ".repeat(pageBudget - Buffer.byteLength(prefix) - 2);
+		const bytes = Buffer.from(prefix + padding + (excess ? "🌍tail" : "é"));
+		const split = Buffer.byteLength(prefix) - 1;
+		let pulls = 0;
+		let cancelled = false;
+		const body = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				if (++pulls === 3) return controller.close();
+				controller.enqueue(pulls === 1 ? bytes.subarray(0, split) : bytes.subarray(split));
+				if (pulls === 2 && !excess) controller.close();
+			},
+			cancel() { cancelled = true; },
+		}, { highWaterMark: 0 });
+		t.mock.method(globalThis, "fetch", async () => new Response(body, {
+			headers: { "content-length": excess ? "1" : "999999" },
+		}));
+		const host = await start();
+		const result = await host.callTool("web_fetch", { url: target, provider: "direct" });
+		const content = excess ? "π\n…[truncated]" : "π é";
+		assert.deepEqual(result.details, { title: "example.org", content, links: [] });
+		assert.equal(result.content[0].text, `# example.org\n\n${content}`);
+		assert.equal(pulls, 2);
+		assert.equal(cancelled, excess);
+		assert.equal(body.locked, false);
+	});
+}
+
+for (const failure of ["abort", "timeout", "read error"]) {
+	test(`web_fetch releases the active reader on ${failure}`, async (t) => {
+		const caller = new AbortController();
+		if (failure === "timeout") process.env.WEB_FETCH_TIMEOUT_MS = "20";
+		let cancelled = false;
+		const body = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				if (failure === "read error") return controller.error(new Error("broken stream"));
+				// Bound the test and keep the event loop alive for AbortSignal.timeout.
+				const timer = setTimeout(() => controller.error(new Error("read stalled")), 1000);
+				t.after(() => clearTimeout(timer));
+				if (failure === "abort") queueMicrotask(() => caller.abort());
+			},
+			cancel() {
+				cancelled = true;
+				return new Promise<void>(() => {});
+			},
+		}, { highWaterMark: 0 });
+		const request = t.mock.method(globalThis, "fetch", async (input) =>
+			String(input) === reader ? new Response(body) : new Response("direct page"));
+		const host = await start(caller.signal);
+		const page = host.callTool("web_fetch", { url: target });
+		if (failure === "abort") {
+			await assert.rejects(page, { name: "AbortError" });
+			assert.equal(request.mock.callCount(), 1);
+		} else {
+			assert.equal((await page).content[0].text, "# example.org\n\ndirect page");
+			assert.deepEqual(request.mock.calls.map(({ arguments: [url] }) => String(url)), [reader, target]);
+		}
+		assert.equal(body.locked, false);
+		assert.equal(cancelled, failure !== "read error");
+		assert.deepEqual(getEventListeners(request.mock.calls[0].arguments[1]!.signal!, "abort"), []);
+	});
+}
+
+for (const provider of ["direct", "jina"]) {
+	test(`web_fetch keeps a readable ${provider} preview after a 53,000-character title`, async (t) => {
+		const title = "T".repeat(53_000);
+		const raw = provider === "direct" ? `<html><title>${title}</title><p>Useful paragraph</p>`
+			: `# ${title}\nUseful paragraph`;
+		t.mock.method(globalThis, "fetch", async () => new Response(raw));
+		const host = await start();
+		const result = await host.callTool("web_fetch", { url: target, provider });
+		const page = result.details as { title: string; content: string };
+		assert.equal(page.title.length, 256);
+		assert.ok(result.content[0].text!.startsWith(`# ${page.title}\n\n`));
+		assert.match(result.content[0].text!, /Useful paragraph/);
+		assert.match(page.content, /Useful paragraph/);
+		if (provider === "direct") assert.equal(page.content, "Useful paragraph");
+	});
+}
+
+test("web_fetch respects a smaller text cap without splitting a surrogate pair", async (t) => {
+	process.env.WEB_FETCH_MAX_CHARS = "6";
+	t.mock.method(globalThis, "fetch", async () => new Response("Hello🌍!"));
+	const host = await start();
+	const result = await host.callTool("web_fetch", { url: target });
+	assert.deepEqual(result.details, { title: "example.org", content: "Hello\n…[truncated]", links: [] });
+	assert.equal(result.content[0].text, "# example.org\n\nHello\n…[truncated]");
+});
+
+for (const provider of ["direct", "jina"]) {
+	test(`web_fetch skips oversized ${provider} destinations without using a link slot`, async (t) => {
+		const atLimit = target.padEnd(2048, "x");
+		const tooLong = target.padEnd(2049, "y");
+		const links = [atLimit, ...Array.from({ length: 19 }, (_, i) => `${target}/${i}`)];
+		const candidates = [tooLong, ...links, `${target}/extra`];
+		const raw = provider === "direct"
+			? "<html>Useful " + candidates.map(url => `<a href="${new URL(url).pathname}">Link</a>`).join(" ")
+			: "Useful " + candidates.map(url => `[Link](${url})`).join(" ");
+		const request = t.mock.method(globalThis, "fetch", async () => new Response(raw));
+		const host = await start();
+		const result = await host.callTool("web_fetch", { url: target, provider });
+		const page = result.details as { content: string; links: string[] };
+		assert.deepEqual(page.links, links);
+		assert.ok(!page.content.includes(tooLong));
+		assert.ok(!result.content[0].text!.includes(tooLong));
+		assert.ok(result.content[0].text!.endsWith(`Linked pages:\n- ${links.join("\n- ")}`));
+		assert.equal(request.mock.callCount(), 1);
 	});
 }
 

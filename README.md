@@ -102,6 +102,8 @@ in-your-own-words ──► grilling (if coupled decisions remain)
 
 Without a `provider` argument, `FETCH_PROVIDER=jina` uses Jina only. `FETCH_PROVIDER=auto` (also unset or blank) sends the URL to Jina first, then tries the original URL directly once on failure, never after cancellation. The setting ignores case and surrounding whitespace. Invalid settings fail before any request, even with an explicit `provider`.
 
+Each `web_fetch` attempt previews the first 256 KiB after decompression. Previews are limited to 12,000 body characters (set `WEB_FETCH_MAX_CHARS` to lower this), 256 title characters and 20 links. Resolved URLs longer than 2,048 characters are omitted. `…[truncated]` marks a cut preview, not a failed request.
+
 **Migrating from `@nbafrank/pi-webfetch`?** Existing tools take precedence. To use the bundled version, disable the standalone extension in `pi config` or run `pi remove npm:@nbafrank/pi-webfetch` in that profile, then reload Pi.
 
 ### Bundled MCP Servers (`mcp-servers.ts`)

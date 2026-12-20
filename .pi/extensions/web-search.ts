@@ -84,39 +84,104 @@ const webSearch = defineTool({
 });
 
 type FetchResult = { title: string; content: string; links: string[] };
+const MAX_TITLE_CHARS = 256;
+const MAX_LINK_CHARS = 2_048;
+
+async function readPage(body: Response["body"], signal: AbortSignal) {
+	if (!body) return { raw: "", truncated: false };
+	const reader = body.getReader();
+	// Cancellation settles pending reads even if the source's cleanup never resolves.
+	const cancel = () => { void reader.cancel().catch(() => {}); };
+	const decoder = new TextDecoder();
+	let remaining = 256 * 1024;
+	let raw = "";
+	signal.addEventListener("abort", cancel);
+	try {
+		if (signal.aborted) cancel();
+		while (true) {
+			// At exactly the limit, look for EOF before marking a preview as cut.
+			const { done, value } = await reader.read();
+			signal.throwIfAborted();
+			if (done) return { raw: raw + decoder.decode(), truncated: false };
+			raw += decoder.decode(value.subarray(0, remaining), { stream: true });
+			if (value.byteLength > remaining) {
+				cancel();
+				// Don't flush a partial UTF-8 character at the cutoff.
+				return { raw, truncated: true };
+			}
+			remaining -= value.byteLength;
+		}
+	} finally {
+		signal.removeEventListener("abort", cancel);
+		reader.releaseLock();
+	}
+}
 
 function textOf(html: string): string {
-	return html.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
-		.replace(/<[^>]*>/g, " ")
+	return html.replace(/<[^<>]*>/g, " ")
 		.replace(/&nbsp;/g, " ").replace(/&quot;/g, '"').replace(/&#0*39;|&apos;/g, "'")
 		.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
 		.replace(/\s+/g, " ").trim();
 }
 
+function prefix(text: string, limit: number): string {
+	// Keep the existing JS length budget without leaving a dangling high surrogate.
+	return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
+}
+
+function pageUrl(href: string, base?: URL | string) {
+	return URL.parse(href.replace(/&amp;/g, "&"), base);
+}
+
+function pageText(raw: string, html: boolean) {
+	let title = "";
+	if (html) {
+		// The bounded input may end inside a title, script or style block.
+		const body = raw.replace(/<(title|script|style)\b[^<>]*>([\s\S]*?)(?:<\/\1\s*>|$)/gi, (_, tag, text) => {
+			if (!title && tag.toLowerCase() === "title") title = textOf(text);
+			return " ";
+		});
+		return { title, body: textOf(body) };
+	}
+	// Omit oversized Markdown destinations before they can crowd out the text or be clipped.
+	const markdown = raw.replace(/\((https?:\/\/[^)\s]+)\)?/g, (match, href) => {
+		const url = pageUrl(href);
+		return url && url.href.length > MAX_LINK_CHARS ? "" : match;
+	});
+	const body = markdown.replace(/^#[ \t]+(.+)$/m, (heading, text) => {
+		title = text.trim();
+		// Keep ordinary Markdown intact, but don't repeat an oversized heading in full.
+		return heading.length > MAX_TITLE_CHARS + 2 ? `# ${prefix(title, MAX_TITLE_CHARS)}…[truncated]` : heading;
+	});
+	return { title, body };
+}
+
 async function fetchPage(target: URL, reader: boolean, signal: AbortSignal): Promise<FetchResult> {
 	const response = await fetch(reader ? `https://r.jina.ai/${target}` : target, { signal });
 	checkHttpStatus(response, reader ? "Jina Reader" : "Direct fetch");
-	const raw = await response.text();
+	const { raw, truncated } = await readPage(response.body, signal);
 	const html = !reader && (/html/i.test(response.headers.get("content-type") ?? "") || /<html[\s>]/i.test(raw));
-	const title = html ? textOf(/<title[^>]*>([\s\S]*?)<\/title>/i.exec(raw)?.[1] ?? "")
-		: /^#\s+(.+)$/m.exec(raw)?.[1]?.trim();
+	const { title, body } = pageText(raw, html);
 	const limit = Math.min(12_000, positiveInt(process.env.WEB_FETCH_MAX_CHARS, 12_000));
-	const body = html ? textOf(raw) : raw;
-	const content = body.length > limit ? `${body.slice(0, limit)}\n…[truncated]` : body;
+	const content = truncated || body.length > limit ? `${prefix(body, limit)}\n…[truncated]` : body;
 	const links = new Set<string>();
-	const matches = html ? raw.matchAll(/<a\b[^>]*\bhref=["']([^"']+)["']/gi) : content.matchAll(/\((https?:\/\/[^)\s]+)\)/g);
+	// Consume unmatched tags too, rather than rescanning an unterminated tag for every '<a'.
+	const matches = html
+		? raw.matchAll(/<a\b(?:[^>]*\bhref=["']([^"']+)["']|[^>]*)/gi)
+		: content.matchAll(/\((https?:\/\/[^)\s]+)\)/g);
 	for (const match of matches) {
-		const url = URL.parse(match[1].replace(/&amp;/g, "&"), reader ? target : response.url || target);
-		if (url && ["http:", "https:"].includes(url.protocol)) links.add(url.href);
+		if (!match[1]) continue;
+		const url = pageUrl(match[1], reader ? target : response.url || target);
+		if (url && url.href.length <= MAX_LINK_CHARS && ["http:", "https:"].includes(url.protocol)) links.add(url.href);
 		if (links.size === 20) break;
 	}
-	return { title: title || target.hostname, content, links: [...links] };
+	return { title: prefix(title || target.hostname, MAX_TITLE_CHARS), content, links: [...links] };
 }
 
 const webFetch = defineTool({
 	name: "web_fetch",
 	label: "Web fetch",
-	description: "Read an HTTP(S) page (12,000 characters and 20 links). Invalid FETCH_PROVIDER blocks requests. FETCH_PROVIDER=direct always skips Jina. Otherwise an explicit provider overrides the default without fallback. With no provider, jina uses Jina Reader only; auto (default) tries Jina, then direct once on failure unless cancelled.",
+	description: "Preview the first 256 KiB of an HTTP(S) page (up to 12,000 characters and 20 links). Invalid FETCH_PROVIDER blocks requests. FETCH_PROVIDER=direct always skips Jina. Otherwise an explicit provider overrides the default without fallback. With no provider, jina uses Jina Reader only; auto (default) tries Jina, then direct once on failure unless cancelled.",
 	promptSnippet: "Fetch a URL as readable text or Markdown.",
 	parameters: Type.Object({
 		url: Type.String({ description: "Absolute HTTP(S) URL to read." }),
