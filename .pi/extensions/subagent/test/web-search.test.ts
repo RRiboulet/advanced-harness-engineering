@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { afterEach, beforeEach, test } from "node:test";
+import { afterEach, beforeEach, test, type TestContext } from "node:test";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import webSearchExtension from "../../web-search.ts";
 import { createFakeHost } from "./fake-pi.ts";
@@ -354,6 +354,89 @@ for (const provider of ["direct", "jina"]) {
 		assert.ok(!result.content[0].text!.includes(tooLong));
 		assert.ok(result.content[0].text!.endsWith(`Linked pages:\n- ${links.join("\n- ")}`));
 		assert.equal(request.mock.callCount(), 1);
+	});
+}
+
+const redirected = "https://final.example/topic/index.html";
+async function checkHtmlLinks(t: TestContext, html: string, links: string[], url?: string) {
+	const response = new Response(html, { headers: { "content-type": "text/html" } });
+	if (url) Object.defineProperty(response, "url", { value: url });
+	const request = t.mock.method(globalThis, "fetch", async () => response);
+	const host = await start();
+	const result = await host.callTool("web_fetch", { url: target, provider: "direct" });
+	assert.deepEqual(request.mock.calls.map(({ arguments: [input] }) => String(input)), [target]);
+	const page = result.details as { title: string; links: string[]; content: string };
+	assert.deepEqual(page.links, links);
+	assert.equal(result.content[0].text, `# ${page.title}\n\n${page.content}\n\nLinked pages:\n- ${links.join("\n- ")}`);
+	return page;
+}
+
+test("web_fetch resolves both reviewed anchors under the document base on the final origin", async (t) => {
+	await checkHtmlLinks(t, '<base href="/docs/"><a href="intro">Intro</a><a href = "help">Help</a>',
+		["https://final.example/docs/intro", "https://final.example/docs/help"], redirected);
+});
+
+for (const [label, bases, expected] of [
+	["absent base", "", "https://final.example/topic/help"],
+	["first relative href", "<base target=_top><BaSe title='x > y' HREF = sub/><base href=/other/>", "https://final.example/topic/sub/help"],
+	["invalid first base", "<base href='https://['><base href=/other/>", "https://final.example/topic/help"],
+	["unsafe first base", "<base href='file:///tmp/'><base href=/other/>", "https://final.example/topic/help"],
+	["oversized first base", `<base href='/${"x".repeat(2048)}/'><base href=/other/>`, "https://final.example/topic/help"],
+	["empty first base", "<base href=''><base href=/other/>", "https://final.example/topic/help"],
+]) {
+	test(`web_fetch uses the final URL and ${label} even for preceding anchors`, async (t) => {
+		const page = await checkHtmlLinks(t, `<A title="1 > 0" HrEf\n=\t'help' href=ignored>Help</A>${bases}`, [expected], redirected);
+		assert.equal(page.content, "Help");
+	});
+}
+
+test("web_fetch only counts actual anchor hrefs, not lookalikes, duplicates or unusable destinations", async (t) => {
+	const fake = '<base href="/fake/"><a href="trap">';
+	const links = Array.from({ length: 20 }, (_, i) => `https://example.org/${i}`);
+	await checkHtmlLinks(t, `<!-- ${fake} -->
+		<script title=">">${fake}</SCRIPT><style>${fake}</style>
+		<title>${fake}</title><textarea>${fake}</textarea><template>${fake}</template>
+		<div title='${fake}'></div><a data-href="trap" title='href="trap"'>
+		<a-link href="trap"><area href="trap"><a href=javascript:alert(1)><a href='mailto:x'>
+		<a href="https://user:pass@example.org/"><a href="http://["><a href="${"x".repeat(2048)}">
+		<a href=0><a href="/x/../0"><a data-href='trap' href=1>
+		${links.slice(2).map(url => `<a href=${url}>`).join("")}<a href=extra>`, links);
+});
+
+test("web_fetch decodes HTML attribute references once before resolving and filtering URLs", async (t) => {
+	await checkHtmlLinks(t, `<base href="&sol;d&#111;cs&#x2f;">
+		<a href="javascript&colon;alert(1)"><a href="jav&#x09;ascript&#58;alert(1)">
+		<a href="caf&eacute;?a=1&amp;b=2&#38;c=3&#X26;d=&amp;amp;e=5">
+		<a href="https&colon;//other.example/&NotEqualTilde;&copy;&#128;&#x1F30D;">
+		<a href="x&copy=1&unknown;#&#0;&#xD800;&#1114112;">`, [
+		"https://example.org/docs/caf%C3%A9?a=1&b=2&c=3&d=&amp;e=5",
+		"https://other.example/%E2%89%82%CC%B8%C2%A9%E2%82%AC%F0%9F%8C%8D",
+		"https://example.org/docs/x&copy=1&unknown;#%EF%BF%BD%EF%BF%BD%EF%BF%BD",
+	]);
+});
+
+test("web_fetch keeps all 20 HTML links visible alongside a large multibyte preview", async (t) => {
+	const links = Array.from({ length: 20 }, (_, i) => `${target}/${i}/`.padEnd(2048, "x"));
+	const page = await checkHtmlLinks(t, "文".repeat(12_000) + links.map(url => `<a href="${url}">`).join(""), links);
+	assert.match(page.content, /^文+\n…\[truncated\]$/);
+});
+
+test("web_fetch extracts only complete anchors in the bounded HTML prefix", async (t) => {
+	const raw = '<a href="before">Before</a>'.padEnd(pageBudget - 16, " ") + '<a href="broken" title="cut"><a href="after">';
+	const page = await checkHtmlLinks(t, raw, ["https://example.org/before"]);
+	assert.equal(page.content, "Before\n…[truncated]");
+});
+
+for (const provider of ["direct", "jina"]) {
+	test(`web_fetch preserves ${provider} Markdown links`, async (t) => {
+		const raw = '[Link](https://other.example/?a=1&amp;b=2) <a href="ignored">';
+		const request = t.mock.method(globalThis, "fetch", async () => new Response(raw));
+		const host = await start();
+		const result = await host.callTool("web_fetch", { url: target, provider });
+		const url = "https://other.example/?a=1&b=2";
+		assert.deepEqual(result.details, { title: "example.org", content: raw, links: [url] });
+		assert.equal(result.content[0].text, `# example.org\n\n${raw}\n\nLinked pages:\n- ${url}`);
+		assert.deepEqual(request.mock.calls.map(({ arguments: [input] }) => String(input)), [provider === "jina" ? reader : target]);
 	});
 }
 
