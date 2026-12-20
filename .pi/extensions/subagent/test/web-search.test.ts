@@ -577,6 +577,28 @@ for (const provider of ["direct", "jina"]) {
 	});
 }
 
+for (const provider of ["direct", "jina"] as const) {
+	for (const [lineEnding, eol] of [["LF", "\n"], ["CRLF", "\r\n"], ["CR", "\r"]] as const) {
+		for (const laterHeading of [true, false]) {
+			test(`web_fetch preserves fenced ${provider} Markdown comments with ${lineEnding} endings${laterHeading ? " and selects a later heading" : " without inventing a heading"}`, async (t) => {
+				const comment = `# ${"C".repeat(300)}`;
+				const lines = ["```md", comment, "```", ...(laterHeading ? ["# Genuine heading"] : []), "Body"];
+				const raw = lines.join(eol) + eol;
+				const request = t.mock.method(globalThis, "fetch", async () => new Response(raw));
+				const host = await start();
+				const result = await host.callTool("web_fetch", { url: target, provider });
+				assert.deepEqual(result.details, {
+					title: laterHeading ? "Genuine heading" : "example.org",
+					content: raw,
+					links: [],
+				});
+				assert.deepEqual(request.mock.calls.map(({ arguments: [input] }) => String(input)),
+					[provider === "jina" ? reader : target]);
+			});
+		}
+	}
+}
+
 test("web_fetch respects a smaller text cap without splitting a surrogate pair", async (t) => {
 	process.env.WEB_FETCH_MAX_CHARS = "6";
 	t.mock.method(globalThis, "fetch", async () => new Response("Hello🌍!"));

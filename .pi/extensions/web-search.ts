@@ -315,7 +315,7 @@ type MarkdownChunk = {
 	label: boolean;
 };
 
-type MarkdownScan = { text: string; chunks: MarkdownChunk[]; tokens: MarkdownToken[] };
+type MarkdownScan = { text: string; chunks: MarkdownChunk[]; tokens: MarkdownToken[]; code: Uint8Array };
 type MarkdownIndex = {
 	escaped: Uint8Array;
 	code: Uint8Array;
@@ -581,7 +581,7 @@ function scanMarkdown(content: string): MarkdownScan {
 		i++;
 	}
 	append(cursor, content.length, content.slice(cursor));
-	return { text: chunks.map(chunk => chunk.text).join(""), chunks, tokens };
+	return { text: chunks.map(chunk => chunk.text).join(""), chunks, tokens, code: index.code };
 }
 
 function markdownOutputOffset(scan: MarkdownScan, offset: number) {
@@ -629,7 +629,9 @@ function markdownPage(raw: string, limit: number) {
 	// Validate and classify the source once. Rewriting and clipping only render
 	// these tokens, so labels and truncated code can never become new link sources.
 	const scan = scanMarkdown(raw);
-	const heading = /^#[ \t](.+)(?:\r\n|\r|\n)?/m.exec(raw);
+	const headingPattern = /^#[ \t](.+)(?:\r\n|\r|\n)?/gm;
+	let heading = headingPattern.exec(raw);
+	while (heading && scan.code[heading.index]) heading = headingPattern.exec(raw);
 	if (!heading) {
 		return { title: "", body: scan.text,
 			links: visibleMarkdownLinks(scan.tokens, token => token.outputEnd <= limit) };
