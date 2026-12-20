@@ -70,17 +70,72 @@ test("Brave errors never expose response bodies or fall back to another provider
 	assert.equal(request.mock.callCount(), 2);
 });
 
+const braveError = { detail: "private Brave diagnostic: test-token" };
+const matchingWeb = { results: [{ url: "https://example.org/1" }] };
+for (const [label, envelope] of [
+	["null", null],
+	["a primitive", "test-token"],
+	["an array", []],
+	["missing web", {}],
+	["missing results", { web: {} }],
+	["null results", { web: { results: null } }],
+	["non-array results", { web: { results: {} } }],
+	["an ErrorResponse", { type: "ErrorResponse", error: braveError }],
+	["an ErrorResponse with matches", { type: "ErrorResponse", web: matchingWeb }],
+	["an error object with matches", { error: braveError, web: matchingWeb }],
+] as const) {
+	test(`web_search rejects HTTP 200 with ${label} without disclosing the response`, async (t) => {
+		const request = t.mock.method(globalThis, "fetch", async () => Response.json(envelope));
+		const host = await start();
+		await assert.rejects(host.callTool("web_search", { query: "hello" }), { message: "Invalid Brave Search response" });
+		assert.equal(request.mock.callCount(), 1);
+	});
+}
+
 test("web_search defaults to five, handles empty results and passes through cancellation", async (t) => {
 	const request = t.mock.method(globalThis, "fetch", async () => Response.json({ web: { results: [] } }));
 	const controller = new AbortController();
 	const host = await start(controller.signal);
 	const result = await host.callTool("web_search", { query: "hello", provider: "brave" });
 	assert.deepEqual(result.details, []);
-	assert.match(result.content[0].text!, /No web results/);
+	assert.equal(result.content[0].text, "No web results for: hello");
+	assert.equal(request.mock.callCount(), 1);
 	const [input, init] = request.mock.calls[0].arguments;
 	assert.equal(new URL(String(input)).searchParams.get("count"), "5");
 	controller.abort();
 	assert.equal(init?.signal?.aborted, true);
+});
+
+test("web_search reports no matches for a valid array without usable URLs", async (t) => {
+	const request = t.mock.method(globalThis, "fetch", async () => Response.json({
+		web: { results: [null, {}, { url: 42 }, { url: "not a URL" }, { url: "file:///private" }] },
+	}));
+	const host = await start();
+	const result = await host.callTool("web_search", { query: "hello" });
+	assert.equal(request.mock.callCount(), 1);
+	assert.equal(result.content[0].text, "No web results for: hello");
+	assert.deepEqual(result.details, []);
+});
+
+test("web_search counts only usable results toward max and clips only displayed snippets", async (t) => {
+	const snippet = "x".repeat(400);
+	const request = t.mock.method(globalThis, "fetch", async () => Response.json({
+		web: { results: [
+			{ url: "invalid" },
+			{ title: "Two", url: "https://example.org/2", description: `${snippet}extra` },
+			{ url: "ftp://example.org/" },
+			{ title: "One", url: "http://example.org/1" },
+			{ title: "Three", url: "https://example.org/3" },
+		] },
+	}));
+	const host = await start();
+	const result = await host.callTool("web_search", { query: "hello", max: 2 });
+	assert.equal(request.mock.callCount(), 1);
+	assert.deepEqual(result.details, [
+		{ title: "Two", url: "https://example.org/2", content: `${snippet}extra` },
+		{ title: "One", url: "http://example.org/1", content: "" },
+	]);
+	assert.equal(result.content[0].text, `2 result(s) for "hello":\n\n1. Two\n   https://example.org/2\n   ${snippet}…[truncated]\n\n2. One\n   http://example.org/1`);
 });
 
 test("web_fetch stays keyless and falls back from Jina to the original URL without Brave headers", async (t) => {

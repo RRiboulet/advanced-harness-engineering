@@ -44,8 +44,10 @@ async function searchBrave(query: string, max: number, signal?: AbortSignal): Pr
 		if (error instanceof SyntaxError) throw new Error("Invalid Brave Search response");
 		throw error;
 	});
-	const results = data?.web?.results ?? [];
-	if (!Array.isArray(results)) throw new Error("Invalid Brave Search response");
+	const results = data?.web?.results;
+	if (data?.type === "ErrorResponse" || data?.error != null || !Array.isArray(results)) {
+		throw new Error("Invalid Brave Search response");
+	}
 	const items: SearchItem[] = [];
 	for (const result of results) {
 		if (typeof result?.url !== "string") continue;
