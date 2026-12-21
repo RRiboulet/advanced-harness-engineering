@@ -79,14 +79,7 @@ jobs:
         run: bash .pi/extensions/subagent/test/setup-deps.sh
 
       - name: Ruff lint and format
-        run: |
-          base="${RUFF_BASE_SHA-$(git rev-parse HEAD^)}"
-          if git diff --name-only --diff-filter=ACMRT "$base" -- '*.py' | grep -q . || \
-             git ls-files --others --exclude-standard -- '*.py' | grep -q .; then
-            bash scripts/check-ruff.sh --changed "$base"
-          else
-            echo "No Python files changed; explicitly skipping Ruff gate."
-          fi
+        run: bash scripts/check-ruff-ci.sh "${RUFF_BASE_SHA-$(git rev-parse HEAD^)}"
 
       - name: Syntax lint
         run: bash -n scripts/install.sh && bash -n scripts/test.sh && for f in skills/*/scripts/*.sh; do bash -n "$f" || exit 1; done && python3 -m py_compile scripts/validate.py && for f in tools/*.mjs; do node --check "$f" || exit 1; done

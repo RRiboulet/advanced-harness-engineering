@@ -18,6 +18,7 @@ import { test, type TestContext } from "node:test";
 
 const REPO_ROOT = path.resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
 const SCRIPT = path.join(REPO_ROOT, "scripts", "check-ruff.sh");
+const CI_SCRIPT = path.join(REPO_ROOT, "scripts", "check-ruff-ci.sh");
 const CONFIG = path.join(REPO_ROOT, "pyproject.toml");
 const QUALITY_GATE = path.join(REPO_ROOT, "tools", "quality-gate.mjs");
 
@@ -69,6 +70,8 @@ function makeGitFixture(t: TestContext) {
 	mkdirSync(path.join(root, "scripts"));
 	const script = path.join(root, "scripts", "check-ruff.sh");
 	cpSync(SCRIPT, script);
+	const ciScript = path.join(root, "scripts", "check-ruff-ci.sh");
+	cpSync(CI_SCRIPT, ciScript);
 	writeFileSync(path.join(root, "pyproject.toml"), readFileSync(CONFIG, "utf8"));
 	writeFileSync(path.join(root, "README.md"), "base\n");
 	writeFileSync(path.join(root, "obsolete.py"), "print('delete me')\n");
@@ -88,7 +91,7 @@ function makeGitFixture(t: TestContext) {
 		'#!/bin/bash\nprintf "uvx called\\n" >> "$RUFF_TEST_CALL_LOG"\nexit 99\n',
 	);
 	chmodSync(fakeUvx, 0o755);
-	return { root, script, base, bin, callLog };
+	return { root, script, ciScript, base, bin, callLog };
 }
 
 function commitFixture(root: string, message: string): void {
@@ -121,7 +124,7 @@ test("the workflow and checked-in config select the same exact Ruff version", ()
 	const config = readFileSync(CONFIG, "utf8");
 	assert.match(workflow, /astral-sh\/setup-uv@/);
 	assert.match(workflow, /version: 0\.13\.10/);
-	assert.match(workflow, /bash scripts\/check-ruff\.sh --changed/);
+	assert.match(workflow, /bash scripts\/check-ruff-ci\.sh/);
 	assert.match(config, /required-version\s*=\s*"==0\.16\.4"/);
 	assert.match(config, /select = \["E4", "E7", "E9", "F", "FURB167"\]/);
 	assert.doesNotMatch(config, /^\s*(ignore|extend-ignore|exclude|extend-exclude)\s*=/m);
@@ -139,8 +142,8 @@ test("CI fetches a nonempty event base before the shared Ruff command", () => {
 		"CI must reject a missing base and fetch the exact SHA",
 	);
 	assert.ok(
-		workflow.includes('run: bash scripts/check-ruff.sh --changed "${RUFF_BASE_SHA-$(git rev-parse HEAD^)}"'),
-		"CI, local docs, and the quality gate must use the same command",
+		workflow.includes('run: bash scripts/check-ruff-ci.sh "${RUFF_BASE_SHA-$(git rev-parse HEAD^)}"'),
+		"CI must use the SIGPIPE-safe CI wrapper",
 	);
 });
 
@@ -181,26 +184,45 @@ test("an empty explicit file set fails before Ruff can execute", () => {
 	assertFailed(runRuffGate([]), /at least one changed Python file/);
 });
 
-test("a non-Python-only change succeeds without executing Ruff", (t) => {
+test("CI wrapper: non-Python-only change succeeds without executing Ruff", (t) => {
+	const fixture = makeGitFixture(t);
+	writeFileSync(path.join(fixture.root, "README.md"), "changed\n");
+	commitFixture(fixture.root, "documentation only");
+
+	const result = runRuffGate([fixture.base], fixture.root, fixture.ciScript, {
+		...process.env,
+		PATH: `${fixture.bin}:/usr/bin:/bin`,
+		RUFF_TEST_CALL_LOG: fixture.callLog,
+	});
+	assert.equal(result.status, 0, output(result));
+	assert.match(result.stdout, /No Python files changed; explicitly skipping Ruff gate/);
+	assert.equal(existsSync(fixture.callLog), false, "Ruff must not receive an empty input set");
+});
+
+test("CI wrapper: deletion-only Python change succeeds without executing Ruff", (t) => {
+	const fixture = makeGitFixture(t);
+	rmSync(path.join(fixture.root, "obsolete.py"));
+	commitFixture(fixture.root, "delete Python source");
+
+	const result = runRuffGate([fixture.base], fixture.root, fixture.ciScript, {
+		...process.env,
+		PATH: `${fixture.bin}:/usr/bin:/bin`,
+		RUFF_TEST_CALL_LOG: fixture.callLog,
+	});
+	assert.equal(result.status, 0, output(result));
+	assert.match(result.stdout, /No Python files changed; explicitly skipping Ruff gate/);
+	assert.equal(existsSync(fixture.callLog), false, "Ruff must not receive an empty input set");
+});
+
+test("check-ruff.sh --changed: empty Python set fails closed (ticket 29)", (t) => {
 	const fixture = makeGitFixture(t);
 	writeFileSync(path.join(fixture.root, "README.md"), "changed\n");
 	commitFixture(fixture.root, "documentation only");
 
 	const result = runGitFixture(fixture, ["--changed", fixture.base]);
-	assert.equal(result.status, 0, output(result));
-	assert.match(result.stdout, /No changed Python files; Ruff not run/);
-	assert.equal(existsSync(fixture.callLog), false, "Ruff must not receive an empty input set");
-});
-
-test("a deletion-only Python change succeeds without executing Ruff", (t) => {
-	const fixture = makeGitFixture(t);
-	rmSync(path.join(fixture.root, "obsolete.py"));
-	commitFixture(fixture.root, "delete Python source");
-
-	const result = runGitFixture(fixture, ["--changed", fixture.base]);
-	assert.equal(result.status, 0, output(result));
-	assert.match(result.stdout, /No changed Python files; Ruff not run/);
-	assert.equal(existsSync(fixture.callLog), false, "Ruff must not receive an empty input set");
+	assert.equal(result.status, 2, output(result));
+	assert.match(result.stderr, /nonempty changed-Python-file set/);
+	assert.equal(existsSync(fixture.callLog), false, "Ruff must not execute");
 });
 
 test("changed mode checks tracked and untracked working-tree Python files", (t) => {

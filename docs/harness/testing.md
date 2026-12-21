@@ -43,7 +43,7 @@ There is no `tsconfig.json` and no `tsc` step in this repository (decision recor
 ## Tests
 
 ```bash
-bash scripts/check-ruff.sh --changed "${RUFF_BASE_SHA-$(git rev-parse HEAD^)}"  # pinned Ruff lint + format
+bash scripts/check-ruff-ci.sh "${RUFF_BASE_SHA-$(git rev-parse HEAD^)}"  # pinned Ruff lint + format (SIGPIPE-safe CI wrapper)
 bash -n scripts/install.sh && bash -n scripts/test.sh && for f in skills/*/scripts/*.sh; do bash -n "$f" || exit 1; done && python3 -m py_compile scripts/validate.py && for f in tools/*.mjs; do node --check "$f" || exit 1; done
 python3 scripts/validate.py                               # skill portability, links, package manifest
 bash scripts/test.sh                                      # installer + validator self-tests
@@ -59,14 +59,14 @@ node --test tools/quality-gate.test.mjs                  # quality-gate runner t
 node tools/branch-base.mjs                               # the branch-base rule; must exit 0
 ```
 
-The shared Ruff command uses `RUFF_BASE_SHA` when it is set and otherwise resolves
+The shared Ruff CI wrapper uses `RUFF_BASE_SHA` when it is set and otherwise resolves
 `HEAD^` to a full commit SHA. CI sets the variable to the pull-request base or push
-`before` SHA and fetches that exact commit first. Changed mode compares that base with
-the working tree and includes untracked Python files. A valid diff with no changed
-Python files, including non-Python-only and deletion-only diffs, exits successfully
-without invoking Ruff. Missing, malformed, and unavailable bases still fail closed, as
-does an empty explicit file set. To check a specific file directly, run
-`bash scripts/check-ruff.sh scripts/validate.py`.
+`before` SHA and fetches that exact commit first. The wrapper detects changed Python
+files via a temporary file (never a SIGPIPE-prone `grep -q` pipe) and skips the gate
+explicitly when none changed. The underlying `check-ruff.sh --changed` fails closed
+on an empty Python file set (ticket 29). Missing, malformed, and unavailable bases
+still fail closed, as does an empty explicit file set. To check a specific file
+directly, run `bash scripts/check-ruff.sh scripts/validate.py`.
 
 Run `setup-deps.sh` with `bash` (never `./setup-deps.sh`). It uses `npm ci --ignore-scripts --no-audit --no-fund` and refuses host symlinks or unmarked non-empty `node_modules`; do not force it over existing host work. Node executes `.ts` directly with no build or typecheck step (`tsconfig.json`/`tsc` intentionally absent). Keep `--test-concurrency=8` fixed; check `cat /proc/loadavg` and `ps` before timing anything, and re-run a failing file alone under host contention (`.pi/extensions/subagent/test/README.md`).
 

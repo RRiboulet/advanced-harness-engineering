@@ -16,7 +16,7 @@ commands:
   format_check: []
   lint:
     - name: "ruff"
-      command: "bash scripts/check-ruff.sh --changed \"${RUFF_BASE_SHA-$(git rev-parse HEAD^)}\""
+      command: "bash scripts/check-ruff-ci.sh \"${RUFF_BASE_SHA-$(git rev-parse HEAD^)}\""
       cache: false # RUFF_BASE_SHA is external to the tree hash
     - name: "syntax"
       command: "bash -n scripts/install.sh && bash -n scripts/test.sh && for f in skills/*/scripts/*.sh; do bash -n \"$f\" || exit 1; done && python3 -m py_compile scripts/validate.py && for f in tools/*.mjs; do node --check \"$f\" || exit 1; done"

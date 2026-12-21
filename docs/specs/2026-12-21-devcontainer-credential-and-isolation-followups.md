@@ -4,7 +4,7 @@
 
 Close the seven confirmed credential-boundary, data-isolation, CI, lint, and documentation findings without weakening the agreed host-only agent model or changing the canonical analytics database and port. The selected R3 design gives every alternate analytics checkout its own isolated persistent PostgreSQL volume and a dynamically assigned loopback application host port. The follow-up must use offline, reproducible checks for resolved configuration, safe behavior, and rejection of unsafe variants; any actual runtime assignment or persistence claim requires the separate evidence boundary below. This spec authorizes no implementation, container/tmux lifecycle operation, publication, or commit.
 
-The format follows the [nearby remediation spec](2026-12-20-brave-web-tool-fixes.md); publication handling remains subject to the [public-repository sanitization spec](2026-12-21-public-repository-sanitization.md).
+The format follows the nearby remediation spec (2026-12-20-brave-web-tool-fixes.md); publication handling remains subject to the public-repository sanitization spec (separate branch).
 
 ## Decision status and agreed scope
 
