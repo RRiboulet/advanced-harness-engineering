@@ -346,7 +346,7 @@ export const DEFAULT_DELEGATION_CONFIG: DelegationConfig = {
 		String.raw`\bquality-gate\.mjs\b.*\s--config(?:\s+|=)(?:["']?(?:\/|~|\.\.(?:\/|$))|[^\s"']*\/\.\.(?:\/|$))`,
 	],
 	modelMentionPatterns: [
-		String.raw`\b(opus|sonnet|haiku|neon|hydrogen|deepseek|gemini|claude|gpt[\w.-]*|dbx[\w.-]*|1adp[\w.-]*|model|provider)\b`,
+		String.raw`\b(opus|sonnet|haiku|deepseek|gemini|claude|gpt[\w.-]*|model|provider)\b`,
 	],
 	roles: DEFAULT_ROLES as Record<string, RoleSpec>,
 };

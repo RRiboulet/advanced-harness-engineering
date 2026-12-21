@@ -113,48 +113,86 @@ test("resolveModel follows parent model changes without parsing inherited IDs", 
 		const ctx = { model: { provider: "first", id: "initial" } };
 		assert.deepEqual(resolveModel(ctx as never, undefined, undefined), { provider: "first", model: "initial" });
 
-		ctx.model = { provider: "second", id: "dbx/nested-id" };
-		assert.deepEqual(resolveModel(ctx as never, undefined, undefined), { provider: "second", model: "dbx/nested-id" });
+		ctx.model = { provider: "second", id: "example/nested-id" };
+		assert.deepEqual(resolveModel(ctx as never, undefined, undefined), { provider: "second", model: "example/nested-id" });
 	});
 });
 
 test("resolveModel prefers explicit overrides over inherited values", () => {
-	const ctx = { model: { provider: "dbx-claude", id: "model_service.models.1adp-sonnet-5-5" } } as never;
-	assert.deepEqual(resolveModel(ctx, "dbx", "model_service.models.1adp-deepseek-4-1-flash"), {
-		provider: "dbx",
-		model: "model_service.models.1adp-deepseek-4-1-flash",
+	const ctx = { model: { provider: "example-anthropic", id: "sonnet-model" } } as never;
+	assert.deepEqual(resolveModel(ctx, "example", "fast-model"), {
+		provider: "example",
+		model: "fast-model",
 	});
 });
 
-test("resolveModel splits a dbx/ prefixed model only when it is an explicit override", () => {
-	const ctx = { model: { provider: "dbx-claude", id: "model_service.models.1adp-sonnet-5-5" } } as never;
-	assert.deepEqual(resolveModel(ctx, undefined, "dbx/model_service.models.1adp-deepseek-4-1-flash"), {
-		provider: "dbx",
-		model: "model_service.models.1adp-deepseek-4-1-flash",
+test("resolveModel splits only known provider prefixes in explicit bare model IDs", () => {
+	const ctx = {
+		model: { provider: "example-anthropic", id: "sonnet-model" },
+		modelRegistry: { getProvider: (provider: string) => (provider === "another-provider" ? {} : undefined) },
+	} as never;
+	assert.deepEqual(resolveModel(ctx, undefined, "another-provider/fast-model"), {
+		provider: "another-provider",
+		model: "fast-model",
+	});
+	assert.deepEqual(resolveModel(ctx, undefined, "example-anthropic/next-model"), {
+		provider: "example-anthropic",
+		model: "next-model",
+	});
+	assert.deepEqual(resolveModel(ctx, undefined, "vendor/models/nested-model"), {
+		provider: "example-anthropic",
+		model: "vendor/models/nested-model",
+	});
+});
+
+test("resolveModel preserves exact registered model IDs before parsing provider prefixes", () => {
+	const ctx = {
+		model: { provider: "example-anthropic", id: "sonnet-model" },
+		modelRegistry: {
+			find: (provider: string, id: string) =>
+				provider === "openrouter" && id === "openrouter/auto" ? { provider, id } : undefined,
+			getProvider: (provider: string) => (provider === "openrouter" ? {} : undefined),
+		},
+	} as never;
+	assert.deepEqual(resolveModel(ctx, "openrouter", "openrouter/auto"), {
+		provider: "openrouter",
+		model: "openrouter/auto",
+	});
+	assert.deepEqual(resolveModel(ctx, undefined, "openrouter/auto"), {
+		provider: "openrouter",
+		model: "openrouter/auto",
+	});
+	assert.deepEqual(resolveModel(ctx, "openrouter", "openrouter/other-model"), {
+		provider: "openrouter",
+		model: "other-model",
 	});
 });
 
 test("resolveModel prefers call overrides over environment overrides over the parent", async () => {
-	const ctx = { model: { provider: "dbx-claude", id: "model_service.models.1adp-sonnet-5-5" } } as never;
-	await withEnv({ PI_SUBAGENT_PROVIDER: "dbx", PI_SUBAGENT_MODEL: "model_service.models.1adp-gemini-4-hydrogen" }, () => {
+	const ctx = { model: { provider: "example-anthropic", id: "sonnet-model" } } as never;
+	await withEnv({ PI_SUBAGENT_PROVIDER: "example", PI_SUBAGENT_MODEL: "coding-model" }, () => {
 		assert.deepEqual(resolveModel(ctx, undefined, undefined), {
-			provider: "dbx",
-			model: "model_service.models.1adp-gemini-4-hydrogen",
+			provider: "example",
+			model: "coding-model",
 		});
 		assert.deepEqual(resolveModel(ctx, "explicit", "custom"), { provider: "explicit", model: "custom" });
 	});
 	await withEnv({ PI_SUBAGENT_PROVIDER: "  ", PI_SUBAGENT_MODEL: "  " }, () => {
 		assert.deepEqual(resolveModel(ctx, undefined, undefined), {
-			provider: "dbx-claude",
-			model: "model_service.models.1adp-sonnet-5-5",
+			provider: "example-anthropic",
+			model: "sonnet-model",
 		});
 	});
 });
 
-test("resolveModel defaults the provider to dbx when the parent has no model", () => {
-	assert.deepEqual(resolveModel({} as never, undefined, "model_service.models.1adp-gemini-4-neon"), {
-		provider: "dbx",
-		model: "model_service.models.1adp-gemini-4-neon",
+test("resolveModel requires an explicit provider when the parent has no model", () => {
+	assert.throws(
+		() => resolveModel({} as never, undefined, "alternate-model"),
+		/No provider is active.*Pass both provider and model/,
+	);
+	assert.deepEqual(resolveModel({} as never, "example", "alternate-model"), {
+		provider: "example",
+		model: "alternate-model",
 	});
 });
 

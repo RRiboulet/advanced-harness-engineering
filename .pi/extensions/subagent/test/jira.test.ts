@@ -70,6 +70,31 @@ function makeResponse({
 }
 
 describe("pi jira extension: registration and schemas", () => {
+	it("loads without a base URL and fails before reading credentials or fetching", async () => {
+		const host = createFakeHost();
+		let fetchCalled = false;
+		const missingTokenFile = path.join(os.tmpdir(), "does-not-exist-pi-jira-test", "missing-token");
+		const fetchImpl = (async () => {
+			fetchCalled = true;
+			throw new Error("should not fetch without a base URL");
+		}) as typeof fetch;
+
+		assert.doesNotThrow(() => {
+			jiraExtension(host.pi, { env: {}, tokenFile: missingTokenFile, fetchImpl });
+		});
+		assert.equal(host.tools.size, 10, "missing Jira configuration must not break extension registration");
+
+		const result = (await host.callTool("jira_check_auth", {})) as {
+			content: Array<{ type: string; text: string }>;
+			isError?: boolean;
+		};
+		assert.equal(result.isError, true);
+		assert.match(result.content[0].text, /JIRA_BASE_URL/);
+		assert.match(result.content[0].text, /required/i);
+		assert.doesNotMatch(result.content[0].text, /token file/i, "configuration must fail before reading the token");
+		assert.equal(fetchCalled, false);
+	});
+
 	it("loads cleanly without reading any token file at registration time", () => {
 		const host = createFakeHost();
 		let fetchCalled = false;
