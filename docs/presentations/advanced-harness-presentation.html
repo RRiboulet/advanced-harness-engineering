@@ -1117,7 +1117,7 @@
       id: "reviewer",
       tier: "Tier 3 · Frontier",
       tagClass: "tag-amber",
-      model: "example-anthropic/frontier-model (Opus 5.5)",
+      model: "example-anthropic/frontier-model (frontier model)",
       thinking: "high",
       tools: "read, grep, find, ls, bash (read-only)",
       maxTurns: "20 turns",
@@ -1128,11 +1128,11 @@
       id: "security-reviewer",
       tier: "Tier 3 · Frontier",
       tagClass: "tag-crimson",
-      model: "example-anthropic/frontier-model (Opus 5.5)",
+      model: "example-anthropic/frontier-model (frontier model)",
       thinking: "medium (default, configurable to high)",
       tools: "read, grep, find, ls, bash (read-only)",
       maxTurns: "20 turns",
-      purpose: "Adversarial break-the-change audit on Opus 5.5 for auth, security, crypto, policy, credentials, migrations, and workflows.",
+      purpose: "Adversarial break-the-change audit on frontier model for auth, security, crypto, policy, credentials, migrations, and workflows.",
       guard: "Mandatory routing whenever any dirty file matches sensitive security patterns (thinking configurable to high)."
     }
   ];
@@ -1143,8 +1143,8 @@
       label: "Small Fix (1-2 files)",
       notes: "Parent handles surgical edit directly (<= 3 files / 60 lines). Cheap compaction & codemode still trim overhead.",
       phases: [
-        { name: "Discovery",      base: 0.045, v4: 0.008, detail: "Opus grep vs DeepSeek Flash explore" },
-        { name: "Implementation", base: 0.110, v4: 0.055, detail: "Frontier edit vs Gemini / direct cap" },
+        { name: "Discovery",      base: 0.045, v4: 0.008, detail: "Opus grep vs fast model explore" },
+        { name: "Implementation", base: 0.110, v4: 0.055, detail: "Frontier edit vs coding model / direct cap" },
         { name: "Review",         base: 0.040, v4: 0.000, detail: "Below >=3f / >=80L threshold (self-check)" },
         { name: "Compaction",     base: 0.025, v4: 0.004, detail: "Frontier summary vs explore + 4KB snap" },
         { name: "Verification",   base: 0.030, v4: 0.006, detail: "Re-runs vs quality-gate.mjs receipt hit" }
@@ -1152,11 +1152,11 @@
     },
     feature: {
       label: "Multi-File Feature (4-6 files)",
-      notes: "Explore maps seams on DeepSeek, Coder builds in Gemini, Opus 5.5 reviews with cached quality-gate receipt.",
+      notes: "Explore maps seams on fast model, Coder builds in coding model, frontier model reviews with cached quality-gate receipt.",
       phases: [
-        { name: "Discovery",      base: 0.180, v4: 0.018, detail: "Frontier reads vs DeepSeek explore (20t)" },
+        { name: "Discovery",      base: 0.180, v4: 0.018, detail: "Frontier reads vs fast model explore (20t)" },
         { name: "Implementation", base: 0.520, v4: 0.140, detail: "Opus coding vs the coding model (30t)" },
-        { name: "Review",         base: 0.120, v4: 0.145, detail: "Self-review vs independent Opus 5.5 audit" },
+        { name: "Review",         base: 0.120, v4: 0.145, detail: "Self-review vs independent frontier model audit" },
         { name: "Compaction",     base: 0.095, v4: 0.012, detail: "Frontier compaction vs explore + 4KB snap" },
         { name: "Verification",   base: 0.115, v4: 0.015, detail: "Redundant runs vs tree-hash receipt cache" }
       ]
@@ -1165,9 +1165,9 @@
       label: "Large Refactor (10+ files)",
       notes: "Up to 8x parallel .worktrees/ DAG + swarm worklog + codemode N-to-1 batching + cheap compaction.",
       phases: [
-        { name: "Discovery",      base: 0.420, v4: 0.038, detail: "Serial reads vs parallel DeepSeek workers" },
-        { name: "Implementation", base: 1.350, v4: 0.340, detail: "Serial Opus vs up to 8x Gemini worktree DAG" },
-        { name: "Review",         base: 0.240, v4: 0.260, detail: "Weak self-check vs Opus 5.5 + security-reviewer" },
+        { name: "Discovery",      base: 0.420, v4: 0.038, detail: "Serial reads vs parallel fast model workers" },
+        { name: "Implementation", base: 1.350, v4: 0.340, detail: "Serial Opus vs up to 8x coding model worktree DAG" },
+        { name: "Review",         base: 0.240, v4: 0.260, detail: "Weak self-check vs frontier model + security-reviewer" },
         { name: "Compaction",     base: 0.280, v4: 0.028, detail: "Multiple frontier compactions vs explore" },
         { name: "Verification",   base: 0.310, v4: 0.034, detail: "Repeated suites vs quality-gate.mjs cache" }
       ]
@@ -1209,7 +1209,7 @@
         cost: ["$0.128 Σ", "var(--ink-2)"]
       },
       lines: [
-        { b: "rpc", t: "subagent({ role: \"explore\" }) -> DeepSeek 4.1 Flash · mapped 4 files in 3.2s ($0.009)" },
+        { b: "rpc", t: "subagent({ role: \"explore\" }) -> fast model · mapped 4 files in 3.2s ($0.009)" },
         { b: "log", t: "event-bus [run-started -> run-settled]: worklog.post(kind=\"discovery\", summary=\"createLimiter() reads PolicyConfig\")" },
         { b: "rpc", t: "subagent({ role: \"coder\" }) -> the coding model · edited 4 files (+142 / -16 lines, $0.088)" },
         { b: "log", t: "codemode batched 5 file checks in 1 JS script (saved 4 LLM round-trips + ~890 schema tok/req)." }
@@ -1231,13 +1231,13 @@
         { b: "pass", t: "quality-gate.mjs: Computed git tree-hash (HEAD + working tree + untracked) -> ran lint + tests -> 14/14 GREEN." },
         { b: "log", t: "Receipt cached in quality-gate-receipts.json (<=64 entries). Re-run hit cache in 18ms (0 redundant runs)." },
         { b: "block", t: "BLOCKED [review]: Diff = 4 files, 142 lines (>= 3f / >= 80L). policy.ts matches security pattern -> security-reviewer." },
-        { b: "rpc", t: "Dispatching Opus 5.5 security-reviewer with tree-hash receipt + worklog digest..." }
+        { b: "rpc", t: "Dispatching frontier model security-reviewer with tree-hash receipt + worklog digest..." }
       ]
     },
     {
       num: "04",
       label: "Cross-Family Audit",
-      cmd: "Opus 5.5 security-reviewer (interrogate) + prove-it-works",
+      cmd: "frontier model security-reviewer (interrogate) + prove-it-works",
       gates: {
         mode: ["implement", "var(--ink)"],
         discovery: ["1 / 6", "var(--ink)"],
@@ -1249,8 +1249,8 @@
       lines: [
         { b: "pass", t: "PROVE-IT-WORKS: Reverted eviction check -> test failed RED -> restored -> 14/14 GREEN." },
         { b: "block", t: "SECURITY FINDING [blocking]: Off-by-one boundary at exact windowMs expiry. gate-decided -> halt settlement." },
-        { b: "rpc", t: "coder (Gemini) patched boundary + regression test; quality-gate.mjs issued new tree-hash receipt." },
-        { b: "pass", t: "Delta security-reviewer (Opus 5.5) returned verdict=\"pass\". All gates cleared." }
+        { b: "rpc", t: "coder (coding model) patched boundary + regression test; quality-gate.mjs issued new tree-hash receipt." },
+        { b: "pass", t: "Delta security-reviewer (frontier model) returned verdict=\"pass\". All gates cleared." }
       ]
     },
     {
@@ -1266,7 +1266,7 @@
         cost: ["$0.118 · Σ $0.324", "var(--ink)"]
       },
       lines: [
-        { b: "log", t: "Cheap-model compaction: Offloaded summary to DeepSeek explore + 4 KB snapshot (cache-stable sections.delegation)." },
+        { b: "log", t: "Cheap-model compaction: Offloaded summary to fast model explore + 4 KB snapshot (cache-stable sections.delegation)." },
         { b: "pass", t: "git commit succeeded -> ephemeral swarm worklog auto-torn-down." },
         { b: "log", t: "session-cost footer: ↑16.2k ↓1.9k R138k CH86.4% | main $0.118 · Σ$0.324 (explore $0.009 · coder $0.088 · sec-rev $0.109)" },
         { b: "pass", t: "Settled cleanly. /undo remains available across the 20-entry git-checkpoint ring." }
@@ -1334,7 +1334,7 @@
 
                     '<rect x="245" y="236" width="250" height="54" fill="var(--accent)" stroke="var(--accent)" stroke-width="1"/>' +
                     '<text x="259" y="258" fill="var(--paper)" font-family="var(--mono)" font-size="13" font-weight="600" letter-spacing="0.06em">REVIEW</text>' +
-                    '<text x="259" y="277" fill="var(--paper)" font-family="var(--mono)" font-size="11">Opus 5.5 &middot; security</text>' +
+                    '<text x="259" y="277" fill="var(--paper)" font-family="var(--mono)" font-size="11">frontier model &middot; security</text>' +
 
                     '<line x1="515" y1="135" x2="585" y2="135" stroke="var(--ink)" stroke-width="1.25" marker-end="url(#hero-arr)" pathLength="100" class="hero-draw" style="animation-delay:60ms;"/>' +
                     '<circle cx="515" cy="135" r="3.5" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.25"/>' +
@@ -1359,15 +1359,15 @@
 
                     '<rect x="115" y="362" width="140" height="50" fill="var(--paper)" stroke="var(--ink)" stroke-width="1"/>' +
                     '<text x="185" y="383" text-anchor="middle" fill="var(--ink)" font-family="var(--mono)" font-size="12" font-weight="600" letter-spacing="0.06em">TIER 1</text>' +
-                    '<text x="185" y="400" text-anchor="middle" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">DeepSeek</text>' +
+                    '<text x="185" y="400" text-anchor="middle" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">fast model</text>' +
 
                     '<rect x="300" y="362" width="140" height="50" fill="var(--paper)" stroke="var(--ink)" stroke-width="1"/>' +
                     '<text x="370" y="383" text-anchor="middle" fill="var(--ink)" font-family="var(--mono)" font-size="12" font-weight="600" letter-spacing="0.06em">TIER 2</text>' +
-                    '<text x="370" y="400" text-anchor="middle" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">Gemini</text>' +
+                    '<text x="370" y="400" text-anchor="middle" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">coding model</text>' +
 
                     '<rect x="485" y="362" width="140" height="50" fill="var(--paper)" stroke="var(--accent)" stroke-width="1"/>' +
                     '<text x="555" y="383" text-anchor="middle" fill="var(--accent)" font-family="var(--mono)" font-size="12" font-weight="600" letter-spacing="0.06em">TIER 3</text>' +
-                    '<text x="555" y="400" text-anchor="middle" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">Opus 5.5</text>' +
+                    '<text x="555" y="400" text-anchor="middle" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">frontier model</text>' +
                   '</svg>' +
                 '</div>' +
                 '<figcaption class="figcap"><b>Figure 1.</b> Advanced Harness Engineering &amp; AgentOps</figcaption>' +
@@ -1377,7 +1377,7 @@
               '<div><div class="stat-val">9</div><div class="stat-lbl">Extensions<br><span style="color:var(--ink-3)">Wired via 8 event channels</span></div></div>' +
               '<div><div class="stat-val">31</div><div class="stat-lbl">Skills<br><span style="color:var(--ink-3)">15 explicit workflows &middot; 16 disciplines</span></div></div>' +
               '<div><div class="stat-val">Up to 8x</div><div class="stat-lbl">Parallel Workers<br><span style="color:var(--ink-3)">Isolated .worktrees/ execution</span></div></div>' +
-              '<div><div class="stat-val">3-Tier</div><div class="stat-lbl">Routing Example<br><span style="color:var(--ink-3)">DeepSeek &rarr; Gemini &rarr; Opus 5.5</span></div></div>' +
+              '<div><div class="stat-val">3-Tier</div><div class="stat-lbl">Routing Example<br><span style="color:var(--ink-3)">fast model &rarr; coding model &rarr; frontier model</span></div></div>' +
             '</div>' +
           '</div>'
         );
@@ -1474,7 +1474,7 @@
       notes: {
         hook: "Generic agent CLIs optimize for quick solo demos. Owning a thin, repo-native harness gives us architectural leverage across every project.",
         points: [
-          "1. Zero single-vendor lock-in: swap models per role across DeepSeek, Gemini, and Anthropic as price/performance shifts.",
+          "1. Zero single-vendor lock-in: swap models per role across fast model, coding model, and Anthropic as price/performance shifts.",
           "2. Portable repo standards (.agent/quality.yaml): one declarative contract defines how every repo is verified.",
           "3. Ergonomic adoption path: start in zero-friction warn mode and opt into enforce when a repo is ready.",
           "4. Full transparency over spend and quality: live cost telemetry and controlled A/B benchmarking."
@@ -1559,7 +1559,7 @@
                   '<td class="dim-col">Independent Review</td>' +
                   '<td>Human PR review later or same-session self-check.</td>' +
                   '<td>Same-family subagent; no mandatory security-boundary escalation.</td>' +
-                  '<td class="col-harness"><strong>Optional cross-family review:</strong> e.g. an Opus 5.5 audit on multi-file diffs and sensitive paths.</td>' +
+                  '<td class="col-harness"><strong>Optional cross-family review:</strong> e.g. an frontier model audit on multi-file diffs and sensitive paths.</td>' +
                 '</tr>' +
                 '<tr>' +
                   '<td class="dim-col">Parallel Workers &amp; Isolation</td>' +
@@ -1646,12 +1646,12 @@
       notes: {
         hook: "Roles inherit the parent model by default. Click a role to see an example override, turn cap, and tool restrictions.",
         points: [
-          "explore and research run on DeepSeek 4.1 Flash (20 turns, read-only).",
+          "explore and research run on fast model (20 turns, read-only).",
           "coder runs on the coding model (30 turns, full toolset in worktree).",
-          "oracle, reviewer, and security-reviewer run on cross-family frontier Opus 5.5 for independent judgment.",
-          "Cheap-model compaction offloads conversation summarization to DeepSeek 4.1 Flash and injects a 4 KB post-compaction snapshot."
+          "oracle, reviewer, and security-reviewer run on cross-family frontier frontier model for independent judgment.",
+          "Cheap-model compaction offloads conversation summarization to fast model and injects a 4 KB post-compaction snapshot."
         ],
-        figures: ["6 example overrides", "20 / 30 turn caps", "Opus 5.5 independent audit", "Cheap compaction + 4 KB snapshot"]
+        figures: ["6 example overrides", "20 / 30 turn caps", "frontier model independent audit", "Cheap compaction + 4 KB snapshot"]
       },
       render: function () {
         var btns = ROLES.map(function (r, idx) {
@@ -1675,8 +1675,8 @@
               '<div class="role-detail" id="role-detail"></div>' +
             '</div>' +
             '<div class="econ-strip">' +
-              '<div class="econ-cell"><strong>Cheap-Model Compaction (+ 4 KB Snapshot)</strong><span>Conversation compaction summarization is offloaded to <code>DeepSeek 4.1 Flash</code> with a <strong>4 KB post-compaction snapshot</strong>, avoiding frontier billing for history summaries.</span></div>' +
-              '<div class="econ-cell"><strong>Independent Cross-Family Audit</strong><span>Gemini codes; <code>Opus 5.5</code> (<code>reviewer</code> / <code>security-reviewer</code>) independently audits high-risk diffs (<code>&ge; 3 files</code>, <code>&ge; 80 lines</code>, or security patterns).</span></div>' +
+              '<div class="econ-cell"><strong>Cheap-Model Compaction (+ 4 KB Snapshot)</strong><span>Conversation compaction summarization is offloaded to <code>fast model</code> with a <strong>4 KB post-compaction snapshot</strong>, avoiding frontier billing for history summaries.</span></div>' +
+              '<div class="econ-cell"><strong>Independent Cross-Family Audit</strong><span>coding model codes; <code>frontier model</code> (<code>reviewer</code> / <code>security-reviewer</code>) independently audits high-risk diffs (<code>&ge; 3 files</code>, <code>&ge; 80 lines</code>, or security patterns).</span></div>' +
             '</div>' +
           '</div>'
         );
@@ -1885,7 +1885,7 @@
               '<div class="calc-bars" id="calc-bars"></div>' +
               '<div class="calc-summary" id="calc-summary"></div>' +
             '</div>' +
-            '<div class="footnote">* Illustrative model-tier calculations (DeepSeek Flash, the coding model, Opus 5.5, codemode / tool_search, and cached receipts), to be calibrated with our upcoming fresh benchmark suite.</div>' +
+            '<div class="footnote">* Illustrative model-tier calculations (fast model, the coding model, frontier model, codemode / tool_search, and cached receipts), to be calibrated with our upcoming fresh benchmark suite.</div>' +
           '</div>'
         );
       },
@@ -1942,7 +1942,7 @@
               '</div>' +
             '</div>' +
             '<div class="card-foot"><div class="meta-k">Scenario Profile</div><div>' + sc.notes + '</div></div>' +
-            '<div style="font-size:var(--t-label);line-height:1.45;color:var(--ink-3);">Plus: independent Opus 5.5 reviewer included in multi-file &amp; refactor totals.</div>';
+            '<div style="font-size:var(--t-label);line-height:1.45;color:var(--ink-3);">Plus: independent frontier model reviewer included in multi-file &amp; refactor totals.</div>';
         }
 
         sizeGroup.addEventListener("click", function (ev) {
@@ -2107,7 +2107,7 @@
       notes: {
         hook: "Time for a 12-minute live walkthrough of the harness in action. If terminal or network hiccups occur, click 'Open Interactive Simulator (Fallback)' in the top-right.",
         points: [
-          "Act A (4m): Configure the example role overrides and run a multi-file task in enforce mode; point out DeepSeek explore -> Gemini coder -> Opus 5.5 reviewer and live session-cost footer.",
+          "Act A (4m): Configure the example role overrides and run a multi-file task in enforce mode; point out fast model explore -> coding model coder -> frontier model reviewer and live session-cost footer.",
           "Act B (4m): Run quality gate once (fresh check), re-run immediately (instant cache hit), and show commit gate blocking an unverified change.",
           "Act C (4m): Show /delegation status (warn vs enforce) and demonstrate /checkpoint + /undo rolling back a bad turn cleanly."
         ],
@@ -2126,7 +2126,7 @@
               '<div class="card">' +
                 '<div class="card-head"><h2 class="card-title">Tiered Delegation &amp; Live Cost Telemetry</h2><span class="card-meta-tag">Act A &middot; 4 min</span></div>' +
                 '<div class="demo-act-row"><div class="demo-act-k">Goal</div><div class="demo-act-v">Show cross-family routing cutting discovery cost while keeping frontier quality on review.</div></div>' +
-                '<div class="demo-act-row"><div class="demo-act-k">What to Run / Show</div><div class="demo-act-v">With the example model overrides, run a multi-file task in <code>enforce</code> mode: watch <code>explore</code> (DeepSeek Flash) &rarr; <code>coder</code> (the coding model) &rarr; <code>reviewer</code> (Opus 5.5).</div></div>' +
+                '<div class="demo-act-row"><div class="demo-act-k">What to Run / Show</div><div class="demo-act-v">With the example model overrides, run a multi-file task in <code>enforce</code> mode: watch <code>explore</code> (fast model) &rarr; <code>coder</code> (the coding model) &rarr; <code>reviewer</code> (frontier model).</div></div>' +
                 '<div class="demo-act-row"><div class="demo-act-k">What to Watch For</div><div class="demo-act-v">Live <code>session-cost</code> footer showing pennies spent on discovery vs total run spend.</div></div>' +
               '</div>' +
               '<div class="card">' +
@@ -2182,14 +2182,14 @@
                 '<div class="sim-term-log" id="sim-log"></div>' +
               '</div>' +
               '<div class="sim-sidebar">' +
-                '<div class="col-head" style="margin-bottom:2px;">Live Harness State</div>' +
+                '<div class="col-head" style="margin-bottom:2px;">Simulated Harness State (illustrative)</div>' +
                 '<div class="gate-row"><span class="gate-k">turnMode</span><span class="gate-v" id="g-mode"></span></div>' +
                 '<div class="gate-row"><span class="gate-k">discovery</span><span class="gate-v" id="g-disc"></span></div>' +
                 '<div class="gate-row"><span class="gate-k">qualityGate</span><span class="gate-v" id="g-tests"></span></div>' +
                 '<div class="gate-row"><span class="gate-k">reviewGate</span><span class="gate-v" id="g-rev"></span></div>' +
                 '<div class="gate-row"><span class="gate-k">checkpoint</span><span class="gate-v" id="g-wl"></span></div>' +
                 '<div class="gate-row"><span class="gate-k">session-cost</span><span class="gate-v" id="g-cost"></span></div>' +
-                '<div style="margin-top:auto;font-size:13px;line-height:1.45;color:var(--ink-3);">Interactive fallback trace: 3f/60L cap, quality-gate receipt, independent Opus 5.5 reviewer, cheap compaction.</div>' +
+                '<div style="margin-top:auto;font-size:13px;line-height:1.45;color:var(--ink-3);">Interactive fallback trace: 3f/60L cap, quality-gate receipt, independent frontier model reviewer, cheap compaction.</div>' +
               '</div>' +
             '</div>' +
             '<div class="sim-controls">' +
@@ -2467,11 +2467,11 @@
                 '</div>' +
                 '<div class="card">' +
                   '<h2 class="card-title">Zero Single-Vendor Lock-In</h2>' +
-                  '<p class="card-body">Optional cross-family routing (e.g. DeepSeek + Gemini + Opus 5.5) lets us swap models per role as pricing and capabilities evolve.</p>' +
+                  '<p class="card-body">Optional cross-family routing (e.g. fast model + coding model + frontier model) lets us swap models per role as pricing and capabilities evolve.</p>' +
                 '</div>' +
                 '<div class="card">' +
-                  '<h2 class="card-title">Measurable ROI</h2>' +
-                  '<p class="card-body">Live <code>session-cost</code> + <code>tools/bench/</code> A/B comparisons give clear cost-per-passing-task metrics before scaling.</p>' +
+                  '<h2 class="card-title">Cost Telemetry</h2>' +
+                  '<p class="card-body">Live <code>session-cost</code> + <code>tools/bench/</code> A/B comparisons provide cost visibility per task.</p>' +
                 '</div>' +
               '</div>' +
             '</div>' +
