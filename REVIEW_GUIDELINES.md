@@ -125,9 +125,8 @@ they cite an upstream issue/reference and removal condition.
 - Never put a token in `.git/config`, in a Dockerfile, or in a file tracked
   in the repo. If authentication is needed mid-session, stop and ask rather
   than improvising.
-- The `gh` token lives in the `pi-config` volume at
-  `/home/vscode/.pi/gh`. The Dockerfile sets `GH_CONFIG_DIR` so `gh auth`
-  survives rebuilds.
+- GitHub and Pi authentication stay on the host. The general devcontainer has
+  no token env, credential helper, agent auth store, or credential volume.
 
 ## Changelog
 

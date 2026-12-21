@@ -89,7 +89,7 @@ selective way to suppress it: `--no-extensions` (`-ne`) drops package discovery
 along with the built-in extensions and every extension not named with `-e`, so it
 is a lossy workaround, not a dedupe. There is no launcher fix to wait for.
 On such a host, `bin/pi-agent-dir` is the fix: it gives the checkout a
-package-free agent dir of its own (the devcontainer's split, on a host) and
+package-free agent dir of its own on the host and
 `--shell` adds a `pi` function that selects it from inside the checkout or any
 worktree, so the tree's own copy is the only one loaded. A **child** does not go
 through that shell hook, so pass the dir explicitly — the same content the hook
@@ -99,8 +99,9 @@ would choose:
 cd .worktrees/<slug> && PI_CODING_AGENT_DIR="$(bin/pi-agent-dir --print)" pi -p "<task>"
 ```
 
-Resolve that name with `bin/pi-agent-dir --print`; it is per checkout, and a
-literal copy in a tracked file is what `devcontainer-agent-dir.test.ts` forbids. Failing that, either
+Resolve that name with `bin/pi-agent-dir --print`; it is per host checkout.
+The general devcontainer does not participate in this host agent-dir split.
+Failing that, either
 uninstall the package there (every unrelated project then loses its extensions)
 or launch with `cwd` = the repository root and `cd` into the worktree inside each
 command (starts, but runs the main checkout's extensions, not the branch's).

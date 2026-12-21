@@ -31,11 +31,31 @@ test("tmux config: the falsified terminal-features claim does not come back", ()
 	assert.match(CONF, /be measured from inside this container/);
 });
 
-test("tmux config: the setenv pair is named as what flips pi, and its reach is stated", () => {
-	// What actually flips pi's detection, so a future edit does not move the
-	// credit back to the terminal-features pair.
-	assert.match(CONF, /These\*? two, not the lines above/);
-	assert.match(CONF, /`setenv -g` reaches only panes created afterwards/);
+test("tmux config: general COLORTERM reach is stated without agent environment", () => {
+	assert.match(CONF, /tmux does not forward COLORTERM/);
+	assert.match(CONF, /`setenv -g` reaches only panes\s+(?:#\s+)?created afterwards/);
+	assert.doesNotMatch(CONF, /PI_TRUE_COLOR|PI_CODING_AGENT_DIR/u);
+});
+
+test("tmux docs: devc uses its private named socket and canonical-path session keys", () => {
+	assert.match(TMUX_SKILL, /devc[^\n]*private named socket[^\n]*`-L devc`/u);
+	assert.match(TMUX_SKILL, /not the default socket/u);
+	assert.match(TMUX_SKILL, /`dev-<workspace-key>`/u);
+	assert.match(TMUX_SKILL, /16 lowercase hexadecimal digits/u);
+	assert.match(TMUX_SKILL, /full canonical path/u);
+	assert.match(TMUX_SKILL, /equal basenames/u);
+	assert.match(TMUX_SKILL, /XDG_CONFIG_HOME/u, "the clean re-entry must retain its trusted config locator");
+	assert.match(TMUX_SKILL, /final Docker exec adapter/u);
+	assert.doesNotMatch(TMUX_SKILL, /pane wrapper reloads/u);
+	assert.doesNotMatch(TMUX_SKILL, /dev-<name>/u);
+	assert.doesNotMatch(TMUX_SKILL, /on the default socket it kills the `devc` sessions/u);
+});
+
+test("tmux docs: a clean client does not remediate an existing devc server", () => {
+	assert.match(TMUX_SKILL, /`new-session -A` can attach to an old `devc` server/u);
+	assert.match(TMUX_SKILL, /global environment or panes predate/u);
+	assert.match(TMUX_SKILL, /separately approved recreation/u);
+	assert.match(TMUX_SKILL, /before claiming R2 remediation/u);
 });
 
 test("tmux docs: a config edit needs a server restart, and the remedy says what it kills", () => {

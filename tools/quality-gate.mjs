@@ -597,11 +597,20 @@ function normalizeCheckFields(item, name, stage) {
 		required = item.required;
 	}
 
+	let cache = true;
+	if (item.cache !== undefined) {
+		if (typeof item.cache !== "boolean") {
+			throw new Error(`Invalid cache for check "${name}" in stage "${stage}": expected boolean`);
+		}
+		cache = item.cache;
+	}
+
 	return {
 		timeoutSeconds,
 		workingDirectory,
 		environment,
 		required,
+		cache,
 	};
 }
 
@@ -928,6 +937,7 @@ export function getReceiptStatus(cwd = process.cwd(), { configPath } = {}) {
 			let expectedHash;
 			try {
 				const fields = normalizeCheckFields(entry.item, r.checkName, entry.stage);
+				if (fields.cache === false) continue;
 				expectedHash = computeCheckHash({ command: entry.item.command, ...fields });
 			} catch {
 				continue;
@@ -1117,7 +1127,9 @@ export async function runQualityGate(options = {}) {
 	try {
 		for (const step of steps) {
 			const commandHash = computeCheckHash(step);
-			const hit = !noCache && tree ? findMatchingReceipt(receipts, tree.hash, step.name, commandHash) : null;
+			const hit = !noCache && step.cache !== false && tree
+				? findMatchingReceipt(receipts, tree.hash, step.name, commandHash)
+				: null;
 
 			if (hit) {
 				if (!json) {
@@ -1147,20 +1159,22 @@ export async function runQualityGate(options = {}) {
 				if (tree) {
 					const postTree = computeTreeHash(cwd);
 					if (postTree && postTree.hash === tree.hash) {
-						const newReceipt = {
-							treeHash: tree.hash,
-							checkName: step.name,
-							commandHash,
-							stage: step.stage,
-							passedAt: new Date().toISOString(),
-							durationMs: execRes.durationMs,
-						};
-						try {
-							recordReceipt(tree.gitDir, newReceipt);
-							receipts.push(newReceipt);
-						} catch (err) {
-							const msg = err instanceof Error ? err.message : String(err);
-							console.error(`[quality-gate] warning: failed to write receipt to ${tree.gitDir}: ${msg}`);
+						if (step.cache !== false) {
+							const newReceipt = {
+								treeHash: tree.hash,
+								checkName: step.name,
+								commandHash,
+								stage: step.stage,
+								passedAt: new Date().toISOString(),
+								durationMs: execRes.durationMs,
+							};
+							try {
+								recordReceipt(tree.gitDir, newReceipt);
+								receipts.push(newReceipt);
+							} catch (err) {
+								const msg = err instanceof Error ? err.message : String(err);
+								console.error(`[quality-gate] warning: failed to write receipt to ${tree.gitDir}: ${msg}`);
+							}
 						}
 					} else if (postTree) {
 						// Advance tree hash so subsequent steps cannot hit stale pre-mutation receipts.

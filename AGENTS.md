@@ -8,7 +8,7 @@ Two long-lived branches: `dev` (integration — every feature branch starts and 
 node tools/branch-base.mjs
 ```
 
-Feature/release workflows, `GH_TOKEN` auth (`docs/harness/github-auth.md`), and manual base checks: `docs/harness/branches.md`.
+Feature/release workflows, host `gh` auth (`docs/harness/github-auth.md`), and manual base checks: `docs/harness/branches.md`.
 
 ## Layout, extensions, and settings
 
@@ -46,7 +46,7 @@ Ad-hoc reviews run only when requested (`/review` dispatches `subagent({ role: "
 | Release merge never passes --delete-branch | test | `node --test .pi/extensions/subagent/test/github-skill.test.ts` | `.pi/extensions/subagent/test/github-skill.test.ts` |
 | Every extension in .pi/extensions and skill in skills/ is listed in package.json manifest | test | `node --test .pi/extensions/subagent/test/package-manifest.test.ts` | `.pi/extensions/subagent/test/package-manifest.test.ts` |
 | Every extension loads under strict ESM without side effects | test | `node --test .pi/extensions/subagent/test/extension-load.test.ts` | `.pi/extensions/subagent/test/extension-load.test.ts` |
-| Per-container agent dir is declared in devcontainer.json only | test | `node --test .pi/extensions/subagent/test/devcontainer-agent-dir.test.ts` | `.pi/extensions/subagent/test/devcontainer-agent-dir.test.ts` |
+| Devcontainer has no agent state/auth and isolates project-local test dependencies | test | `node --test .pi/extensions/subagent/test/devcontainer-isolation.test.ts` | `.pi/extensions/subagent/test/devcontainer-isolation.test.ts` |
 | CHANGELOG.md keeps ## Unreleased at H2 above descending versions | test | `node --test .pi/extensions/subagent/test/changelog-structure.test.ts` | `.pi/extensions/subagent/test/changelog-structure.test.ts` |
 | CHANGELOG.md holds ## Unreleased plus the newest major's releases only, older ones via git show | test | `node --test .pi/extensions/subagent/test/changelog-structure.test.ts` | `.pi/extensions/subagent/test/changelog-structure.test.ts` |
 | CHANGELOG.md merges with the union driver so concurrent Unreleased appends merge | test | `node --test .pi/extensions/subagent/test/changelog-union-attribute.test.ts` | `.pi/extensions/subagent/test/changelog-union-attribute.test.ts` |

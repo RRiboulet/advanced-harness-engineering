@@ -94,13 +94,15 @@ Notes:
   the stack is visible in the output instead of implied by it.
 
 After creating, copy project settings (gitignored, so absent from the new tree)
-and link pi's packages if you will run tests:
+and install the locked project-local test packages if you will run tests:
 
 ```bash
 R="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"; SLUG="task-name"; WT="$R/.worktrees/$SLUG"
 [ -f "$R/.pi/settings.json" ] && { mkdir -p "$WT/.pi"; cp "$R/.pi/settings.json" "$WT/.pi/settings.json"; }
 (cd "$WT" && bash .pi/extensions/subagent/test/setup-deps.sh)
 ```
+
+The setup script refuses pre-existing host symlinks or unmarked `node_modules`; use a clean worktree or the devcontainer's isolated mount rather than forcing it.
 
 `.pi/todos/` is also gitignored and per-cwd (`<cwd>/.pi/todos`), so a task
 claimed in the main checkout is invisible from a worktree. Claim todos in the

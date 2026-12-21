@@ -11,10 +11,12 @@
 #   pull request must be checked at its head commit, not at the merge commit
 #   GitHub would otherwise check out (that commit has two parents and is not
 #   what merges).
-# - Installing pi first: setup-deps.sh links the *globally installed* pi
-#   packages into node_modules, and a clean runner has no pi. Same command as
-#   .devcontainer/Dockerfile, so CI and the container track the same release.
+# - Installing the exact project-local test dependencies from package-lock.json;
+#   no global pi, agent session, or credentials are needed.
+# - Installing the checked-in Dev Containers CLI and Compose plugin pins into
+#   RUNNER_TEMP; required real-tool tests fail rather than skip if this fails.
 # - `git fetch origin dev`: the branch-base check compares against origin/dev.
+# - The exact event base is fetched for Ruff; an empty Python diff is a no-op.
 # - Every test tree, its own step, so a failure names which gate is red.
 
 name: checks
@@ -39,6 +41,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
+    env:
+      RUFF_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+
     steps:
       - name: Check out the commit under test
         uses: actions/checkout@v4
@@ -51,18 +56,30 @@ jobs:
         with:
           node-version: 24
 
-      # The subagent suite imports pi's packages, and setup-deps.sh links the
-      # globally installed ones (`npm root -g`). Without this the link step
-      # fails on a clean runner, which is why it is not a local-only concern.
-      - name: Install pi globally
-        run: npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent@latest
+      - name: Install pinned real devcontainer test tools
+        run: node tools/devcontainer-tools.mjs install
+        env:
+          DEVC_TEST_REAL_DEVCONTAINER: ${{ runner.temp }}/ahe-devcontainer-tools/bin/devcontainer
+          DEVC_TEST_REAL_DOCKER: /usr/bin/docker
+          DOCKER_CONFIG: ${{ runner.temp }}/ahe-devcontainer-docker-config
+
+      - name: Set up the pinned uv runner
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: 0.13.10
 
       - name: Fetch the integration branch
         if: github.base_ref == 'dev' || github.ref == 'refs/heads/dev'
         run: git fetch origin dev
 
-      - name: Link pi's packages into node_modules
+      - name: Fetch the Ruff base commit
+        run: test -n "$RUFF_BASE_SHA" && git fetch origin "$RUFF_BASE_SHA"
+
+      - name: Install locked project-local test dependencies
         run: bash .pi/extensions/subagent/test/setup-deps.sh
+
+      - name: Ruff lint and format
+        run: bash scripts/check-ruff.sh --changed "${RUFF_BASE_SHA-$(git rev-parse HEAD^)}"
 
       - name: Syntax lint
         run: bash -n scripts/install.sh && bash -n scripts/test.sh && for f in skills/*/scripts/*.sh; do bash -n "$f" || exit 1; done && python3 -m py_compile scripts/validate.py && for f in tools/*.mjs; do node --check "$f" || exit 1; done
@@ -75,6 +92,10 @@ jobs:
 
       - name: Subagent and tool tests
         run: node --test --test-concurrency=8 .pi/extensions/subagent/test/*.test.ts
+        env:
+          DEVC_TEST_REAL_DEVCONTAINER: ${{ runner.temp }}/ahe-devcontainer-tools/bin/devcontainer
+          DEVC_TEST_REAL_DOCKER: /usr/bin/docker
+          DOCKER_CONFIG: ${{ runner.temp }}/ahe-devcontainer-docker-config
 
       - name: Rule-table checker tests
         run: node --test skills/prevent-recurrence/scripts/test/*.test.mjs

@@ -29,14 +29,14 @@ Global `~/.pi/agent/orchestrator-delegation.json`:
 {
   "roles": {
     "reviewer": {
-      "provider": "dbx-claude",
-      "model": "model_service.models.1adp-opus-5-5",
+      "provider": "example-anthropic",
+      "model": "frontier-model",
       "thinking": "high",
       "tools": ["read", "grep", "find", "ls", "bash"]
     },
     "security-reviewer": {
-      "provider": "dbx-claude",
-      "model": "model_service.models.1adp-opus-5-5",
+      "provider": "example-anthropic",
+      "model": "frontier-model",
       "thinking": "high",
       "tools": ["read", "grep", "find", "ls", "bash"]
     }
@@ -54,8 +54,8 @@ Project `.pi/orchestrator.json` (nested under `"delegation"`):
     "selfReviewMaxLines": 150,
     "roles": {
       "reviewer": {
-        "provider": "dbx-claude",
-        "model": "model_service.models.1adp-opus-5-5",
+        "provider": "example-anthropic",
+        "model": "frontier-model",
         "thinking": "high",
         "tools": ["read", "grep", "find", "ls", "bash"]
       }

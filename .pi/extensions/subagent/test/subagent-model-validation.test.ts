@@ -19,8 +19,8 @@ test("subagent rejects an unknown explicit model before spawning tmux", async ()
 		};
 
 		await assert.rejects(
-			() => h.call("subagent", { task: "check model", provider: "dbx-claude", model: "no-such-model" }),
-			/dbx-claude\/no-such-model/,
+			() => h.call("subagent", { task: "check model", provider: "example-anthropic", model: "no-such-model" }),
+			/example-anthropic\/no-such-model/,
 		);
 
 		assert.equal(h.spawnedRpc.length, 0);
@@ -42,10 +42,10 @@ test("subagent rejects missing credentials via getApiKeyAndHeaders before spawni
 			() =>
 				h.call("subagent", {
 					task: "check auth",
-					provider: "dbx-claude",
-					model: "model_service.models.1adp-sonnet-5-5",
+					provider: "example-anthropic",
+					model: "sonnet-model",
 				}),
-			/dbx-claude\/model_service\.models\.1adp-sonnet-5-5.*No API key found/i,
+			/example-anthropic\/sonnet-model.*No API key found/i,
 		);
 
 		assert.equal(h.spawnedRpc.length, 0);
@@ -64,10 +64,10 @@ test("subagent rejects missing credentials via getApiKeyForProvider before spawn
 			() =>
 				h.call("subagent", {
 					task: "check auth",
-					provider: "dbx-responses",
-					model: "model_service.models.1adp-gpt-6-1-sol",
+					provider: "example-openai",
+					model: "gpt-model",
 				}),
-			/No credentials configured.*dbx-responses/i,
+			/No credentials configured.*example-openai/i,
 		);
 
 		assert.equal(h.spawnedRpc.length, 0);
@@ -88,8 +88,8 @@ test("subagent allows no-auth local providers and minimal mocked registries with
 		};
 		const minimal = await h.call("subagent", {
 			task: "minimal registry",
-			provider: "dbx",
-			model: "model_service.models.1adp-gemini-4-neon",
+			provider: "example",
+			model: "alternate-model",
 		});
 		assert.match(minimal.text, /started/);
 
@@ -108,15 +108,15 @@ test("subagent tasks plan rejects invalid model or auth on any step before creat
 		};
 
 		for (const [model, error] of [
-			["missing-model", /Unknown subagent model: dbx\/missing-model/],
-			["no-auth", /No credentials configured.*dbx\/no-auth/],
+			["missing-model", /Unknown subagent model: example\/missing-model/],
+			["no-auth", /No credentials configured.*example\/no-auth/],
 		] as const) {
 			await assert.rejects(
 				() =>
 					h.call("subagent", {
 						tasks: [
-							{ id: "ok-step", task: "valid", provider: "dbx", model: "valid-model" },
-							{ id: "bad-step", task: "invalid", provider: "dbx", model },
+							{ id: "ok-step", task: "valid", provider: "example", model: "valid-model" },
+							{ id: "bad-step", task: "invalid", provider: "example", model },
 						],
 					}),
 				error,
@@ -141,10 +141,10 @@ test("subagent rejects unconfigured built-in provider when hasConfiguredAuth is 
 			() =>
 				h.call("subagent", {
 					task: "check pi 1.6.0 built-in auth",
-					provider: "dbx-responses",
-					model: "model_service.models.1adp-gpt-6-1-sol",
+					provider: "example-openai",
+					model: "gpt-model",
 				}),
-			/No credentials configured.*dbx-responses/i,
+			/No credentials configured.*example-openai/i,
 		);
 
 		assert.equal(h.spawnedRpc.length, 0);
@@ -164,10 +164,10 @@ test("subagent rejects configured provider whose getApiKeyAndHeaders fails (e.g.
 			() =>
 				h.call("subagent", {
 					task: "check expired token",
-					provider: "dbx-claude",
-					model: "model_service.models.1adp-sonnet-5-5",
+					provider: "example-anthropic",
+					model: "sonnet-model",
 				}),
-			/dbx-claude\/model_service\.models\.1adp-sonnet-5-5.*expired token/i,
+			/example-anthropic\/sonnet-model.*expired token/i,
 		);
 
 		assert.equal(h.spawnedRpc.length, 0);
@@ -185,8 +185,8 @@ test("subagent succeeds when hasConfiguredAuth is true and getApiKeyAndHeaders r
 
 		const started = await h.call("subagent", {
 			task: "check configured provider",
-			provider: "dbx-claude",
-			model: "model_service.models.1adp-sonnet-5-5",
+			provider: "example-anthropic",
+			model: "sonnet-model",
 		});
 		assert.match(started.text, /started/);
 		assert.equal(h.spawnedRpc.length, 1);

@@ -127,7 +127,7 @@ function listRows(stdout) {
 // tools/bench/results would put the head-hash cell in skip scope, and the
 // preflight refusals below assert on cells that will actually run.
 function dryRunArgs() {
-	return ["--state", "baseline", "--tasks", "head-hash", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--dry-run", "--out", scratchDir("dry-run-out")];
+	return ["--state", "baseline", "--tasks", "head-hash", "--models", "fast-model", "--dry-run", "--out", scratchDir("dry-run-out")];
 }
 
 test("every recorded task repo resolves inside this repository, not one machine's agent directory", () => {
@@ -172,6 +172,12 @@ test("resolveRepo: --repo wins, an absolute field is kept, a relative one resolv
 	);
 	assert.equal(resolveRepo(".worktrees/bench-fixture", { repoRoot: "/repo" }), path.resolve("/repo/.worktrees/bench-fixture"));
 	assert.equal(resolveRepo("/elsewhere/bench-fixture", { repoRoot: "/repo" }), path.resolve("/elsewhere/bench-fixture"));
+});
+
+test("a model run requires an explicit --models selection", () => {
+	const result = run(["--state", "baseline", "--tasks", "head-hash", "--dry-run", "--out", scratchDir("missing-models")]);
+	assert.notEqual(result.status, 0);
+	assert.match(result.stderr, /--models.*required/);
 });
 
 test("--dry-run prints the resolved repo for every cell", () => {
@@ -224,7 +230,7 @@ test("--repo requires a value", () => {
 
 // --- allowDirty: the devc tasks run in the checkout being edited ---
 
-const DRY_RUN_DEVC = ["--state", "baseline", "--tasks", "devc-doctor", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--dry-run"];
+const DRY_RUN_DEVC = ["--state", "baseline", "--tasks", "devc-doctor", "--models", "fast-model", "--dry-run"];
 
 test("a task with allowDirty runs --dry-run in a dirty repo without --allow-dirty", () => {
 	// The devc tasks read nothing from their workspace, but their preflight
@@ -251,7 +257,7 @@ test("the two devc tasks record allowDirty: true because their repo is the check
 
 // --- preflight scope: only cells that will actually run (v1.15.1 finding F3) ---
 
-const MODEL_DIR = encodeURIComponent("dbx/model_service.models.1adp-deepseek-4-1-flash");
+const MODEL_DIR = encodeURIComponent("fast-model");
 
 function storeResult(out, task, modelDir, value = {}) {
 	mkdirSync(path.join(out, "baseline", modelDir), { recursive: true });
@@ -288,7 +294,7 @@ test("a task that will run still fails the invocation on a bad repo before any c
 	const missing = path.join(scratchDir("bad-repo"), "not-there");
 	const out = scratchDir("bad-repo-out");
 	const { status, stderr } = run([
-		"--state", "baseline", "--tasks", "head-hash", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out, "--repo", missing,
+		"--state", "baseline", "--tasks", "head-hash", "--models", "fast-model", "--out", out, "--repo", missing,
 	]);
 	assert.equal(status, 1, "a cell that will run must still be preflighted");
 	assert.ok(stderr.includes("head-hash"), `stderr does not name the task:\n${stderr}`);
@@ -325,7 +331,7 @@ test("--tasks-dir loads external tasks for --list and --dry-run without altering
 		"--tasks-dir", extDir,
 		"--state", "baseline",
 		"--tasks", "ext-alpha",
-		"--models", "model_service.models.1adp-deepseek-4-1-flash",
+		"--models", "fast-model",
 		"--dry-run",
 		"--out", out,
 	]);
@@ -401,7 +407,7 @@ fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
 			"--tasks-dir", extDir,
 			"--state", "changed",
 			"--tasks", "env-probe",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--out", out,
 			"--env", "PI_ORCHESTRATOR_DELEGATION=warn",
 			"--env", "PI_ORCHESTRATOR_DELEGATION=off",
@@ -489,7 +495,7 @@ fs.writeFileSync(${JSON.stringify(probeFile)}, JSON.stringify({
 			"--tasks-dir", extDir,
 			"--state", "baseline",
 			"--tasks", "wt-edit",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--out", out,
 		],
 		env,
@@ -516,7 +522,7 @@ fs.writeFileSync(${JSON.stringify(probeFile)}, JSON.stringify({
 			"--tasks-dir", extDir,
 			"--state", "changed",
 			"--tasks", "wt-edit-venv",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--symlink-venv",
 			"--out", out,
 		],
@@ -549,7 +555,7 @@ test("isolatedWorktree cleans up temporary worktree on check failure and cell ti
 
 	const failEnv = stubPiEnv(`require("node:fs").writeFileSync("README.md", "# fail\\n");`);
 	const failRes = run(
-		["--tasks-dir", extDir, "--state", "baseline", "--tasks", "wt-fail-check", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out],
+		["--tasks-dir", extDir, "--state", "baseline", "--tasks", "wt-fail-check", "--models", "fast-model", "--out", out],
 		failEnv,
 	);
 	assert.equal(failRes.status, 0, failRes.stderr);
@@ -557,7 +563,7 @@ test("isolatedWorktree cleans up temporary worktree on check failure and cell ti
 
 	const timeoutEnv = stubPiEnv(`setTimeout(() => {}, 10000);`);
 	const timeoutRes = run(
-		["--tasks-dir", extDir, "--state", "baseline", "--tasks", "wt-timeout", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out],
+		["--tasks-dir", extDir, "--state", "baseline", "--tasks", "wt-timeout", "--models", "fast-model", "--out", out],
 		timeoutEnv,
 	);
 	assert.equal(timeoutRes.status, 0, timeoutRes.stderr);
@@ -589,7 +595,7 @@ test("isolatedWorktree sets PI_CODING_AGENT_DIR via bin/pi-agent-dir only when .
 		PI_CODING_AGENT_DIR: inheritedDir,
 		PI_AGENT_ROOT: fakeAgentRoot,
 	};
-	const res1 = run(["--tasks-dir", extDir, "--state", "baseline", "--tasks", "no-ext", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out], env1);
+	const res1 = run(["--tasks-dir", extDir, "--state", "baseline", "--tasks", "no-ext", "--models", "fast-model", "--out", out], env1);
 	assert.equal(res1.status, 0, res1.stderr);
 	assert.equal(JSON.parse(readFileSync(captureNoExt, "utf8")).dir, inheritedDir);
 
@@ -598,7 +604,7 @@ test("isolatedWorktree sets PI_CODING_AGENT_DIR via bin/pi-agent-dir only when .
 		PI_CODING_AGENT_DIR: inheritedDir,
 		PI_AGENT_ROOT: fakeAgentRoot,
 	};
-	const res2 = run(["--tasks-dir", extDir, "--state", "baseline", "--tasks", "with-ext", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out], env2);
+	const res2 = run(["--tasks-dir", extDir, "--state", "baseline", "--tasks", "with-ext", "--models", "fast-model", "--out", out], env2);
 	assert.equal(res2.status, 0, res2.stderr);
 	const expectedDir = path.join(fakeAgentRoot, `agent-${path.basename(repoWithExt)}`);
 	assert.equal(JSON.parse(readFileSync(captureWithExt, "utf8")).dir, expectedDir);
@@ -615,7 +621,7 @@ test("isolatedWorktree preflight validates baseRef and --recheck refuses isolate
 		"--tasks-dir", extDir,
 		"--state", "baseline",
 		"--tasks", "bad-ref",
-		"--models", "model_service.models.1adp-deepseek-4-1-flash",
+		"--models", "fast-model",
 		"--dry-run",
 		"--out", out,
 	]);
@@ -627,7 +633,7 @@ test("isolatedWorktree preflight validates baseRef and --recheck refuses isolate
 		"--tasks-dir", extDir,
 		"--state", "baseline",
 		"--tasks", "good-wt",
-		"--models", "model_service.models.1adp-deepseek-4-1-flash",
+		"--models", "fast-model",
 		"--recheck",
 		"--out", out,
 	]);
@@ -682,7 +688,7 @@ test("two-stage oracleCheck: captures diff before overlay, runs stage-1 check th
 	const env = stubPiEnv(`require("node:fs").writeFileSync("app.js", "module.exports = () => 2;\\n");`);
 
 	const res = run(
-		["--tasks-dir", extDir, "--state", "baseline", "--tasks", "oracle-pass", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out],
+		["--tasks-dir", extDir, "--state", "baseline", "--tasks", "oracle-pass", "--models", "fast-model", "--out", out],
 		env,
 	);
 	assert.equal(res.status, 0, res.stderr);
@@ -750,7 +756,7 @@ test("two-stage oracleCheck: stage-1 pass + stage-2 fail, qualityCommand fail, a
 	const out = scratchDir("oracle-fail-out");
 
 	const env99 = stubPiEnv(`require("node:fs").writeFileSync("app.js", "module.exports = () => 99;\\n");`);
-	const r1 = run(["--tasks-dir", extDir, "--state", "baseline", "--tasks", "stage2-fail", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out], env99);
+	const r1 = run(["--tasks-dir", extDir, "--state", "baseline", "--tasks", "stage2-fail", "--models", "fast-model", "--out", out], env99);
 	assert.equal(r1.status, 0, r1.stderr);
 	const rec1 = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "stage2-fail.json"), "utf8"));
 	assert.equal(rec1.check.passed, true);
@@ -760,7 +766,7 @@ test("two-stage oracleCheck: stage-1 pass + stage-2 fail, qualityCommand fail, a
 	assert.equal(rec1.overallPassed, false);
 
 	const env2 = stubPiEnv(`require("node:fs").writeFileSync("app.js", "module.exports = () => 2;\\n");`);
-	const r2 = run(["--tasks-dir", extDir, "--state", "baseline", "--tasks", "quality-fail,stage1-fail", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out], env2);
+	const r2 = run(["--tasks-dir", extDir, "--state", "baseline", "--tasks", "quality-fail,stage1-fail", "--models", "fast-model", "--out", out], env2);
 	assert.equal(r2.status, 0, r2.stderr);
 	const rec2 = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "quality-fail.json"), "utf8"));
 	assert.equal(rec2.check.passed, true);
@@ -791,7 +797,7 @@ test("preflight rejects invalid oracleCheck.targetRef before running any cell", 
 		"--tasks-dir", extDir,
 		"--state", "baseline",
 		"--tasks", "bad-target",
-		"--models", "model_service.models.1adp-deepseek-4-1-flash",
+		"--models", "fast-model",
 		"--dry-run",
 		"--out", scratchDir("oracle-bad-ref-out"),
 	]);
@@ -889,7 +895,7 @@ fs.writeFileSync(path.join("nested", "dir", "new-file.txt"), "untracked-in-subdi
 `);
 
 	const res = run(
-		["--tasks-dir", extDir, "--state", "baseline", "--tasks", "wt-commit-untracked", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out],
+		["--tasks-dir", extDir, "--state", "baseline", "--tasks", "wt-commit-untracked", "--models", "fast-model", "--out", out],
 		env,
 	);
 	assert.equal(res.status, 0, res.stderr);
@@ -938,7 +944,7 @@ test("--validate-oracles continues past overlay errors naming the task id, and c
 	const out = scratchDir("overlay-err-out");
 	const env = stubPiEnv(`require("node:fs").writeFileSync("app.js", "module.exports = () => 2;\\n");`);
 	const cellRes = run(
-		["--tasks-dir", extDir, "--state", "baseline", "--tasks", "a-bad-overlay", "--models", "model_service.models.1adp-deepseek-4-1-flash", "--out", out],
+		["--tasks-dir", extDir, "--state", "baseline", "--tasks", "a-bad-overlay", "--models", "fast-model", "--out", out],
 		env,
 	);
 	assert.equal(cellRes.status, 0, cellRes.stderr);
@@ -968,7 +974,7 @@ setInterval(() => {}, 1000);
 			"--tasks-dir", extDir,
 			"--state", "baseline",
 			"--tasks", "wt-sigterm",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--out", out,
 		],
 		{ cwd: REPO_ROOT, env, stdio: ["ignore", "pipe", "pipe"] },
@@ -1019,7 +1025,7 @@ test("--state accepts safe custom labels such as smoke, ablation-off, and exp1-v
 		const { status, stdout, stderr } = run([
 			"--state", label,
 			"--tasks", "head-hash",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--repo", repo,
 			"--dry-run",
 			"--out", out,
@@ -1036,7 +1042,7 @@ test("--state rejects unsafe labels like ../escape, a/b, .hidden, and empty stri
 		const { status, stderr } = run([
 			"--state", bad,
 			"--tasks", "head-hash",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--repo", repo,
 			"--dry-run",
 			"--out", out,
@@ -1106,7 +1112,7 @@ if (agentDir) {
 			"--state", "baseline",
 			"--tasks-dir", tasksDir,
 			"--tasks", "subagent-agg",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--out", out,
 		],
 		env,
@@ -1138,7 +1144,7 @@ if (agentDir) {
 			"--state", "baseline",
 			"--tasks-dir", tasksDir,
 			"--tasks", "subagent-agg",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--out", out,
 			"--recheck",
 		],
@@ -1162,7 +1168,7 @@ if (agentDir) {
 			"--state", "baseline",
 			"--tasks-dir", tasksDir,
 			"--tasks", "subagent-agg",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--out", out,
 			"--recheck",
 		],
@@ -1202,7 +1208,7 @@ test("--timeout 0 disables per-task timeout while still recording wallMs, and ne
 			"--state", "baseline",
 			"--tasks-dir", tasksDir,
 			"--tasks", "slow-task",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--timeout", "-1",
 			"--dry-run",
 			"--out", out,
@@ -1217,7 +1223,7 @@ test("--timeout 0 disables per-task timeout while still recording wallMs, and ne
 			"--state", "baseline",
 			"--tasks-dir", tasksDir,
 			"--tasks", "slow-task",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--timeout", "",
 			"--dry-run",
 			"--out", out,
@@ -1233,7 +1239,7 @@ test("--timeout 0 disables per-task timeout while still recording wallMs, and ne
 			"--state", "baseline",
 			"--tasks-dir", tasksDir,
 			"--tasks", "slow-task",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--timeout", "0",
 			"--out", out,
 		],
@@ -1280,7 +1286,7 @@ test("run.mjs redacts secret --env values from stderrTail and answer, passes --a
 			"--state", "baseline",
 			"--tasks-dir", tasksDir,
 			"--tasks", "wt-unicode-secret",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--env", "MY_API_KEY=super-secret-xyz",
 			"--out", out,
 		],
@@ -1305,7 +1311,7 @@ test("summarize.mjs --state respects overallPassed for two-stage oracle failures
 	mkdirSync(chgDir, { recursive: true });
 
 	const mkCell = (state, oraclePassed) => ({
-		cell: { task: "t1", model: "model_service.models.1adp-deepseek-4-1-flash", state },
+		cell: { task: "t1", model: "fast-model", state },
 		startedAt: "2026-12-15T00:00:00Z",
 		wallMs: 1000,
 		timedOut: false,
@@ -1359,7 +1365,7 @@ test("isolatedWorktree cells receive allowlisted env and do not forward ambient 
 			"--tasks-dir", tasksDir,
 			"--state", "baseline",
 			"--tasks", "env-allow",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--env", "EXPLICIT_KEY=explicit-val",
 			"--out", out,
 		],
@@ -1418,7 +1424,7 @@ test("run.mjs redacts split secrets across tail boundaries and in check, oracle,
 			"--tasks-dir", tasksDir,
 			"--state", "baseline",
 			"--tasks", "redact-all",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--env-file", envFile,
 			"--out", out,
 		],
@@ -1450,7 +1456,7 @@ test("run.mjs rejects path-traversal --models values before touching the filesys
 	mkdirSync(victim, { recursive: true });
 	writeFileSync(path.join(victim, "keep.txt"), "do-not-delete\n");
 
-	for (const badModel of ["..", ".", "dbx/../escape", "./bad", "/bad"]) {
+	for (const badModel of ["..", ".", "example/../escape", "./bad", "/bad"]) {
 		const res = run([
 			"--state", "baseline",
 			"--tasks", "head-hash",
@@ -1473,7 +1479,7 @@ test("loadTasks and run.mjs preflight reject leading-hyphen baseRef and targetRe
 	const res1 = run([
 		"--tasks-dir", tasksDir,
 		"--state", "baseline",
-		"--models", "model_service.models.1adp-deepseek-4-1-flash",
+		"--models", "fast-model",
 		"--dry-run",
 		"--out", out,
 	]);
@@ -1491,7 +1497,7 @@ test("loadTasks and run.mjs preflight reject leading-hyphen baseRef and targetRe
 	const res2 = run([
 		"--tasks-dir", tasksDir2,
 		"--state", "baseline",
-		"--models", "model_service.models.1adp-deepseek-4-1-flash",
+		"--models", "fast-model",
 		"--dry-run",
 		"--out", out,
 	]);
@@ -1514,7 +1520,7 @@ test("run.mjs preserves telemetry when pi emits a stray non-JSON line mid-stream
 			"--tasks-dir", tasksDir,
 			"--state", "baseline",
 			"--tasks", "midstream-jsonl",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--out", out,
 		],
 		env,
@@ -1580,7 +1586,7 @@ if (agentDir) {
 				"--tasks-dir", tasksDir,
 				"--state", "baseline",
 				"--tasks", "vanilla-check",
-				"--models", "model_service.models.1adp-deepseek-4-1-flash",
+				"--models", "fast-model",
 				"--out", out,
 				...extraFlags,
 			],
@@ -1627,7 +1633,7 @@ test("default harness arm does not pass --no-extensions --no-skills --no-mcp", (
 			"--tasks-dir", tasksDir,
 			"--state", "baseline",
 			"--tasks", "harness-check",
-			"--models", "model_service.models.1adp-deepseek-4-1-flash",
+			"--models", "fast-model",
 			"--arm", "harness",
 			"--out", out,
 		],
@@ -1741,7 +1747,7 @@ console.log(JSON.stringify({
 			"--runner", "claude",
 			"--vanilla",
 			"--tasks", "claude-probe",
-			"--models", "dbx-claude/model_service.models.1adp-opus-5-5",
+			"--models", "example-anthropic/frontier-model",
 			"--out", out,
 		],
 		env,
@@ -1760,9 +1766,9 @@ console.log(JSON.stringify({
 	assert.ok(!argv.includes("--bare"));
 	const modelIdx = argv.indexOf("--model");
 	assert.notEqual(modelIdx, -1);
-	assert.equal(argv[modelIdx + 1], "model_service.models.1adp-opus-5-5");
+	assert.equal(argv[modelIdx + 1], "example-anthropic/frontier-model");
 
-	const modelDir = encodeURIComponent("model_service.models.1adp-opus-5-5");
+	const modelDir = encodeURIComponent("example-anthropic/frontier-model");
 	const record = JSON.parse(readFileSync(path.join(out, "claude-run", modelDir, "claude-probe.json"), "utf8"));
 	assert.equal(record.runner, "claude");
 	assert.equal(record.arm, "vanilla");
@@ -1848,7 +1854,7 @@ console.log(JSON.stringify({ type: "result", exitCode: 0 }));
 			"--runner", "copilot",
 			"--vanilla",
 			"--tasks", "copilot-probe",
-			"--models", "model_service.models.1adp-gemini-4-neon",
+			"--models", "alternate-model",
 			"--out", out,
 		],
 		env,
@@ -1865,9 +1871,9 @@ console.log(JSON.stringify({ type: "result", exitCode: 0 }));
 	assert.ok(!argv.includes("--no-custom-instructions"));
 	const modelIdx = argv.indexOf("--model");
 	assert.notEqual(modelIdx, -1);
-	assert.equal(argv[modelIdx + 1], "dbx/model_service.models.1adp-gemini-4-neon");
+	assert.equal(argv[modelIdx + 1], "alternate-model");
 
-	const modelDir = encodeURIComponent("dbx/model_service.models.1adp-gemini-4-neon");
+	const modelDir = encodeURIComponent("alternate-model");
 	const record = JSON.parse(readFileSync(path.join(out, "copilot-run", modelDir, "copilot-probe.json"), "utf8"));
 	assert.equal(record.runner, "copilot");
 	assert.equal(record.arm, "vanilla");
@@ -1915,7 +1921,7 @@ test("--runner copilot reads full token usage from HOME/.copilot/session-state/<
 				type: "session.shutdown",
 				data: {
 					modelMetrics: {
-						"model_service.models.1adp-gemini-4-neon": {
+						"alternate-model": {
 							usage: {
 								inputTokens: 1000,
 								outputTokens: 200,
@@ -1973,13 +1979,13 @@ console.log(JSON.stringify({ type: "result", exitCode: 0 }));
 			"--state", "copilot-usage",
 			"--runner", "copilot",
 			"--tasks", "copilot-shutdown",
-			"--models", "model_service.models.1adp-gemini-4-neon",
+			"--models", "alternate-model",
 			"--out", out,
 		],
 		env1,
 	);
 	assert.equal(res1.status, 0, res1.stderr);
-	const modelDir = encodeURIComponent("dbx/model_service.models.1adp-gemini-4-neon");
+	const modelDir = encodeURIComponent("alternate-model");
 	const rec1 = JSON.parse(readFileSync(path.join(out, "copilot-usage", modelDir, "copilot-shutdown.json"), "utf8"));
 	assert.equal(rec1.metrics.tokens, 1550);
 	assert.equal(rec1.metrics.parentTokens, 1550);
@@ -2001,7 +2007,7 @@ console.log(JSON.stringify({ type: "result", exitCode: 0, sessionId: ${JSON.stri
 			"--state", "copilot-usage",
 			"--runner", "copilot",
 			"--tasks", "copilot-usage-only",
-			"--models", "model_service.models.1adp-gemini-4-neon",
+			"--models", "alternate-model",
 			"--out", out,
 		],
 		env2,
@@ -2066,7 +2072,7 @@ console.log(JSON.stringify({
   num_turns: 2,
   total_cost_usd: 0.02,
   modelUsage: {
-    "model_service.models.1adp-opus-5-5": {
+    "frontier-model": {
       inputTokens: 1000,
       outputTokens: 100,
       cacheReadInputTokens: 200,
@@ -2083,14 +2089,14 @@ console.log(JSON.stringify({
 			"--state", "claude-edge",
 			"--runner", "claude",
 			"--tasks", "claude-edge",
-			"--models", "dbx-claude/model_service.models.1adp-opus-5-5",
+			"--models", "example-anthropic/frontier-model",
 			"--out", out,
 		],
 		env,
 	);
 	assert.equal(res.status, 0, res.stderr);
 
-	const modelDir = encodeURIComponent("model_service.models.1adp-opus-5-5");
+	const modelDir = encodeURIComponent("example-anthropic/frontier-model");
 	const record = JSON.parse(readFileSync(path.join(out, "claude-edge", modelDir, "claude-edge.json"), "utf8"));
 	assert.equal(record.metrics.assistantMessages, 2);
 	assert.equal(record.metrics.turns, 2);

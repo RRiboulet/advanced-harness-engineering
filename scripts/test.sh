@@ -54,13 +54,14 @@ printf '%s' "$errors" | grep -q "refers to user-invoked skill as \`handoff\`" ||
 ok "validate.py rejects other wording that points a model-invoked skill at a user-invoked one"
 
 (cd "$REPO" && tar --exclude=.git --exclude=.worktrees -cf - .) | (cd "$copy" && tar -xf -)
-mkdir -p "$copy/.worktrees/stale-worker"
+mkdir -p "$copy/.worktrees/stale-worker" "$copy/node_modules/upstream"
 printf '# Stale worker checkout\n\nSee [the moved doc](no-such-file.md).\n' >"$copy/.worktrees/stale-worker/NOTES.md"
-quiet python3 "$copy/scripts/validate.py" || fail "validate.py tripped on a stale .worktrees checkout"
+printf '# Installed upstream package\n\nSee [its omitted doc](no-such-file.md).\n' >"$copy/node_modules/upstream/README.md"
+quiet python3 "$copy/scripts/validate.py" || fail "validate.py tripped on a stale checkout or installed dependency"
 printf '\n[also gone](docs/no-such-doc.md)\n' >>"$copy/AGENTS.md"
 errors="$(python3 "$copy/scripts/validate.py" 2>&1)" && fail "validate.py accepted a broken link in a tracked doc"
 printf '%s' "$errors" | grep -q "broken link 'docs/no-such-doc.md'" || fail "validate.py missed a broken link in a tracked doc"
-ok "validate.py gates tracked docs and skips .worktrees/"
+ok "validate.py gates tracked docs and skips .worktrees/ and node_modules/"
 
 (cd "$REPO" && tar --exclude=.git --exclude=.worktrees -cf - .) | (cd "$copy" && tar -xf -)
 # shellcheck disable=SC2016 # the backticks are literal Markdown

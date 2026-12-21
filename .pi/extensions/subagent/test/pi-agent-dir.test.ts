@@ -1,4 +1,4 @@
-// `bin/pi-agent-dir` is the host-side half of the devcontainer's agent-dir
+// `bin/pi-agent-dir` is the host-side agent-dir launcher
 // split, and it exists for one failure: a child process rooted in
 // `.worktrees/<slug>` discovers that tree's `.pi/extensions` while the installed
 // package still resolves to the main checkout's copy, so pi exits 1 on duplicate
@@ -62,7 +62,7 @@ function sandbox(): Sandbox {
 		JSON.stringify({
 			packages: ["/somewhere/else"],
 			theme: "seed-theme",
-			defaultProvider: "dbx",
+			defaultProvider: "example",
 			extensionChangelogVersions: { '{"source":"/somewhere/else"}': "0.0.0" },
 		}),
 	);
@@ -99,7 +99,7 @@ test("creates the per-project agent dir without packages and trusts the checkout
 	assert.equal(settings.packages, undefined, "a packages entry here recreates the worktree conflict");
 	assert.equal(settings.extensionChangelogVersions, undefined, "stale bookkeeping for a package that is not installed");
 	assert.equal(settings.theme, "seed-theme");
-	assert.equal(settings.defaultProvider, "dbx");
+	assert.equal(settings.defaultProvider, "example");
 
 	const auth = path.join(dir, "auth.json");
 	assert.equal(readFileSync(auth, "utf8"), '{"key":"seed"}\n');
@@ -181,29 +181,7 @@ test("--check fails while a package is still listed, and passes after the script
 	assert.equal(checked.status, 0, checked.stderr);
 });
 
-test("the declared dir is named after the project, not the checkout directory", () => {
-	// Computed on both sides: the guard in devcontainer-agent-dir.test.ts forbids
-	// a second *literal*, and comparing derived values is what keeps the two
-	// definitions from drifting apart.
-	//
-	// The name comes from `package.json` — the repo's identity — and deliberately
-	// *not* from `basename(REPO_ROOT)`, which is the checkout's directory and only
-	// equals the repo's name when the clone was made into one of that name. This
-	// container mounts the repo at `/workspace`, so the checkout-basename form of
-	// this assertion failed inside the very container the convention exists for,
-	// while passing in a CI checkout (`.../advanced-harness-engineering/advanced-harness-engineering`). The
-	// script's own rule, `agent-<main checkout directory name>`, is already pinned
-	// by the sandbox tests above, which derive `expectedDir` from the sandbox's
-	// repo name.
-	const { name: projectName } = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as {
-		name: string;
-	};
-	const declared = /"PI_CODING_AGENT_DIR"\s*:\s*"([^"]+)"/u.exec(
-		readFileSync(path.join(REPO_ROOT, ".devcontainer", "devcontainer.json"), "utf8"),
-	)?.[1];
-	assert.ok(declared, ".devcontainer/devcontainer.json must declare PI_CODING_AGENT_DIR");
-	assert.equal(path.basename(declared), `agent-${projectName}`);
-	// A sibling of the shared agent dir, never nested inside it: the script's
-	// sandbox tests pin the same shape against a temp HOME.
-	assert.equal(path.basename(path.dirname(declared)), ".pi");
+test("the general devcontainer does not declare a host agent dir", () => {
+	const declared = readFileSync(path.join(REPO_ROOT, ".devcontainer", "devcontainer.json"), "utf8");
+	assert.doesNotMatch(declared, /PI_CODING_AGENT_DIR/u);
 });

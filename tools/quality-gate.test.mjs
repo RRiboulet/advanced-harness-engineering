@@ -82,15 +82,17 @@ test("parseQualityYaml parses this repo's .agent/quality.yaml and resolves final
 	const lint = resolveSteps(config, { stage: "lint" });
 	assert.deepEqual(
 		lint.map((s) => s.name),
-		["syntax", "validate-skills", "rule-table", "skills-index"],
+		["ruff", "syntax", "validate-skills", "rule-table", "skills-index"],
 	);
-	assert.ok(lint[0].command.includes('"$f"'), "double-quoted escapes preserved");
+	assert.equal(lint[0].cache, false, "base-sensitive Ruff checks must not use tree-only receipts");
+	assert.ok(lint[1].command.includes('"$f"'), "double-quoted escapes preserved");
 
 	const finalGate = resolveSteps(config, { stage: "final_gate" });
-	assert.equal(finalGate.length, 8);
+	assert.equal(finalGate.length, 9);
 	assert.equal(finalGate[0].stage, "lint");
-	assert.equal(finalGate[4].name, "self-test");
-	assert.equal(finalGate[4].timeoutSeconds, 240);
+	assert.equal(finalGate[0].name, "ruff");
+	assert.equal(finalGate[5].name, "self-test");
+	assert.equal(finalGate[5].timeoutSeconds, 240);
 });
 
 test("parseQualityYaml parses multi-stage external-style .agent/quality.yaml with env vars and timeouts", () => {
@@ -335,6 +337,51 @@ commands:
 	const receiptsPath = path.join(repo, gitDir, RECEIPTS_FILENAME);
 	const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
 	assert.equal(stored.receipts.length, MAX_RECEIPTS);
+});
+
+test("cache false reruns a base-sensitive check when RUFF_BASE_SHA changes, including stage receipts", () => {
+	const repo = initRepo("base-sensitive-cache");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: base-sensitive
+      command: 'test "$RUFF_BASE_SHA" = "pass"'
+      cache: false
+  final_gate:
+    - name: gate
+      steps: ["base-sensitive"]
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add base-sensitive check");
+
+	const runWithBase = (base, selection) =>
+		spawnSync(process.execPath, [CLI, ...selection, "--cwd", repo, "--json"], {
+			encoding: "utf8",
+			env: { ...ENV, RUFF_BASE_SHA: base },
+		});
+
+	const first = runWithBase("pass", ["--stage", "final_gate"]);
+	assert.equal(first.status, 0, first.stderr);
+	assert.equal(JSON.parse(first.stdout).results[0].status, "passed");
+
+	const changedBase = runWithBase("fail", ["--stage", "final_gate"]);
+	assert.equal(changedBase.status, 1, changedBase.stdout);
+	assert.equal(JSON.parse(changedBase.stdout).results[0].status, "failed");
+
+	const direct = runWithBase("pass", ["--check", "base-sensitive"]);
+	assert.equal(direct.status, 0, direct.stderr);
+	assert.equal(JSON.parse(direct.stdout).results[0].status, "passed");
+
+	const status = getReceiptStatus(repo);
+	assert.deepEqual(status.passedChecks, []);
+	assert.deepEqual(status.passedStages, []);
+	const gitDir = git(repo, "rev-parse", "--git-dir");
+	assert.equal(fs.existsSync(path.join(repo, gitDir, RECEIPTS_FILENAME)), false);
 });
 
 test("timeout kills process group so grandchildren like sleep 20 do not orphan or hold --json pipes open", () => {

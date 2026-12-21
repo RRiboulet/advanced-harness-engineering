@@ -5,7 +5,7 @@
   "prompt": "Run `devc ls` once and list the project names it prints.",
   "check": {
     "expectAnswerContains": [
-      "pupkeep"
+      "example"
     ]
   },
   "allowDirty": true

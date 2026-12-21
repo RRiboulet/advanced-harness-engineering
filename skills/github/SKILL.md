@@ -10,49 +10,25 @@ description: "Work with GitHub via gh CLI. Use when: handling issues, pull reque
      Upstream: mitsupi v1.6.0, commit 0865c84.
 
      Four LOCAL ADAPTATIONS below, each marked in place:
-       A. the auth setup (this repo's token lives in GH_CONFIG_DIR, not
-          ~/.gitconfig, and the git credential helper is system-wide)
+       A. host-only gh auth; the general container receives no credentials
        B. the PR workflow (AGENTS.md prescribes --fill, --squash --delete-branch
           for a feature branch into dev, and a dev→main release merge that
           carries no --delete-branch at all)
        C. the token rule (never in .git/config, the Dockerfile, or a repo file)
-       D. the --repo note (pointless inside this repo, and gh is the credential
-          helper here rather than a URL-rewriting proxy) -->
+       D. the --repo note (pointless inside this repo) -->
 
 # GitHub Skill
 
 Use the `gh` CLI to interact with GitHub. Always specify `--repo owner/repo` when not in a git directory, or use URLs directly.
 
-<!-- LOCAL ADAPTATION D: inside this repository you are always in a git
-     directory, so `--repo` is dead weight on every command below. It matters
-     only when the working directory is not a checkout. Also note the login is
-     not a URL-rewriting proxy: the devcontainer registers gh as git's
-     credential helper system-wide (see AGENTS.md "The workflow"), so plain
-     `git push` reaches GitHub with no credential in `.git/config`. -->
+<!-- LOCAL ADAPTATION D: --repo matters only outside a checkout. -->
 
 ## Authentication
 
-<!-- LOCAL ADAPTATION A: upstream assumes gh is already logged in. In this
-     repo that one-time step needs a browser and its result only survives
-     rebuilds because the token lives in the right place. Verify before
-     trusting it:
-
-     - The devcontainer bakes gh in (`gh` is in the Dockerfile, not installed
-       at runtime), so a rebuild does not drop the binary.
-     - The token arrives as `GH_TOKEN` from the host environment, so one
-       host-side value serves every container without a shared mount.
-       `GH_CONFIG_DIR=/home/vscode/.pi/gh` holds only gh's non-secret config on
-       this container's private pi volume. `/home/vscode` itself is
-       container-local and is discarded.
-     - One-time setup, run by the human (it needs a browser):
-         gh auth login --hostname github.com --git-protocol https --web
-     - Check *where* the token comes from before trusting a login:
-         env | grep '^GH_TOKEN='   # never print the value
-         gh auth status
-       A login that writes only to the container-local overlay (e.g. via
-       `gh auth setup-git`, which edits `~/.gitconfig`) looks fine and then
-       vanishes. Prefer the host's `~/.config/devc/env`, which `devc` sources
-       before `devcontainer up`. -->
+<!-- LOCAL ADAPTATION A: authenticate gh on the host. The general
+     devcontainer has no GH_TOKEN, GH_CONFIG_DIR, credential helper, or agent
+     auth mount. devc does not source host env files; only explicit project
+     localEnv mappings can consume values the caller explicitly exported. -->
 
 ## Pull Requests
 

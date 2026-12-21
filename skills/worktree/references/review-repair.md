@@ -35,8 +35,9 @@ For read-only inspection of another branch without any checkout, use
 `git show <branch>:<path>` or `/review` in folder mode, which already covers a
 directory.
 
-Run its tests, after copying `.pi/settings.json` and running `setup-deps.sh`
-(`lifecycle.md` § Create):
+Run its tests after copying `.pi/settings.json` and installing locked
+project-local dependencies with `setup-deps.sh` in a clean/isolated
+`node_modules` (`lifecycle.md` § Create):
 
 ```bash
 R="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"; SLUG="task-name"; WT="$R/.worktrees/$SLUG"

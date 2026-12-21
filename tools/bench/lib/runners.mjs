@@ -349,7 +349,7 @@ export const RUNNERS = {
     name: "pi",
     binary: "pi",
     normalizeModel(m) {
-      return m.includes("/") ? m : `dbx/${m}`;
+      return m;
     },
     buildArgs({ model, prompt, worktree, arm, sessionDir }) {
       return [
@@ -375,7 +375,7 @@ export const RUNNERS = {
     name: "claude",
     binary: "claude",
     normalizeModel(m) {
-      return m.replace(/^dbx(?:-claude)?\//, "");
+      return m;
     },
     buildArgs({ model, prompt, worktree, arm }) {
       // Note: Do NOT pass --bare for vanilla; --bare skips ~/.claude/settings.json
@@ -400,7 +400,7 @@ export const RUNNERS = {
     name: "copilot",
     binary: "copilot",
     normalizeModel(m) {
-      return !m.includes("/") && m.startsWith("model_service.") ? `dbx/${m}` : m;
+      return m;
     },
     buildArgs({ model, prompt, worktree, arm }) {
       // copilot --help has no --no-extensions/--no-skills/--no-mcp flags;

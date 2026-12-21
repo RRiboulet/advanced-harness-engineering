@@ -50,7 +50,7 @@ test("subagent launches a child via RPC and returns immediately", async () => {
 		const run = details as unknown as RunRecord;
 
 		assert.match(text, new RegExp(`Subagent ${run.id} started\\.`));
-		assert.ok(text.includes("Model: dbx/parent/model (medium)"));
+		assert.ok(text.includes("Model: example/parent/model (medium)"));
 		assert.ok(text.includes(`pi --attach-subagent '${run.id}'`));
 
 		assert.equal(h.spawnedRpc.length, 1, "an RPC worker is spawned");
@@ -123,7 +123,7 @@ test("subagent_status lists runs and inspects one", async () => {
 		assert.ok(listed.text.includes("inspect me"));
 
 		const inspected = await h.call("subagent_status", { id: run.id });
-		assert.ok(inspected.text.includes(`model: dbx/parent/model (medium)`));
+		assert.ok(inspected.text.includes(`model: example/parent/model (medium)`));
 		await assert.rejects(() => h.call("subagent_status", { id: "nope" }), /Unknown subagent run/);
 	});
 });

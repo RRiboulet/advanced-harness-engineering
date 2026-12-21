@@ -74,6 +74,6 @@ export function providerEnvVar(provider: string): string {
 export function credentialFix(provider: string): string {
 	return (
 		`set ${providerEnvVar(provider)}, run /login for ${provider}, or add "${provider}" ` +
-		"to auth.json in the pi agent directory (~/.pi/agent by default, or $PI_CODING_AGENT_DIR in a container)"
+		"to auth.json in the host pi agent directory (~/.pi/agent by default, or $PI_CODING_AGENT_DIR)"
 	);
 }

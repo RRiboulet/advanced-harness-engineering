@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Harness A/B runner.
 //
-//   node tools/bench/run.mjs --state baseline --tasks all --models model_service.models.1adp-deepseek-4-1-flash
-//   node tools/bench/run.mjs --state changed  --tasks head-hash,full-suite --models all
+//   node tools/bench/run.mjs --state baseline --tasks all --models fast-model
+//   node tools/bench/run.mjs --state changed  --tasks head-hash,full-suite --models provider/model
 //
 // One cell is (task, model, state). Each cell runs `pi --mode json` in the
 // task's repo with its own session directory, then runs the task's check. The
@@ -60,10 +60,6 @@ import { suiteFromAnswer } from "./lib/suite.mjs";
 const BENCH_DIR = import.meta.dirname;
 const DEFAULT_TASKS_DIR = path.join(BENCH_DIR, "tasks");
 const DEFAULT_OUT = path.join(BENCH_DIR, "results");
-const DEFAULT_MODELS = [
-  "dbx/model_service.models.1adp-deepseek-4-1-flash",
-  "dbx/model_service.models.1adp-gemini-4-hydrogen",
-];
 const STDOUT_CAP = 40 * 1024 * 1024;
 const SECRET_KEY_RE = /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH/i;
 const STATE_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -84,7 +80,8 @@ function usage() {
 
   --tasks <all|id,id>     task ids, default all
   --tasks-dir <dir>       task directory, default tools/bench/tasks
-  --models <ids>          comma-separated; a bare id gets the dbx provider
+  --models <ids>          required for model runs; comma-separated model IDs
+                          (use provider/model to disambiguate)
   --state <label>         required; names the harness state (e.g. baseline, changed,
                           smoke, ablation-off; must match /^[A-Za-z0-9][A-Za-z0-9._-]*$/)
   --arm <harness|vanilla> benchmark arm, default harness ("vanilla" applies runner-specific
@@ -186,7 +183,7 @@ function parseArgs(argv) {
   const args = {
     tasks: "all",
     tasksDir: DEFAULT_TASKS_DIR,
-    models: DEFAULT_MODELS.join(","),
+    models: "",
     state: "",
     arm: "harness",
     runner: "pi",
@@ -878,7 +875,7 @@ function printTable(rows) {
   const columns = ["task", "model", "wall s", "calls", "longest ms", "tokens", "errors", "check"];
   const data = rows.map((row) => [
     row.task,
-    row.model.replace("dbx/", ""),
+    row.model,
     (row.wallMs / 1000).toFixed(1),
     String(row.metrics.toolCallCount),
     String(Math.round(row.metrics.longestToolMs)),
@@ -1030,7 +1027,9 @@ async function main() {
     throw new Error("--timeout must be a non-negative number of milliseconds (0 disables timeout)");
   }
   const models = normalizeModels(args.models, args.runner);
-  if (models.length === 0) throw new Error("--models selected no models");
+  if (models.length === 0) {
+    throw new Error("--models is required for model runs; pass comma-separated model IDs (for example, provider/model)");
+  }
   for (const model of models) {
     safeModelStateDir(args.out, args.state, model);
   }

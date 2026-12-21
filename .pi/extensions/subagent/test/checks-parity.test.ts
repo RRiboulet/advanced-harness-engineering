@@ -16,12 +16,12 @@
 //   and must appear as a `run:` step in checks.yml, in the same order.
 // - PREP makes the gates runnable on a clean runner. It proves nothing about
 //   the change, so it is not a gate and is not in AGENTS.md's gate list:
-//   checkout and Node setup (`uses:` steps, no command at all), installing pi
-//   globally (setup-deps.sh links those packages), fetching origin/dev (the
-//   branch-base gate compares against it), and running setup-deps.sh itself.
-//   The last one is named in AGENTS.md too, but annotated `once: link pi's
-//   packages` — it is prep in both places, which is why it is listed as prep
-//   on both sides rather than counted as a gate.
+//   checkout and Node setup (`uses:` steps, no command at all), installing locked
+//   project-local test dependencies, the pinned real devcontainer tools,
+//   fetching origin/dev (the branch-base gate compares against it), and running
+//   setup-deps.sh itself. The last one is named in AGENTS.md too, but annotated
+//   as one-time setup — it is prep in both places, which is why it is listed as
+//   prep on both sides rather than counted as a gate.
 //
 // Both directions are asserted. A gate added to AGENTS.md and not to CI fails;
 // so does a `run:` step added to CI that AGENTS.md never names, and so does
@@ -43,27 +43,28 @@ const AGENTS = readFileSync(path.join(REPO_ROOT, "docs", "harness", "testing.md"
 const WORKFLOW = readFileSync(path.join(REPO_ROOT, ".github", "workflows", "checks.yml"), "utf8");
 
 /**
- * Prep, on the AGENTS.md side. The Tests block opens with the one-time link step
- * and annotates it `once`; it is listed in CI as its own step before any test
- * tree because a clean runner has no globally installed pi to link.
+ * Prep, on the AGENTS.md side. The Tests block opens with one-time dependency
+ * setup. It is listed in CI as its own step before any test tree because a clean
+ * runner has no project-local packages to link.
  */
 const AGENTS_PREP = new Map([
 	[
 		"bash .pi/extensions/subagent/test/setup-deps.sh",
-		"AGENTS.md annotates it `once: link pi's packages`; CI runs it as its own step before the first test tree.",
+		"AGENTS.md annotates it as one-time setup; CI runs it before the first test tree.",
 	],
 ]);
 
 /** Prep, on the CI side: runnable setup whose exit status is not a verdict on the change. */
 const CI_PREP = new Map([
-	[
-		"npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent@latest",
-		"install pi, because setup-deps.sh links the globally installed packages",
-	],
+	["node tools/devcontainer-tools.mjs install", "provision the exact real CLI and Compose versions required by mandatory identity tests"],
 	["git fetch origin dev", "the branch-base gate compares against origin/dev"],
 	[
+		'test -n "$RUFF_BASE_SHA" && git fetch origin "$RUFF_BASE_SHA"',
+		"make the event's Ruff base commit available and reject a missing base",
+	],
+	[
 		"bash .pi/extensions/subagent/test/setup-deps.sh",
-		"link pi's packages into node_modules; the subagent suite imports them",
+		"install exact locked packages into project-local node_modules",
 	],
 ]);
 

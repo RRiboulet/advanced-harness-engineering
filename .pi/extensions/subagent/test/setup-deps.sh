@@ -1,67 +1,77 @@
 #!/usr/bin/env bash
-# Link the globally installed pi packages into ./node_modules so the subagent
-# extension's test suite can run with `node --test` and no build step.
+# Reproduce the extension test dependencies from package-lock.json in this
+# checkout. No global pi installation, agent directory, session, or auth is used.
 #
-# Why symlinks instead of `npm install`:
-#   - The tests must exercise the exact pi runtime this devcontainer provides
-#     (pi 1.0.0, installed globally by .devcontainer/Dockerfile).
-#   - No lockfile or version drift to manage, and nothing new is fetched.
+# Safety: npm ci replaces node_modules. Refuse to run over a host symlink or an
+# existing directory this script did not install, so a host checkout's links and
+# unrelated user work are never removed. The devcontainer mounts an empty,
+# separate volume at /workspace/node_modules for this purpose.
 #
-# `node_modules/@earendil-works/` and `node_modules/typebox` are gitignored, so
-# these links are never committed.
-#
-# Usage (from the repository root):
-#   .pi/extensions/subagent/test/setup-deps.sh
-#   node --test .pi/extensions/subagent/test/*.test.ts
+# Usage (from any directory):
+#   bash /path/to/checkout/.pi/extensions/subagent/test/setup-deps.sh
+#   cd /path/to/checkout && node --test .pi/extensions/subagent/test/*.test.ts
 
 set -euo pipefail
 
-GLOBAL_ROOT="${PI_GLOBAL_ROOT:-$(npm root -g)}"
-PI_ROOT="$GLOBAL_ROOT/@earendil-works/pi-coding-agent"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+NODE_MODULES="$REPO_ROOT/node_modules"
+MARKER="$NODE_MODULES/.ahe-test-deps"
 
-if [[ ! -d "$PI_ROOT" ]]; then
-	echo "error: pi-coding-agent not found at $PI_ROOT" >&2
-	echo "       set PI_GLOBAL_ROOT to override 'npm root -g'" >&2
+if [ ! -f "$REPO_ROOT/package-lock.json" ]; then
+	echo "error: $REPO_ROOT/package-lock.json is missing; test dependencies cannot be reproduced" >&2
 	exit 1
 fi
 
-# npm may nest pi's dependencies inside pi-coding-agent or flatten them beside
-# it in the global root. Resolve every target before creating any links so an
-# incomplete installation cannot leave a partially linked, dangling tree.
-dependencies=(
-	"@earendil-works/pi-ai"
-	"@earendil-works/pi-tui"
-	"typebox"
-)
-targets=()
-missing=0
-for name in "${dependencies[@]}"; do
-	nested="$PI_ROOT/node_modules/$name"
-	flat="$GLOBAL_ROOT/$name"
-	if [[ -d "$nested" ]]; then
-		targets+=("$nested")
-	elif [[ -d "$flat" ]]; then
-		targets+=("$flat")
-	else
-		echo "error: $name not found at $nested or $flat" >&2
-		missing=1
+# npm ci replaces node_modules, so checking the marker and installing must be
+# one serialized operation. Lock the lockfile itself: it is stable for the life
+# of this checkout, unlike a lock inside the directory that npm ci removes.
+# Different checkouts have different lockfiles and project-scoped volumes.
+exec 9<"$REPO_ROOT/package-lock.json"
+if ! flock -w 900 9; then
+	echo "error: timed out waiting for another test dependency install in $REPO_ROOT" >&2
+	exit 1
+fi
+
+if [ -L "$NODE_MODULES" ]; then
+	echo "error: refusing to replace the node_modules symlink at $NODE_MODULES" >&2
+	exit 1
+fi
+
+# These are the links created by the retired global-pi setup. Check them even
+# when a marker exists: a link must never be followed or replaced by npm ci.
+for name in \
+	"@earendil-works/pi-coding-agent" \
+	"@earendil-works/pi-ai" \
+	"@earendil-works/pi-tui" \
+	"typebox"; do
+	if [ -L "$NODE_MODULES/$name" ]; then
+		echo "error: refusing to replace host dependency symlink $NODE_MODULES/$name" >&2
+		echo "       use the devcontainer's isolated node_modules mount or a clean checkout" >&2
+		exit 1
 	fi
 done
-if (( missing )); then
-	echo "error: no links created; complete the global pi installation or set PI_GLOBAL_ROOT" >&2
+
+if [ -e "$NODE_MODULES" ] && [ ! -d "$NODE_MODULES" ]; then
+	echo "error: refusing to replace non-directory $NODE_MODULES" >&2
 	exit 1
 fi
 
-mkdir -p "$REPO_ROOT/node_modules/@earendil-works"
+if [ -d "$NODE_MODULES" ] \
+	&& [ -n "$(find "$NODE_MODULES" -mindepth 1 -maxdepth 1 -print -quit)" ] \
+	&& { [ ! -f "$MARKER" ] || [ -L "$MARKER" ]; }; then
+	echo "error: refusing to replace $NODE_MODULES; it was not installed by this script" >&2
+	echo "       move it aside explicitly or use the devcontainer's isolated mount" >&2
+	exit 1
+fi
 
-link() {
-	local target="$1" name="$2"
-	ln -sfn "$target" "$REPO_ROOT/node_modules/$name"
-	echo "linked node_modules/$name -> $target"
-}
+cd "$REPO_ROOT"
+npm ci --ignore-scripts --no-audit --no-fund
 
-link "$PI_ROOT" "@earendil-works/pi-coding-agent"
-for i in "${!dependencies[@]}"; do
-	link "${targets[$i]}" "${dependencies[$i]}"
-done
+# npm ci removes the old marker with node_modules. Recreate it only after a
+# successful install so the next run can distinguish our dependencies from
+# pre-existing user work. Record the lock hash for diagnostics, not as a gate.
+mkdir -p "$NODE_MODULES"
+sha256sum "$REPO_ROOT/package-lock.json" | cut -d' ' -f1 > "$MARKER.tmp"
+mv "$MARKER.tmp" "$MARKER"
+
+echo "installed locked test dependencies in $NODE_MODULES"

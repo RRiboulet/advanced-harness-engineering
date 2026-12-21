@@ -1,0 +1,4 @@
+{
+  "devcontainerCli": "0.90.0",
+  "dockerCompose": "5.6.1"
+}

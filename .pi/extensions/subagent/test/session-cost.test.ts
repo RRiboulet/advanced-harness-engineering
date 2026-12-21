@@ -585,7 +585,7 @@ test("renderSessionCostFooterLines renders inline Σ$total on line 2 and preserv
 			subagentCost: 3.578,
 			runCount: 4,
 			contextUsage: { tokens: 77_000, contextWindow: 1_000_000, percent: 7.7 },
-			model: { provider: "dbx-claude", id: "claude-opus", reasoning: true, contextWindow: 1_000_000 },
+			model: { provider: "example-anthropic", id: "claude-opus", reasoning: true, contextWindow: 1_000_000 },
 			thinkingLevel: "high",
 			availableProviderCount: 2,
 		},
@@ -595,7 +595,7 @@ test("renderSessionCostFooterLines renders inline Σ$total on line 2 and preserv
 	assert.equal(lines.length, 2, "must emit 2 lines when no extension statuses exist");
 	assert.equal(lines[0], "~/work (feat/inline-cost) • my-session");
 	assert.ok(lines[1]!.startsWith("↑158k ↓23k R970k CH96.1% $0.972 Σ$4.55 7.7%/1.0M"));
-	assert.ok(lines[1]!.endsWith("(dbx-claude) claude-opus • high"));
+	assert.ok(lines[1]!.endsWith("(example-anthropic) claude-opus • high"));
 	assert.equal(visibleWidth(lines[1]!), 120);
 
 	// Line 3 appears only when extensionStatuses is non-empty, sorted alphabetically and sanitized
@@ -607,7 +607,7 @@ test("renderSessionCostFooterLines renders inline Σ$total on line 2 and preserv
 			subagentCost: 0.33,
 			runCount: 1,
 			contextUsage: { tokens: null, contextWindow: 200_000, percent: null },
-			model: { provider: "dbx", id: "deepseek", reasoning: true },
+			model: { provider: "example", id: "deepseek", reasoning: true },
 			thinkingLevel: "off",
 			availableProviderCount: 1,
 			extensionStatuses: new Map([
@@ -641,7 +641,7 @@ test("renderSessionCostFooterLines applies warning/error context colors, dimming
 			subagentCost: 0,
 			runCount: 0,
 			contextUsage: { tokens: 750_000, contextWindow: 1_000_000, percent: 75.0 },
-			model: { provider: "dbx", id: "my-model", reasoning: false },
+			model: { provider: "example", id: "my-model", reasoning: false },
 			theme: ansiTheme,
 		},
 		90,
@@ -681,7 +681,7 @@ test("renderSessionCostFooterLines applies warning/error context colors, dimming
 			subagentCost: 3.578,
 			runCount: 4,
 			contextUsage: { tokens: 77_000, contextWindow: 1_000_000, percent: 7.7 },
-			model: { provider: "dbx", id: "claude-opus", reasoning: true },
+			model: { provider: "example", id: "claude-opus", reasoning: true },
 			thinkingLevel: "high",
 			extensionStatuses: new Map([["a", "alpha beta gamma delta epsilon"]]),
 		},

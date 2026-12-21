@@ -1,8 +1,8 @@
 // Shared helpers for the subagent extension tests.
 //
 // Node 24 runs these `.ts` files directly (native type stripping, no build
-// step). `npm root -g` symlinks created by ./setup-deps.sh make the extension's
-// package imports resolvable.
+// step). Project-local packages installed from package-lock.json by
+// ./setup-deps.sh make the extension's package imports resolvable.
 
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";

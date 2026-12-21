@@ -15,8 +15,8 @@
 #   * `docker ps` as the idempotency check — a running container can be stale
 #     after a Dockerfile edit, so `devcontainer up` always gets a chance to
 #     reconcile;
-#   * any command that removes volumes. The named volumes hold pi sessions, gh
-#     tokens and (in other projects) database data.
+#   * any command that removes volumes. Named volumes hold project data and may
+#     hold sessions or credentials in other projects.
 #
 # Usage:
 #   devc                     pick a project (or list, when not a TTY)
@@ -30,32 +30,74 @@
 #
 # Configuration: ~/.config/devc/roots holds one project root per line
 # (blank lines and #-comments ignored). It is seeded on first use.
-# ~/.config/devc/env, when present, is sourced before `devcontainer up` so the
-# containers inherit provider keys and GH_TOKEN from one host-side file. It is
-# read with allexport and never printed; keep it mode 600 and out of any repo.
+# ~/.config/devc/env is parsed as literal assignments, never sourced as shell.
+# Only the exact canonical finDoc-rag path and the R3-canonical analytics
+# workspace receive approved env-file keys, and only in the final Docker exec
+# adapter. GH, agent, inherited provider, and unrelated values are ignored.
+# Build/up CLI processes receive no app keys. Interactive tmux clients and their
+# devc-private server start through env -i; the adapter reloads allowed literal
+# assignments only after that clean boundary and final authorization. Canonical
+# path hashes distinguish same-basename tmux sessions.
 #
-# Environment: DEVC_ENV_FILE overrides that file's path.
-#              DEVC_DRY_RUN=1 prints the commands instead of running them.
+# Environment: DEVC_ENV_FILE must name the fixed file above; alternate locators
+#              are rejected. DEVC_DRY_RUN=1 prints commands instead of running them.
 
 set -euo pipefail
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/devc"
 ROOTS_FILE="$CONFIG_DIR/roots"
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/devc"
-
-# Containers no longer share a volume for credentials, so the values have to be
-# in the environment of the process that runs `devcontainer up` (the
-# devcontainer.json files reference them through ${localEnv:...}). Sourcing here
-# makes that work for every project without repeating an env_file path in each
-# compose file. Missing file is fine: a container can still be built and opened,
-# it just has no provider credentials until the file exists.
 DEVC_ENV_FILE="${DEVC_ENV_FILE:-$CONFIG_DIR/env}"
-if [ -r "$DEVC_ENV_FILE" ]; then
-	set -a
-	# shellcheck disable=SC1090 # path is user configuration, not a fixed include
-	. "$DEVC_ENV_FILE"
-	set +a
-fi
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/devc"
+DEVC_SELF="$(realpath "${BASH_SOURCE[0]}")"
+export -n DEVC_ENV_FILE DEVC_SELF 2>/dev/null || true
+
+# Known providers are never implicitly forwarded. The final Docker adapter
+# applies an exact allowlist, so unknown and renamed carriers are excluded too.
+unset MISTRAL_API_KEY OPENROUTER_API_KEY OPENCODE_API_KEY
+
+# Non-credential process settings needed by the CLI and Docker. Provider values
+# are added only by the final adapter after independent final-exec authorization.
+CLI_BASE_ENV_ALLOWLIST=(
+	PATH HOME TERM COLORTERM LANG LC_ALL TMPDIR
+	XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME
+	DOCKER_HOST DOCKER_CONFIG DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+)
+# XDG_CONFIG_HOME is required to re-derive the same trusted roots/env locators
+# after the clean tmux boundary; it is not a credential wildcard.
+TMUX_ENV_ALLOWLIST=(PATH HOME TERM COLORTERM DEVC_SELF XDG_CONFIG_HOME)
+CLEAN_ENV=()
+
+set_clean_env() {
+	CLEAN_ENV=(env -i)
+	local name
+	for name in "$@"; do
+		if [ "${!name+x}" = x ]; then
+			CLEAN_ENV+=("$name=${!name}")
+		fi
+	done
+}
+
+# Scrub the actual exec CLI environment as well as its launcher. This removes
+# tmux-added and caller-injected names without putting approved values in env(1)
+# argv. Provider values are deliberately absent here and exist only in the
+# final Docker adapter after it authorizes the marked payload.
+scrub_cli_environment() {
+	local name
+	while IFS= read -r name; do
+		case "$name" in
+		PATH | HOME | TERM | COLORTERM | LANG | LC_ALL | TMPDIR | \
+		XDG_CONFIG_HOME | XDG_CACHE_HOME | XDG_STATE_HOME | \
+		DOCKER_HOST | DOCKER_CONFIG | DOCKER_CONTEXT | DOCKER_TLS_VERIFY | DOCKER_CERT_PATH | \
+		COMPOSE_PROJECT_NAME | COMPOSE_DISABLE_ENV_FILE | \
+		DEVC_ANALYTICS_WORKSPACE | DEVC_ANALYTICS_CHECKOUT_KEY | DEVC_ANALYTICS_PROJECT | \
+		DEVC_ANALYTICS_VOLUME | DEVC_ANALYTICS_MODE | DEVC_ANALYTICS_HOST_PORT | DEVC_REAL_DOCKER)
+			;;
+		*)
+			unset "$name" 2>/dev/null || true
+			;;
+		esac
+	done < <(compgen -e)
+}
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
 	BOLD=$'\033[1m' DIM=$'\033[2m' RED=$'\033[31m' YELLOW=$'\033[33m' RESET=$'\033[0m'
@@ -109,15 +151,72 @@ exec_or_print() {
 
 # ---------------------------------------------------------------- environment
 
+# Credential delivery lives in bin/devc-docker-exec.py, not in this launcher or the
+# Dev Containers CLI. Analytics authorization recomputes the same six-field R3
+# identity used for Compose storage; only resolved canonical mode receives its
+# two approved keys. The legacy finDoc exception is the exact canonical HOME
+# path plus an exact explicit root. Alternate checkouts receive no app keys.
+
+canonical_path_lexical() {
+	local file="$1"
+	# Do not normalize an untrusted locator into a different trusted one. This
+	# rejects relative paths, '..', trailing slashes, and repeated leading slashes.
+	[[ "$file" = /* && "$file" != //* && "$file" != *$'\n'* && "$file" != *$'\r'* ]] || return 1
+	[ "$(realpath -s -m -- "$file" 2>/dev/null)" = "$file" ]
+}
+
+canonical_existing_file() {
+	local file="$1" canonical
+	canonical_path_lexical "$file" || return 1
+	canonical="$(realpath -e -- "$file" 2>/dev/null)" || return 1
+	[ "$canonical" = "$file" ] && [ -f "$file" ] && [ ! -L "$file" ] || return 1
+	printf '%s' "$canonical"
+}
+
+canonical_existing_dir() {
+	local file="$1" canonical
+	canonical_path_lexical "$file" || return 1
+	canonical="$(realpath -e -- "$file" 2>/dev/null)" || return 1
+	[ "$canonical" = "$file" ] && [ -d "$file" ] && [ ! -L "$file" ] || return 1
+	printf '%s' "$canonical"
+}
+
+canonical_locator() {
+	local file="$1" parent
+	canonical_path_lexical "$file" || return 1
+	if [ -e "$file" ] || [ -L "$file" ]; then
+		canonical_existing_file "$file"
+		return
+	fi
+	parent="$(dirname "$file")"
+	canonical_existing_dir "$parent" >/dev/null || return 1
+	printf '%s' "$file"
+}
+
+canonical_roots_file() {
+	local canonical
+	# The private argument must name the independently derived clean CONFIG_DIR,
+	# not merely any existing file that happens to contain plausible roots.
+	[ "$1" = "$CONFIG_DIR/roots" ] || return 1
+	canonical_existing_dir "$CONFIG_DIR" >/dev/null || return 1
+	canonical="$(canonical_existing_file "$1")" || return 1
+	printf '%s' "$canonical"
+}
+
+canonical_env_file() {
+	[ "$1" = "$CONFIG_DIR/env" ] || return 1
+	canonical_locator "$1"
+}
+
 seed_roots() {
 	mkdir -p "$CONFIG_DIR"
-	if [ -f "$ROOTS_FILE" ]; then
+	if [ -e "$ROOTS_FILE" ] || [ -L "$ROOTS_FILE" ]; then
 		return 0
 	fi
 	{
 		echo "# Project roots devc may open. One per line; '#' starts a comment."
-		echo "# Each entry is a directory that contains .devcontainer/devcontainer.json,"
-		echo "# or a directory whose immediate children are such projects."
+		echo "# Each entry must be the exact project directory containing"
+		echo "# .devcontainer/devcontainer.json or .devcontainer.json; parents do not delegate trust."
 		echo "$HOME"
 	} >"$ROOTS_FILE"
 	note "seeded $ROOTS_FILE (edit it to add or remove project roots)"
@@ -138,25 +237,20 @@ has_devcontainer() {
 }
 
 find_project() {
-	local want="$1" root candidate
-	# A path is taken as-is when it is a project.
+	local want="$1" root resolved
+	# Absolute paths are accepted only when canonical project discovery trusts
+	# them; an arbitrary absolute path must not bypass the configured roots.
 	if [[ "$want" == /* ]]; then
 		has_devcontainer "$want" || die "no devcontainer in $want"
-		project_dir "$(realpath "$want")"
+		resolved="$(canonical_project "$want")" || die "project path is not configured"
+		project_dir "$resolved"
 		return 0
 	fi
 	while IFS= read -r root; do
 		[ -d "$root" ] || continue
-		candidate="$root/$want"
-		if has_devcontainer "$candidate"; then
-			project_dir "$(realpath "$candidate")"
-			return 0
-		fi
-	done < <(roots)
-	while IFS= read -r root; do
-		[ -d "$root" ] || continue
 		if has_devcontainer "$root" && [ "$(basename "$root")" = "$want" ]; then
-			project_dir "$(realpath "$root")"
+			resolved="$(canonical_project "$root")" || die "project path is not configured"
+			project_dir "$resolved"
 			return 0
 		fi
 	done < <(roots)
@@ -164,22 +258,31 @@ find_project() {
 }
 
 projects() {
-	local root
+	local root canonical
 	while IFS= read -r root; do
-		[ -d "$root" ] || continue
-		if has_devcontainer "$root"; then
-			printf '%s\n' "$(realpath "$root")"
-			continue
-		fi
-		# One level of nesting: ~/src/pupkeep style roots.
-		local child
-		for child in "$root"/*/; do
-			[ -d "$child" ] || continue
-			if has_devcontainer "${child%/}"; then
-				printf '%s\n' "$(realpath "${child%/}")"
-			fi
-		done
+		has_devcontainer "$root" || continue
+		canonical="$(canonical_existing_dir "$root" 2>/dev/null)" || continue
+		printf '%s\n' "$canonical"
 	done < <(roots)
+}
+
+canonical_project() {
+	local candidate="$1" canonical root canonical_root match='' matches=0
+	canonical="$(canonical_existing_dir "$candidate" 2>/dev/null)" || return 1
+	has_devcontainer "$canonical" || return 1
+	# Only one exact, canonical configured project root is trusted. Parent
+	# entries, basename matches, duplicate records, and symlink traversal do not
+	# delegate execution trust.
+	while IFS= read -r root; do
+		has_devcontainer "$root" || continue
+		canonical_root="$(canonical_existing_dir "$root" 2>/dev/null)" || continue
+		if [ "$canonical" = "$canonical_root" ]; then
+			match="$canonical"
+			matches=$((matches + 1))
+		fi
+	done < <(roots)
+	[ "$matches" -eq 1 ] || return 1
+	printf '%s' "$match"
 }
 
 require_docker() {
@@ -236,7 +339,7 @@ cfg_hash() {
 				found=1
 				cat "$f" 2>/dev/null || die "cannot read $f"
 			done < <(find .devcontainer -maxdepth 1 -type f \
-				\( -name '*.json' -o -name '*.yml' -o -name '*.yaml' -o -name 'Dockerfile' -o -name '*.sh' \) \
+				\( -name '*.json' -o -name '*.yml' -o -name '*.yaml' -o -name 'Dockerfile' -o -name '*.sh' -o -name 'compose-identity.py' \) \
 				-print0 2>/dev/null | sort -z)
 			# The repo-root layout. An `if`, like the ignore file below: the
 			# group's status is its last command's, so `[ -f … ] && cat` here
@@ -313,6 +416,101 @@ lock_project() {
 
 # -------------------------------------------------------------------- actions
 
+# The CLI derives a Compose project from the checkout basename alone. Select an
+# explicit canonical-path identity instead, while retaining AHE's existing
+# production stack. Analytics' guarded Compose marker selects its shared helper;
+# canonical mode comes only from the host roots record, never HOME or basename.
+compose_project_name() {
+	local dir="$1" canonical canonical_home base
+	canonical="$(realpath "$dir")"
+	canonical_home="$(realpath "$HOME")"
+	case "$canonical" in
+	"$canonical_home/advanced-harness-engineering")
+		printf '%s' 'advanced-harness-engineering_devcontainer'
+		return 0
+		;;
+	esac
+	base="$(printf '%s' "$(basename "$canonical")" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '_')"
+	printf 'devc-%s-%s' "$base" "$(printf '%s' "$canonical" | sha256sum | cut -c1-16)"
+}
+
+select_compose_project() {
+	local dir="$1" config compose helper resolved
+	local -a identity
+	# Caller-selected Compose identity is never trusted, including for a
+	# non-Compose project where this function would otherwise leave it intact.
+	unset COMPOSE_PROJECT_NAME \
+		DEVC_ANALYTICS_WORKSPACE DEVC_ANALYTICS_CHECKOUT_KEY \
+		DEVC_ANALYTICS_PROJECT DEVC_ANALYTICS_VOLUME \
+		DEVC_ANALYTICS_MODE DEVC_ANALYTICS_HOST_PORT
+	if [ -f "$dir/.devcontainer/devcontainer.json" ]; then
+		config="$dir/.devcontainer/devcontainer.json"
+	elif [ -f "$dir/.devcontainer.json" ]; then
+		config="$dir/.devcontainer.json"
+	else
+		return 0
+	fi
+	grep -q '"dockerComposeFile"[[:space:]]*:' "$config" 2>/dev/null || return 0
+	compose="$dir/.devcontainer/docker-compose.yml"
+	if [ -f "$compose" ] && grep -q '^x-devc-identity:' "$compose" 2>/dev/null; then
+		helper="$dir/.devcontainer/compose-identity.py"
+		[ -f "$helper" ] || die "guarded Compose identity helper is missing"
+		# Helper resolution is another trust-boundary process, not a place for
+		# caller carriers to leak before the CLI's clean environment is built.
+		set_clean_env "${CLI_BASE_ENV_ALLOWLIST[@]}"
+		resolved="$("${CLEAN_ENV[@]}" python3 "$helper" resolve --roots-file "$ROOTS_FILE" \
+			--workspace "$dir" --format lines)" || \
+			die "analytics Compose identity validation failed"
+		mapfile -t identity <<<"$resolved"
+		[ "${#identity[@]}" -eq 6 ] && [ "${identity[0]}" = "$dir" ] || \
+			die "analytics Compose identity response is ambiguous"
+		export DEVC_ANALYTICS_WORKSPACE="${identity[0]}"
+		export DEVC_ANALYTICS_CHECKOUT_KEY="${identity[1]}"
+		export DEVC_ANALYTICS_PROJECT="${identity[2]}"
+		export DEVC_ANALYTICS_VOLUME="${identity[3]}"
+		export DEVC_ANALYTICS_MODE="${identity[4]}"
+		export DEVC_ANALYTICS_HOST_PORT="${identity[5]}"
+		export COMPOSE_PROJECT_NAME="${identity[2]}"
+		return 0
+	fi
+	export COMPOSE_PROJECT_NAME="$(compose_project_name "$dir")"
+}
+
+# Build, reconciliation, and probe CLI calls never load app credentials. Their
+# complete environment comes from the named non-credential allowlist above.
+run_devcontainer() (
+	local dir="$1" name
+	shift
+	select_compose_project "$dir"
+	set_clean_env "${CLI_BASE_ENV_ALLOWLIST[@]}"
+	for name in COMPOSE_PROJECT_NAME \
+		DEVC_ANALYTICS_WORKSPACE DEVC_ANALYTICS_CHECKOUT_KEY \
+		DEVC_ANALYTICS_PROJECT DEVC_ANALYTICS_VOLUME \
+		DEVC_ANALYTICS_MODE DEVC_ANALYTICS_HOST_PORT; do
+		if [ "${!name+x}" = x ]; then
+			CLEAN_ENV+=("$name=${!name}")
+		fi
+	done
+	if [ "${COMPOSE_PROJECT_NAME+x}" = x ]; then
+		CLEAN_ENV+=("COMPOSE_DISABLE_ENV_FILE=1")
+	fi
+	run "${CLEAN_ENV[@]}" devcontainer "$@"
+)
+
+# Public exec supplies payload only. Re-enter the fixed private operation under
+# env -i so inherited values cannot reach either the wrapper or the CLI. The
+# env-file locator and canonical workspace are data in fixed positional slots.
+exec_container() {
+	local dir="$1" canonical_dir canonical_roots canonical_env
+	shift
+	[ $# -gt 0 ] || die "nothing to run after --"
+	canonical_dir="$(canonical_project "$dir")" || die "project path is not configured"
+	canonical_roots="$(canonical_roots_file "$ROOTS_FILE")" || die "invalid roots-file locator"
+	canonical_env="$(canonical_env_file "$DEVC_ENV_FILE")" || die "invalid environment-file locator"
+	set_clean_env "${CLI_BASE_ENV_ALLOWLIST[@]}"
+	exec_or_print "${CLEAN_ENV[@]}" "$DEVC_SELF" __exec "$canonical_roots" "$canonical_env" "$canonical_dir" -- "$@"
+}
+
 ensure_up() {
 	local dir="$1"
 	local name
@@ -338,34 +536,47 @@ ensure_up() {
 	want="$(cfg_hash "$dir")"
 	have="$(cat "$stamp" 2>/dev/null || true)"
 
-	# Fast path: a container that answers `exec` is running with this
-	# workspace's config. Anything else (stopped, stale, never built) goes
-	# through `up`, which is idempotent and reconciles config changes.
-	if devcontainer exec --workspace-folder "$dir" true >/dev/null 2>&1; then
-		if [ -n "$have" ] && [ "$have" != "$want" ]; then
-			note "config changed since this container was created; recreating"
-			devcontainer up --workspace-folder "$dir" --remove-existing-container
+	# A missing or different stamp is unknown/stale, not proof that an existing
+	# container is current. This matters especially for a stopped container:
+	# CLI 0.90 uses Compose --no-recreate for it, so ordinary `up` can restart
+	# retired mounts and then incorrectly record the new stamp. Always recreate
+	# that case explicitly; no volume-removal flag is ever used.
+	if run_devcontainer "$dir" exec --workspace-folder "$dir" -- true >/dev/null 2>&1; then
+		if [ "$have" != "$want" ]; then
+			if [ -n "$have" ]; then
+				note "config changed since this container was created; recreating"
+			else
+				note "config is unrecorded for this container; recreating"
+			fi
+			run_devcontainer "$dir" up --workspace-folder "$dir" --remove-existing-container
 		else
 			note "$name is already running"
 		fi
+	elif [ "$have" != "$want" ]; then
+		if [ -n "$have" ]; then
+			note "stopped container has stale config; recreating without removing volumes"
+		else
+			note "stopped container has no config stamp; recreating without removing volumes"
+		fi
+		run_devcontainer "$dir" up --workspace-folder "$dir" --remove-existing-container
 	else
-		devcontainer up --workspace-folder "$dir"
+		run_devcontainer "$dir" up --workspace-folder "$dir"
 	fi
 	mkdir -p "$STATE_DIR"
 	printf '%s\n' "$want" >"$stamp"
 
 	local host_uid cont_uid
 	host_uid="$(id -u)"
-	cont_uid="$(devcontainer exec --workspace-folder "$dir" id -u 2>/dev/null || true)"
+	cont_uid="$(run_devcontainer "$dir" exec --workspace-folder "$dir" -- id -u 2>/dev/null || true)"
 	if [ -z "$cont_uid" ]; then
 		die "$name started but 'devcontainer exec' cannot reach it; re-run with 'devc rebuild $name'"
 	fi
 	if [ "$cont_uid" != "$host_uid" ]; then
 		# This is the trap: a container user that does not match the host uid
-		# leaves the bind-mounted repo unwritable, and the project's postCreate
-		# then "fixes" it by chowning the host checkout to a uid the host user
+		# leaves the bind-mounted repo unwritable, and container setup could
+		# then "fix" it by chowning the host checkout to a uid the host user
 		# does not own. Stop before that happens.
-		die "$name runs as uid $cont_uid but this host user is uid $host_uid. The bind mount would be unwritable and postCreate would chown your checkout. Do not pass --update-remote-user-uid-default never; 'devc rebuild $name' with the default is the fix."
+		die "$name runs as uid $cont_uid but this host user is uid $host_uid. The bind mount would be unwritable and container setup could chown your checkout. Do not pass --update-remote-user-uid-default never; 'devc rebuild $name' with the default is the fix."
 	fi
 
 	local ports
@@ -385,30 +596,34 @@ ensure_up() {
 }
 
 attach_shell() {
-	local dir="$1"
-	local name
-	name="$(basename "$dir")"
+	local dir="$1" canonical_roots canonical_env
+	dir="$(canonical_project "$dir")" || die "project path is not configured"
 	ensure_up "$dir"
-	local remote='export PI_TRUE_COLOR=1 COLORTERM=truecolor; if command -v zsh >/dev/null 2>&1; then exec zsh -l; else exec bash -l; fi'
-	local inner=(devcontainer exec --workspace-folder "$dir" \
-		--remote-env PI_TRUE_COLOR=1 --remote-env COLORTERM=truecolor \
-		bash -lc "$remote")
+	local remote='export COLORTERM=truecolor; if command -v zsh >/dev/null 2>&1; then exec zsh -l; else exec bash -l; fi'
+	local inner=(bash -lc "$remote")
 	if [ -n "${TMUX:-}" ]; then
 		# Already in tmux: nesting a second session would fight the outer one.
-		exec_or_print "${inner[@]}"
-		# Only reached under a dry run, where exec_or_print returns instead of
-		# exec'ing; without it the tmux form below prints as well.
+		exec_container "$dir" "${inner[@]}"
 		return 0
 	fi
-	exec_or_print tmux new-session -A -s "dev-$name" -- "${inner[@]}"
+	# Only a freshly created server is covered by this clean client environment.
+	# new-session -A can still attach to an older contaminated devc server; see
+	# skills/tmux/SKILL.md for the separately approved recreation requirement.
+	local session="dev-$(workspace_key "$dir")"
+	canonical_roots="$(canonical_roots_file "$ROOTS_FILE")" || die "invalid roots-file locator"
+	canonical_env="$(canonical_env_file "$DEVC_ENV_FILE")" || die "invalid environment-file locator"
+	set_clean_env "${TMUX_ENV_ALLOWLIST[@]}"
+	exec_or_print "${CLEAN_ENV[@]}" \
+		tmux -L devc new-session -A -s "$session" -- \
+		"$DEVC_SELF" __exec "$canonical_roots" "$canonical_env" "$dir" -- "${inner[@]}"
 }
 
 exec_in() {
 	local dir="$1"
 	shift
+	dir="$(canonical_project "$dir")" || die "project path is not configured"
 	ensure_up "$dir"
-	exec_or_print devcontainer exec --workspace-folder "$dir" \
-		--remote-env PI_TRUE_COLOR=1 --remote-env COLORTERM=truecolor "$@"
+	exec_container "$dir" "$@"
 }
 
 cmd_rebuild() {
@@ -427,7 +642,7 @@ cmd_rebuild() {
 	else
 		note "recreating the container; named volumes are kept"
 	fi
-	run devcontainer "${args[@]}"
+	run_devcontainer "$dir" "${args[@]}"
 	if [ -n "${DEVC_DRY_RUN:-}" ]; then
 		# The stamp says "this container was built from this config". A dry run
 		# has not built anything, so writing it would make `devc doctor` call a
@@ -516,7 +731,8 @@ doctor() {
 	fi
 
 	if command -v devcontainer >/dev/null 2>&1; then
-		printf '%scli%s    %s\n' "$BOLD" "$RESET" "$(devcontainer --version)"
+		set_clean_env "${CLI_BASE_ENV_ALLOWLIST[@]}"
+		printf '%scli%s    %s\n' "$BOLD" "$RESET" "$("${CLEAN_ENV[@]}" devcontainer --version)"
 	else
 		printf '%scli%s    not installed: sudo npm install -g @devcontainers/cli@0.90.0\n' "$BOLD" "$RESET"
 		problems=$((problems + 1))
@@ -578,7 +794,7 @@ doctor() {
 		if is_running "$d" 2>/dev/null; then
 			local hcu ccu
 			hcu="$(id -u)"
-			ccu="$(devcontainer exec --workspace-folder "$d" id -u 2>/dev/null || echo '?')"
+			ccu="$(run_devcontainer "$d" exec --workspace-folder "$d" -- id -u 2>/dev/null || echo '?')"
 			printf '  running    container uid %s, host uid %s%s\n' "$ccu" "$hcu" \
 				"$([ "$ccu" = "$hcu" ] && echo '' || echo '  <-- mismatch: see devc up')"
 			[ "$ccu" = "$hcu" ] || problems=$((problems + 1))
@@ -608,7 +824,7 @@ doctor() {
 }
 
 usage() {
-	sed -n '3,40p' "$0" | sed -e 's/^# \{0,1\}//' -e '/^$/q'
+	sed -n '3,44p' "$0" | sed -e 's/^# \{0,1\}//' -e '/^$/q'
 }
 
 # ----------------------------------------------------------------------- main
@@ -621,9 +837,82 @@ usage() {
 # recreates the container of whatever directory the user was standing in. An
 # assignment does abort, so the failure stays a failure.
 
-seed_roots
+if [ "${1:-}" = __exec ]; then
+	# Validate fixed locators before seed_roots could ever create a new trust
+	# root. The private wrapper requires the caller's existing roots file.
+	[ $# -ge 6 ] && [ "$5" = "--" ] || \
+		die "usage: devc __exec <roots-file> <env-file> <canonical-workspace> -- <command> [arg ...]"
+	ROOTS_FILE="$(canonical_roots_file "$2")" || die "invalid roots-file locator"
+	canonical_env="$(canonical_env_file "$3")" || die "invalid environment-file locator"
+	DEVC_ENV_FILE="$canonical_env"
+else
+	# Validate before seed_roots can create anything through a relative or
+	# symlinked configuration path. The env override is accepted only when it
+	# names this same trusted file, never an arbitrary caller-selected source.
+	canonical_path_lexical "$CONFIG_DIR" || die "invalid configuration-directory locator"
+	if [ -e "$CONFIG_DIR" ] || [ -L "$CONFIG_DIR" ]; then
+		canonical_existing_dir "$CONFIG_DIR" >/dev/null || die "invalid configuration-directory locator"
+	fi
+	seed_roots
+	ROOTS_FILE="$(canonical_roots_file "$ROOTS_FILE")" || die "invalid roots-file locator"
+	DEVC_ENV_FILE="$(canonical_env_file "$DEVC_ENV_FILE")" || die "invalid environment-file locator"
+fi
 
 case "${1:-}" in
+__exec)
+	# Fixed private interface: __exec <roots-file> <env-file> <workspace> -- <command>...
+	# Nothing before the separator is accepted as a Dev Containers CLI option.
+	dir="$(canonical_project "$4")" || die "project path is not configured"
+	shift 5
+	[ $# -gt 0 ] || die "nothing to run after --"
+	# Authorization and R3 resolution precede the CLI. Credentials are loaded only
+	# by the fixed Docker adapter after it independently validates the final exec.
+	select_compose_project "$dir"
+	if [ "${COMPOSE_PROJECT_NAME+x}" = x ]; then
+		export COMPOSE_DISABLE_ENV_FILE=1
+	fi
+	scrub_cli_environment
+	DEVC_REAL_DOCKER="$(command -v docker)" || die "docker is not installed"
+	DEVC_REAL_DOCKER="$(realpath -e -- "$DEVC_REAL_DOCKER")" || die "invalid Docker executable"
+	export DEVC_REAL_DOCKER
+	local_adapter="$(canonical_existing_file "$(dirname "$DEVC_SELF")/devc-docker-exec.py")" || \
+		die "trusted exec adapter is missing or not a canonical regular file"
+	[ -x "$local_adapter" ] || die "trusted exec adapter is not executable"
+	declare -a markers=(
+		--remote-env "DEVC_EXEC_ROOTS=$ROOTS_FILE"
+		--remote-env "DEVC_EXEC_WORKSPACE=$dir"
+		--remote-env "DEVC_EXEC_TRANSPORT=devc-exec-v1"
+	)
+	if [ "${DEVC_ANALYTICS_MODE+x}" = x ]; then
+		markers+=(
+			--remote-env "DEVC_EXEC_CHECKOUT_KEY=$DEVC_ANALYTICS_CHECKOUT_KEY"
+			--remote-env "DEVC_EXEC_PROJECT=$DEVC_ANALYTICS_PROJECT"
+			--remote-env "DEVC_EXEC_VOLUME=$DEVC_ANALYTICS_VOLUME"
+			--remote-env "DEVC_EXEC_MODE=$DEVC_ANALYTICS_MODE"
+			--remote-env "DEVC_EXEC_HOST_PORT=$DEVC_ANALYTICS_HOST_PORT"
+		)
+	else
+		markers+=(
+			--remote-env DEVC_EXEC_CHECKOUT_KEY=
+			--remote-env DEVC_EXEC_PROJECT=
+			--remote-env DEVC_EXEC_VOLUME=
+			--remote-env DEVC_EXEC_MODE=standard
+			--remote-env DEVC_EXEC_HOST_PORT=
+		)
+	fi
+	# yargs in CLI 0.90 coerces numeric-looking positionals. Encode every byte of
+	# every argument, including the command, so the adapter can reverse that
+	# transport without collisions, eval, files, or stdin multiplexing.
+	declare -a encoded=()
+	declare arg hexadecimal
+	for arg in "$@"; do
+		hexadecimal="$(printf '%s' "$arg" | od -An -v -tx1 | tr -d '[:space:]')"
+		encoded+=("devc-exec-v1-$hexadecimal")
+	done
+	exec devcontainer exec --workspace-folder "$dir" \
+		--docker-path "$local_adapter" \
+		--remote-env COLORTERM=truecolor "${markers[@]}" -- "${encoded[@]}"
+	;;
 "")
 	dir="$(pick_project)" || exit 0
 	[ -n "$dir" ] || exit 0

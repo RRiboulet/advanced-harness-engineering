@@ -13,9 +13,9 @@ license: Apache-2.0
      LOCAL ADAPTATIONS below (each noted here, marked in place where the file
      allows):
        A. socket naming: CLAUDE_TMUX_SOCKET_DIR / claude-* / claude.sock become
-          PI_TMUX_SOCKET_DIR / pi-* / pi.sock, and the socket flag is made
-          consistent (-S everywhere; upstream mixed -S and -L, which address
-          different servers).
+          PI_TMUX_SOCKET_DIR / pi-* / pi.sock, and this skill uses -S
+          consistently (upstream mixed -S and -L, which address different
+          servers). The separately owned devc launcher uses -L devc.
        B. the subagent reconciliation: our subagent extension owns a second
           socket and the pi-agent-* name space, both off-limits to this skill.
        C. the license frontmatter: upstream says "license: Vibecoded"; the
@@ -78,7 +78,14 @@ This must ALWAYS be printed right after a session was started and once again at 
 
 - Agents MUST place tmux sockets under `PI_TMUX_SOCKET_DIR` (defaults to `${TMPDIR:-/tmp}/pi-tmux-sockets`) and use `tmux -S "$SOCKET"` so we can enumerate/clean them. Create the dir first: `mkdir -p "${PI_TMUX_SOCKET_DIR:-${TMPDIR:-/tmp}/pi-tmux-sockets}"`.
 - Default socket path to use unless you must isolate further: `SOCKET="${PI_TMUX_SOCKET_DIR:-${TMPDIR:-/tmp}/pi-tmux-sockets}/pi.sock"`.
-- **Use `-S` (a socket *path*), never `-L` (a socket *name* under tmux's own directory).** The two address different servers: a `-L` call looks at `<tmux tmpdir>/tmux-<uid>/<name>` and will not see a session created with `-S`. Upstream mixed the two in a few examples; every command here uses `-S`.
+- **Use `-S` (a socket *path*) for this skill's sessions, not `-L` (a socket *name* under tmux's own directory).** The two address different servers: a `-L` call looks at `<tmux tmpdir>/tmux-<uid>/<name>` and will not see a session created with `-S`. Every command in this skill uses `-S`; the separately owned devc launcher below is the explicit exception.
+
+### The separately owned devc launcher
+
+- The devc launcher uses a **private named socket** selected by `-L devc`, not the default socket and not this skill's `-S` path. Do not substitute one socket form for the other or run this skill's cleanup commands against devc.
+- Its sessions are named `dev-<workspace-key>`. The workspace key ends in a hyphen followed by exactly 16 lowercase hexadecimal digits derived from the full canonical path (the first 16 digits of its SHA-256). Therefore equal basenames at different canonical paths produce distinct sessions.
+- A fresh devc server starts through `env -i` with only `PATH`, `HOME`, `TERM`, `COLORTERM`, `DEVC_SELF`, and `XDG_CONFIG_HOME` when set. The XDG value is required to re-derive the same trusted roots/env locators after re-entry; it is not a credential wildcard. Approved application values are loaded later by the fixed **final Docker exec adapter**, after independent workspace/R3 authorization, and are never placed in the tmux client, server, global, pane, or Dev Containers CLI environment.
+- **Existing-server limitation:** `new-session -A` can attach to an old `devc` server whose global environment or panes predate the clean-environment fix. A clean client cannot retroactively scrub that server. A separately approved recreation of the old devc server is required before claiming R2 remediation; this document does not perform or prescribe an unapproved restart.
 
 <!-- LOCAL ADAPTATION B: our subagent extension owns tmux sessions too,
      and upstream has no such thing. The rules that keep the two owners from
@@ -155,9 +162,12 @@ Some special rules for processes:
   were already open after editing `~/.tmux.conf`, the config was not the
   problem: the running server never read it. The remedy is a *server* restart,
   which is exactly the `kill-server` above — on the subagent socket that kills
-  every running child Pi, and on the default socket it kills the `devc` sessions
-  (`dev-<name>`) the human is attached to. Do it while that server is idle, or
-  accept that only windows created after the edit pick the change up.
+  every running child Pi. On devc's separately owned private named socket it
+  kills the `devc` sessions (`dev-<workspace-key>`) the human is attached to;
+  this skill's `-S` cleanup commands must not be retargeted there. Do it while
+  that server is idle, or accept that only windows created after the edit pick
+  the change up. Existing devc servers also retain the clean-environment
+  limitation stated above.
 
 ## Helper: wait-for-text.sh
 

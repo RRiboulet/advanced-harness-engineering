@@ -2,8 +2,8 @@
 
 ## Provenance
 
-- **14 adapted coding-loop skills** from `uih00686/agent-skills`: now maintained here with pi rules and invocation syntax; MIT notices and per-skill changes are in `licenses/NOTICE.md`.
-- **2 skills ported directly from `mattpocock/skills`**: `grilling` and `writing-for-agents` (recorded separately in `licenses/NOTICE.md`).
+- **Adapted coding-loop skills:** maintained here with pi rules and invocation syntax. Their third-party MIT sources, pinned commits, and per-skill changes are recorded in [`NOTICE.md`](../../NOTICE.md) and [`licenses/NOTICE.md`](../../licenses/NOTICE.md).
+- **Direct ports:** `grilling` and `writing-for-agents` come from `mattpocock/skills` and are recorded separately in `licenses/NOTICE.md`.
   - `grilling` is model-invoked (and `/skill:grilling` works) for multi-round design-tree interviews when `in-your-own-words`'s playback cannot hold all assumptions.
   - `writing-for-agents` is model-invoked and governs skill bodies/descriptions, `AGENTS.md` bullets, and `references/` pointers (`references/skill-mechanics.md` covers frontmatter, invocation class, and router skills).
 - **`arena` (ours)**: user-invoked (`/arena`, pi: `/skill:arena`) parallel runner that launches competing implementations in isolated worktrees and synthesizes or races to a verified winner.

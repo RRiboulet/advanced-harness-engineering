@@ -29,8 +29,8 @@ function makeRun(overrides: Partial<RunRecord> = {}): RunRecord {
 		id: "11111111-2222-4333-8444-555555555555",
 		task: "Investigate the failing query",
 		cwd: "/workspace",
-		provider: "dbx",
-		model: "model_service.models.1adp-deepseek-4-1-flash",
+		provider: "example",
+		model: "fast-model",
 		thinking: "medium",
 		tmuxSession: "pi-agent-11111111-2222-4333-8444-555555555555",
 		tmuxTarget: "pi-agent-11111111-2222-4333-8444-555555555555:0.0",
@@ -198,7 +198,7 @@ test("runSummary reports id, status, task and model", () => {
 	const summary = runSummary(makeRun());
 	assert.match(summary, /^11111111-2222-4333-8444-555555555555 {2}running/);
 	assert.ok(summary.includes("task: Investigate the failing query"));
-	assert.ok(summary.includes("model: dbx/model_service.models.1adp-deepseek-4-1-flash (medium)"));
+	assert.ok(summary.includes("model: example/fast-model (medium)"));
 	assert.ok(!summary.includes("tmux:"));
 	assert.ok(summary.includes("attach: pi --attach-subagent"));
 });
@@ -295,7 +295,7 @@ test("runSummary renders role, activitySummary, and parsed subagent-report diges
 	const summary = runSummary(run);
 	assert.match(summary, /completed · 5s · 150 tok · 2 turns · \$0\.010000/);
 	assert.ok(summary.includes("role: coder"));
-	assert.ok(summary.includes("model: dbx/model_service.models.1adp-deepseek-4-1-flash (medium)"));
+	assert.ok(summary.includes("model: example/fast-model (medium)"));
 	assert.ok(summary.includes("activity summary: edited src/foo.ts (14L) · passed node --test src/foo.test.ts"));
 	assert.ok(summary.includes("report: /tmp/run/report.md (8200 bytes, bounded copy in this record)"));
 	assert.ok(summary.includes("reported: ok — Implemented feature X. Verified all cases."));

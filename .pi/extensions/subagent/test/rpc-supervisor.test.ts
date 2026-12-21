@@ -85,7 +85,7 @@ async function createRpcHost(
 			getBranch: () => [],
 			getLeafId: () => null,
 		},
-		model: { provider: "dbx", id: "parent/model" },
+		model: { provider: "example", id: "parent/model" },
 		ui: {
 			notify: (message: string, type?: string) => {
 				notifications.push({ message, type });
@@ -161,7 +161,7 @@ test("buildChildRpcPiArgs builds --mode rpc args without positional @promptPath"
 	const standaloneArgs = buildChildRpcPiArgs({
 		mode: "standalone",
 		invocation: ["node", "/usr/local/bin/pi"],
-		provider: "dbx",
+		provider: "example",
 		model: "sonnet",
 		thinking: "medium",
 		sessionDir: "/tmp/run/session",
@@ -184,7 +184,7 @@ test("buildChildRpcPiArgs builds --mode rpc args without positional @promptPath"
 	const resumeArgs = buildChildRpcPiArgs({
 		mode: "resume",
 		invocation: ["pi"],
-		provider: "dbx",
+		provider: "example",
 		model: "sonnet",
 		thinking: "medium",
 		sessionFile: "/tmp/run/session/abc.jsonl",

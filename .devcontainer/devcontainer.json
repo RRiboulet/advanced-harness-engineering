@@ -1,25 +1,13 @@
 {
-    "name": "pi-coding-agent-devcontainer",
+    "name": "advanced-harness-engineering-devcontainer",
     "dockerComposeFile": "docker-compose.yml",
     "service": "devcontainer",
     "workspaceFolder": "/workspace",
+    "remoteUser": "vscode",
+    "runServices": ["test-deps-init"],
     "containerEnv": {
-        "PI_TRUE_COLOR": "1",
-        "COLORTERM": "truecolor",
-        // This container runs its own pi agent dir on a private volume, so no pi
-        // package is installed here and the checkout's .pi/ is the only source of
-        // extensions and skills. Why: README, "One copy of the extensions, never two".
-        // The volume is `advanced-harness-engineering-pi-config` in docker-compose.yml; it is not
-        // shared with any other container.
-        "PI_CODING_AGENT_DIR": "/home/vscode/.pi/agent-advanced-harness-engineering",
-        // Credentials arrive per container from the host environment. They are
-        // read by pi, its provider extensions and gh. `devc` sources
-        // ~/.config/devc/env before `devcontainer up` when that file exists, so
-        // one host-side file can supply every project without any container
-        // sharing state with another. Empty values are harmless here.
-        "GH_TOKEN": "${localEnv:GH_TOKEN}"
+        "COLORTERM": "truecolor"
     },
-    "postCreateCommand": "bash /workspace/.devcontainer/postCreate.sh",
     // Declared explicitly, not left to the base image's auto-mapped defaults.
     // With @devcontainers/cli 0.90 on Docker 29, a build that relies on the
     // auto-mapped features fails in the compose bake step with

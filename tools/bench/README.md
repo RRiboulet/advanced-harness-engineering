@@ -21,24 +21,24 @@ node tools/bench/run.mjs --list
 
 # the cells, without spending a token (resolves and validates the repos, so the
 # fixture worktrees have to exist; --list is the view that does not need them)
-node tools/bench/run.mjs --state baseline --tasks head-hash,devc-ls --models model_service.models.1adp-deepseek-4-1-flash --dry-run
+node tools/bench/run.mjs --state baseline --tasks head-hash,devc-ls --models fast-model --dry-run
 
 # the same recorded task set, pointed at another clean checkout
-node tools/bench/run.mjs --state baseline --tasks head-hash --models model_service.models.1adp-deepseek-4-1-flash --repo /path/to/a/clean/checkout
+node tools/bench/run.mjs --state baseline --tasks head-hash --models fast-model --repo /path/to/a/clean/checkout
 
 # one task, one model, real run
-node tools/bench/run.mjs --state baseline --tasks head-hash --models model_service.models.1adp-deepseek-4-1-flash
+node tools/bench/run.mjs --state baseline --tasks head-hash --models fast-model
 
 # the full grid
-node tools/bench/run.mjs --state baseline --models model_service.models.1adp-deepseek-4-1-flash,model_service.models.1adp-gemini-4-hydrogen
+node tools/bench/run.mjs --state baseline --models fast-model,coding-model
 
 # external task directory, per-run env overrides, and oracle validation
 node tools/bench/run.mjs --tasks-dir /path/to/tasks --validate-oracles
-node tools/bench/run.mjs --tasks-dir /path/to/tasks --state changed --env PI_ORCHESTRATOR_DELEGATION=off
+node tools/bench/run.mjs --tasks-dir /path/to/tasks --state changed --models fast-model --env PI_ORCHESTRATOR_DELEGATION=off
 
 # vanilla Pi arm (disables extensions, skills, and MCP while keeping repo AGENTS.md)
-node tools/bench/run.mjs --state vanilla --vanilla --tasks head-hash --models model_service.models.1adp-deepseek-4-1-flash
-node tools/bench/run.mjs --state vanilla --arm vanilla --tasks head-hash --models model_service.models.1adp-deepseek-4-1-flash
+node tools/bench/run.mjs --state vanilla --vanilla --tasks head-hash --models fast-model
+node tools/bench/run.mjs --state vanilla --arm vanilla --tasks head-hash --models fast-model
 
 # summarize one state or compare two states side-by-side
 node tools/bench/summarize.mjs --state baseline
@@ -157,12 +157,12 @@ two `devc` tasks are the recorded exception: see `allowDirty` above.)
 
 ### Models
 
-Ensure your configured `dbx` benchmark models are enabled in `enabledModels` in
+Ensure your configured `example` benchmark models are enabled in `enabledModels` in
 the agent settings:
 
 ```json
-"enabledModels": ["dbx/model_service.models.1adp-deepseek-4-1-flash",
-                  "dbx/model_service.models.1adp-gemini-4-hydrogen"]
+"enabledModels": ["example/fast-model",
+                  "example/coding-model"]
 ```
 
 ## `devc` latency
@@ -175,7 +175,8 @@ node tools/bench/devc-latency.mjs --allow-mutating --runs 3
 
 Scenarios live in `scenarios/devc.json`: `ls` and `doctor` at 100 runs, an exec
 at 30, `rebuild`/`up` at 3 and skipped unless `--allow-mutating`, because they
-replace containers. Results go to `results/devc-latency-<date>.json` with the
+replace containers. Replace the generic `example` project with a local devcontainer
+project before running those scenarios. Results go to `results/devc-latency-<date>.json` with the
 host's CPU count and load average, so a slow host is visible rather than
 assumed.
 

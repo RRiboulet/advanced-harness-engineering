@@ -1,6 +1,6 @@
 # Local `pi` Setup: Codemode and Role Routing
 
-Configure your local `~/.pi/agent/` directory (or `$PI_CODING_AGENT_DIR`) to enable `codemode` tool exposure and optionally customize subagent roles.
+Configure your host-local `~/.pi/agent/` directory (or `$PI_CODING_AGENT_DIR`) to enable `codemode` tool exposure and optionally customize subagent roles.
 
 Keep machine-local provider config, personal routing overrides, and credentials in `~/.pi/agent/` rather than committing them to the repository. Sanitized templates live under [`docs/harness/examples/`](examples/settings.example.json).
 

@@ -1,24 +1,38 @@
 services:
+  test-deps-init:
+    build:
+      context: ..
+      dockerfile: .devcontainer/Dockerfile
+    volumes:
+      - test-deps:/test-deps:nocopy
+      # Read only this file's numeric owner to match devcontainer UID remapping.
+      # The initializer image itself still has the base image's vscode UID.
+      - ../package-lock.json:/run/ahe-workspace-owner:ro
+    entrypoint: ["/usr/local/bin/ahe-devcontainer-entrypoint"]
+    # This short-lived service is the only container that starts as root.
+    user: root
+
   devcontainer:
     build:
       context: ..
       dockerfile: .devcontainer/Dockerfile
     volumes:
       - ..:/workspace:cached
-      # This container's pi state is private to it. The old `pi-agent-config`
-      # volume was mounted by several projects; a private volume is what makes
-      # sessions, trust and the gh token independent per container. Explicit
-      # name: without it Compose derives the volume name from the project
-      # directory, so renaming or moving the repo would silently point pi at an
-      # empty volume and appear to lose every past session.
-      - pi-config:/home/vscode/.pi
+      # Keep container-installed dependencies away from host node_modules
+      # symlinks. nocopy guarantees that a fresh volume starts empty.
+      - test-deps:/workspace/node_modules:nocopy
+    depends_on:
+      test-deps-init:
+        condition: service_completed_successfully
     # Run an init as PID 1 to reap orphaned processes; sleep cannot do that.
     init: true
     command: sleep infinity
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # Both the service and direct `docker compose exec` default to vscode.
     user: vscode
 
 volumes:
-  pi-config:
-    name: advanced-harness-engineering-pi-config
+  test-deps:
+    # No explicit name: Compose scopes this to the project/workspace. A fixed
+    # name would let one checkout's npm ci replace another checkout's modules.

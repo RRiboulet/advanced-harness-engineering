@@ -2,8 +2,8 @@
 # OSC 52 clipboard shim for a headless container.
 #
 # The host (VS Code on Windows) injects WAYLAND_DISPLAY and DISPLAY into the
-# container, but neither socket exists here, so pi's clipboard helper finds no
-# wl-copy/xclip and reports the clipboard as unavailable. A container has no
+# container, but neither socket exists here, so clipboard clients find no
+# wl-copy/xclip and report the clipboard as unavailable. A container has no
 # compositor to talk to, so instead of pretending, write the text as an OSC 52
 # escape sequence: the outer terminal puts it on the real clipboard.
 #

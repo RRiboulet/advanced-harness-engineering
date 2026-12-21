@@ -53,7 +53,7 @@ function planFixture(id: string, steps: StepFixture[], overrides: Partial<PlanRe
 			id: step.id,
 			task: `task ${step.id}`,
 			cwd: process.cwd(),
-			provider: "dbx",
+			provider: "example",
 			model: "parent/model",
 			thinking: "medium",
 			handoff: step.handoff ?? "standalone",
@@ -74,7 +74,7 @@ function runFixture(agentDir: string, overrides: Partial<RunRecord> & { id: stri
 	return {
 		task: "task",
 		cwd: process.cwd(),
-		provider: "dbx",
+		provider: "example",
 		model: "parent/model",
 		thinking: "medium",
 		tmuxSession: `pi-agent-${overrides.id}`,

@@ -52,13 +52,16 @@ Provides a run-scoped shared blackboard under `<git-common-dir>/pi-agents/worklo
 ## Settings and codemode policy
 
 - `.pi/settings.json` (tracked in git) configures project defaults: `defaultTools: ["+codemode"]`, `codemode.mode: "on"`, and `notices.cacheMisses: true`.
-- `.devcontainer/pi/settings.json` carries the enabled-model set and the same `defaultTools` / `codemode` settings, with no `packages` entry. It deliberately omits `defaultProvider` / `defaultModel`, leaving provider/model selection to the harness's current session.
+- Host agent settings remain under `~/.pi/agent/` (or the host's explicit `$PI_CODING_AGENT_DIR`). The general devcontainer has no agent settings template or provider selection.
 - Prefer `codemode` to batch independent/parallel tool calls and filter large output before it hits context; use direct tools (`read`, `edit`, `write`, `bash`) for single-step edits or commands.
+
+## Jira configuration
+
+Jira tools require `JIRA_BASE_URL` and a PAT read from `JIRA_TOKEN_FILE` (default `/run/secrets/jira_token`). There is no built-in host. Missing or blank `JIRA_BASE_URL` produces a setup error before token reading or network access; registration and unrelated extensions do not depend on Jira configuration. See the README's "Jira setup" section for an example.
 
 ## Package installation and container isolation
 
-- On a host working in this checkout, install by local path (`pi install /path/to/advanced-harness-engineering`), never `git:github-ct.int.automotive-wan.com/uih00686/advanced-harness-engineering`: project discovery and a git package both load `.pi/extensions`, causing duplicate tool registration errors.
-- This repository's devcontainer uses a dedicated `PI_CODING_AGENT_DIR` on a private volume with no installed packages (`README.md` section "One copy of the extensions, never two").
-- Other project devcontainers bake this repo at a pinned tag under `/opt/pi-packages/advanced-harness-engineering` and point container settings there (tracked via `.devcontainer/pi-agent-setup.version`, Dockerfile `PI_AGENT_SETUP_TAG`, image label `org.advanced-harness-engineering.pi-package`, and `/opt/pi-packages/advanced-harness-engineering/.pi-agent-setup-tag`).
+- On a host working in this checkout, install by local path (`pi install /path/to/advanced-harness-engineering`), never `git:github.com/RRiboulet/advanced-harness-engineering`: project discovery and a separate git package both load `.pi/extensions`, causing duplicate tool registration errors. The local-path package also loads the manifest-declared top-level skills. Use `bin/pi-agent-dir` for a package-free agent dir in linked worktrees.
+- This repository's devcontainer runs no operational agent and mounts no agent state or credentials. Pi runs on the host; the container is for general development and locked project-local tests (`README.md` section "One copy of the extensions, never two").
 
 For pi's API contract, consult `/usr/lib/node_modules/@earendil-works/pi-coding-agent/docs/`; never modify pi itself.

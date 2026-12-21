@@ -11,9 +11,9 @@
 #
 #   Tool "todo" conflicts with .../.worktrees/<slug>/.pi/extensions/todos.ts
 #
-# There is no flag or env var that suppresses only the package copy, so the fix
-# is the one the devcontainer already uses (README, "One copy of the extensions,
-# never two"): give the checkout an agent dir of its own that installs no
+# There is no flag or env var that suppresses only the package copy, so the host
+# fix (README, "One copy of the extensions, never two") is to give the checkout
+# an agent dir of its own that installs no
 # package, and let the working tree's `.pi/` be the single source. This script
 # creates that dir on a host and, with `--shell`, a shell hook that selects it
 # whenever you run `pi` inside the checkout or any worktree of it.
@@ -32,28 +32,17 @@
 #   PI_AGENT_BASE   shared agent dir to seed from      (default: $PI_AGENT_ROOT/agent)
 #   PI_SHELL_RC     file `--shell` appends to          (default: ~/.bashrc)
 #
-# Naming: `$PI_AGENT_ROOT/agent-<main checkout directory name>` — the *shape*
-# `.devcontainer/devcontainer.json` declares for this repo (and `lol-dataset`'s
-# devcontainer for its own): a sibling of the shared agent dir, so one host can
-# hold both without either being nested inside the other.
-#
-# The name is the checkout directory's, not the project's, and the two coincide
-# only when the clone was made into a directory named after the repo. `gh repo
-# clone` does that; a devcontainer mount does not. This repo is mounted at
-# /workspace, so this script computes `agent-workspace` *inside* the container
-# while `PI_CODING_AGENT_DIR` there carries the project's name. That is intended
-# rather than drift: the script exists for hosts (the container installs no
-# package, so it needs no script-created dir of its own), and a host that names
-# the directory differently needs no configuring either, because the hook below
-# derives the same name at call time. Resolving through `--git-common-dir`
+# Naming: `$PI_AGENT_ROOT/agent-<main checkout directory name>`, a sibling of
+# the shared agent dir so one host can hold both without nesting either.
+# The general devcontainer declares no agent dir and does not consume this
+# host-only naming rule. Resolving through `--git-common-dir`
 # rather than `--show-toplevel` is load-bearing: a worktree must map to its main
 # checkout's dir, or every worktree would get a fresh, unseeded one of its own.
 #
 # What it writes, and what it never touches:
 #   * settings.json — seeded from the base agent dir with `.packages` and the
 #     package bookkeeping in `.extensionChangelogVersions` removed. Written only
-#     when missing: from then on the file belongs to this project, like the
-#     container's does (postCreate.sh makes the same promise).
+#     when missing: from then on the file belongs to this host project.
 #   * auth.json, models-store.json, models.json — copied when absent, never overwritten.
 #   * trust.json — the main checkout added, other entries preserved. Project
 #     trust is what makes pi read `<checkout>/.pi/` at all; without it the

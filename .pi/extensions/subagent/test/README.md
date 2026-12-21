@@ -10,18 +10,22 @@ caught here.
 ## Running
 
 ```bash
-# 1. Link the globally installed pi packages into node_modules (idempotent)
-.pi/extensions/subagent/test/setup-deps.sh
+# 1. Install exact project-local dependencies from package-lock.json.
+# Use a clean checkout or the devcontainer's isolated node_modules mount.
+bash .pi/extensions/subagent/test/setup-deps.sh
 
 # 2. Run the suite from the repository root
 node --test .pi/extensions/subagent/test/*.test.ts
 ```
 
-`setup-deps.sh` accepts both npm layouts: dependencies nested inside
-`pi-coding-agent/node_modules` or flat beside `pi-coding-agent` in the global
-root. Set `PI_GLOBAL_ROOT` to override `npm root -g`. It resolves every package
-before creating `node_modules`, so an incomplete installation fails without
-leaving partial or dangling links.
+The installer uses `npm ci --ignore-scripts --no-audit --no-fund`; it needs no
+global pi, agent session, or auth. It refuses to replace host dependency
+symlinks, a node_modules symlink, or unmarked non-empty node_modules content.
+A marker written after a successful install permits reproducible reinstall in
+that same isolated directory. Installers in one checkout serialize on its
+package lockfile so concurrent `npm ci` calls cannot replace each other's work.
+See `docs/harness/testing.md` for the required rebuild and fresh-volume
+ownership step.
 
 No `--test-force-exit` is needed: `session_shutdown` sets a `shuttingDown` flag
 that stops RPC settlement/widget timers cleanly, so the suite drains its event
@@ -75,12 +79,13 @@ regression test.
 | `orchestrator-events.test.ts` | the typed orchestration bus and its emitters: payload round-trip through subscribe, a missing bus and a throwing bus/subscriber leaving the publisher intact, a `todo` create publishing and a `list` not, a completed subagent run publishing `run-settled`, and a completed plan publishing `plan-settled` exactly once through the lifecycle harness |
 | `orchestrator-credentials.test.ts` | relocated credential lookup (`.pi/extensions/orchestrator/credentials.ts`): `authSourceFromRegistry` precedence, env-var fallback, missing/unknown auth handling, `providerEnvVar`, and `credentialFix` |
 | `todos-tool.test.ts` | the sibling `.pi/extensions/todos.ts` tool: the six id-taking actions' missing-id / malformed-id / not-found responses, pinned against the pre-dedup output, plus a create→mutate→delete round trip |
+| `devcontainer-isolation.test.ts` | no agent env/hooks/state/auth in the devcontainer; general tools remain; isolated nocopy test-dependency mount |
 | `devc.test.ts` | `bin/devc` run against stubbed `docker`/`devcontainer`/`tmux` (none of these bugs is visible from the dry run alone): the config hash tolerating a project with no `.dockerignore` and still covering one that exists, dry-run argv parity for `exec_in` and both attach forms, the rebuild lock being held while the container is replaced, a dry-run rebuild writing no config stamp, and `devc doctor`'s per-project report for both config layouts — a root-style `.devcontainer.json` project getting its section, uid line and stale line, and the Docker-in-Docker check proving the root config is actually read rather than only the layout being detected; each sandbox is removed when the file's tests finish, so a run leaves nothing in `$TMPDIR` (it used to leave ~33 directories per run) |
 | `pi-wrapped.test.ts` | `bin/pi-wrapped` run against a stub `pi` first on PATH: argument passthrough (pi's own flags, `--`, a value with spaces, `@file`, `=`-joined pairs, and nothing added when there are no arguments), an agent dir already in the environment winning and a blank one counting as unset, the in-repo / subdirectory / real `git worktree add` selection agreeing with the dir `bin/pi-agent-dir` creates, the non-repository and never-created-dir fallbacks reported on stderr without the wrapper creating anything, pi's exit status passing through, and the executable/LF shape |
 | `tmux-config.test.ts` | the truecolor claims in `.devcontainer/shell/tmux.conf` and the two skills that describe them: that the falsified `terminal-features` sentence stays gone, that `setenv -g` is named as what flips pi, and that both skills say a config edit needs a server restart and what that restart kills |
 | `fake-pi.ts` | the fake extension host: records flags/tools/commands/shortcuts in order, dispatches events in registration order over one mutable event object (later handlers see earlier mutations; the last non-undefined result is what the double returns), records messages with delivery options and appended session entries, runs a registered tool with the host context, records `sessionManager.appendUsage` (the session's usage accounting), `pi.setModel` and `pi.setThinkingLevel` rather than applying them, and implements `pi.exec` over a real `execFile` (a timeout kills the process; `killed`/`truncated`/`128 + signal` follow pi's contract) unless a test supplies its own `exec`. `ctx.modelRegistry` is whatever the test supplies and absent by default: a model call is never invented, so the test that expects one supplies `find`/`complete` and counts the calls. It deliberately does not model pi's chained-transform composition (`before_agent_start` system-prompt chaining, `context` feedback), boundary-proposal merging, `tool_result` chaining, provider hooks, argument validation or interactive UI answers |
 | `helpers.ts` | env/temp-dir isolation and polling helpers |
-| `setup-deps.test.ts` | `setup-deps.sh` against sandboxed nested and flat global installs, plus missing-package preflight proving no repository links are created; every run uses a temporary script/repository copy |
+| `setup-deps.test.ts` | `setup-deps.sh` against sandboxed project-local installs: exact locked dependencies, host-link and unmarked-directory refusal, repeatable marked installs, and concurrent-invocation serialization; every run uses a temporary script/repository copy |
 
 The `lifecycle-*.test.ts` files drive the real extension factory with a fake
 `ExtensionAPI`; all tmux access goes through `pi.exec`, so no tmux server or
