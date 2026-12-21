@@ -13,11 +13,34 @@ fail() {
   exit 1
 }
 
+# Synthetic repositories must not inherit caller-selected repositories,
+# indexes, object stores, configuration, templates, or helper commands. This
+# is a superset of git rev-parse --local-env-vars: it also clears GIT_NAMESPACE,
+# GIT_CONFIG_*, GIT_TEMPLATE_DIR, and GIT_EXTERNAL_DIFF, which that list omits.
+while IFS= read -r git_variable; do
+  case "$git_variable" in
+    GIT_*) unset "$git_variable" ;;
+  esac
+done < <(compgen -e)
+
+# Keep Git away from user/system configuration and external helpers. Empty
+# template and hook directories are created below and used by init_repo.
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_SYSTEM=/dev/null
+export GIT_ATTR_NOSYSTEM=1
+export GIT_TERMINAL_PROMPT=0
+export GIT_PAGER=cat
+export PAGER=cat
+export GIT_NO_REPLACE_OBJECTS=1
+export GIT_NO_LAZY_FETCH=1
+
 [[ "$scanner" = /* && -f "$scanner" && -x "$scanner" ]] || fail 'scanner is not an absolute executable path'
 [[ -f "$scan_script" ]] || fail 'scanner wrapper is missing'
 [[ -f "$tool_dir/gitleaks.toml" ]] || fail 'generic configuration is missing'
 
 test_root="$(mktemp -d "${TMPDIR:-/tmp}/secret-scan-test.XXXXXXXX")"
+mkdir -p -- "$test_root/empty-templates" "$test_root/empty-hooks"
 cleanup() {
   status=$?
   trap - EXIT HUP INT TERM
@@ -56,6 +79,15 @@ begin_case() {
   fixture_name='fixture.txt'
   expected_status=0
   mkdir -p -- "$fixture_dir" "$scan_tmp"
+}
+
+init_repo() {
+  local repo="$1"
+  mkdir -p -- "$repo"
+  git -C "$repo" init -q --template="$test_root/empty-templates"
+  git -C "$repo" config core.hooksPath "$test_root/empty-hooks"
+  git -C "$repo" config user.name Synthetic
+  git -C "$repo" config user.email synthetic@example.invalid
 }
 
 assert_tmp_empty() {
@@ -169,10 +201,7 @@ printf 'PASS: report parsing ignores workspace Python modules\n'
 # A finding in an earlier commit must still alert after the head removes it.
 begin_case 'git-earlier-commit'
 repo="$case_dir/repo"
-mkdir -p -- "$repo"
-git -C "$repo" init -q
-git -C "$repo" config user.name Synthetic
-git -C "$repo" config user.email synthetic@example.invalid
+init_repo "$repo"
 printf 'ordinary base text\n' >"$repo/file.txt"
 git -C "$repo" add file.txt
 git -C "$repo" commit -q -m base
@@ -202,10 +231,7 @@ printf 'PASS: git ranges include earlier commits and pass negative ranges\n'
 # Git attributes must not turn added text into an unscanned binary patch.
 begin_case 'git-diff-attribute'
 repo="$case_dir/repo"
-mkdir -p -- "$repo"
-git -C "$repo" init -q
-git -C "$repo" config user.name Synthetic
-git -C "$repo" config user.email synthetic@example.invalid
+init_repo "$repo"
 printf 'fixture.txt -diff\n' >"$repo/.gitattributes"
 printf 'ordinary base text\n' >"$repo/fixture.txt"
 git -C "$repo" add .gitattributes fixture.txt
@@ -227,10 +253,7 @@ printf 'PASS: git scan forces text for binary-marked synthetic positive\n'
 # Conflict resolution can introduce material only in the merge result.
 begin_case 'git-merge-commit'
 repo="$case_dir/repo"
-mkdir -p -- "$repo"
-git -C "$repo" init -q
-git -C "$repo" config user.name Synthetic
-git -C "$repo" config user.email synthetic@example.invalid
+init_repo "$repo"
 mainline="$(git -C "$repo" symbolic-ref --short HEAD)"
 printf 'ordinary base text\n' >"$repo/file.txt"
 git -C "$repo" add file.txt
