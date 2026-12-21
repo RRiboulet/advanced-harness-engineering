@@ -426,12 +426,16 @@ const INHERITED_PROVIDER_ENV = {
 	OPENCODE_API_KEY: "dummy-inherited-opencode",
 };
 
-const encodePayload = (payload: string[]) => payload.map((arg) => `devc-exec-v1-${Buffer.from(arg, "utf8").toString("hex")}`);
+const encodePayload = (payload: string[]) => payload.map((arg) => {
+	const b64 = Buffer.from(arg, "utf8").toString("base64url").replace(/=+$/u, "");
+	return `devc-exec-v2-${b64}`;
+});
 const decodePayload = (payload: string[]) => payload.map((arg) => {
-	assert.ok(arg.startsWith("devc-exec-v1-"), "payload bypassed the owned transport");
-	const hex = arg.slice("devc-exec-v1-".length);
-	assert.match(hex, /^(?:[0-9a-f]{2})*$/u);
-	return Buffer.from(hex, "hex").toString("utf8");
+	assert.ok(arg.startsWith("devc-exec-v2-"), "payload bypassed the owned transport");
+	const b64 = arg.slice("devc-exec-v2-".length);
+	assert.match(b64, /^[A-Za-z0-9_-]*$/u);
+	const padding = (4 - b64.length % 4) % 4;
+	return Buffer.from(b64 + "=".repeat(padding), "base64url").toString("utf8");
 });
 
 function assertStandardExecCall(sb: Sandbox, call: string[], dir: string, payload: string[]) {
@@ -444,7 +448,7 @@ function assertStandardExecCall(sb: Sandbox, call: string[], dir: string, payloa
 		"--remote-env", "COLORTERM=truecolor",
 		"--remote-env", `DEVC_EXEC_ROOTS=${sb.rootsFile}`,
 		"--remote-env", `DEVC_EXEC_WORKSPACE=${dir}`,
-		"--remote-env", "DEVC_EXEC_TRANSPORT=devc-exec-v1",
+		"--remote-env", "DEVC_EXEC_TRANSPORT=devc-exec-v2",
 		"--remote-env", "DEVC_EXEC_CHECKOUT_KEY=",
 		"--remote-env", "DEVC_EXEC_PROJECT=",
 		"--remote-env", "DEVC_EXEC_VOLUME=",

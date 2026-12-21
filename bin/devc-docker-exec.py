@@ -10,6 +10,7 @@ process. Every other Docker call is delegated with a scrubbed environment.
 
 from __future__ import annotations
 
+import base64
 import os
 from pathlib import Path
 import re
@@ -18,7 +19,7 @@ import sys
 
 PROVIDERS = ("MISTRAL_API_KEY", "OPENROUTER_API_KEY", "OPENCODE_API_KEY")
 ANALYTICS_PROVIDERS = ("OPENROUTER_API_KEY", "OPENCODE_API_KEY")
-TRANSPORT = "devc-exec-v1"
+TRANSPORT = "devc-exec-v2"
 PAYLOAD_PREFIX = TRANSPORT + "-"
 MARKER_PREFIX = "DEVC_EXEC_"
 MARKER_FIELDS = {
@@ -97,7 +98,7 @@ def canonical_path(
 def trusted_locators() -> tuple[Path, Path, Path]:
     home_value = os.environ.get("HOME", "")
     home = canonical_path(home_value, "home", directory=True)
-    config_value = os.environ.get("XDG_CONFIG_HOME", str(home / ".config"))
+    config_value = os.environ.get("XDG_CONFIG_HOME") or str(home / ".config")
     config_home = canonical_path(config_value, "XDG config home", directory=True)
     config_dir = canonical_path(
         str(config_home / "devc"), "devc config directory", directory=True
@@ -222,7 +223,7 @@ def guarded_analytics(workspace: Path) -> bool:
         ) from error
     return (
         '"dockerComposeFile"' in config_text
-        and re.search(r"^x-devc-identity:\s*$", compose_text, re.MULTILINE) is not None
+        and re.search(r"^x-devc-identity:", compose_text, re.MULTILINE) is not None
     )
 
 
@@ -280,12 +281,15 @@ def decode_payload(payload: list[str]) -> list[str]:
     for argument in payload:
         if not argument.startswith(PAYLOAD_PREFIX):
             raise BoundaryError("final exec payload is not in the owned transport")
-        hexadecimal = argument[len(PAYLOAD_PREFIX) :]
-        if len(hexadecimal) % 2 or re.fullmatch(r"[0-9a-f]*", hexadecimal) is None:
+        encoded = argument[len(PAYLOAD_PREFIX) :]
+        if re.fullmatch(r"[A-Za-z0-9_-]*", encoded) is None:
             raise BoundaryError("final exec payload transport is malformed")
         try:
-            decoded.append(os.fsdecode(bytes.fromhex(hexadecimal)))
-        except ValueError as error:
+            # Restore base64 padding removed during encoding.
+            padding = (4 - len(encoded) % 4) % 4
+            padded = encoded + "=" * padding
+            decoded.append(os.fsdecode(base64.urlsafe_b64decode(padded)))
+        except (ValueError, TypeError) as error:
             raise BoundaryError("final exec payload transport is malformed") from error
     return decoded
 

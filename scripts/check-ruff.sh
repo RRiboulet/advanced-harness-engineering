@@ -53,8 +53,9 @@ fi
 
 if [ "${#files[@]}" -eq 0 ]; then
 	if [ "$changed" -eq 1 ]; then
-		echo "No changed Python files; Ruff not run."
-		exit 0
+		echo "error: --changed mode requires a nonempty changed-Python-file set; Ruff was not executed" >&2
+		echo "error: CI must skip this gate explicitly when no Python files changed" >&2
+		exit 2
 	fi
 	echo "error: at least one changed Python file is required" >&2
 	exit 2

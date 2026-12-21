@@ -357,7 +357,7 @@ const payload = (f: Fixture) => [
 	"--remote-env",
 	"OPENROUTER_API_KEY=forged",
 	"--",
-	"devc-exec-v1-deadbeef",
+	"devc-exec-v2-3q2-7g",
 ];
 
 test("real CLI noninteractive final exec delivers approved names only and preserves exact argv", (t) => {
@@ -437,7 +437,7 @@ test("adapter strips credentials from unmarked calls and rejects forged R3 marke
 	const markers = [
 		["DEVC_EXEC_ROOTS", f.roots],
 		["DEVC_EXEC_WORKSPACE", f.canonical],
-		["DEVC_EXEC_TRANSPORT", "devc-exec-v1"],
+		["DEVC_EXEC_TRANSPORT", "devc-exec-v2"],
 		["DEVC_EXEC_CHECKOUT_KEY", "0".repeat(32)],
 		["DEVC_EXEC_PROJECT", "analytics-agent_devcontainer"],
 		["DEVC_EXEC_VOLUME", "analytics-postgres"],
@@ -447,7 +447,7 @@ test("adapter strips credentials from unmarked calls and rejects forged R3 marke
 	const markerArgv = markers.flatMap(([name, value]) => ["-e", `${name}=${value}`]);
 	rmSync(f.callsFile, { force: true });
 	const forged = spawnSync(ADAPTER, [
-		"exec", "-i", ...markerArgv, "container123", "devc-exec-v1-7061796c6f6164",
+		"exec", "-i", ...markerArgv, "container123", "devc-exec-v2-cGF5bG9hZA",
 	], { encoding: "utf8", env: adapterEnv });
 	assert.notEqual(forged.status, 0, "a forged R3 tuple was accepted");
 	assert.equal(f.calls().length, 0, "a forged R3 tuple reached Docker");

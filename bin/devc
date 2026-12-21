@@ -881,7 +881,7 @@ __exec)
 	declare -a markers=(
 		--remote-env "DEVC_EXEC_ROOTS=$ROOTS_FILE"
 		--remote-env "DEVC_EXEC_WORKSPACE=$dir"
-		--remote-env "DEVC_EXEC_TRANSPORT=devc-exec-v1"
+		--remote-env "DEVC_EXEC_TRANSPORT=devc-exec-v2"
 	)
 	if [ "${DEVC_ANALYTICS_MODE+x}" = x ]; then
 		markers+=(
@@ -901,13 +901,15 @@ __exec)
 		)
 	fi
 	# yargs in CLI 0.90 coerces numeric-looking positionals. Encode every byte of
-	# every argument, including the command, so the adapter can reverse that
-	# transport without collisions, eval, files, or stdin multiplexing.
+	# every argument, including the command, using URL-safe base64 so the adapter
+	# can reverse that transport without collisions, eval, files, or stdin
+	# multiplexing. Base64 has ~33% size overhead vs ~100% for hex, keeping
+	# arguments well within OS argv limits.
 	declare -a encoded=()
-	declare arg hexadecimal
+	declare arg b64
 	for arg in "$@"; do
-		hexadecimal="$(printf '%s' "$arg" | od -An -v -tx1 | tr -d '[:space:]')"
-		encoded+=("devc-exec-v1-$hexadecimal")
+		b64="$(printf '%s' "$arg" | base64 -w0 | tr '+/' '-_' | tr -d '=')"
+		encoded+=("devc-exec-v2-$b64")
 	done
 	exec devcontainer exec --workspace-folder "$dir" \
 		--docker-path "$local_adapter" \
