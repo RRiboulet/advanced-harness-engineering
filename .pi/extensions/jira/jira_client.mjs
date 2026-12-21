@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 
-export const DEFAULT_BASE_URL = "";
+export const DEFAULT_BASE_URL = "https://central.jira.automotive.cloud";
 export const DEFAULT_TOKEN_FILE = "/run/secrets/jira_token";
 export const DEFAULT_TIMEOUT_MS = 30_000;
 
@@ -67,19 +67,9 @@ function formatDate(iso) {
 export function getConfig(env = process.env) {
 	const rawBaseUrl = typeof env?.JIRA_BASE_URL === "string" ? env.JIRA_BASE_URL.trim() : "";
 	const rawTokenFile = typeof env?.JIRA_TOKEN_FILE === "string" ? env.JIRA_TOKEN_FILE.trim() : "";
-	const baseUrl = rawBaseUrl.replace(/\/+$/, "");
+	const baseUrl = (rawBaseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "");
 	const tokenFile = rawTokenFile || DEFAULT_TOKEN_FILE;
 	return { baseUrl, tokenFile };
-}
-
-function requireBaseUrl(value) {
-	const baseUrl = String(value ?? "").trim().replace(/\/+$/, "");
-	if (!baseUrl) {
-		throw new Error(
-			'Jira base URL is required. Set JIRA_BASE_URL (for example, "https://jira.example.com") or pass baseUrl to the Jira client.',
-		);
-	}
-	return baseUrl;
 }
 
 export async function readToken(tokenFile = DEFAULT_TOKEN_FILE) {
@@ -161,7 +151,7 @@ export async function jiraRequest(
 	} = {},
 ) {
 	const config = getConfig(env);
-	const baseUrl = requireBaseUrl(overrideBaseUrl ? String(overrideBaseUrl) : config.baseUrl);
+	const baseUrl = overrideBaseUrl ? String(overrideBaseUrl).trim().replace(/\/+$/, "") : config.baseUrl;
 	const tokenFile = overrideTokenFile ? String(overrideTokenFile).trim() : config.tokenFile;
 
 	const token = await readToken(tokenFile);
@@ -280,7 +270,10 @@ export function createJiraClient(options = {}) {
 	const { env = process.env, fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS, baseUrl, tokenFile } = options;
 
 	function getBaseUrl() {
-		return requireBaseUrl(baseUrl || getConfig(env).baseUrl);
+		if (baseUrl) {
+			return String(baseUrl).trim().replace(/\/+$/, "");
+		}
+		return getConfig(env).baseUrl;
 	}
 
 	function req(endpointPath, reqOptions = {}) {

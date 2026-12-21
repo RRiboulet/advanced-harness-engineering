@@ -8,50 +8,49 @@ This repository provides **31 canonical Agent Skills** ([`skills/`](skills/)), *
 
 ## Quick Start
 
-### Install the package in another repository
+### Without a local checkout (external repositories)
 
-The package is git-installable; it is not published to npm. Install it globally for all repositories or project-locally for one trusted repository:
+Install the package either globally **or** project-locally (no `bash scripts/install.sh` needed):
 
 ```bash
-# Global install:
+# Global install (available in all repos):
 pi install git:github.com/RRiboulet/advanced-harness-engineering
 
-# OR project-local install (inside one target repository only):
+# OR project-local install (inside one target repo only):
 pi install -l git:github.com/RRiboulet/advanced-harness-engineering
 ```
 
-Do not mix user-level and project-local installs of this package: `pi` can load both copies and report duplicate tool registration.
+> **Never mix user-level (`pi install ...`) and project-local (`pi install -l ...`) installs** of this package—`pi` loads both copies and exits on duplicate tool registration.
 
-### Run directly from a checkout
+### With a local checkout (working on this repo)
 
 ```bash
 git clone https://github.com/RRiboulet/advanced-harness-engineering.git
-cd advanced-harness-engineering
-pi install "$PWD"
-pi
-```
+pi install /path/to/advanced-harness-engineering
 
-Pi discovers project extensions from `.pi/extensions/` and skills from `.pi/skills/` or `.agents/skills/`; it does **not** normally discover a top-level `skills/` directory. This checkout's `.pi/settings.json` explicitly configures `"skills": ["../skills"]`, and the local-path install required by `AGENTS.md` also loads the top-level skills declared in `package.json`. Use that local-path install rather than a `git:` package when working from this checkout. The optional shared routing snippet can be installed from the checkout without duplicating skills:
-
-```bash
+# Optional: install shared global skill routing instructions
 bash scripts/install.sh --instructions-only ~/.pi/agent/AGENTS.md
 ```
 
-`package.json` declares all 9 extension entry points and all 31 skills. Use `--instructions-only`, rather than `--instructions`, so the installer does not also link skills into `~/.agents/skills/`.
+- [`package.json`](package.json) declares all 9 entry points in `.pi/extensions/` and all 31 skills in `skills/`.
+- Use `--instructions-only` (rather than `--instructions`) so `scripts/install.sh` does not also link skills into `~/.agents/skills/`, which would collide with `pi install`.
+- **Isolated checkouts and linked worktrees:** Never combine a `git:` install with a working checkout of this repo—`pi` treats duplicate tool registration as a hard load error. See [One copy of the extensions, never two](#one-copy-of-the-extensions-never-two) below.
 
 ### One copy of the extensions, never two
 
-`pi` discovers extensions from a trusted project's `.pi/extensions/` and from installed packages. Loading this repository both ways can register the same tools twice and prevent startup.
+`pi` discovers extensions from the project's `.pi/extensions/` **and** from every installed package—and this package's resources are those exact directories. When a working checkout (or linked `.worktrees/<slug>` worktree) also has this repository installed as a package under a different path, `pi` loads each extension twice and exits `1` on duplicate tool or flag registration (for example `Tool "todo" conflicts with .../.pi/extensions/todos.ts`).
 
-- **Single checkout:** use the local-path install above, never a `git:` package alongside project discovery. Pi deduplicates the same local files, while a separate git clone can register duplicate tools.
-- **Linked worktrees (`.worktrees/<slug>`):** a worktree and a package pointing at the main checkout resolve to different files. [`bin/pi-agent-dir`](bin/pi-agent-dir) creates a dedicated package-free `PI_CODING_AGENT_DIR`, seeded from base settings without `.packages` and trusting the main checkout. Use `bin/pi-agent-dir --shell` for interactive shells and [`bin/pi-wrapped`](bin/pi-wrapped) for non-login launchers.
-- **This repository's devcontainer:** a general development environment only. Pi sessions, provider auth, and GitHub credentials stay on the host; no agent package, agent env, credential mount, or lifecycle provisioning is configured. A separate `node_modules` mount keeps container test dependencies away from host symlinks.
+Both host worktrees and the devcontainer therefore keep the working tree's `.pi/` as the single source of extensions and skills:
+
+- **Single-checkout host:** Remove any `git:` package entry and install by local path (`pi install /path/to/advanced-harness-engineering`) so `pi` dedupes against project discovery.
+- **Host with linked worktrees (`.worktrees/<slug>`):** A worktree's `.pi/extensions/` resolves to a different path than a local-path package pointing at the main checkout, so [`bin/pi-agent-dir`](bin/pi-agent-dir) creates a dedicated, package-free `PI_CODING_AGENT_DIR` (`~/.pi/agent-<main checkout directory name>`, seeded from base settings without `.packages` and trusting the main checkout). Use `bin/pi-agent-dir --shell` for interactive shells, and [`bin/pi-wrapped`](bin/pi-wrapped) for non-login launchers (tmux, CI, editor tasks).
+- **This repo's devcontainer:** [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) sets a dedicated `PI_CODING_AGENT_DIR` on a private volume (`advanced-harness-engineering-pi-config`), and [`.devcontainer/postCreate.sh`](.devcontainer/postCreate.sh) initializes it from [`.devcontainer/pi/settings.json`](.devcontainer/pi/settings.json) with no `.packages` and adds `/workspace` to `trust.json`.
 
 ---
 
 ## Engineering Workflow
 
-The skill stack organizes a small, composable lifecycle from intent to verified change:
+The skill stack enforces a small, composable lifecycle from intent to verified change:
 
 ```text
 in-your-own-words ──► grilling (if coupled decisions remain)
@@ -75,7 +74,7 @@ in-your-own-words ──► grilling (if coupled decisions remain)
 4. **Review & prove:** `review-change` and `interrogate` provide adversarial/spec review; `prove-it-works` exercises the real artifact, runs the quality gate, and verifies a revert turns the covering test red.
 5. **Maintain & continue:** `prevent-recurrence` turns repeated mistakes into enforced checks (`AGENTS.md` rule table); `retro` improves harness layers; `/handoff` and `/recall` bridge sessions; `/verify-app` maintains E2E app verification skills.
 
-> **User-invoked vs. model-invoked:** Only you start the 15 user-invoked skills (such as `/skill:arena`, `/skill:handoff`, `/skill:implement`, `/skill:implement-spec`, `/skill:recall`, `/skill:to-spec`, `/skill:to-tickets`, `/skill:verify-app` — see the full list below). The other 16 model-invoked skills are available for the agent to load when their descriptions match (and can also be invoked manually).
+> **User-invoked vs. model-invoked:** Only you start the 15 user-invoked skills (such as `/skill:arena`, `/skill:handoff`, `/skill:implement`, `/skill:implement-spec`, `/skill:recall`, `/skill:to-spec`, `/skill:to-tickets`, `/skill:verify-app` — see the full list below). All 16 model-invoked skills load automatically when their trigger matches (and can also be invoked manually).
 
 ---
 
@@ -120,31 +119,23 @@ Use `/mcp` inside a session for quick per-session enable/disable toggling. For p
 
 ---
 
-## Jira setup
-
-The Jira extension loads without configuration, but its tools require an explicit Jira base URL and a Personal Access Token (PAT). Set both in the environment that launches `pi`, then restart it:
-
-```bash
-export JIRA_BASE_URL="https://jira.example.com"
-export JIRA_TOKEN_FILE="$HOME/.config/jira/token"
-chmod 600 "$JIRA_TOKEN_FILE" # after saving the single-line PAT in that file
-```
-
-`JIRA_TOKEN_FILE` defaults to `/run/secrets/jira_token` when unset. There is no default Jira host: if `JIRA_BASE_URL` is absent or blank, a tool returns a configuration error before reading the token or making a request. Other extensions continue to load normally.
-
 ## Verification & Tests
 
-Install the locked project-local test dependencies in a clean checkout or the devcontainer's isolated `node_modules` mount, then run the complete local quality gate and, when `origin/dev` is available, the branch-base check. The setup script refuses to replace existing host symlinks or unmarked `node_modules` content:
+Run the repository checks (see [`AGENTS.md`](AGENTS.md) for CI parity details):
 
 ```bash
-bash .pi/extensions/subagent/test/setup-deps.sh
-node tools/quality-gate.mjs --stage final_gate --no-cache
-node tools/branch-base.mjs
+python3 scripts/validate.py
+bash scripts/test.sh
+bash .pi/extensions/subagent/test/setup-deps.sh               # once: link pi's packages
+node --test --test-concurrency=8 .pi/extensions/subagent/test/*.test.ts
+node --test skills/prevent-recurrence/scripts/test/*.test.mjs
+node skills/prevent-recurrence/scripts/rule-table.mjs check AGENTS.md
+node tools/skills-index.mjs --check
+node --test tools/bench/skills.test.mjs
+node --test tools/bench/run.test.mjs
+node --test tools/branch-base.test.mjs
+node --test tools/quality-gate.test.mjs
 ```
-
-The `final_gate` stage runs the syntax, skill/manifest, installer, extension, rule-table, benchmark, and tool checks declared in [`.agent/quality.yaml`](.agent/quality.yaml). See [`docs/harness/testing.md`](docs/harness/testing.md) for the individual commands and host-load guidance.
-
-GitHub Actions uses Node 24, installs the same locked project-local test dependencies, and runs the same working-tree gates. On pull requests and pushes involving `dev`, it also fetches `origin/dev` and runs `node tools/branch-base.mjs`; that ancestry check is intentionally outside the working-tree quality-gate stage. CI does not exercise live Jira, Brave, MCP, or other external services.
 
 ---
 
