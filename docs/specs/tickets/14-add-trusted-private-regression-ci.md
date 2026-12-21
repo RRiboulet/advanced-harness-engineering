@@ -11,6 +11,10 @@ blocked-by: []
 **Blocked by:** None (can start immediately; independent synthetic tests)
 **Status:** ready
 
+## Observed progress (2026-12-21)
+- Read-only checks found the private runner local/untracked with local README/test edits; synthetic local tests are not hosted trusted-CI activation. No hosted trusted private regression scanner activation is verified.
+- Hand off local test/pin evidence through ticket 33 to ticket 34, which owns independent trusted bootstrap and hosted activation. This ticket remains ready for independent local preparation; the note is not a `blocked-by` edge and creates no cycle.
+
 ## Scope
 - Run pinned Gitleaks and access-controlled protected company regressions only in trusted private CI; pin the scanner version/digest and protected configuration.
 - Add independent synthetic tests proving protected positives alert, negatives pass, and scanner, configuration and artifact errors fail closed. Generate synthetic positive fixtures only in temporary test directories (and keep all synthetic fixtures there), explicitly scan each path with no path exemptions, and remove the directory on success and every error with an EXIT/signal-safe trap. Do not log or upload fixture contents or raw hits; keep protected data and raw results out of public jobs, tickets and logs.

@@ -98,3 +98,51 @@ report parsing, redaction, scanner/configuration/artifact inconsistencies, and
 cleanup. They also inject `grep` and `find` errors to prove verification fails
 closed. Git scans force `--text --no-textconv --no-ext-diff`; report parsing
 uses `python3 -I` so workspace modules cannot affect it.
+
+## Trusted private regressions — external trusted CI only
+
+`private-scan.sh` is a standalone runner for owner-approved protected rules; it
+is **not** a public workflow and provides no hosted CI, access control, or
+approval by itself. External trusted CI must approve and digest-pin the runner
+before executing it, never run a PR-controlled copy, provide an isolated
+trusted `PATH`, and supply all of these pins/paths externally:
+
+- `GITLEAKS_BIN`, `PRIVATE_GITLEAKS_VERSION`, and `PRIVATE_GITLEAKS_SHA256`;
+- `PRIVATE_CONFIG` and `PRIVATE_CONFIG_SHA256` for the restricted, self-contained
+  full-content TOML schema (nonempty active rules; no allowlist/extend aliases,
+  path restrictions, nested exemptions, or unknown keys); and
+- `PRIVATE_WRAPPER` and `PRIVATE_WRAPPER_SHA256` for an approved copy of the
+  reusable `scan.sh` wrapper.
+
+No protected rule, live digest, credential, or CI secret belongs in this
+directory. The config and an explicit `dir` target must be mode 0600 beneath an
+owner-owned mode-0700 parent; a `git` repository and its parent must be mode
+0700. Scanner/wrapper files must be operator- or root-owned and not
+group/other-writable. The runner parses decoded TOML with `python3 -I` and
+`tomllib`, rejecting escaped exclusion/extension keys, path restrictions,
+unknown fields, and empty or inactive rules before scanning. It verifies the digest of the exact
+staged wrapper byte buffer before decoding or patching it, re-verifies staged
+scanner/config digests, and disables inherited xtrace/verbose mode before
+processing inputs. It uses a mode-0700 temporary directory and mode-0600
+reports, suppresses scanner/wrapper output, and removes temporary material on
+EXIT and signals. Outcomes are only clean (0), redacted alert (10), or
+fail-closed error (1).
+
+After external approval and pin provisioning, invoke the approved absolute
+runner copy as `private-scan.sh dir /absolute/owner-only-file` or
+`private-scan.sh git /absolute/owner-only-repo BASE HEAD`. The synthetic
+contract test creates its rules, pins, and inputs only at runtime:
+
+```bash
+GITLEAKS_BIN=/absolute/verified/gitleaks bash tools/secret-scan/test-private-contract.sh
+```
+
+Its focused regressions cover staged-wrapper substitution, plain and TOML-escaped
+global/rule path exemptions, escaped extension keys, empty and inactive rule
+sets, malformed TOML, and an external inherited-`xtrace:verbose` probe whose
+synthetic sentinel must never appear in captured output. The test harness also disables both tracing modes
+before processing fixture data.
+
+Hosted trusted-CI validation and named-owner approval remain separate required
+steps. Neither these synthetic tests nor the generic public scan clear real or
+historical data.

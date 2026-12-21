@@ -11,6 +11,10 @@ blocked-by: []
 **Blocked by:** None (can start immediately)
 **Status:** ready
 
+## Observed progress (2026-12-21)
+- Read-only checks found generic scanner assets on the current feature branch, but not on advertised `dev`/`main`; hosted workflows listed only `checks`. No hosted generic public PR scanner activation is verified.
+- Local assets/tests are preparation only. Hand off exact scanner-only candidates and redacted local outcomes through ticket 33 to ticket 34 for independent hosted activation. This evidence note adds no blocker and does not make ticket 34 a prerequisite, preserving independent local work and an acyclic handoff.
+
 ## Scope
 - Pin Gitleaks by version/digest and pin its generic configuration for untrusted PR CI.
 - Generate synthetic-only positive and negative fixtures exclusively in temporary test directories, with synthetic positive fixtures never written elsewhere. Use an EXIT/signal-safe trap to remove the directory on success and every error; scan each fixture by explicit path with no path exemptions or excludes. Do not log or upload fixture contents or raw hits.

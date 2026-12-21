@@ -1,20 +1,26 @@
 # Public repository sanitization
 
 ## Objective
-Agreed objective: remove company-identifying and internal traces from every advertised ref and all reachable history without reprinting sensitive values, while preserving distinct `main`/`dev` features and unrelated work. The remediation below is **proposed, pending owner authorization**; this spec performs and authorizes no remote change.
+Agreed objective: remove company-identifying and internal traces from every advertised ref and all reachable history without reprinting sensitive values, while preserving distinct `main`/`dev` features and unrelated work. Full advertised-ref/reachable-history sanitization remains the default; only R16's dated owner decision may define a narrower current-only scope, which never implies historical clearance or waives another gate. The remediation and R11–R15 delivery/release actions below are **proposed, separately owner-approved work only**; this spec performs and authorizes no remote change, destructive action or permission grant.
 
 Clearance requires sensitive objects and contaminated history/metadata, including provider-managed copies, to be unreachable; it does **not** require every pre-sanitization object to disappear. Verified clean unchanged content-addressed blobs/trees may retain their OIDs. Maintain the protected inventory across before/after states and scan newly introduced content as well as retained content.
 
-## Observed baseline — conversation audit, not a repository certification
-- Read-only ref/object checks confirmed the conversation's fresh-mirror baseline: published `main` at `a9a5d21` has 289 files; 4 branches, 3 PR heads, no tags, 23 distinct commits and 420 distinct blobs.
+## Observed current behavior — read-only checks, not a repository certification
+- The original conversation audit is a **historical snapshot**, not a current inventory: published `main` at `a9a5d21` had 289 files; 4 branch heads, 3 PR heads, no tags, 23 distinct commits and 420 distinct blobs.
+- A read-only 2026-12-21 `git ls-remote` recheck found 5 branch heads and 3 PR heads. New `docs/public-repository-sanitization` at `5aae4ef` is the fifth head and was excluded from the old snapshot; R1 must refresh and reconcile every ref before reliance.
+- Read-only object/API checks found generic scanner assets on the current feature branch but not advertised `dev`/`main`; hosted workflows list only `checks`. The private runner is local/untracked with local README/test edits, so synthetic local tests are not hosted trusted-CI activation.
+- No trusted initial bootstrap, external required scanner workflow, hosted public/private scanner activation, branch protection or ruleset is verified: `dev`/`main` protection queries returned 404 and the repository/parent rulesets query returned empty.
 - The audit found no confirmed live secrets (22 synthetic-looking redaction hits), employee/customer fixture PII, or company Jira keys. `PROJ` placeholders and `RB`/`AC` test IDs remain subject to review, not blanket clearance; public GitHub attribution is a separate decision.
-- The published-main parent and all 6 non-main advertised ref tips retain internal host/account/deployment traces and the old presentation with sensitive benchmark/security details. The current presentation still contains simulated `Live Harness State`, unsupported comparisons/ROI, notes, and model examples. Tip cleaning or “no confirmed secret” is not historical clearance.
+- In that original snapshot, the published-main parent and all 6 non-main advertised ref tips retained internal host/account/deployment traces and the old presentation with sensitive benchmark/security details. The audited presentation still contains simulated `Live Harness State`, unsupported comparisons/ROI, notes, and model examples. Tip cleaning or “no confirmed secret” is not historical clearance.
 
 ## Data and interface decisions
 - Inventory ref names/OIDs, commit/tree/blob IDs, messages and author/committer metadata, paths, presentation source/rendering/notes/hidden/embedded content, fixtures, CI and provider copies. Keep mappings in a protected private inventory; public evidence contains only redacted counts, dispositions and pass/fail.
 - Preserve approved public behavior, distinct feature content and unrelated edits. Treat ref topology, commit identity, file paths, presentation structure and CI interfaces as compatibility surfaces; any intentional change needs an owner-approved, redacted mapping.
+- Delivery evidence must bind owner approval, exact branch/PR/commit/tag OIDs, check-run ID/event/head SHA, trusted workflow source revision/digest and before/after results. Record explicit negative evidence, including absent/wrong-source checks and protected-data scans; never infer safety from a green or same-named check. Keep protected inputs/raw logs private and publish only redacted outcomes.
 
 ## Proposed requirements
+**Order:** R16 is logically first. R11 → R12 → R13 → R14 → R15 is the delivery sequence; R1–R9 apply at their existing inventory/sanitization/verification stages, and post-release R9 followed by R10 is mandatory. No PR authorizes its own bootstrap, protection, merge or release, and no scope decision silently waives a gate.
+
 1. **Freeze and inventory before/after.**
    - **Acceptance:** Before containment or rewriting, a named owner authorizes a pre-provisioned, complete, non-shallow, non-partial bare mirror of the exact approved origin, including every advertised branch, tag and PR head. Record each ref's exact literal OID from protected `git ls-remote --symref` snapshots and compare the complete approved and actual-mirror ref/OID maps both before and after the object walk; repeat for the after-inventory and reconcile each old ref to a sanitized successor or approved retirement. Preserve per-ref coverage when shared objects are deduplicated, distinguish sensitive/contaminated objects and metadata from verified clean unchanged content-addressed blobs/trees, and add and scan all new content.
    - **Failure:** An unrecorded/extra/missing ref (including a PR ref), wrong configured origin, non-bare/shallow/partial repository, advertised-or-mirror ref/OID drift during an audit, malformed snapshot, missing object, pipeline error, unexplained count change, unclassified blob or unscanned new content blocks progress.
@@ -61,10 +67,41 @@ Clearance requires sensitive objects and contaminated history/metadata, includin
    - **Boundary:** A clean rescan does not prove erasure from caches, forks or uncontrolled copies and is not a guarantee that no secret exists.
    - **Check:** Extract and run the [shared repository validation procedure](#shared-repository-validation-procedure) in `r9-before` mode with ticket 21's inputs, perform the independent all-blob generic/protected scans, then run `r9-after` against the same protected audit root to repeat the comparisons and exact-OID object walk. Raw snapshots and manifests stay protected. Any difference during this audit is drift: stop and rerun the entire fresh-mirror audit rather than reusing stale OIDs. Expected sanitization before/after states are separate R1 snapshots; manually observe the independent scans and redacted report and reconcile the protected manifests per ref.
 10. **Withhold unconditional signoff for unresolved exposure.**
-   - **Acceptance:** Final clearance lists each requirement, evidence, residual risk, owner and review/expiry; any confirmed or suspected unresolved exposure is explicitly **not cleared** and has a next action.
-   - **Failure:** Green tip scans, synthetic-looking hits or missing provider evidence may not be converted into unconditional approval.
+   - **Acceptance:** Final clearance lists each of R1–R16 (16/16), evidence, residual risk, owner and review/expiry; any confirmed or suspected unresolved exposure is explicitly **not cleared** and has a next action.
+   - **Failure:** Green tip scans, synthetic-looking hits, missing provider evidence or an unaccounted requirement may not be converted into unconditional approval.
    - **Boundary:** This spec is not signoff or publication authorization; only the named owner may accept a documented residual risk.
-   - **Check:** Manually inspect the final redacted report for open exposures, conditional wording, named owners and expired/missing reviews.
+   - **Check:** Manually inspect the final redacted report for all 16 requirement rows, open exposures, conditional wording, named owners and expired/missing reviews.
+
+11. **Scope and publish only the private-scanner implementation.**
+   - **Acceptance:** A named owner approves the exact scanner-only paths, `dev` base and feature branch; protected review of the staged diff, committed blobs and pushed tip confirms only that approval and no protected rules, live digests, credentials, internal/PII data, inventories or raw hits.
+   - **Failure:** Any unapproved path/base/branch, out-of-scope or unscanned blob, protected datum, raw evidence or pushed-head mismatch stops delivery.
+   - **Boundary:** This is a proposed scoped commit/push only; never push `dev`/`main`, include protected inputs in code/PR/logs/artifacts, or grant access.
+   - **Check:** Two reviewers compare protected name-status/full diffs and exact before/after OIDs with the approval, scan every new blob, and retain redacted clean/negative evidence plus branch-push readback.
+12. **Bootstrap trust independently and activate hosted scanners.**
+   - **Acceptance:** Before reliance, an owner/organization independently reviews and lands the initial workflow, scanner assets and pin manifest on each intended `dev`/`main` base through a trusted non-PR rollout; an owner-controlled external workflow independently verifies its trusted source/assets and activates both hosted generic public PR scanning and hosted trusted private regression scanning with externally supplied protected pins/config, for designation as the required trusted check under R13.
+   - **Failure:** A self-bootstrapping PR, circular base-pin trust, PR-controlled required logic, missing independent approval, absent/failed hosted public or private job, or any bypass blocks activation.
+   - **Boundary:** Local workflows/runners and CODEOWNERS are insufficient; missing initial base assets fail closed, protected private inputs never enter public CI, and this spec grants no permissions or exception.
+   - **Check:** Inspect trusted rollout provenance, external workflow/pin identities and hosted run records for both scanner classes; negative evidence must show no PR-controlled execution, no unapproved bypass and no protected data in public logs/artifacts.
+13. **Protect `dev`/`main` and prove required-check identity.**
+   - **Acceptance:** Owner/organization protection covers both `dev` and `main` and requires relevant CI plus external trusted scanner checks; each satisfying record binds repository, base branch, exact head SHA, event, workflow path and trusted source revision/digest, and missing/wrong-source/stale/failed checks cannot satisfy enforcement.
+   - **Failure:** An unprotected branch, optional/bypassable check, same-name spoiler, untrusted/PR-controlled source, identity mismatch or absent negative test blocks merges/release.
+   - **Boundary:** Protection is separately approved configuration, not a permission grant or sanitization; local check success and CODEOWNERS alone prove neither source identity nor enforcement.
+   - **Check:** Read back rulesets/required-check configuration and run/attempt metadata; owner-observed negative evidence records denial for absent, failed, stale and wrong-source/same-name checks at the exact head, with redacted results.
+14. **Merge an authorized feature PR with same-head verification.**
+   - **Acceptance:** A named owner authorizes one feature PR from the approved `dev`-based branch; independent review and all required checks pass on that exact PR head SHA, then an authorized squash into `dev` is followed by verification of the resulting `dev` head, approved diff, tests and scans.
+   - **Failure:** Wrong/stale base, foreign commits, missing approval, old/merge-commit-only or wrong-source green checks, non-squash integration, unrelated diff or postmerge failure blocks.
+   - **Boundary:** The feature PR cannot authorize its own bootstrap, protection or release; no direct `dev`/`main` push or unrelated feature work is allowed.
+   - **Check:** Protectively correlate approval, PR head, check-run IDs/SHAs, squash and postmerge `dev` OIDs; compare the approved change and postmerge CI/scan outcomes, publishing only redacted evidence.
+15. **Release only under separate approval and reverify afterward.**
+   - **Acceptance:** Under a separate named-owner release approval, inventory/reconcile divergent `main` and approve any cleanup without dropping unrelated work; follow repo policy for a non-squash `dev` → `main` merge PR, retain `dev`, tag the `main` merge commit, sync `dev`/tags/version/installed checkout, prove isolated rollback without disclosure, then rerun R9 and R10.
+   - **Failure:** Unreconciled divergence, unauthorized cleanup/release, squash release, lost `dev`, wrong/missing tag or sync, disclosure during rollback, or missing/failed post-release R9/R10 blocks closure.
+   - **Boundary:** Every release, cleanup, tag, sync and rollback action is proposed separately approved work only; this spec supplies no destructive recipe, permission grant or authorization to republish protected material.
+   - **Check:** Review the protected release manifest and exact dev/main/PR/merge/tag OIDs, merge parentage, divergence disposition, retained-`dev`/release-sync results and isolated rollback evidence; attach fresh post-release R9 all-blob and R10 16-requirement reports with redacted outcomes.
+16. **Decide historical scope explicitly first.**
+   - **Acceptance:** Before R11 or any containment/delivery, a named owner records a dated scope decision: full advertised refs and reachable history (default), or an exact current-only ref/OID scope with rationale, residual risk and review/expiry; current-only requires explicit dated acceptance, states history is not cleared, and dispositions every otherwise applicable gate.
+   - **Failure:** Missing/late owner/date/scope, ambiguous tip-only clearance, unapproved expansion, or silent omission/waiver of R1–R15 or final R9/R10 blocks work.
+   - **Boundary:** Current-only never means full historical clearance, declassification, publication approval or erasure; full remains default and every exception needs explicit owner-approved rationale without weakening safety.
+   - **Check:** Inspect the dated decision before delivery; maintain all 16 traceability rows and, before final R10, require evidence or explicit owner-approved not-applicable rationale for each, repeating unresolved historical risk.
 
 ## Shared repository validation procedure
 
@@ -422,6 +459,8 @@ esac
 - Non-goals: feature work, unrelated attribution removal, collecting real sensitive samples, publishing a denylist, or guaranteeing erasure from uncontrolled copies.
 
 ## Open risks and owner decisions
+- **Historical scope:** Until R16 is decided, full history remains required; any current-only exception leaves historical exposure explicitly uncleared and cannot silently waive existing gates.
+- **Delivery trust:** The fifth head, local-only private runner and absent verified bootstrap/hosted scanners/protection remain unresolved; no feature integration or release is approved by this spec.
 - **Private visibility:** Decide whether containment requires private visibility and whether any residual private exposure is acceptable; privacy alone does not sanitize history.
 - **Rewrite vs clean replacement:** Choose preserved-lineage rewrite or clean replacement after assessing refs, PRs, forks, provider retention and recoverability; neither is authorized here.
 - **Attribution:** Decide which public GitHub/source notices remain; do not conflate them with company traces.
