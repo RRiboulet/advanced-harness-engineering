@@ -249,7 +249,7 @@ test("/review dispatches an isolated reviewer subagent with rubric, guidelines, 
 		const host = createFakeHost({
 			cwd,
 			hasUI: true,
-			model: { provider: "dbx-claude", id: "model_service.models.1adp-opus-5-5" },
+			model: { provider: "example-anthropic", id: "frontier-model" },
 			exec: async (command, args) => {
 				if (command === "git" && args[0] === "rev-parse" && args[1] === "--git-dir") {
 					return { stdout: ".git\n", stderr: "", code: 0, killed: false, truncated: false };
@@ -273,8 +273,8 @@ test("/review dispatches an isolated reviewer subagent with rubric, guidelines, 
 			payload.onDispatched?.({
 				ok: true,
 				runId: "rev-run-1",
-				provider: "dbx-claude",
-				model: "model_service.models.1adp-opus-5-5",
+				provider: "example-anthropic",
+				model: "frontier-model",
 				thinking: "high",
 			});
 		});
@@ -399,7 +399,7 @@ test("reviewExtension + orchestrator delegation marks reviewVerified when dispat
 			cwd,
 			hasUI: true,
 			trusted: true,
-			model: { provider: "dbx-claude", id: "model_service.models.1adp-opus-5-5" },
+			model: { provider: "example-anthropic", id: "frontier-model" },
 			exec: async (command, args) => {
 				if (command === "git" && args[0] === "rev-parse" && args[1] === "--git-dir") {
 					return { stdout: ".git\n", stderr: "", code: 0, killed: false, truncated: false };
@@ -424,16 +424,16 @@ test("reviewExtension + orchestrator delegation marks reviewVerified when dispat
 				runId: dispatchedRunId,
 				status: "running",
 				role: payload.role,
-				provider: "dbx-claude",
-				model: "model_service.models.1adp-opus-5-5",
+				provider: "example-anthropic",
+				model: "frontier-model",
 				startedAt: dispatchedStartedAt,
 				at: dispatchedStartedAt,
 			});
 			payload.onDispatched?.({
 				ok: true,
 				runId: dispatchedRunId,
-				provider: "dbx-claude",
-				model: "model_service.models.1adp-opus-5-5",
+				provider: "example-anthropic",
+				model: "frontier-model",
 				thinking: payload.thinking,
 			});
 		});
@@ -547,7 +547,7 @@ test("subagent extension handles ORCHESTRATION_EVENTS.subagentDispatch and emits
 		await waitFor(() => dispatchResult !== undefined);
 		assert.equal(dispatchResult?.ok, true);
 		assert.ok(dispatchResult?.runId);
-		assert.equal(dispatchResult?.provider, "dbx");
+		assert.equal(dispatchResult?.provider, "example");
 		assert.equal(dispatchResult?.model, "parent/model");
 		assert.equal(dispatchResult?.thinking, "high");
 

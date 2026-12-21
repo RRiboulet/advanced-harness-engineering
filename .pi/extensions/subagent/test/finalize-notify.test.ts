@@ -22,7 +22,7 @@ function makeRun(runDir: string, overrides: Partial<RunRecord> = {}): RunRecord 
 		id,
 		task: "Inspect auth module and report findings",
 		cwd: process.cwd(),
-		provider: "dbx",
+		provider: "example",
 		model: "test-model",
 		thinking: "medium",
 		tmuxSession: `subagent-${id}`,
@@ -61,10 +61,10 @@ async function setupDirectExtension(agentDir: string) {
 		mode: "text",
 		isProjectTrusted: () => true,
 		getContextUsage: () => undefined,
-		model: { provider: "dbx", id: "parent-model" },
+		model: { provider: "example", id: "parent-model" },
 		modelRegistry: {
 			find: () => undefined,
-			getAll: () => [{ provider: "dbx", id: "parent-model" }],
+			getAll: () => [{ provider: "example", id: "parent-model" }],
 		},
 		sessionManager: {
 			getSessionId: () => SESSION_ID,
@@ -339,7 +339,7 @@ test("finalizeRun: records child usage via public pi.appendUsage", async () => {
 			output: "Done.",
 			finishedAt: Date.now(),
 			sessionFile,
-			provider: "dbx",
+			provider: "example",
 			model: "test-model",
 			thinking: "medium",
 		};
@@ -347,7 +347,7 @@ test("finalizeRun: records child usage via public pi.appendUsage", async () => {
 
 		assert.equal(host.usageEntries.length, 1);
 		assert.equal(host.usageEntries[0]?.kind, "subagent");
-		assert.equal(host.usageEntries[0]?.provider, "dbx");
+		assert.equal(host.usageEntries[0]?.provider, "example");
 		assert.equal(host.usageEntries[0]?.model, "test-model");
 		assert.equal(host.usageEntries[0]?.note, "explore (run-usage-1)");
 		assert.deepEqual(host.usageEntries[0]?.usage, {

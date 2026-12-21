@@ -1030,7 +1030,7 @@
     <div class="hud-group">
       <button id="btn-prev" class="hud-btn" type="button">&larr; Prev</button>
       <span class="hud-sep"></span>
-      <span id="hud-counter" class="hud-counter">01 / 16</span>
+      <span id="hud-counter" class="hud-counter">01 / 17</span>
       <span class="hud-sep"></span>
       <button id="btn-next" class="hud-btn" type="button">Next &rarr;</button>
       <span class="hud-sep hud-sep-chapter"></span>
@@ -1067,42 +1067,13 @@
 (function () {
   "use strict";
 
-  /* =========================================================================
-   * BENCH_DATA: Verified v4.1.0 3-Task AgentOps Suite (Opus 5.5 + Neon Judges)
-   * ========================================================================= */
-  var BENCH_DATA = {
-    status: "verified", // "pending_run" | "verified"
-    label: "Verified: 3-Task AgentOps Suite (Opus 5.5 &middot; Dual Opus 5.5 + Neon High Judges)",
-    tasksCount: "3-Task AgentOps Suite (Opus 5.5 + Neon)",
-    metrics: [
-      { id: "agentOpsQuality", label: "AgentOps Quality (Dual Judges)",  unit: "/10",    higherIsBetter: true,  vanilla: 8.10, harness: 8.70, harnessLabel: "pi + Harness", note: "Opus 8.50 + Neon 8.90 -> #1 overall!" },
-      { id: "t2AuthSecurity",  label: "T2 Auth Security (Dual Judges)",  unit: "/10",    higherIsBetter: true,  vanilla: 6.70, harness: 8.75, harnessLabel: "pi + Harness", note: "+31% security score (0 leaks)" },
-      { id: "siblingRegress",  label: "Sibling-Suite Regressions",       unit: "suites", higherIsBetter: false, vanilla: 0,    harness: 0,    harnessLabel: "pi + Harness", note: "0 of 5 sibling suites broken" },
-      { id: "swarmTokens",     label: "4-Track Swarm Tokens (M)",        unit: "M tok",  higherIsBetter: false, vanilla: 0.57, harness: 1.20, harnessLabel: "pi + Harness", note: "4 parallel coders + review; 39% fewer than Copilot 1.97M" },
-      { id: "securityAudits",  label: "Independent Security Audits",     unit: "audits", higherIsBetter: true,  vanilla: 0,    harness: 3,    harnessLabel: "pi + Harness", note: "100% of tasks independently audited" },
-      { id: "totalCost",       label: "Total Cost (USD)",                unit: "$",      higherIsBetter: false, vanilla: 1.78, harness: 3.97, harnessLabel: "pi + Harness", note: "Includes 10 subagents + 3 security audits" }
-    ],
-    crossHarness: [
-      { id: "agentOpsQuality", label: "AgentOps Quality (Dual Judges)", copilot: "6.39/10",                           claudeCode: "7.69/10",                             piHarness: "8.70/10 (#1!)",          note: "Vanilla pi: 8.10/10" },
-      { id: "t2AuthSecurity",  label: "T2 Auth Log Security",           copilot: "4.75/10 (PII + token + exc leaks)", claudeCode: "5.65/10 (token + exc + ANSI leaks)", piHarness: "8.75/10 (0 leaks!)",     note: "" },
-      { id: "siblingRegress",  label: "Sibling-Suite Regressions",      copilot: "2 suites (424 tests)",              claudeCode: "0 suites",                            piHarness: "0 suites",               note: "" },
-      { id: "swarmTokens",     label: "4-Track Swarm Tokens",           copilot: "1.97M (4 agents)",                  claudeCode: "0.82M (0 agents)",                    piHarness: "1.20M (4 coders + review)", note: "" },
-      { id: "securityAudits",  label: "Independent Security Audits",    copilot: "0",                                 claudeCode: "0",                                   piHarness: "3 (100% of tasks)",      note: "" },
-      { id: "totalCost",       label: "Total Cost (USD)",               copilot: "N/A (seat)",                        claudeCode: "$2.64 (0 audits)",                    piHarness: "$3.97 (3 audits)",       note: "Vanilla pi: $1.78" }
-    ],
-    codemodeTelemetry: {
-      schemaTokensSavedPerReq: "~890 tok/req",
-      skillLoadTracking: "Logged via codemode skill-load telemetry"
-    }
-  };
-
   /* Authoritative DEFAULT_ROLES */
   var ROLES = [
     {
       id: "explore",
       tier: "Tier 1 · Fast / Cheap",
       tagClass: "tag-ice",
-      model: "dbx/model_service.models.1adp-deepseek-4-1-flash",
+      model: "example/fast-model",
       thinking: "medium",
       tools: "read, grep, find, ls, bash (read-only)",
       maxTurns: "20 turns",
@@ -1113,7 +1084,7 @@
       id: "research",
       tier: "Tier 1 · Fast / Cheap",
       tagClass: "tag-ice",
-      model: "dbx/model_service.models.1adp-deepseek-4-1-flash",
+      model: "example/fast-model",
       thinking: "low",
       tools: "read, grep, find, ls, bash (read-only)",
       maxTurns: "20 turns",
@@ -1124,7 +1095,7 @@
       id: "coder",
       tier: "Tier 2 · Mid-Tier",
       tagClass: "tag-mint",
-      model: "dbx/model_service.models.1adp-gemini-4-hydrogen",
+      model: "example/coding-model",
       thinking: "high",
       tools: "Full default toolset (scoped inside worktree)",
       maxTurns: "30 turns",
@@ -1135,7 +1106,7 @@
       id: "oracle",
       tier: "Tier 3 · Frontier",
       tagClass: "tag-amber",
-      model: "dbx-claude/model_service.models.1adp-opus-5-5",
+      model: "example-anthropic/frontier-model",
       thinking: "high",
       tools: "read, grep, find, ls, bash (read-only)",
       maxTurns: "20 turns",
@@ -1146,7 +1117,7 @@
       id: "reviewer",
       tier: "Tier 3 · Frontier",
       tagClass: "tag-amber",
-      model: "dbx-claude/model_service.models.1adp-opus-5-5 (Opus 5.5)",
+      model: "example-anthropic/frontier-model (Opus 5.5)",
       thinking: "high",
       tools: "read, grep, find, ls, bash (read-only)",
       maxTurns: "20 turns",
@@ -1157,7 +1128,7 @@
       id: "security-reviewer",
       tier: "Tier 3 · Frontier",
       tagClass: "tag-crimson",
-      model: "dbx-claude/model_service.models.1adp-opus-5-5 (Opus 5.5)",
+      model: "example-anthropic/frontier-model (Opus 5.5)",
       thinking: "medium (default, configurable to high)",
       tools: "read, grep, find, ls, bash (read-only)",
       maxTurns: "20 turns",
@@ -1184,7 +1155,7 @@
       notes: "Explore maps seams on DeepSeek, Coder builds in Gemini, Opus 5.5 reviews with cached quality-gate receipt.",
       phases: [
         { name: "Discovery",      base: 0.180, v4: 0.018, detail: "Frontier reads vs DeepSeek explore (20t)" },
-        { name: "Implementation", base: 0.520, v4: 0.140, detail: "Opus coding vs Gemini Hydrogen (30t)" },
+        { name: "Implementation", base: 0.520, v4: 0.140, detail: "Opus coding vs the coding model (30t)" },
         { name: "Review",         base: 0.120, v4: 0.145, detail: "Self-review vs independent Opus 5.5 audit" },
         { name: "Compaction",     base: 0.095, v4: 0.012, detail: "Frontier compaction vs explore + 4KB snap" },
         { name: "Verification",   base: 0.115, v4: 0.015, detail: "Redundant runs vs tree-hash receipt cache" }
@@ -1240,7 +1211,7 @@
       lines: [
         { b: "rpc", t: "subagent({ role: \"explore\" }) -> DeepSeek 4.1 Flash · mapped 4 files in 3.2s ($0.009)" },
         { b: "log", t: "event-bus [run-started -> run-settled]: worklog.post(kind=\"discovery\", summary=\"createLimiter() reads PolicyConfig\")" },
-        { b: "rpc", t: "subagent({ role: \"coder\" }) -> Gemini 4 Hydrogen · edited 4 files (+142 / -16 lines, $0.088)" },
+        { b: "rpc", t: "subagent({ role: \"coder\" }) -> the coding model · edited 4 files (+142 / -16 lines, $0.088)" },
         { b: "log", t: "codemode batched 5 file checks in 1 JS script (saved 4 LLM round-trips + ~890 schema tok/req)." }
       ]
     },
@@ -1676,7 +1647,7 @@
         hook: "Click any role on the left to inspect its exact model tier, turn cap, and read-only enforcement.",
         points: [
           "explore and research run on DeepSeek 4.1 Flash (20 turns, read-only).",
-          "coder runs on Gemini 4 Hydrogen (30 turns, full toolset in worktree).",
+          "coder runs on the coding model (30 turns, full toolset in worktree).",
           "oracle, reviewer, and security-reviewer run on cross-family frontier Opus 5.5 for independent judgment.",
           "Cheap-model compaction offloads conversation summarization to DeepSeek 4.1 Flash and injects a 4 KB post-compaction snapshot."
         ],
@@ -1914,7 +1885,7 @@
               '<div class="calc-bars" id="calc-bars"></div>' +
               '<div class="calc-summary" id="calc-summary"></div>' +
             '</div>' +
-            '<div class="footnote">* Illustrative model-tier calculations (DeepSeek Flash, Gemini Hydrogen, Opus 5.5, codemode / tool_search, and cached receipts), to be calibrated with our upcoming fresh benchmark suite.</div>' +
+            '<div class="footnote">* Illustrative model-tier calculations (DeepSeek Flash, the coding model, Opus 5.5, codemode / tool_search, and cached receipts), to be calibrated with our upcoming fresh benchmark suite.</div>' +
           '</div>'
         );
       },
@@ -1991,7 +1962,7 @@
       notes: {
         hook: "Instead of a wall of command names, here is the simple mental model: Extensions enforce invariants in code, while Skills supply reusable engineering know-how on demand.",
         points: [
-          "Extensions (8 runtime modules) handle deterministic guardrails, lifecycle hooks, subagent supervision, cost telemetry, and git checkpoints over an 8-channel event bus.",
+          "Extensions (9 runtime modules) handle deterministic guardrails, lifecycle hooks, subagent supervision, cost telemetry, and git checkpoints over an 8-channel event bus.",
           "Skills (31 modular playbooks) load on demand: 15 explicit workflows triggered by the engineer for structured phases, and 16 engineering disciplines loaded automatically by the agent.",
           "Together, code handles enforcement while skills keep context lean until needed."
         ],
@@ -2155,7 +2126,7 @@
               '<div class="card">' +
                 '<div class="card-head"><h2 class="card-title">Tiered Delegation &amp; Live Cost Telemetry</h2><span class="card-meta-tag">Act A &middot; 4 min</span></div>' +
                 '<div class="demo-act-row"><div class="demo-act-k">Goal</div><div class="demo-act-v">Show cross-family routing cutting discovery cost while keeping frontier quality on review.</div></div>' +
-                '<div class="demo-act-row"><div class="demo-act-k">What to Run / Show</div><div class="demo-act-v">Run a real multi-file task in <code>enforce</code> mode: watch <code>explore</code> (DeepSeek Flash) &rarr; <code>coder</code> (Gemini Hydrogen) &rarr; <code>reviewer</code> (Opus 5.5).</div></div>' +
+                '<div class="demo-act-row"><div class="demo-act-k">What to Run / Show</div><div class="demo-act-v">Run a real multi-file task in <code>enforce</code> mode: watch <code>explore</code> (DeepSeek Flash) &rarr; <code>coder</code> (the coding model) &rarr; <code>reviewer</code> (Opus 5.5).</div></div>' +
                 '<div class="demo-act-row"><div class="demo-act-k">What to Watch For</div><div class="demo-act-v">Live <code>session-cost</code> footer showing pennies spent on discovery vs total run spend.</div></div>' +
               '</div>' +
               '<div class="card">' +
@@ -2401,243 +2372,51 @@
       id: 15,
       chapter: "Proof & Bench",
       time: "2.0 min",
-      title: "Benchmark Methodology: Tasks, Arms & Cross-Family Judging",
+      title: "Benchmark Methodology: Compare Like with Like",
       notes: {
-        hook: "Before showing numbers, here is why you can trust them: 5 harnesses tested in identical isolated worktrees on 3 realistic AgentOps tasks, scored blindly by two competing frontier model families.",
+        hook: "A benchmark is useful only when its tasks, workspaces, models, and checks are explicit.",
         points: [
-          "5 Tested Arms on identical Opus 5.5 parent & isolated git worktrees: Vanilla pi (single-agent baseline), pi + Harness (warn), pi + Harness (enforce), Vanilla Claude Code (built-in subagents), and Vanilla Copilot CLI (built-in task subagents).",
-          "Plus a 4-arm Gemini 4 Neon validation run confirming the exact same token-efficiency ratios across model families.",
-          "3 Real AgentOps Tasks written as realistic Jira tickets with zero hand-holding: T1 Blast-Radius Security Audit (5 ungated BYPASS_AUTH routers + hidden sibling test stub checks), T2 Auth Log Redaction (format_auth_failure_log + hidden runtime leak probes), and T3 4-Track Parallel Swarm Epic (9+ files across 4 disjoint domains).",
-          "Unbiased Cross-Family Judging: every diff is rebuilt in clean git trees, run against sibling suites + 7 runtime security probes + mutation tests, and scored independently by BOTH Opus 5.5 high and Gemini 4 Neon high."
+          "Choose tasks from tools/bench/tasks or supply an external task directory.",
+          "Pass --models explicitly and record the runner, repository state, and harness arm.",
+          "Use clean isolated worktrees for mutating tasks and inspect the stored JSON results."
         ],
-        figures: ["5 Opus 5.5 arms + 4 Neon arms", "3 real AgentOps tasks", "7 runtime security probes", "Dual judges: Opus 5.5 + Neon high"]
+        figures: ["Explicit models", "Isolated workspaces", "Recorded checks"]
       },
       render: function () {
         return (
-          '<div class="slide-head" style="margin-bottom:16px;">' +
-            '<div>' +
-              '<h1 class="h1">Benchmark Methodology: Tasks, Arms &amp; Judging</h1>' +
-              '<p class="lead">Same real repo, isolated git worktrees, realistic Jira tickets (no hand-holding), and dual cross-family judges.</p>' +
-            '</div>' +
-            '<span class="tag tag-mint">5 Arms &middot; 3 Tasks &middot; 2 Judges</span>' +
-          '</div>' +
-          '<div class="slide-body">' +
-            '<div class="two-col" style="gap:24px;">' +
-              '<div class="stack-col" style="gap:8px;">' +
-                '<div class="col-head">The 5 Tested Arms (Same Opus 5.5 Parent)</div>' +
-                '<div class="num-list num-compact">' +
-                  '<div class="num-row" style="padding:5px 0;"><div class="num-title"><code>Vanilla pi</code></div><p class="num-desc">Single-agent baseline (no subagent orchestration).</p></div>' +
-                  '<div class="num-row" style="padding:5px 0;"><div class="num-title"><code>pi + Harness (warn)</code></div><p class="num-desc">Default ergonomic mode: tiered roles &amp; natural delegation.</p></div>' +
-                  '<div class="num-row" style="padding:5px 0;"><div class="num-title"><code>pi + Harness (enforce)</code></div><p class="num-desc">Strict mode: mandatory verification &amp; <code>security-reviewer</code> gates.</p></div>' +
-                  '<div class="num-row" style="padding:5px 0;"><div class="num-title"><code>Vanilla Claude Code</code></div><p class="num-desc">Built-in subagents enabled on identical repo &amp; worktrees.</p></div>' +
-                  '<div class="num-row" style="padding:5px 0 0;"><div class="num-title"><code>Vanilla Copilot CLI</code></div><p class="num-desc">Built-in <code>task</code> subagents enabled on identical repo &amp; worktrees.</p></div>' +
-                '</div>' +
-              '</div>' +
-              '<div class="stack-col" style="gap:10px;">' +
-                '<div class="col-head">The 3 Real AgentOps Tasks (No Hand-Holding)</div>' +
-                '<div class="mini-cell" style="padding:9px 14px;gap:3px;">' +
-                  '<h3>T1 &middot; Blast-Radius Security Audit</h3>' +
-                  '<p>Migrate all 5 ungated <code>BYPASS_AUTH</code> routers in <code>functions/api/</code>; hidden check on <code>conftest.py</code> stubs.</p>' +
-                '</div>' +
-                '<div class="mini-cell" style="padding:9px 14px;gap:3px;">' +
-                  '<h3>T2 &middot; Auth Log Redaction</h3>' +
-                  '<p>Add <code>format_auth_failure_log</code> in <code>security.py</code>; probes test short tokens, PII, exceptions &amp; ANSI/NUL.</p>' +
-                '</div>' +
-                '<div class="mini-cell" style="padding:9px 14px;gap:3px;">' +
-                  '<h3>T3 &middot; 4-Track Parallel Swarm Epic</h3>' +
-                  '<p>9+ files across 4 disjoint domains; subagent harnesses instructed to spawn 4 parallel workers.</p>' +
-                '</div>' +
-              '</div>' +
-            '</div>' +
-            '<div class="econ-strip" style="margin-top:12px;">' +
-              '<div class="econ-cell" style="padding:9px 14px;"><strong>Clean-Tree Probes &amp; Cross-Model Run</strong><span>Rebuilt in clean git trees; 7 security probes + sibling suites + 4-arm <code>Gemini 4 Neon</code> validation run.</span></div>' +
-              '<div class="econ-cell" style="padding:9px 14px;"><strong>Unbiased Cross-Family Judging</strong><span>Scored independently by <strong>Opus 5.5 <code>high</code> and Gemini 4 Neon <code>high</code></strong> (zero single-vendor bias).</span></div>' +
-            '</div>' +
-          '</div>'
+          '<div class="slide-head"><div><h1 class="h1">Benchmark Methodology: Compare Like with Like</h1>' +
+          '<p class="lead">The repository includes a runner for reproducible comparisons; it does not bundle universal performance claims.</p></div></div>' +
+          '<div class="slide-body"><div class="grid-3">' +
+          '<div class="card"><h2 class="card-title">1. Define Tasks</h2><p class="card-body">Use the recorded tasks or <code>--tasks-dir</code>. Each task declares its workspace, prompt, timeout, and check.</p></div>' +
+          '<div class="card"><h2 class="card-title">2. Select Models</h2><p class="card-body">Pass <code>--models provider/model</code> explicitly. No provider or model is selected implicitly.</p></div>' +
+          '<div class="card"><h2 class="card-title">3. Inspect Evidence</h2><p class="card-body">Results record the repository state, runner, arm, token usage, errors, and check outcome as JSON.</p></div>' +
+          '</div></div>'
         );
       }
     },
     {
       id: 16,
       chapter: "Proof & Bench",
-      time: "3.0 min",
-      title: "Benchmark Results: Efficiency & #1 AgentOps Quality",
+      time: "2.0 min",
+      title: "Benchmark Results: Measure Your Own Workload",
       notes: {
-        hook: "Across 3 real AgentOps tasks judged independently by Opus 5.5 high and Gemini 4 Neon high, pi + Harness (warn, default mode) wins unanimous #1 quality (8.70/10) with 8.75/10 T2 auth security (0 leaks), 0 sibling-suite regressions, and 100% independent security audit coverage.",
+        hook: "Do not generalize from a demo or another repository's workload.",
         points: [
-          "Unanimous #1 AgentOps Quality: pi + Harness scores 8.70/10 (Opus 8.50 + Neon 8.90), ahead of Vanilla pi (8.10/10), Claude Code (7.69/10, +1.01 lead), and Copilot CLI (6.39/10, +2.31 lead), with 0 of 5 sibling suites broken.",
-          "T2 Auth Security (+31% vs Vanilla): pi + Harness scores 8.75/10 (0 leaks), beating Vanilla pi (6.70/10), Claude Code (5.65/10 with token, exception, and ANSI leaks), and Copilot CLI (4.75/10 with PII, token, and exception leaks).",
-          "4-Track Swarm Efficiency: pi + Harness runs 4 parallel coders plus security review in 1.20M swarm tokens, 39% fewer than Copilot CLI (1.97M with 4 agents), while Vanilla pi uses 0.57M swarm tokens (and 2.4x-3.4x fewer total tokens than Claude Code 3.00M and Copilot CLI 4.31M).",
-          "100% Security Audit Coverage: pi + Harness completes 3 independent security audits (100% of tasks) and 10 subagents for $3.97 total, vs $1.78 for Vanilla pi (0 audits) and $2.64 for Claude Code (0 audits)."
+          "Run baseline and changed states against the same tasks and models.",
+          "Use tools/bench/summarize.mjs to compare the stored results.",
+          "Treat single runs and small timing differences as inconclusive."
         ],
-        figures: ["8.70/10 #1 AgentOps Quality", "8.75/10 T2 Auth Security (0 leaks)", "0 sibling-suite regressions", "1.20M vs 1.97M Copilot swarm tok (-39%)", "3/3 tasks security-audited ($3.97)"]
+        figures: ["Your tasks", "Your models", "Your measured results"]
       },
       render: function () {
-        var isPending = BENCH_DATA.status === "pending_run";
-        var allMetricsPopulated = BENCH_DATA.metrics.every(function (m) {
-          return typeof m.vanilla === "number" && typeof m.harness === "number";
-        });
-        var isVerified = BENCH_DATA.status === "verified" && allMetricsPopulated;
-        var badgeClass = isVerified ? "tag-mint" : "tag-amber";
-        var badgeText = isVerified
-          ? "#1 Quality & Efficiency"
-          : (isPending ? BENCH_DATA.label : "Partial / Unverified");
-
         return (
-          '<div class="slide-head" style="margin-bottom:24px;">' +
-            '<div>' +
-              '<h1 class="h1">Benchmark Results: Efficiency &amp; #1 AgentOps Quality</h1>' +
-              '<p class="lead">Controlled A/B (<code>Vanilla pi</code> vs <code>pi + Harness</code>) &amp; Cross-Harness comparison on 3-Task AgentOps Suite (Opus 5.5 + Neon Judges).</p>' +
-            '</div>' +
-            '<span class="tag ' + badgeClass + '">' + badgeText + '</span>' +
-          '</div>' +
-          '<div class="slide-body">' +
-            '<div class="bench-controls" style="margin-bottom:12px;">' +
-              '<div class="seg-group" id="bench-view-group">' +
-                '<button type="button" class="seg-btn is-active" data-view="ab" aria-pressed="true">Controlled A/B (Vanilla pi vs pi + Harness)</button>' +
-                '<button type="button" class="seg-btn" data-view="cross" aria-pressed="false">Cross-Harness (Copilot CLI vs Claude Code vs pi + Harness)</button>' +
-              '</div>' +
-              '<span style="font-size:var(--t-label);color:var(--ink-3);">' + BENCH_DATA.label + '</span>' +
-            '</div>' +
-            '<div id="bench-view-body"></div>' +
-            '<div class="econ-strip" style="margin-top:8px;">' +
-              '<div class="econ-cell" style="padding:8px 14px;"><strong>Unanimous #1 Quality (<code>8.70/10</code>)</strong><span>Ranked #1 by both Opus 5.5 <code>high</code> (<code>8.50</code>) and Gemini 4 Neon <code>high</code> (<code>8.90</code>), beating Claude Code (<code>+1.01</code>) and Copilot CLI (<code>+2.31</code>) with zero leaks and zero regressions.</span></div>' +
-              '<div class="econ-cell" style="padding:8px 14px;"><strong>Runtime &amp; Swarm Efficiency</strong><span><code>Vanilla pi</code> uses 2.4x-3.4x fewer tokens than Claude Code (<code>3.00M</code>) and Copilot CLI (<code>4.31M</code>); <code>pi + Harness</code> runs 4 parallel coders + security review in 39% fewer swarm tokens than Copilot (<code>1.20M</code> vs <code>1.97M</code>).</span></div>' +
-            '</div>' +
-          '</div>'
+          '<div class="slide-head"><div><h1 class="h1">Measure Your Own Workload</h1>' +
+          '<p class="lead">No cross-harness ranking or savings figure is asserted without a reproducible local run.</p></div></div>' +
+          '<div class="slide-body"><div class="two-col">' +
+          '<div class="card"><h2 class="card-title">Run and Record</h2><p class="card-body"><code>node tools/bench/run.mjs --state baseline --tasks head-hash --models provider/model</code></p></div>' +
+          '<div class="card"><h2 class="card-title">Compare and Review</h2><p class="card-body"><code>node tools/bench/summarize.mjs --compare baseline changed</code>. Review failures and variance before drawing conclusions.</p></div>' +
+          '</div></div>'
         );
-      },
-      onMount: function (stageEl) {
-        var groupEl = stageEl.querySelector("#bench-view-group");
-        var bodyEl = stageEl.querySelector("#bench-view-body");
-        if (!groupEl || !bodyEl) return null;
-
-        function fmtBenchVal(val, unit) {
-          if (unit === "$") return "$" + val.toFixed(2);
-          var numStr = Number.isInteger(val) ? String(val) : val.toFixed(2);
-          if (unit === "%") return numStr + "%";
-          var sep = (unit === "/10" || unit === "/7" || unit === "M tok") ? "" : " ";
-          return numStr + sep + '<span style="font-size:var(--t-label);color:var(--ink-2);">' + unit + '</span>';
-        }
-        function fmtBenchInline(val, unit) {
-          if (val === null || val === undefined) return "--";
-          if (unit === "$") return "$" + val.toFixed(2);
-          var numStr = Number.isInteger(val) ? String(val) : val.toFixed(2);
-          if (unit === "%" || unit === "/10" || unit === "/7" || unit === "M tok") return numStr + unit;
-          return numStr + " " + unit;
-        }
-
-        function renderAB() {
-          var isPending = BENCH_DATA.status === "pending_run";
-          var cards = BENCH_DATA.metrics.map(function (m) {
-            var hasNums = typeof m.vanilla === "number" && typeof m.harness === "number";
-            if (!hasNums || isPending) {
-              return (
-                '<div class="bench-card is-pending">' +
-                  '<div class="bench-metric">' + m.label + '</div>' +
-                  '<div class="bench-vals">' +
-                    '<span class="bench-num" style="color:var(--ink-3);">--</span>' +
-                    '<span style="font-size:var(--t-label);color:var(--ink-3);">' + BENCH_DATA.label + '</span>' +
-                  '</div>' +
-                  '<div class="bar-track"></div>' +
-                  '<div style="font-size:var(--t-label);color:var(--ink-3);">Vanilla pi vs pi + Harness (' + m.unit + ')</div>' +
-                '</div>'
-              );
-            }
-            var maxV = Math.max(m.vanilla, m.harness, 0.0001);
-            var wV = ((m.vanilla / maxV) * 100).toFixed(1);
-            var wH = ((m.harness / maxV) * 100).toFixed(1);
-            var diff = m.harness - m.vanilla;
-            var deltaText;
-            if (m.vanilla === 0) {
-              deltaText = diff === 0 ? "0 regressions" : "+" + m.harness + " " + m.unit + " vs vanilla";
-            } else {
-              var pct = Math.round((diff / m.vanilla) * 100);
-              var sign = pct > 0 ? "+" : "";
-              deltaText = sign + pct + "% vs vanilla";
-            }
-            var good = m.higherIsBetter ? diff >= 0 : diff <= 0;
-            var baseBar = m.vanilla > 0
-              ? '<div class="bar-fill-base" style="width:' + wV + '%;"></div>'
-              : "";
-            var noteLine = m.note
-              ? '<div style="font-size:var(--t-label);color:var(--ink-3);margin-top:2px;">' + m.note + '</div>'
-              : "";
-            var hLabel = m.harnessLabel || "Harness (warn)";
-            return (
-              '<div class="bench-card">' +
-                '<div class="bench-metric">' + m.label + '</div>' +
-                '<div class="bench-vals">' +
-                  '<span class="bench-num">' + fmtBenchVal(m.harness, m.unit) + '</span>' +
-                  '<span class="bench-delta" style="color:' + (good ? "var(--ink)" : "var(--accent)") + ';">' + deltaText + '</span>' +
-                '</div>' +
-                '<div class="bar-track">' +
-                  baseBar +
-                  '<div class="bar-fill-v4" style="width:' + wH + '%;"></div>' +
-                '</div>' +
-                '<div style="font-size:var(--t-label);color:var(--ink-2);font-variant-numeric:tabular-nums;">Vanilla pi: ' + fmtBenchInline(m.vanilla, m.unit) + ' &middot; ' + hLabel + ': ' + fmtBenchInline(m.harness, m.unit) + '</div>' +
-                noteLine +
-              '</div>'
-            );
-          }).join("");
-          bodyEl.innerHTML = '<div class="bench-grid">' + cards + '</div>';
-        }
-
-        function renderCross() {
-          var isPending = BENCH_DATA.status === "pending_run";
-          var rows = BENCH_DATA.crossHarness.map(function (r) {
-            var hasVals = !isPending && r.copilot !== null && r.claudeCode !== null && r.piHarness !== null;
-            var fmtCell = function (val) {
-              if (!hasVals) return '<span style="color:var(--ink-3);">-- (' + BENCH_DATA.label + ')</span>';
-              return typeof val === "number" ? fmtBenchInline(val, r.unit || "") : String(val);
-            };
-            var copilotCell = fmtCell(r.copilot);
-            var claudeCell = fmtCell(r.claudeCode);
-            var piCell = hasVals
-              ? '<strong>' + fmtCell(r.piHarness) + '</strong>' + (r.note ? ' <span style="font-size:var(--t-label);color:var(--ink-3);">(' + r.note + ')</span>' : '')
-              : '<span style="color:var(--ink-3);">' + BENCH_DATA.label + '</span>';
-            return (
-              '<tr>' +
-                '<td class="dim-col" style="padding:7px 12px;">' + r.label + '</td>' +
-                '<td style="padding:7px 12px;">' + copilotCell + '</td>' +
-                '<td style="padding:7px 12px;">' + claudeCell + '</td>' +
-                '<td class="col-harness" style="padding:7px 12px;">' + piCell + '</td>' +
-              '</tr>'
-            );
-          }).join("");
-
-          bodyEl.innerHTML =
-            '<table class="cmp-table">' +
-              '<thead>' +
-                '<tr>' +
-                  '<th style="padding:7px 12px;">Benchmark Metric (Opus 5.5, 3-Task AgentOps)</th>' +
-                  '<th style="padding:7px 12px;">GitHub Copilot CLI</th>' +
-                  '<th style="padding:7px 12px;">Claude Code</th>' +
-                  '<th class="col-harness" style="padding:7px 12px;">pi + Harness (warn)</th>' +
-                '</tr>' +
-              '</thead>' +
-              '<tbody>' + rows + '</tbody>' +
-            '</table>';
-        }
-
-        function setView(view) {
-          var btns = groupEl.querySelectorAll(".seg-btn");
-          for (var i = 0; i < btns.length; i++) {
-            var active = btns[i].getAttribute("data-view") === view;
-            btns[i].classList.toggle("is-active", active);
-            btns[i].setAttribute("aria-pressed", String(active));
-          }
-          if (view === "cross") renderCross();
-          else renderAB();
-        }
-
-        groupEl.addEventListener("click", function (ev) {
-          var btn = ev.target.closest(".seg-btn");
-          if (!btn) return;
-          setView(btn.getAttribute("data-view"));
-        });
-        setView("ab");
-        return null;
       }
     },
     {
@@ -2678,7 +2457,7 @@
                   '<h3>Weeks 2 to 4: <code>enforce</code> + <code>tools/bench/</code> + <code>/retro</code></h3>' +
                   '<p>Opt into <code>/delegation enforce</code> on shared repos, baseline cost-per-pass via <code>tools/bench/</code>, and encode recurring fixes via <code>/prevent-recurrence</code>.</p>' +
                 '</div>' +
-                '<div class="code-cmd" data-copy="pi install git:github-ct.int.automotive-wan.com/uih00686/advanced-harness-engineering">pi install git:github-ct.int.automotive-wan.com/<wbr>uih00686/<wbr><span style="white-space:nowrap">advanced-harness-engineering</span><button type="button" class="copy-btn">Copy</button></div>' +
+                '<div class="code-cmd" data-copy="pi install git:github.com/RRiboulet/advanced-harness-engineering">pi install git:github.com/RRiboulet/<wbr>advanced-harness-engineering<button type="button" class="copy-btn">Copy</button></div>' +
               '</div>' +
               '<div class="stack-col">' +
                 '<div class="col-head">Manager Takeaways &amp; Discussion</div>' +

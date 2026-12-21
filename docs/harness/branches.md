@@ -41,7 +41,7 @@ A branch legitimately stacked on an unmerged feature branch shows foreign commit
 5. Fast-forward `dev` to `main` so `git describe --tags` sees the new tag: `git checkout dev && git merge --ff-only main && git push origin dev`.
 6. After tagging or updating your local Pi install, verify that `~/.pi/agent/settings.json` and the installed git clone are not lagging behind `origin/dev` or pinned to a missing tag: `node tools/check-release-sync.mjs --check-installed`.
 
-Versions are git tags. The `pi` manifest in `package.json` makes this repo installable as `pi install git:github-ct.int.automotive-wan.com/uih00686/advanced-harness-engineering`.
+Versions are git tags. The `pi` manifest in `package.json` makes this repo installable as `pi install git:github.com/RRiboulet/advanced-harness-engineering`. When working from a checkout, use `pi install /path/to/advanced-harness-engineering` so the manifest-declared top-level `skills/` are loaded. Project discovery alone normally covers only `.pi/skills/` and `.agents/skills/`; this checkout also explicitly sets `"skills": ["../skills"]` in `.pi/settings.json`.
 
 ## Why a branch per change
 

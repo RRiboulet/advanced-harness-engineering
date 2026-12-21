@@ -15,7 +15,7 @@ test("a child result finalizes the run and notifies the main session", async () 
 		const run = (await h.call("subagent", { task: "long task" })).details as unknown as RunRecord;
 		await h.completeRun(run, {
 			output: "the answer is 42",
-			provider: "dbx",
+			provider: "example",
 			model: "child/model",
 		});
 

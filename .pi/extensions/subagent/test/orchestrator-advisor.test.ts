@@ -60,8 +60,8 @@ import { withEnv } from "./helpers.ts";
 
 type Entry = Record<string, unknown>;
 
-const PROVIDER = "dbx";
-const MODEL = "model_service.models.1adp-gemini-4-hydrogen";
+const PROVIDER = "example";
+const MODEL = "coding-model";
 
 function config(overrides: Partial<AdvisorConfig> = {}): AdvisorConfig {
 	return {

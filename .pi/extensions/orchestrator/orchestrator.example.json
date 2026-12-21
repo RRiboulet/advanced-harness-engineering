@@ -15,16 +15,16 @@
     "successPattern": "fail 0"
   },
   "advisor": {
-    "provider": "dbx",
-    "model": "model_service.models.1adp-gemini-4-hydrogen",
+    "provider": "example",
+    "model": "coding-model",
     "cooldownMs": 600000,
     "budget": 2,
     "minGateBlocks": 2,
     "timeoutMs": 60000,
     "redact": true,
     "fallback": {
-      "provider": "dbx-claude",
-      "model": "model_service.models.1adp-haiku-5-5"
+      "provider": "example-anthropic",
+      "model": "haiku-model"
     }
   },
   "workspace": {
@@ -67,15 +67,15 @@
     ],
     "roles": {
       "explore": {
-        "provider": "dbx",
-        "model": "model_service.models.1adp-deepseek-4-1-flash",
+        "provider": "example",
+        "model": "fast-model",
         "thinking": "medium",
         "tools": ["read", "grep", "find", "ls", "bash"],
         "description": "Fast/cheap read-only codebase search and discovery"
       },
       "research": {
-        "provider": "dbx",
-        "model": "model_service.models.1adp-deepseek-4-1-flash",
+        "provider": "example",
+        "model": "fast-model",
         "thinking": "low",
         "tools": ["read", "grep", "find", "ls", "bash"],
         "description": "Fast/cheap read-only docs and reference lookup"
@@ -87,14 +87,14 @@
         "description": "Cross-family frontier second opinion for high-risk/complex planning, architecture tradeoffs, spec stress-testing, and post-stall diagnosis (omit provider/model to preserve built-in auth fallback to parent model; set explicit provider/model to pin a model, or set enabled: false to disable)"
       },
       "coder": {
-        "provider": "dbx",
-        "model": "model_service.models.1adp-gemini-4-hydrogen",
+        "provider": "example",
+        "model": "coding-model",
         "thinking": "high",
         "description": "Mid-tier implementation, multi-file edits, and running tests/linters"
       },
       "reviewer": {
-        "provider": "dbx-claude",
-        "model": "model_service.models.1adp-opus-5-5",
+        "provider": "example-anthropic",
+        "model": "frontier-model",
         "thinking": "high",
         "tools": ["read", "grep", "find", "ls", "bash"],
         "description": "Cross-family frontier-model independent code review (setting model defaults inheritModel to false)"

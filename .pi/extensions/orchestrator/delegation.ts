@@ -182,8 +182,8 @@ export function isRoleEnabled(config: DelegationConfig, roleName: string): boole
 
 export const DEFAULT_ROLES: Readonly<Record<string, RoleSpec>> = Object.assign(Object.create(null), {
 	explore: {
-		provider: "dbx",
-		model: "model_service.models.1adp-deepseek-4-1-flash",
+		provider: "example",
+		model: "fast-model",
 		inheritModel: false,
 		thinking: "medium",
 		tools: ["read", "grep", "find", "ls", "bash"],
@@ -192,8 +192,8 @@ export const DEFAULT_ROLES: Readonly<Record<string, RoleSpec>> = Object.assign(O
 		enabled: true,
 	},
 	research: {
-		provider: "dbx",
-		model: "model_service.models.1adp-deepseek-4-1-flash",
+		provider: "example",
+		model: "fast-model",
 		inheritModel: false,
 		thinking: "low",
 		tools: ["read", "grep", "find", "ls", "bash"],
@@ -202,8 +202,8 @@ export const DEFAULT_ROLES: Readonly<Record<string, RoleSpec>> = Object.assign(O
 		enabled: true,
 	},
 	oracle: {
-		provider: "dbx-claude",
-		model: "model_service.models.1adp-opus-5-5",
+		provider: "example-anthropic",
+		model: "frontier-model",
 		inheritModel: false,
 		thinking: "high",
 		tools: ["read", "grep", "find", "ls", "bash"],
@@ -212,8 +212,8 @@ export const DEFAULT_ROLES: Readonly<Record<string, RoleSpec>> = Object.assign(O
 		enabled: true,
 	},
 	coder: {
-		provider: "dbx",
-		model: "model_service.models.1adp-gemini-4-hydrogen",
+		provider: "example",
+		model: "coding-model",
 		inheritModel: false,
 		thinking: "high",
 		description: "Mid-tier implementation, multi-file edits, and running tests/linters",
@@ -354,7 +354,7 @@ export const DEFAULT_DELEGATION_CONFIG: DelegationConfig = {
 		String.raw`\bquality-gate\.mjs\b.*\s--config(?:\s+|=)(?:["']?(?:\/|~|\.\.(?:\/|$))|[^\s"']*\/\.\.(?:\/|$))`,
 	],
 	modelMentionPatterns: [
-		String.raw`\b(opus|sonnet|haiku|neon|hydrogen|deepseek|gemini|claude|gpt[\w.-]*|dbx[\w.-]*|1adp[\w.-]*|model|provider)\b`,
+		String.raw`\b(opus|sonnet|haiku|deepseek|gemini|claude|gpt[\w.-]*|model|provider)\b`,
 	],
 	roles: DEFAULT_ROLES as Record<string, RoleSpec>,
 };

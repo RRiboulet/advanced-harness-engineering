@@ -131,7 +131,7 @@ async function startOrchestrator(
 		sessionId: "delegation-test",
 		cwd,
 		trusted: options.trusted ?? true,
-		model: options.model ?? { provider: "dbx-claude", id: "model_service.models.1adp-opus-5-5" },
+		model: options.model ?? { provider: "example-anthropic", id: "frontier-model" },
 		modelRegistry: options.modelRegistry,
 		exec: options.exec as never,
 		branch,
@@ -195,8 +195,8 @@ test("readDelegationConfig uses warn default and merges global, trusted project,
 		const baseline = readDelegationConfig(projectDir, { trusted: true, agentDir, env: {} });
 		assert.equal(baseline.config.mode, "warn");
 		assert.equal(baseline.warnings.length, 0);
-		assert.equal(baseline.config.roles.explore?.provider, "dbx");
-		assert.equal(baseline.config.roles.explore?.model, "model_service.models.1adp-deepseek-4-1-flash");
+		assert.equal(baseline.config.roles.explore?.provider, "example");
+		assert.equal(baseline.config.roles.explore?.model, "fast-model");
 		assert.equal(baseline.config.roles.explore?.configuredByUser, false);
 		assert.equal(baseline.config.roles.reviewer?.inheritModel, true);
 
@@ -207,15 +207,15 @@ test("readDelegationConfig uses warn default and merges global, trusted project,
 				mode: "warn",
 				maxEditLines: 30,
 				roles: {
-					coder: { provider: "dbx-claude", model: "model_service.models.1adp-sonnet-5-5", thinking: "medium" },
+					coder: { provider: "example-anthropic", model: "sonnet-model", thinking: "medium" },
 				},
 			}),
 		);
 		const withGlobal = readDelegationConfig(projectDir, { trusted: true, agentDir, env: {} });
 		assert.equal(withGlobal.config.mode, "warn");
 		assert.equal(withGlobal.config.maxEditLines, 30);
-		assert.equal(withGlobal.config.roles.coder?.provider, "dbx-claude");
-		assert.equal(withGlobal.config.roles.coder?.model, "model_service.models.1adp-sonnet-5-5");
+		assert.equal(withGlobal.config.roles.coder?.provider, "example-anthropic");
+		assert.equal(withGlobal.config.roles.coder?.model, "sonnet-model");
 		assert.equal(withGlobal.config.roles.coder?.configuredByUser, true);
 		assert.equal(withGlobal.config.roles.coder?.inheritModel, false);
 		// Unmodified built-in role remains configuredByUser: false
@@ -1450,7 +1450,7 @@ test("subagent tool_call resolves roles in-place, guards explicit overrides, han
 		const host = await startOrchestrator(cwd, {
 			modelRegistry: {
 				getProviderAuthStatus: (provider: string) =>
-					provider === "dbx" ? { configured: true } : { configured: false },
+					provider === "example" ? { configured: true } : { configured: false },
 			},
 		});
 		await runPrompt(host, "Implement the feature");
@@ -1458,8 +1458,8 @@ test("subagent tool_call resolves roles in-place, guards explicit overrides, han
 		// Single-run explore role injects provider/model/thinking/tools
 		const exploreInput: Record<string, unknown> = { role: "explore", task: "find routes" };
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: exploreInput }), undefined);
-		assert.equal(exploreInput.provider, "dbx");
-		assert.equal(exploreInput.model, "model_service.models.1adp-deepseek-4-1-flash");
+		assert.equal(exploreInput.provider, "example");
+		assert.equal(exploreInput.model, "fast-model");
 		assert.equal(exploreInput.thinking, "medium");
 		assert.deepEqual(exploreInput.tools, ["read", "grep", "find", "ls", "bash"]);
 
@@ -1487,12 +1487,12 @@ test("subagent tool_call resolves roles in-place, guards explicit overrides, han
 		};
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: planInput }), undefined);
 		const tasks = planInput.tasks as Record<string, unknown>[];
-		assert.equal(tasks[0]?.provider, "dbx");
-		assert.equal(tasks[0]?.model, "model_service.models.1adp-deepseek-4-1-flash");
+		assert.equal(tasks[0]?.provider, "example");
+		assert.equal(tasks[0]?.model, "fast-model");
 		assert.equal(tasks[0]?.thinking, "low");
 		assert.deepEqual(tasks[0]?.tools, ["read", "grep", "find", "ls", "bash"]);
-		assert.equal(tasks[1]?.provider, "dbx");
-		assert.equal(tasks[1]?.model, "model_service.models.1adp-gemini-4-hydrogen");
+		assert.equal(tasks[1]?.provider, "example");
+		assert.equal(tasks[1]?.model, "coding-model");
 		assert.equal(tasks[1]?.thinking, "high");
 
 		// Unknown role rejected cleanly
@@ -1507,7 +1507,7 @@ test("subagent tool_call resolves roles in-place, guards explicit overrides, han
 		// Explicit provider/model with role denied when prompt has no model mention
 		const overrideRes = (await host.fire("tool_call", {
 			toolName: "subagent",
-			input: { role: "explore", provider: "dbx-claude", model: "model_service.models.1adp-opus-5-5", task: "search" },
+			input: { role: "explore", provider: "example-anthropic", model: "frontier-model", task: "search" },
 		})) as { block?: boolean; reason?: string } | undefined;
 		assert.equal(overrideRes?.block, true);
 		assert.match(overrideRes?.reason ?? "", /Omit provider\/model/);
@@ -1516,35 +1516,35 @@ test("subagent tool_call resolves roles in-place, guards explicit overrides, han
 		await runPrompt(host, "Use opus for explore on this search");
 		const allowedWithMention: Record<string, unknown> = {
 			role: "explore",
-			provider: "dbx-claude",
-			model: "model_service.models.1adp-opus-5-5",
+			provider: "example-anthropic",
+			model: "frontier-model",
 			task: "search",
 		};
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: allowedWithMention }), undefined);
-		assert.equal(allowedWithMention.provider, "dbx-claude");
-		assert.equal(allowedWithMention.model, "model_service.models.1adp-opus-5-5");
+		assert.equal(allowedWithMention.provider, "example-anthropic");
+		assert.equal(allowedWithMention.model, "frontier-model");
 
 		// Allowed when !direct AND role routing still resolves when provider/model omitted
 		await runPrompt(host, "!direct Run a check");
 		const directOverride: Record<string, unknown> = {
 			role: "explore",
-			provider: "dbx-claude",
-			model: "model_service.models.1adp-opus-5-5",
+			provider: "example-anthropic",
+			model: "frontier-model",
 			task: "search",
 		};
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: directOverride }), undefined);
 		const directRouted: Record<string, unknown> = { role: "explore", task: "search" };
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: directRouted }), undefined);
-		assert.equal(directRouted.provider, "dbx");
-		assert.equal(directRouted.model, "model_service.models.1adp-deepseek-4-1-flash");
+		assert.equal(directRouted.provider, "example");
+		assert.equal(directRouted.model, "fast-model");
 
 		// Role routing still resolves even when mode: "off"
 		await host.runCommand("delegation", "off");
 		await runPrompt(host, "Normal prompt");
 		const offRouted: Record<string, unknown> = { role: "coder", task: "write code" };
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: offRouted }), undefined);
-		assert.equal(offRouted.provider, "dbx");
-		assert.equal(offRouted.model, "model_service.models.1adp-gemini-4-hydrogen");
+		assert.equal(offRouted.provider, "example");
+		assert.equal(offRouted.model, "coding-model");
 	});
 });
 
@@ -2525,8 +2525,8 @@ test("Fix 3 (review): evaluateSubagentCall allows role + explicit provider/model
 
 	const coderInput: Record<string, unknown> = {
 		role: "coder",
-		provider: "dbx",
-		model: "model_service.models.1adp-gemini-4-hydrogen",
+		provider: "example",
+		model: "coding-model",
 		task: "implement ticket",
 	};
 
@@ -2548,8 +2548,8 @@ test("Fix 3 (review): evaluateSubagentCall allows role + explicit provider/model
 	// Role with tools default still patches missing tools while preserving explicit provider/model
 	const exploreInput: Record<string, unknown> = {
 		role: "explore",
-		provider: "dbx",
-		model: "model_service.models.1adp-gemini-4-neon",
+		provider: "example",
+		model: "alternate-model",
 		task: "triage",
 	};
 	const allowedExplore = evaluateSubagentCall(state, cfg, exploreInput, { allowExplicitModelOverride: true });
@@ -2701,8 +2701,8 @@ test("Ticket 02 (RB-2): warn and off modes preserve valid sibling patches in tas
 		assert.equal(unknownFirst.allowed, true);
 		assert.equal(unknownFirst.patches.length, 1);
 		assert.equal(unknownFirst.patches[0]?.role, "explore");
-		assert.equal(unknownFirst.patches[0]?.provider, "dbx");
-		assert.equal(unknownFirst.patches[0]?.model, "model_service.models.1adp-deepseek-4-1-flash");
+		assert.equal(unknownFirst.patches[0]?.provider, "example");
+		assert.equal(unknownFirst.patches[0]?.model, "fast-model");
 		if (mode === "warn") {
 			assert.equal(unknownFirst.kind, "unknown-role");
 			assert.match(unknownFirst.reason ?? "", /wizard/);
@@ -2747,8 +2747,8 @@ test("Ticket 02 (RB-2): warn and off modes preserve valid sibling patches in tas
 		};
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: warnInput }), undefined);
 		const warnTasks = warnInput.tasks as Record<string, unknown>[];
-		assert.equal(warnTasks[1]?.provider, "dbx");
-		assert.equal(warnTasks[1]?.model, "model_service.models.1adp-deepseek-4-1-flash");
+		assert.equal(warnTasks[1]?.provider, "example");
+		assert.equal(warnTasks[1]?.model, "fast-model");
 		assert.equal(warnTasks[1]?.thinking, "medium");
 		assert.deepEqual(warnTasks[1]?.tools, ["read", "grep", "find", "ls", "bash"]);
 		assert.ok(host.notifications.some((n) => n.type === "warning" && /wizard/.test(n.message)));
@@ -2763,8 +2763,8 @@ test("Ticket 02 (RB-2): warn and off modes preserve valid sibling patches in tas
 		};
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: offInput }), undefined);
 		const offTasks = offInput.tasks as Record<string, unknown>[];
-		assert.equal(offTasks[0]?.provider, "dbx");
-		assert.equal(offTasks[0]?.model, "model_service.models.1adp-deepseek-4-1-flash");
+		assert.equal(offTasks[0]?.provider, "example");
+		assert.equal(offTasks[0]?.model, "fast-model");
 	});
 });
 
@@ -2848,12 +2848,12 @@ test("Ticket 02 (RB-3): handoff: 'fork' is gated in enforce mode unless !direct 
 
 		const allowedLineage: Record<string, unknown> = { role: "explore", task: "search", handoff: "lineage" };
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: allowedLineage }), undefined);
-		assert.equal(allowedLineage.provider, "dbx");
+		assert.equal(allowedLineage.provider, "example");
 
 		await runPrompt(host, "!direct fork worker");
 		const allowedDirect: Record<string, unknown> = { role: "explore", task: "search", handoff: "fork" };
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: allowedDirect }), undefined);
-		assert.equal(allowedDirect.provider, "dbx");
+		assert.equal(allowedDirect.provider, "example");
 	});
 });
 
@@ -3493,11 +3493,11 @@ test("Worklog T04: configuring model on reviewer or security-reviewer defaults i
 				delegation: {
 					roles: {
 						reviewer: {
-							provider: "dbx-claude",
-							model: "model_service.models.1adp-opus-4-6",
+							provider: "example-anthropic",
+							model: "previous-frontier-model",
 						},
 						"security-reviewer": {
-							model: "model_service.models.1adp-opus-4-6",
+							model: "previous-frontier-model",
 						},
 					},
 				},
@@ -3506,10 +3506,10 @@ test("Worklog T04: configuring model on reviewer or security-reviewer defaults i
 
 		const read = readDelegationConfig(projectDir, { trusted: true, agentDir, env: {} });
 		assert.equal(read.config.roles.reviewer?.inheritModel, false);
-		assert.equal(read.config.roles.reviewer?.provider, "dbx-claude");
-		assert.equal(read.config.roles.reviewer?.model, "model_service.models.1adp-opus-4-6");
+		assert.equal(read.config.roles.reviewer?.provider, "example-anthropic");
+		assert.equal(read.config.roles.reviewer?.model, "previous-frontier-model");
 		assert.equal(read.config.roles["security-reviewer"]?.inheritModel, false);
-		assert.equal(read.config.roles["security-reviewer"]?.model, "model_service.models.1adp-opus-4-6");
+		assert.equal(read.config.roles["security-reviewer"]?.model, "previous-frontier-model");
 
 		const state = createDelegationState("review", read.config);
 		const evalReviewer = evaluateSubagentCall(state, read.config, {
@@ -3517,15 +3517,15 @@ test("Worklog T04: configuring model on reviewer or security-reviewer defaults i
 			task: "Review diff",
 		});
 		assert.equal(evalReviewer.allowed, true);
-		assert.equal(evalReviewer.patches[0]?.provider, "dbx-claude");
-		assert.equal(evalReviewer.patches[0]?.model, "model_service.models.1adp-opus-4-6");
+		assert.equal(evalReviewer.patches[0]?.provider, "example-anthropic");
+		assert.equal(evalReviewer.patches[0]?.model, "previous-frontier-model");
 
 		const evalSec = evaluateSubagentCall(state, read.config, {
 			role: "security-reviewer",
 			task: "Audit diff",
 		});
 		assert.equal(evalSec.allowed, true);
-		assert.equal(evalSec.patches[0]?.model, "model_service.models.1adp-opus-4-6");
+		assert.equal(evalSec.patches[0]?.model, "previous-frontier-model");
 
 		// Explicit inheritModel: true still opts into parent model inheritance
 		await writeFile(
@@ -3534,7 +3534,7 @@ test("Worklog T04: configuring model on reviewer or security-reviewer defaults i
 				delegation: {
 					roles: {
 						reviewer: {
-							model: "model_service.models.1adp-opus-4-6",
+							model: "previous-frontier-model",
 							inheritModel: true,
 						},
 					},
@@ -4590,8 +4590,8 @@ test("edge case #4: cancelled/failed worker whose arena cwd was deleted before s
 test("Ticket 01: DEFAULT_ROLES.oracle has expected cross-family defaults and read-only tools", () => {
 	const oracle = DEFAULT_ROLES.oracle;
 	assert.ok(oracle, "DEFAULT_ROLES.oracle must exist");
-	assert.equal(oracle.provider, "dbx-claude");
-	assert.equal(oracle.model, "model_service.models.1adp-opus-5-5");
+	assert.equal(oracle.provider, "example-anthropic");
+	assert.equal(oracle.model, "frontier-model");
 	assert.equal(oracle.inheritModel, false);
 	assert.equal(oracle.thinking, "high");
 	assert.deepEqual(oracle.tools, ["read", "grep", "find", "ls", "bash"]);
@@ -4599,12 +4599,12 @@ test("Ticket 01: DEFAULT_ROLES.oracle has expected cross-family defaults and rea
 	assert.match(oracle.description, /high-risk|complex|tradeoff|spec|stall/i);
 });
 
-test("Ticket 01: unmodified built-in oracle warns and falls back to inherited parent model when dbx-claude/model_service.models.1adp-opus-5-5 is unavailable", async () => {
+test("Ticket 01: unmodified built-in oracle warns and falls back to inherited parent model when example-anthropic/frontier-model is unavailable", async () => {
 	await withTempDir(async (cwd) => {
 		const host = await startOrchestrator(cwd, {
 			modelRegistry: {
 				getProviderAuthStatus: (provider: string) => ({
-					configured: provider !== "dbx-claude",
+					configured: provider !== "example-anthropic",
 				}),
 			},
 		});
@@ -4620,7 +4620,7 @@ test("Ticket 01: unmodified built-in oracle warns and falls back to inherited pa
 		assert.equal(oracleInput.thinking, "high");
 		assert.deepEqual(oracleInput.tools, ["read", "grep", "find", "ls", "bash"]);
 		assert.equal(
-			host.notifications.filter((n) => /Role "oracle" default model dbx-claude\/model_service\.models\.1adp-opus-5-5.*falling back/i.test(n.message)).length,
+			host.notifications.filter((n) => /Role "oracle" default model example-anthropic\/frontier-model.*falling back/i.test(n.message)).length,
 			1,
 		);
 	});
@@ -4628,7 +4628,7 @@ test("Ticket 01: unmodified built-in oracle warns and falls back to inherited pa
 
 test("Ticket 01: formatDelegationSection and subagent tool description include oracle with post-stall guidance", () => {
 	const section = formatDelegationSection(enforceConfig());
-	assert.match(section, /- oracle \(dbx-claude\/model_service\.models\.1adp-opus-5-5, thinking=high, tools=\[read,grep,find,ls,bash\]\):/);
+	assert.match(section, /- oracle \(example-anthropic\/frontier-model, thinking=high, tools=\[read,grep,find,ls,bash\]\):/);
 	assert.match(section, /\*\*Delegate by default \(`subagent`\):\*\*.*`oracle`/);
 	assert.match(section, /Steer at most 2 times.*`oracle`.*direct parent editing unlocks/s);
 
@@ -4677,7 +4677,7 @@ test("PR #22 Ticket 02: oracle spawns with zero baseline --skill flags, honors e
 				getBranch: () => [],
 				getLeafId: () => null,
 			},
-			model: { provider: "dbx", id: "parent/model" },
+			model: { provider: "example", id: "parent/model" },
 			ui: {
 				notify: () => undefined,
 				confirm: async () => true,
@@ -4783,8 +4783,8 @@ test("Ticket 02: RoleSpec.enabled defaults to true and merges across global and 
 			JSON.stringify({
 				roles: {
 					oracle: { enabled: false },
-					"custom-active": { provider: "dbx", model: "m1", description: "Custom active" },
-					"custom-disabled": { provider: "dbx", model: "m2", description: "Custom disabled", enabled: false },
+					"custom-active": { provider: "example", model: "m1", description: "Custom active" },
+					"custom-disabled": { provider: "example", model: "m2", description: "Custom disabled", enabled: false },
 				},
 			}),
 		);
@@ -5114,7 +5114,7 @@ test("PR #22 Ticket 01: mergeRoleOverride rejects reserved prototype keys and no
 				"constructor": { "enabled": false, "model": "evil" },
 				"prototype": { "enabled": false },
 				"Oracle": { "thinking": "low" },
-				"CustomRole": { "provider": "dbx", "model": "m1", "description": "Custom mixed" }
+				"CustomRole": { "provider": "example", "model": "m1", "description": "Custom mixed" }
 			}
 		}`;
 		await writeFile(path.join(agentDir, DELEGATION_CONFIG_BASENAME), rawJson, "utf8");
@@ -5133,11 +5133,11 @@ test("PR #22 Ticket 01: mergeRoleOverride rejects reserved prototype keys and no
 		// Mixed-case "Oracle" merges into canonical "oracle"
 		assert.equal(Object.hasOwn(read.config.roles, "Oracle"), false);
 		assert.equal(read.config.roles.oracle?.thinking, "low");
-		assert.equal(read.config.roles.oracle?.provider, "dbx-claude");
+		assert.equal(read.config.roles.oracle?.provider, "example-anthropic");
 
 		// Mixed-case custom role is normalized to lowercase
 		assert.equal(Object.hasOwn(read.config.roles, "CustomRole"), false);
-		assert.equal(read.config.roles.customrole?.provider, "dbx");
+		assert.equal(read.config.roles.customrole?.provider, "example");
 		assert.equal(read.config.roles.customrole?.model, "m1");
 	});
 });
@@ -5151,8 +5151,8 @@ test("PR #22 Ticket 01: evaluateSubagentCall normalizes mixed-case role names ac
 	});
 	assert.equal(evalOracle.allowed, true);
 	assert.equal(evalOracle.patches[0]?.role, "oracle");
-	assert.equal(evalOracle.patches[0]?.provider, "dbx-claude");
-	assert.equal(evalOracle.patches[0]?.model, "model_service.models.1adp-opus-5-5");
+	assert.equal(evalOracle.patches[0]?.provider, "example-anthropic");
+	assert.equal(evalOracle.patches[0]?.model, "frontier-model");
 	assert.deepEqual(evalOracle.patches[0]?.tools, ["read", "grep", "find", "ls", "bash"]);
 
 	const evalCoder = evaluateSubagentCall(state, cfg, {
@@ -5161,7 +5161,7 @@ test("PR #22 Ticket 01: evaluateSubagentCall normalizes mixed-case role names ac
 	});
 	assert.equal(evalCoder.allowed, true);
 	assert.equal(evalCoder.patches[0]?.role, "coder");
-	assert.equal(evalCoder.patches[0]?.provider, "dbx");
+	assert.equal(evalCoder.patches[0]?.provider, "example");
 
 	const disabledCfg = {
 		...cfg,
@@ -7253,7 +7253,7 @@ test("Ticket 03: shipped example orchestrator configs load cleanly and preserve 
 			const host = await startOrchestrator(tmpDir, {
 				modelRegistry: {
 					getProviderAuthStatus: (provider: string) => ({
-						configured: provider !== "dbx-claude",
+						configured: provider !== "example-anthropic",
 					}),
 				},
 			});
@@ -7266,7 +7266,7 @@ test("Ticket 03: shipped example orchestrator configs load cleanly and preserve 
 			assert.equal("provider" in oracleInput, false, `${filePath} fallback should clear unavailable provider`);
 			assert.equal("model" in oracleInput, false, `${filePath} fallback should clear unavailable model`);
 			assert.ok(
-				host.notifications.some((n) => /Role "oracle" default model dbx-claude\/model_service\.models\.1adp-opus-5-5.*falling back/i.test(n.message)),
+				host.notifications.some((n) => /Role "oracle" default model example-anthropic\/frontier-model.*falling back/i.test(n.message)),
 				`expected fallback warning for ${filePath}`,
 			);
 		}

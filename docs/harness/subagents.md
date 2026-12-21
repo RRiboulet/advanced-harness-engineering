@@ -11,10 +11,10 @@ Built-in Pragmatic Orchestrator roles (defined in `.pi/extensions/orchestrator/d
 
 | Role | Default model | Thinking | Default `--tools` | Purpose |
 |---|---|---|---|---|
-| `explore` | `dbx/model_service.models.1adp-deepseek-4-1-flash` | `medium` | `read,grep,find,ls,bash` | Fast/cheap read-only codebase search and discovery |
-| `research` | `dbx/model_service.models.1adp-deepseek-4-1-flash` | `low` | `read,grep,find,ls,bash` | Fast/cheap read-only docs and reference lookup |
-| `oracle` | `dbx-claude/model_service.models.1adp-opus-5-5` | `high` | `read,grep,find,ls,bash` | Cross-family frontier second opinion for high-risk/complex planning, architecture tradeoffs, spec stress-testing, and post-stall diagnosis |
-| `coder` | `dbx/model_service.models.1adp-gemini-4-hydrogen` | `high` | *(full default toolset)* | Mid-tier implementation, multi-file edits, and running tests/linters |
+| `explore` | `example/fast-model` | `medium` | `read,grep,find,ls,bash` | Fast/cheap read-only codebase search and discovery |
+| `research` | `example/fast-model` | `low` | `read,grep,find,ls,bash` | Fast/cheap read-only docs and reference lookup |
+| `oracle` | `example-anthropic/frontier-model` | `high` | `read,grep,find,ls,bash` | Cross-family frontier second opinion for high-risk/complex planning, architecture tradeoffs, spec stress-testing, and post-stall diagnosis |
+| `coder` | `example/coding-model` | `high` | *(full default toolset)* | Mid-tier implementation, multi-file edits, and running tests/linters |
 | `reviewer` | inherit parent model | `high` | `read,grep,find,ls,bash` | Frontier-model independent code review |
 | `security-reviewer` | inherit parent model | `high` | `read,grep,find,ls,bash` | Frontier-model security and vulnerability audit |
 

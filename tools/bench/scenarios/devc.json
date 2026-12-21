@@ -3,36 +3,31 @@
     "id": "ls",
     "args": ["ls"],
     "runs": 100,
-    "cwd": "/home/ubuntu",
     "timeoutMs": 30000
   },
   {
     "id": "doctor",
     "args": ["doctor"],
     "runs": 100,
-    "cwd": "/home/ubuntu",
     "timeoutMs": 60000
   },
   {
-    "id": "exec-pupkeep-true",
-    "args": ["pupkeep", "--", "true"],
+    "id": "exec-example-true",
+    "args": ["example", "--", "true"],
     "runs": 30,
-    "cwd": "/home/ubuntu",
     "timeoutMs": 120000
   },
   {
-    "id": "rebuild-pupkeep",
-    "args": ["rebuild", "pupkeep"],
+    "id": "rebuild-example",
+    "args": ["rebuild", "example"],
     "runs": 3,
-    "cwd": "/home/ubuntu",
     "timeoutMs": 600000,
     "mutating": true
   },
   {
-    "id": "up-pupkeep",
-    "args": ["up", "pupkeep"],
+    "id": "up-example",
+    "args": ["up", "example"],
     "runs": 3,
-    "cwd": "/home/ubuntu",
     "timeoutMs": 300000,
     "mutating": true
   }

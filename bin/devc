@@ -171,7 +171,7 @@ projects() {
 			printf '%s\n' "$(realpath "$root")"
 			continue
 		fi
-		# One level of nesting: ~/src/pupkeep style roots.
+		# One level of nesting: ~/src/example style roots.
 		local child
 		for child in "$root"/*/; do
 			[ -d "$child" ] || continue

@@ -32,7 +32,7 @@ import { CURRENT_SESSION_VERSION, SessionManager } from "@earendil-works/pi-codi
 const BASE: ChildRpcLaunchSpec = {
 	mode: "standalone",
 	invocation: ["node", "/usr/lib/pi.js"],
-	provider: "dbx",
+	provider: "example",
 	model: "some/model",
 	thinking: "medium",
 	sessionDir: "/run/session",
@@ -74,7 +74,7 @@ test("every mode keeps the provider, model, trust flag and --mode rpc", () => {
 	for (const mode of ["standalone", "lineage", "fork", "resume"] as const) {
 		const args = buildChildRpcPiArgs(specFor({ mode }));
 		assert.equal(flagValue(args, "--mode"), "rpc");
-		assert.equal(flagValue(args, "--provider"), "dbx");
+		assert.equal(flagValue(args, "--provider"), "example");
 		assert.equal(flagValue(args, "--model"), "some/model");
 		assert.equal(flagValue(args, "--thinking"), "medium");
 		assert.equal(flagValue(args, "--name"), "pi-agent-abc");

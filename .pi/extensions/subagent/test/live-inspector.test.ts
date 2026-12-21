@@ -100,7 +100,7 @@ async function createInspectorHost(
 			getBranch: () => [],
 			getLeafId: () => null,
 		},
-		model: { provider: "dbx", id: "parent/model" },
+		model: { provider: "example", id: "parent/model" },
 		ui: {
 			notify: (message: string, type?: string) => {
 				notifications.push({ message, type });
@@ -1057,7 +1057,7 @@ test("subagent renderResult uses RPC-native role and shortId instead of legacy t
 				role: "coder",
 				status: "running",
 				task: "Implement feature X cleanly",
-				provider: "dbx",
+				provider: "example",
 				model: "claude-sonnet",
 				thinking: "medium",
 				tmuxSession: "pi-agent-abcdef12-3456-4789-8abc-def012345678",
@@ -1080,7 +1080,7 @@ test("subagent renderResult uses RPC-native role and shortId instead of legacy t
 				role: "coder",
 				status: "running",
 				task: "Implement feature X cleanly",
-				provider: "dbx",
+				provider: "example",
 				model: "claude-sonnet",
 				thinking: "medium",
 				tmuxSession: "pi-agent-abcdef12-3456-4789-8abc-def012345678",
@@ -1092,7 +1092,7 @@ test("subagent renderResult uses RPC-native role and shortId instead of legacy t
 	)
 		.render(100)
 		.join("\n");
-	assert.match(expanded, /dbx\/claude-sonnet \(medium\)/);
+	assert.match(expanded, /example\/claude-sonnet \(medium\)/);
 	assert.doesNotMatch(expanded, /pi-agent-/);
 	assert.match(expanded, /attach: pi --attach-subagent/);
 });
@@ -1234,7 +1234,7 @@ test("/subagent-inspect picker bounds settled runs to 10 most recent while keepi
 					id,
 					task: `Settled task ${i}`,
 					cwd: process.cwd(),
-					provider: "dbx",
+					provider: "example",
 					model: "parent/model",
 					thinking: "medium",
 					role: "explore",

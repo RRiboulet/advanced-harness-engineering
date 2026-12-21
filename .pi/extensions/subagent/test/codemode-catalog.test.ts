@@ -75,7 +75,7 @@ async function collectRealisticToolset(): Promise<Map<string, ToolDefinition>> {
 			sessionId: "codemode-catalog-test",
 			cwd: process.cwd(),
 			trusted: true,
-			model: { provider: "dbx-claude", id: "model_service.models.1adp-opus-5-5" },
+			model: { provider: "example-anthropic", id: "frontier-model" },
 		});
 
 		let activeTools = ["read", "bash", "edit", "write", "codemode", "tool_search"];

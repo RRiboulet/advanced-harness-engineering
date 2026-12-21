@@ -33,8 +33,8 @@
 #   PI_SHELL_RC     file `--shell` appends to          (default: ~/.bashrc)
 #
 # Naming: `$PI_AGENT_ROOT/agent-<main checkout directory name>` — the *shape*
-# `.devcontainer/devcontainer.json` declares for this repo (and `lol-dataset`'s
-# devcontainer for its own): a sibling of the shared agent dir, so one host can
+# `.devcontainer/devcontainer.json` declares for this repo: a sibling of the
+# shared agent dir, so one host can
 # hold both without either being nested inside the other.
 #
 # The name is the checkout directory's, not the project's, and the two coincide

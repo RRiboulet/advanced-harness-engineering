@@ -185,7 +185,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 			: undefined;
 	let currentSessionId = options.sessionId ?? SESSION_ID;
 	let currentEntries: Record<string, unknown>[] = [...(options.entries ?? liveSessionManager?.getEntries() ?? [])];
-	let currentModel: Record<string, unknown> | undefined = options.model ?? { provider: "dbx", id: "parent/model" };
+	let currentModel: Record<string, unknown> | undefined = options.model ?? { provider: "example", id: "parent/model" };
 	let currentThinkingLevel = options.thinkingLevel ?? "medium";
 	let currentContextUsage = options.contextUsage;
 	let currentSessionName = options.sessionName;

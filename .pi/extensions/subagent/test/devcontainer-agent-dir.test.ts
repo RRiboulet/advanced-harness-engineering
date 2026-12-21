@@ -87,7 +87,7 @@ test("the devcontainer keeps a private pi volume and installs no package", () =>
 	assert.ok(Object.keys(template).length > 0);
 });
 
-test("the devcontainer forwards GH_TOKEN and drops retired non-dbx provider env vars", () => {
+test("the devcontainer forwards GH_TOKEN and drops retired non-example provider env vars", () => {
 	const devcontainer = read(OWNER);
 	assert.match(
 		devcontainer,

@@ -41,7 +41,7 @@ test("TUI mode installs setFooter across session_start reasons, renders inline Î
 			cwd: "/tmp/proj",
 			gitBranch: "main",
 			sessionName: "cost-check",
-			model: { provider: "dbx-claude", id: "claude-opus", reasoning: true, contextWindow: 1_000_000 },
+			model: { provider: "example-anthropic", id: "claude-opus", reasoning: true, contextWindow: 1_000_000 },
 			thinkingLevel: "high",
 			contextUsage: { tokens: 77_000, contextWindow: 1_000_000, percent: 7.7 },
 		},
@@ -107,7 +107,7 @@ test("TUI mode installs setFooter across session_start reasons, renders inline Î
 test("TUI footer refreshes on turn_end, tool_execution_end, agent_settled, session_compact, model_select, thinking_level_select, branch change, and bus events", async () => {
 	await withHarness(
 		{
-			model: { provider: "dbx-claude", id: "claude-sonnet", reasoning: true, contextWindow: 1_000_000 },
+			model: { provider: "example-anthropic", id: "claude-sonnet", reasoning: true, contextWindow: 1_000_000 },
 			thinkingLevel: "medium",
 		},
 		async (h, agentDir) => {
@@ -169,7 +169,7 @@ test("TUI footer refreshes on turn_end, tool_execution_end, agent_settled, sessi
 
 			// model_select and thinking_level_select trigger requestRender immediately
 			const reqBeforeModel = h.footerRenderRequests();
-			h.setModel({ provider: "dbx-claude", id: "claude-opus", reasoning: true, contextWindow: 1_000_000 });
+			h.setModel({ provider: "example-anthropic", id: "claude-opus", reasoning: true, contextWindow: 1_000_000 });
 			await h.fire("model_select");
 			assert.equal(h.footerRenderRequests(), reqBeforeModel + 1);
 			assert.ok((h.renderFooter(120)?.[1] ?? "").includes("claude-opus â€¢ medium"));
