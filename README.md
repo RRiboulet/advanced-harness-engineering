@@ -44,7 +44,7 @@ Both host worktrees and the devcontainer therefore keep the working tree's `.pi/
 
 - **Single-checkout host:** Remove any `git:` package entry and install by local path (`pi install /path/to/advanced-harness-engineering`) so `pi` dedupes against project discovery.
 - **Host with linked worktrees (`.worktrees/<slug>`):** A worktree's `.pi/extensions/` resolves to a different path than a local-path package pointing at the main checkout, so [`bin/pi-agent-dir`](bin/pi-agent-dir) creates a dedicated, package-free `PI_CODING_AGENT_DIR` (`~/.pi/agent-<main checkout directory name>`, seeded from base settings without `.packages` and trusting the main checkout). Use `bin/pi-agent-dir --shell` for interactive shells, and [`bin/pi-wrapped`](bin/pi-wrapped) for non-login launchers (tmux, CI, editor tasks).
-- **This repo's devcontainer:** [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) sets a dedicated `PI_CODING_AGENT_DIR` on a private volume (`advanced-harness-engineering-pi-config`), and [`.devcontainer/postCreate.sh`](.devcontainer/postCreate.sh) initializes it from [`.devcontainer/pi/settings.json`](.devcontainer/pi/settings.json) with no `.packages` and adds `/workspace` to `trust.json`.
+- **This repo's devcontainer:** a general development environment only. Pi sessions, provider auth, and GitHub credentials stay on the host; no agent package, agent env, credential mount, or lifecycle provisioning is configured in the container. A separate `node_modules` volume keeps container test dependencies isolated from host symlinks. See [`docs/harness/github-auth.md`](docs/harness/github-auth.md) for the host/container credential boundary.
 
 ---
 
@@ -126,7 +126,7 @@ Run the repository checks (see [`AGENTS.md`](AGENTS.md) for CI parity details):
 ```bash
 python3 scripts/validate.py
 bash scripts/test.sh
-bash .pi/extensions/subagent/test/setup-deps.sh               # once: link pi's packages
+bash .pi/extensions/subagent/test/setup-deps.sh               # once: install locked test dependencies
 node --test --test-concurrency=8 .pi/extensions/subagent/test/*.test.ts
 node --test skills/prevent-recurrence/scripts/test/*.test.mjs
 node skills/prevent-recurrence/scripts/rule-table.mjs check AGENTS.md

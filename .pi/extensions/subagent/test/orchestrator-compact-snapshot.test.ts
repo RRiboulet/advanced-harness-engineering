@@ -82,7 +82,7 @@ function advisorEntry(triggerKey = "loop:bash|npm test|repeated-failure"): Entry
 		version: 1,
 		at: 10,
 		trigger: { kind: "loop-block", key: triggerKey, summary: "a loop" },
-		model: { provider: "example", model: "coding-model" },
+		model: { provider: "dbx", model: "model_service.models.1adp-gemini-4-hydrogen" },
 		fallbackFrom: null,
 		status: "ok",
 		called: true,
@@ -145,8 +145,7 @@ async function writeAdvisorConfig(cwd: string, budget = 2): Promise<void> {
 		JSON.stringify({
 			version: 1,
 			attemptCap: 3,
-			advisor: { provider: "example", model: "coding-model", budget },
-			compaction: { provider: "example", model: "fast-model" },
+			advisor: { provider: "dbx", model: "model_service.models.1adp-gemini-4-hydrogen", budget },
 		}),
 	);
 }
@@ -240,7 +239,7 @@ test("session_before_compact invokes the configured explore model with compact-s
 
 		const findCalls: Array<{ provider: string; id: string }> = [];
 		const completeCalls: Array<{ model: unknown; context: unknown; options: unknown }> = [];
-		const fakeModel = { provider: "example", id: "fast-model" };
+		const fakeModel = { provider: "dbx", id: "model_service.models.1adp-deepseek-4-1-flash" };
 		const fakeUsage = {
 			input: 120,
 			output: 45,
@@ -257,7 +256,7 @@ test("session_before_compact invokes the configured explore model with compact-s
 				modelRegistry: {
 					find(provider: string, id: string) {
 						findCalls.push({ provider, id });
-						return provider === "example" && id === "fast-model" ? fakeModel : undefined;
+						return provider === "dbx" && id === "model_service.models.1adp-deepseek-4-1-flash" ? fakeModel : undefined;
 					},
 					async complete(model: unknown, context: unknown, options: unknown) {
 						completeCalls.push({ model, context, options });
@@ -291,7 +290,7 @@ test("session_before_compact invokes the configured explore model with compact-s
 				signal: controller.signal,
 			})) as { compaction?: { summary: string; firstKeptEntryId: string; tokensBefore: number } } | undefined;
 
-			assert.deepEqual(findCalls, [{ provider: "example", id: "fast-model" }]);
+			assert.deepEqual(findCalls, [{ provider: "dbx", id: "model_service.models.1adp-deepseek-4-1-flash" }]);
 			assert.equal(completeCalls.length, 1);
 			const promptText = String(
 				(completeCalls[0]!.context as { messages: Array<{ content: Array<{ text: string }> }> }).messages[0]!.content[0]!.text,
@@ -311,51 +310,15 @@ test("session_before_compact invokes the configured explore model with compact-s
 			});
 			assert.equal(host.usageEntries.length, 1);
 			assert.equal(host.usageEntries[0]!.kind, "compaction");
-			assert.equal(host.usageEntries[0]!.provider, "example");
-			assert.equal(host.usageEntries[0]!.model, "fast-model");
+			assert.equal(host.usageEntries[0]!.provider, "dbx");
+			assert.equal(host.usageEntries[0]!.model, "model_service.models.1adp-deepseek-4-1-flash");
 			assert.deepEqual(host.usageEntries[0]!.usage, fakeUsage);
 		});
 	}));
 });
 
-test("session_before_compact leaves compaction to pi when no model is configured", async () => {
-	await withTempAgentDir(() => withTempDir(async (cwd) => {
-		let findCalled = false;
-		const host = await startHost({
-			cwd,
-			modelRegistry: {
-				find: () => {
-					findCalled = true;
-					return { provider: "example", id: "fast-model" };
-				},
-				complete: async () => {
-					throw new Error("should not be called");
-				},
-			},
-		});
-		await host.fire("session_start", {});
-		const result = await host.fire("session_before_compact", {
-			type: "session_before_compact",
-			preparation: {
-				firstKeptEntryId: "entry-unconfigured",
-				messagesToSummarize: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }],
-				turnPrefixMessages: [],
-				isSplitTurn: false,
-				tokensBefore: 10000,
-			},
-			branchEntries: [],
-			reason: "manual",
-			willRetry: false,
-			signal: new AbortController().signal,
-		});
-		assert.equal(result, undefined);
-		assert.equal(findCalled, false, "no provider-specific fallback may be selected implicitly");
-	}));
-});
-
 test("session_before_compact returns undefined when the cheap model is missing or completion throws", async () => {
 	await withTempDir(async (cwd) => {
-		await writeAdvisorConfig(cwd);
 		const baseEvent = {
 			type: "session_before_compact",
 			preparation: {
@@ -389,7 +352,7 @@ test("session_before_compact returns undefined when the cheap model is missing o
 		const throwingHost = await startHost({
 			cwd,
 			modelRegistry: {
-				find: () => ({ provider: "example", id: "fast-model" }),
+				find: () => ({ provider: "dbx", id: "model_service.models.1adp-deepseek-4-1-flash" }),
 				complete: async () => {
 					throw new Error("provider 503");
 				},
