@@ -1143,7 +1143,7 @@
       label: "Small Fix (1-2 files)",
       notes: "Parent handles surgical edit directly (<= 3 files / 60 lines). Cheap compaction & codemode still trim overhead.",
       phases: [
-        { name: "Discovery",      base: 0.045, v4: 0.008, detail: "Opus grep vs fast model explore" },
+        { name: "Discovery",      base: 0.045, v4: 0.008, detail: "frontier grep vs fast model explore" },
         { name: "Implementation", base: 0.110, v4: 0.055, detail: "Frontier edit vs coding model / direct cap" },
         { name: "Review",         base: 0.040, v4: 0.000, detail: "Below >=3f / >=80L threshold (self-check)" },
         { name: "Compaction",     base: 0.025, v4: 0.004, detail: "Frontier summary vs explore + 4KB snap" },
@@ -1155,7 +1155,7 @@
       notes: "Explore maps seams on fast model, Coder builds in coding model, frontier model reviews with cached quality-gate receipt.",
       phases: [
         { name: "Discovery",      base: 0.180, v4: 0.018, detail: "Frontier reads vs fast model explore (20t)" },
-        { name: "Implementation", base: 0.520, v4: 0.140, detail: "Opus coding vs the coding model (30t)" },
+        { name: "Implementation", base: 0.520, v4: 0.140, detail: "frontier coding vs the coding model (30t)" },
         { name: "Review",         base: 0.120, v4: 0.145, detail: "Self-review vs independent frontier model audit" },
         { name: "Compaction",     base: 0.095, v4: 0.012, detail: "Frontier compaction vs explore + 4KB snap" },
         { name: "Verification",   base: 0.115, v4: 0.015, detail: "Redundant runs vs tree-hash receipt cache" }
@@ -1166,7 +1166,7 @@
       notes: "Up to 8x parallel .worktrees/ DAG + swarm worklog + codemode N-to-1 batching + cheap compaction.",
       phases: [
         { name: "Discovery",      base: 0.420, v4: 0.038, detail: "Serial reads vs parallel fast model workers" },
-        { name: "Implementation", base: 1.350, v4: 0.340, detail: "Serial Opus vs up to 8x coding model worktree DAG" },
+        { name: "Implementation", base: 1.350, v4: 0.340, detail: "Serial frontier vs up to 8x coding model worktree DAG" },
         { name: "Review",         base: 0.240, v4: 0.260, detail: "Weak self-check vs frontier model + security-reviewer" },
         { name: "Compaction",     base: 0.280, v4: 0.028, detail: "Multiple frontier compactions vs explore" },
         { name: "Verification",   base: 0.310, v4: 0.034, detail: "Repeated suites vs quality-gate.mjs cache" }
@@ -1429,9 +1429,9 @@
         hook: "If DevOps turned ad-hoc server scripts into reliable production deployments, AgentOps does the same for AI coding agents.",
         points: [
           "Plain definition: AgentOps treats coding agents like production engineering systems with observability, guardrails, deterministic verification, rollback, and continuous improvement.",
-          "Why a custom harness brings high value at the lowest cost: it maps directly to our repos and quality gates, routes each subtask to the cheapest capable model, prevents wasted retries, and compounds team standards across projects."
+          "A custom harness maps directly to repo quality gates, routes subtasks to capable models, reduces wasted retries, and compounds team standards across projects."
         ],
-        figures: ["AgentOps = production discipline for agents", "Lowest cost per verified task", "Compounding team standards"]
+        figures: ["AgentOps = production discipline for agents", "Cost visibility per task", "Compounding team standards"]
       },
       render: function () {
         return (

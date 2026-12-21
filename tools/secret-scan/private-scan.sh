@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
-# SECURITY: This script must be invoked with a scrubbed environment.
-# Bash sources BASH_ENV before executing any script line, so an inherited
-# BASH_ENV executes arbitrary code before the guards below run. Callers must
-# use: env -i PATH="$PATH" HOME="$HOME" bash tools/secret-scan/private-scan.sh ...
-# This guard detects (but cannot prevent) prior BASH_ENV execution.
-if [[ -n "${BASH_ENV:-}" || -n "${ENV:-}" ]]; then
-  printf 'private-secret-scan: refusing to run with BASH_ENV/ENV set; invoke via env -i\n' >&2
-  exit 1
-fi
+# SECURITY: This script MUST be invoked with a scrubbed environment.
+# Bash sources BASH_ENV before executing any script line. An in-script guard
+# cannot prevent this — the startup file has already executed arbitrary code.
+# Callers MUST use: env -i PATH="$PATH" HOME="$HOME" bash <this-script> ...
+# See tools/secret-scan/README.md for the trusted invocation contract.
 set +xv
 # Standalone trusted-private-CI wrapper. All pins and protected inputs are
 # supplied externally; this file contains no protected rules or live digests.
@@ -15,7 +11,8 @@ set -euo pipefail
 umask 077
 export LC_ALL=C
 # Scrub inherited environment variables that could affect subprocess behavior.
-unset BASH_ENV ENV CDPATH GLOBIGNORE IFS POSIXLY_CORRECT SHELLOPTS BASHOPTS
+# Note: SHELLOPTS and BASHOPTS are readonly in Bash and cannot be unset.
+unset BASH_ENV ENV CDPATH GLOBIGNORE IFS POSIXLY_CORRECT 2>/dev/null || true
 
 fail() {
   printf 'private-secret-scan: %s\n' "$1" >&2
