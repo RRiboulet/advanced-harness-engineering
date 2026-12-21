@@ -1,6 +1,6 @@
 ---
 id: "sanitize-32"
-status: ready
+status: done
 blocked-by: []
 ---
 
@@ -20,9 +20,9 @@ blocked-by: []
 No containment, rewriting, commit/push, hosted activation, merge, release, or permission grant is authorized by this ticket. Missing or ambiguous scope leaves full history required. Unapproved expansion, tip-only clearance wording, and omission or implicit waiver of any requirement are prohibited.
 
 ## Acceptance criteria
-- [ ] A named owner and date are recorded before R11 and before any containment/delivery. The decision selects full advertised-ref/reachable-history sanitization, or explicitly accepts an exact current-only ref/OID scope with rationale, residual risk, review/expiry, and an unambiguous statement that historical exposure remains uncleared.
-- [ ] The decision dispositions every otherwise applicable R1–R15 gate and final R9/R10 without silent omission or waiver. Before final R10, every R1–R16 row has evidence or an explicit owner-approved not-applicable rationale, and any unresolved historical risk is repeated in the final report.
-- [ ] **Negative tests/failure cases:** a missing or late owner/date/scope, ambiguous tip-only clearance, unapproved scope expansion, silent R1–R15 or R9/R10 waiver, or current-only wording presented as historical clearance blocks dependent work.
+- [x] A named owner and date are recorded before R11 and before any containment/delivery. The decision selects full advertised-ref/reachable-history sanitization, or explicitly accepts an exact current-only ref/OID scope with rationale, residual risk, review/expiry, and an unambiguous statement that historical exposure remains uncleared.
+- [x] The decision dispositions every otherwise applicable R1–R15 gate and final R9/R10 without silent omission or waiver. Before final R10, every R1–R16 row has evidence or an explicit owner-approved not-applicable rationale, and any unresolved historical risk is repeated in the final report.
+- [x] **Negative tests/failure cases:** a missing or late owner/date/scope, ambiguous tip-only clearance, unapproved scope expansion, silent R1–R15 or R9/R10 waiver, or current-only wording presented as historical clearance blocks dependent work.
 
 ## Validation
 Manually inspect the protected dated decision before any dependent ticket starts and reconcile any current-only OIDs with the approved protected inventory. If fresh read-only confirmation is needed, use `git ls-remote --symref "$APPROVED_URL"` in the approved protected setting; retain raw output privately and publish only redacted comparisons. Cross-check the 16-row traceability matrix before final R10.
