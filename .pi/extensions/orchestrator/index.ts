@@ -526,27 +526,17 @@ export default function orchestratorExtension(
 	};
 
 	const resolveCompactionModelTarget = (ctx: ExtensionContext): { provider: string; model: string } | null => {
-		if (ctx.isProjectTrusted()) {
-			try {
-				const override = cachedConfigAt(ctx.cwd).compaction;
-				if (override?.provider && override?.model) {
-					return { provider: override.provider, model: override.model };
-				}
-			} catch {
-				// Ignore unreadable config and try the delegation role below.
-			}
-		}
+		if (!ctx.isProjectTrusted()) return null;
 		try {
-			const roles = delegation.getConfig(ctx).roles;
-			const exploreSpec =
-				roles.explore ??
-				Object.entries(roles).find(([name]) => name.trim().toLowerCase() === "explore")?.[1];
-			if (exploreSpec?.provider && exploreSpec?.model) {
-				return { provider: exploreSpec.provider, model: exploreSpec.model };
+			const override = cachedConfigAt(ctx.cwd).compaction;
+			if (override?.provider && override?.model) {
+				return { provider: override.provider, model: override.model };
 			}
 		} catch {
-			// An unreadable delegation config must not select an implicit model.
+			// Unreadable config must not select an implicit model.
 		}
+		// Compaction is strictly opt-in: only explicit compaction.provider/model
+		// enables it. No explore-role or other implicit fallback.
 		return null;
 	};
 

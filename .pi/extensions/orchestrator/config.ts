@@ -188,8 +188,8 @@ export interface GateConfig {
 	verification: VerificationConfig | null;
 	/** `null` means no second opinion is configured. */
 	advisor: AdvisorConfig | null;
-	/** Optional model override for cheap-model compaction. Absent means use the
-	 *  `explore` delegation role model (falling back to DeepSeek Flash). */
+	/** Optional model override for compaction. Absent means compaction is disabled
+	 *  (strictly opt-in via compaction.provider and compaction.model). */
 	compaction?: CompactionConfig | null;
 	/**
 	 * Reservation keys. Not a gate block: it changes where a workspace claim is

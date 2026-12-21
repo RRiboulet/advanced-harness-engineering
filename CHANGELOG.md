@@ -14,6 +14,13 @@ Changed:
 
 - All six subagent roles now inherit the parent session’s model by default. Explicit model overrides still apply.
 
+Breaking:
+
+- **Jira extension**: `JIRA_BASE_URL` is now required (no default). Set the environment variable or pass `baseUrl` to the client. URLs with userinfo (`@`), query strings, fragments, or non-http(s) schemes are rejected before credential access.
+- **Subagent model resolution**: a model-only override without an active parent provider now throws. Supply both `provider` and `model` for explicit overrides.
+- **Orchestrator compaction**: now strictly opt-in. Configure `compaction.provider` and `compaction.model` to enable. The explore-role fallback has been removed.
+- **Delegation mention detection**: internal model name patterns removed. Prompts mentioning removed terms may now be blocked in enforce mode; use `!direct` for explicit overrides.
+
 ## [4.1.1] - 2026-12-17
 
 Added:
@@ -66,7 +73,7 @@ Added:
   Added blocking review-finding gates that prevent settlement until findings are resolved, duplicate and in-flight reviewer dispatch guards, doc-only parent `write` allowances, and expanded read-only parent command/pipeline allowlists covering `sort|uniq|cut|tr`, `date`, and `git grep`.
 
 - **Cost-optimal orchestration overhaul: `warn` default, child/parent prompt diet, zero-wake completions, and cheap compaction (`.pi/extensions/orchestrator/`, `.pi/extensions/subagent/`, `#32`, `#34`).**
-  Switched `DEFAULT_DELEGATION_CONFIG.mode` to `warn`, trimmed child and parent system prompts, added zero-wake subagent completion handling and cheaper compaction defaults, raised parent caps in `enforce` mode (`3` non-doc files / `60` net changed lines, `>= 3` non-doc files / `>= 80` lines review threshold), unlocked worker `bash` with capability policy and git mutation snapshots, and made the default `oracle` role model routing configurable.
+  Switched `DEFAULT_DELEGATION_CONFIG.mode` to `warn`, trimmed child and parent system prompts, added zero-wake subagent completion handling and cheaper compaction defaults, raised parent caps in `enforce` mode (`3` non-doc files / `60` net changed lines, `>= 3` non-doc files / `>= 80` lines review threshold), unlocked worker `bash` with capability policy and git mutation snapshots, and switched the default `oracle` role model to `dbx-claude/model_service.models.1adp-opus-5-5`.
 
 Fixed:
 

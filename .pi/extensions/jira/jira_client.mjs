@@ -1,6 +1,5 @@
 import { readFile } from "node:fs/promises";
 
-export const DEFAULT_BASE_URL = "";
 export const DEFAULT_TOKEN_FILE = "/run/secrets/jira_token";
 export const DEFAULT_TIMEOUT_MS = 30_000;
 
@@ -78,6 +77,23 @@ function requireBaseUrl(value) {
 		throw new Error(
 			'Jira base URL is required. Set JIRA_BASE_URL (for example, "https://jira.example.com") or pass baseUrl to the Jira client.',
 		);
+	}
+	// Parse and validate BEFORE any credential access. Reject authority-confusing
+	// URLs (userinfo @), query strings, fragments, and non-http(s) schemes.
+	let parsed;
+	try {
+		parsed = new URL(baseUrl);
+	} catch {
+		throw new Error(`Invalid Jira base URL: "${baseUrl}". Must be a valid http(s) URL.`);
+	}
+	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+		throw new Error(`Invalid Jira base URL scheme: "${parsed.protocol}". Only http(s) allowed.`);
+	}
+	if (parsed.username || parsed.password) {
+		throw new Error("Invalid Jira base URL: userinfo (@) is not allowed.");
+	}
+	if (parsed.search || parsed.hash) {
+		throw new Error("Invalid Jira base URL: query strings and fragments are not allowed.");
 	}
 	return baseUrl;
 }
