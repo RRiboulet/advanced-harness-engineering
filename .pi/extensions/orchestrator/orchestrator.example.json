@@ -15,16 +15,16 @@
     "successPattern": "fail 0"
   },
   "advisor": {
-    "provider": "dbx",
-    "model": "model_service.models.1adp-gemini-4-hydrogen",
+    "provider": "example",
+    "model": "coding-model",
     "cooldownMs": 600000,
     "budget": 2,
     "minGateBlocks": 2,
     "timeoutMs": 60000,
     "redact": true,
     "fallback": {
-      "provider": "dbx-claude",
-      "model": "model_service.models.1adp-haiku-5-5"
+      "provider": "example-anthropic",
+      "model": "haiku-model"
     }
   },
   "workspace": {
@@ -68,15 +68,33 @@
     "roles": {
       "explore": {
         "thinking": "medium",
-        "tools": ["read", "grep", "find", "ls", "bash"]
+        "tools": [
+          "read",
+          "grep",
+          "find",
+          "ls",
+          "bash"
+        ]
       },
       "research": {
         "thinking": "low",
-        "tools": ["read", "grep", "find", "ls", "bash"]
+        "tools": [
+          "read",
+          "grep",
+          "find",
+          "ls",
+          "bash"
+        ]
       },
       "oracle": {
         "thinking": "high",
-        "tools": ["read", "grep", "find", "ls", "bash"],
+        "tools": [
+          "read",
+          "grep",
+          "find",
+          "ls",
+          "bash"
+        ],
         "enabled": true
       },
       "coder": {
@@ -84,12 +102,28 @@
       },
       "reviewer": {
         "thinking": "high",
-        "tools": ["read", "grep", "find", "ls", "bash"]
+        "tools": [
+          "read",
+          "grep",
+          "find",
+          "ls",
+          "bash"
+        ]
       },
       "security-reviewer": {
         "thinking": "medium",
-        "tools": ["read", "grep", "find", "ls", "bash"]
+        "tools": [
+          "read",
+          "grep",
+          "find",
+          "ls",
+          "bash"
+        ]
       }
     }
+  },
+  "compaction": {
+    "provider": "example",
+    "model": "fast-model"
   }
 }

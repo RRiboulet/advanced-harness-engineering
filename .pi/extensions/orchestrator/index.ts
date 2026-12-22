@@ -478,10 +478,7 @@ export default function orchestratorExtension(
 	pi.on("turn_start", async () => resetLoopTurn(loop));
 	pi.on("agent_start", async () => resetLoopTurn(loop));
 
-	// --- Cheap-model compaction & post-compaction snapshot ------------------
-
-	const DEFAULT_COMPACTION_PROVIDER = "dbx";
-	const DEFAULT_COMPACTION_MODEL = "model_service.models.1adp-deepseek-4-1-flash";
+	// --- Optional model compaction & post-compaction snapshot ---------------
 
 	const buildCurrentCompactSnapshot = async (ctx: ExtensionContext) => {
 		const branch = ctx.sessionManager.getBranch();
@@ -528,36 +525,27 @@ export default function orchestratorExtension(
 		});
 	};
 
-	const resolveCompactionModelTarget = (ctx: ExtensionContext): { provider: string; model: string } => {
-		if (ctx.isProjectTrusted()) {
-			try {
-				const override = cachedConfigAt(ctx.cwd).compaction;
-				if (override?.provider && override?.model) {
-					return { provider: override.provider, model: override.model };
-				}
-			} catch {
-				// Ignore unreadable config and fall back to delegation config / default.
-			}
-		}
+	const resolveCompactionModelTarget = (ctx: ExtensionContext): { provider: string; model: string } | null => {
+		if (!ctx.isProjectTrusted()) return null;
 		try {
-			const roles = delegation.getConfig(ctx).roles;
-			const exploreSpec =
-				roles.explore ??
-				Object.entries(roles).find(([name]) => name.trim().toLowerCase() === "explore")?.[1];
-			if (exploreSpec?.provider && exploreSpec?.model) {
-				return { provider: exploreSpec.provider, model: exploreSpec.model };
+			const override = cachedConfigAt(ctx.cwd).compaction;
+			if (override?.provider && override?.model) {
+				return { provider: override.provider, model: override.model };
 			}
 		} catch {
-			// Fall back to default Flash model.
+			// Unreadable config must not select an implicit model.
 		}
-		return { provider: DEFAULT_COMPACTION_PROVIDER, model: DEFAULT_COMPACTION_MODEL };
+		// Compaction is strictly opt-in: only explicit compaction.provider/model
+		// enables it. No explore-role or other implicit fallback.
+		return null;
 	};
 
 	/**
-	 * Offload compaction summarization to the configured `explore` role model
-	 * (DeepSeek Flash by default), incorporating active orchestrator state.
-	 * Any failure (missing model, missing complete API, abort, empty summary, or
-	 * thrown error) returns `undefined` so Pi's built-in compaction proceeds.
+	 * Offload compaction summarization only to an explicitly configured
+	 * `compaction.provider`/`compaction.model` pair, incorporating active orchestrator state.
+	 * Without one, or on any failure (missing model, missing complete API, abort,
+	 * empty summary, or thrown error), return `undefined` so Pi's built-in
+	 * compaction proceeds.
 	 */
 	pi.on("session_before_compact", async (event, ctx) => {
 		try {
@@ -567,7 +555,9 @@ export default function orchestratorExtension(
 				return;
 			}
 
-			const { provider, model: modelId } = resolveCompactionModelTarget(ctx);
+			const target = resolveCompactionModelTarget(ctx);
+			if (!target) return;
+			const { provider, model: modelId } = target;
 			const cheapModel = registry.find(provider, modelId);
 			if (!cheapModel) return;
 

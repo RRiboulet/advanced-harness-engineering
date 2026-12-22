@@ -6,8 +6,8 @@
 // alone. What the model loses is its own context, and the snapshot is the only
 // repair: one `orchestrator:compact-snapshot` custom message after a successful
 // compaction, no message when there is nothing to report, none after a failure,
-// and no `session_before_compact` handler anywhere — compaction itself stays
-// pi's.
+// and no custom compaction without an explicit pair — compaction itself stays
+// Pi's by default.
 //
 // The bound is tested twice on purpose: the pure builder's, so a huge input is
 // still bounded, and the wiring's, so the handler actually goes through it.
@@ -82,7 +82,7 @@ function advisorEntry(triggerKey = "loop:bash|npm test|repeated-failure"): Entry
 		version: 1,
 		at: 10,
 		trigger: { kind: "loop-block", key: triggerKey, summary: "a loop" },
-		model: { provider: "dbx", model: "model_service.models.1adp-gemini-4-hydrogen" },
+		model: { provider: "example", model: "coding-model" },
 		fallbackFrom: null,
 		status: "ok",
 		called: true,
@@ -145,7 +145,8 @@ async function writeAdvisorConfig(cwd: string, budget = 2): Promise<void> {
 		JSON.stringify({
 			version: 1,
 			attemptCap: 3,
-			advisor: { provider: "dbx", model: "model_service.models.1adp-gemini-4-hydrogen", budget },
+			advisor: { provider: "example", model: "coding-model", budget },
+			compaction: { provider: "example", model: "fast-model" },
 		}),
 	);
 }
@@ -230,7 +231,7 @@ test("session_before_compact and session_compact handlers are registered", async
 	});
 });
 
-test("session_before_compact invokes the configured explore model with compact-snapshot state and records usage", async () => {
+test("session_before_compact invokes only the explicit compaction model with compact-snapshot state and records usage", async () => {
 	await withTempAgentDir(() => withTempDir(async (cwd) => {
 		const todosDir = path.join(cwd, "todos");
 		await mkdir(todosDir, { recursive: true });
@@ -239,7 +240,7 @@ test("session_before_compact invokes the configured explore model with compact-s
 
 		const findCalls: Array<{ provider: string; id: string }> = [];
 		const completeCalls: Array<{ model: unknown; context: unknown; options: unknown }> = [];
-		const fakeModel = { provider: "dbx", id: "model_service.models.1adp-deepseek-4-1-flash" };
+		const fakeModel = { provider: "example", id: "fast-model" };
 		const fakeUsage = {
 			input: 120,
 			output: 45,
@@ -256,7 +257,7 @@ test("session_before_compact invokes the configured explore model with compact-s
 				modelRegistry: {
 					find(provider: string, id: string) {
 						findCalls.push({ provider, id });
-						return provider === "dbx" && id === "model_service.models.1adp-deepseek-4-1-flash" ? fakeModel : undefined;
+						return provider === "example" && id === "fast-model" ? fakeModel : undefined;
 					},
 					async complete(model: unknown, context: unknown, options: unknown) {
 						completeCalls.push({ model, context, options });
@@ -290,8 +291,9 @@ test("session_before_compact invokes the configured explore model with compact-s
 				signal: controller.signal,
 			})) as { compaction?: { summary: string; firstKeptEntryId: string; tokensBefore: number } } | undefined;
 
-			assert.deepEqual(findCalls, [{ provider: "dbx", id: "model_service.models.1adp-deepseek-4-1-flash" }]);
+			assert.deepEqual(findCalls, [{ provider: "example", id: "fast-model" }]);
 			assert.equal(completeCalls.length, 1);
+			assert.equal(completeCalls[0]!.model, fakeModel, "only the configured compaction model is completed");
 			const promptText = String(
 				(completeCalls[0]!.context as { messages: Array<{ content: Array<{ text: string }> }> }).messages[0]!.content[0]!.text,
 			);
@@ -310,15 +312,99 @@ test("session_before_compact invokes the configured explore model with compact-s
 			});
 			assert.equal(host.usageEntries.length, 1);
 			assert.equal(host.usageEntries[0]!.kind, "compaction");
-			assert.equal(host.usageEntries[0]!.provider, "dbx");
-			assert.equal(host.usageEntries[0]!.model, "model_service.models.1adp-deepseek-4-1-flash");
+			assert.equal(host.usageEntries[0]!.provider, "example");
+			assert.equal(host.usageEntries[0]!.model, "fast-model");
 			assert.deepEqual(host.usageEntries[0]!.usage, fakeUsage);
 		});
 	}));
 });
 
+test("session_before_compact leaves compaction to pi when no model is configured", async () => {
+	await withTempAgentDir(() => withTempDir(async (cwd) => {
+		let findCalled = false;
+		const host = await startHost({
+			cwd,
+			modelRegistry: {
+				find: () => {
+					findCalled = true;
+					return { provider: "example", id: "fast-model" };
+				},
+				complete: async () => {
+					throw new Error("should not be called");
+				},
+			},
+		});
+		await host.fire("session_start", {});
+		const result = await host.fire("session_before_compact", {
+			type: "session_before_compact",
+			preparation: {
+				firstKeptEntryId: "entry-unconfigured",
+				messagesToSummarize: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }],
+				turnPrefixMessages: [],
+				isSplitTurn: false,
+				tokensBefore: 10000,
+			},
+			branchEntries: [],
+			reason: "manual",
+			willRetry: false,
+			signal: new AbortController().signal,
+		});
+		assert.equal(result, undefined);
+		assert.equal(findCalled, false, "no provider-specific fallback may be selected implicitly");
+	}));
+});
+
+test("session_before_compact ignores an explicit explore role when no compaction pair is configured", async () => {
+	await withTempAgentDir(() => withTempDir(async (cwd) => {
+		await mkdir(path.join(cwd, ".pi"), { recursive: true });
+		await writeFile(
+			gateConfigPath(cwd),
+			JSON.stringify({
+				version: 1,
+				delegation: {
+					roles: { explore: { provider: "explore-provider", model: "explore-model" } },
+				},
+			}),
+		);
+		const findCalls: Array<{ provider: string; id: string }> = [];
+		let completeCalls = 0;
+		const host = await startHost({
+			cwd,
+			modelRegistry: {
+				find(provider: string, id: string) {
+					findCalls.push({ provider, id });
+					return { provider, id };
+				},
+				complete: async () => {
+					completeCalls += 1;
+					throw new Error("explore must not be used for compaction");
+				},
+			},
+		});
+		await host.fire("session_start", {});
+		const result = await host.fire("session_before_compact", {
+			type: "session_before_compact",
+			preparation: {
+				firstKeptEntryId: "entry-explore-role",
+				messagesToSummarize: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }],
+				turnPrefixMessages: [],
+				isSplitTurn: false,
+				tokensBefore: 10000,
+			},
+			branchEntries: [],
+			reason: "manual",
+			willRetry: false,
+			signal: new AbortController().signal,
+		});
+		assert.equal(result, undefined, "Pi built-in compaction proceeds without a custom target");
+		assert.deepEqual(findCalls, [], "the explicit explore role is not selected implicitly");
+		assert.equal(completeCalls, 0);
+	}));
+});
+
 test("session_before_compact returns undefined when the cheap model is missing or completion throws", async () => {
 	await withTempDir(async (cwd) => {
+		await writeAdvisorConfig(cwd);
 		const baseEvent = {
 			type: "session_before_compact",
 			preparation: {
@@ -352,7 +438,7 @@ test("session_before_compact returns undefined when the cheap model is missing o
 		const throwingHost = await startHost({
 			cwd,
 			modelRegistry: {
-				find: () => ({ provider: "dbx", id: "model_service.models.1adp-deepseek-4-1-flash" }),
+				find: () => ({ provider: "example", id: "fast-model" }),
 				complete: async () => {
 					throw new Error("provider 503");
 				},

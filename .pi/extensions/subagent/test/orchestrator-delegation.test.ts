@@ -475,6 +475,35 @@ test("classifyTurn classifies all 6 modes, strips !direct, and detects model men
 	assert.equal(notDirect.directBypass, false);
 });
 
+test("classifyTurn: removed internal model terms no longer trigger mention detection", () => {
+	const cfg = DEFAULT_DELEGATION_CONFIG;
+
+	// Retained terms still trigger detection.
+	const opus = classifyTurn("Use opus for this review", cfg);
+	assert.equal(opus.promptHasModelMention, true, "opus should still trigger");
+
+	const claude = classifyTurn("Ask claude to review this", cfg);
+	assert.equal(claude.promptHasModelMention, true, "claude should still trigger");
+
+	const gpt = classifyTurn("Use gpt-4 for this task", cfg);
+	assert.equal(gpt.promptHasModelMention, true, "gpt should still trigger");
+
+	// Removed internal terms must NOT trigger detection.
+	// Note: avoid using the words "model" or "provider" in test strings
+	// since those are retained patterns.
+	const dbx = classifyTurn("Use dbx for this task", cfg);
+	assert.equal(dbx.promptHasModelMention, false, "dbx should NOT trigger");
+
+	const neon = classifyTurn("Route to neon for this", cfg);
+	assert.equal(neon.promptHasModelMention, false, "neon should NOT trigger");
+
+	const hydrogen = classifyTurn("Use hydrogen for coding", cfg);
+	assert.equal(hydrogen.promptHasModelMention, false, "hydrogen should NOT trigger");
+
+	const oneAdp = classifyTurn("Select 1adp variant for this", cfg);
+	assert.equal(oneAdp.promptHasModelMention, false, "1adp alone should NOT trigger");
+});
+
 // --- 3. Discovery budget enforcement ---------------------------------------
 
 test("discovery budget enforces per-mode caps with a per-turn soft first offense (R1), respects warn/off/!direct, and resets on next prompt", async () => {

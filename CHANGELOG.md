@@ -14,6 +14,13 @@ Changed:
 
 - All six subagent roles now inherit the parent session’s model by default. Explicit model overrides still apply.
 
+Breaking:
+
+- **Jira extension**: `JIRA_BASE_URL` is now required (no default). Set the environment variable or pass `baseUrl` to the client. URLs with userinfo (`@`), query strings, fragments, or non-http(s) schemes are rejected before credential access.
+- **Subagent model resolution**: a model-only override without an active parent provider now throws. Supply both `provider` and `model` for explicit overrides.
+- **Orchestrator compaction**: now strictly opt-in. Configure `compaction.provider` and `compaction.model` to enable. The explore-role fallback has been removed.
+- **Delegation mention detection**: internal model name patterns removed. Prompts mentioning removed terms may now be blocked in enforce mode; use `!direct` for explicit overrides.
+
 ## [4.1.1] - 2026-12-17
 
 Added:

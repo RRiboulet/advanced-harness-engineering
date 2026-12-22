@@ -238,6 +238,56 @@ test("normalizeGateConfig validates verification.successPattern and leaves it of
 	assert.match(long.warnings.join(" "), /verification\.successPattern/);
 });
 
+const invalidCompactionCases: Array<[string, unknown]> = [
+	["string", "explore"],
+	["number", 42],
+	["boolean", false],
+	["array", []],
+	["empty object", {}],
+	["missing model", { provider: "example" }],
+	["missing provider", { model: "fast-model" }],
+	["wrong-type provider", { provider: 42, model: "fast-model" }],
+	["wrong-type model", { provider: "example", model: 42 }],
+	["blank provider", { provider: " \t", model: "fast-model" }],
+	["blank model", { provider: "example", model: " \n" }],
+	["blank pair", { provider: "", model: "  " }],
+];
+
+for (const [name, compaction] of invalidCompactionCases) {
+	test(`R3 invalid compaction (${name}) omits the custom target and warns about the Pi built-in fallback`, () => {
+		const { config, warnings } = normalizeGateConfig({ version: 1, compaction });
+		assert.equal("compaction" in config, false);
+		assert.equal(warnings.length, 1);
+		const warning = warnings[0]!;
+		assert.doesNotMatch(warning, /explore/i);
+		assert.match(warning, /Pi built-in compaction will be used/);
+	});
+}
+
+test("R3 omitted and undefined compaction stay silent without a custom target", () => {
+	for (const raw of [{ version: 1 }, { version: 1, compaction: undefined }]) {
+		const { config, warnings } = normalizeGateConfig(raw);
+		assert.equal("compaction" in config, false);
+		assert.deepEqual(warnings, []);
+	}
+});
+
+test("R3 explicit null compaction retains the reviewed no-override behavior", () => {
+	const { config, warnings } = normalizeGateConfig({ version: 1, compaction: null });
+	assert.equal("compaction" in config, false);
+	assert.deepEqual(warnings, []);
+});
+
+test("R3 a valid explicit compaction pair is trimmed, warning-free and unchanged in value", () => {
+	const { config, warnings } = normalizeGateConfig({
+		version: 1,
+		compaction: { provider: " example ", model: " fast-model " },
+		delegation: { roles: { explore: { provider: "explore-provider", model: "explore-model" } } },
+	});
+	assert.deepEqual(config.compaction, { provider: "example", model: "fast-model" });
+	assert.deepEqual(warnings, []);
+});
+
 test("the example config stays a valid, complete reference", async () => {
 	const examplePath = path.join(import.meta.dirname, "..", "..", "orchestrator", "orchestrator.example.json");
 	const example = JSON.parse(await readFile(examplePath, "utf8"));

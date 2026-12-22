@@ -188,8 +188,8 @@ export interface GateConfig {
 	verification: VerificationConfig | null;
 	/** `null` means no second opinion is configured. */
 	advisor: AdvisorConfig | null;
-	/** Optional model override for cheap-model compaction. Absent means use the
-	 *  `explore` delegation role model (falling back to DeepSeek Flash). */
+	/** Optional model override for compaction. Absent means no custom target;
+	 *  Pi built-in compaction proceeds (strictly opt-in via provider and model). */
 	compaction?: CompactionConfig | null;
 	/**
 	 * Reservation keys. Not a gate block: it changes where a workspace claim is
@@ -468,7 +468,7 @@ function normalizeWorkspace(raw: unknown): { workspace: WorkspaceConfig; warning
 function normalizeCompaction(raw: unknown): { compaction: CompactionConfig | null; warnings: string[] } {
 	if (raw === undefined || raw === null) return { compaction: null, warnings: [] };
 	if (typeof raw !== "object" || Array.isArray(raw)) {
-		return { compaction: null, warnings: ["compaction must be an object; using explore role model"] };
+		return { compaction: null, warnings: ["compaction must be an object; Pi built-in compaction will be used"] };
 	}
 	const record = raw as Record<string, unknown>;
 	const provider = typeof record.provider === "string" ? record.provider.trim() : "";
@@ -476,7 +476,7 @@ function normalizeCompaction(raw: unknown): { compaction: CompactionConfig | nul
 	if (!provider || !model) {
 		return {
 			compaction: null,
-			warnings: ["compaction.provider and compaction.model must be non-empty strings; using explore role model"],
+			warnings: ["compaction.provider and compaction.model must be non-empty strings; Pi built-in compaction will be used"],
 		};
 	}
 	return { compaction: { provider, model }, warnings: [] };

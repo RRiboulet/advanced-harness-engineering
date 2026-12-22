@@ -20,9 +20,9 @@
 //     demand. There is deliberately no blocking `wait`: the widget shows a human
 //     the same thing, and a tool the model polls is cheaper than one that blocks
 //     a turn open. Pruned for the first iteration.
-//  4. dbx default: the child provider defaults to `dbx` (with parent
-//     inheritance and explicit overrides preserved), so children work in the
-//     same provider setup as the parent session. Model defaults to the parent model id.
+//  4. Parent model inheritance: the child inherits the parent provider and
+//     model by default, with explicit overrides preserved. An explicit
+//     `provider/model` override is split only for a known provider prefix.
 //  5. Run state is persisted under <agentDir>/subagents/<session-id>/
 //     runs.json and incomplete runs are resumed after a reload.
 //  6. Lifecycle: finished RPC worker processes exit on settlement, old run
@@ -374,7 +374,6 @@ const FALLBACK_TAIL_LINES = 12;
 const FALLBACK_TAIL_BYTES = 1_200;
 const REPORT_SUMMARY_DIGEST_CHARS = 500;
 const DIGEST_LIST_MAX_ITEMS = 8;
-const DEFAULT_PROVIDER = "dbx";
 const DEFAULT_MAX_CONCURRENT = 8;
 const GC_DAYS = 7;
 /** Default grace period for confirming an interrupt before reporting "requested". */
@@ -414,7 +413,7 @@ export type DeliveryState = "unconsumed" | "wait_claimed" | "consumed";
  * to it when — and only when — the management tools are hidden from the model.
  */
 const SUBAGENT_DESCRIPTION =
-	"Start a non-blocking delegated RPC subagent (max 8, dbx default). Pass task or tasks[] plan (dependsOn, failurePolicy: continue/stop, retryLimit), handoff (standalone|lineage|fork), role (explore|research|oracle|coder|reviewer|security-reviewer). Wait once via subagent_wait.";
+	"Start a non-blocking delegated RPC subagent (max 8, parent model by default). Pass task or tasks[] plan (dependsOn, failurePolicy: continue/stop, retryLimit), handoff (standalone|lineage|fork), role (explore|research|oracle|coder|reviewer|security-reviewer). Wait once via subagent_wait.";
 
 interface RunActivity {
 	phase: SubagentActivityPhase;
@@ -1105,25 +1104,38 @@ function resolveModel(
 	const explicitProvider = providerOverride?.trim() || envProvider;
 	const explicitModel = modelOverride?.trim() || envModel;
 
-	let provider = explicitProvider || ctx.model?.provider || DEFAULT_PROVIDER;
+	let provider = explicitProvider || ctx.model?.provider || "";
 	let model = explicitModel || ctx.model?.id || process.env.PI_MODEL?.trim() || "";
 
-	// Accept the canonical `dbx/<id>` form for explicit overrides, but
-	// never split inherited model ids whose slash belongs to the id itself.
-	const defaultProviderPrefix = `${DEFAULT_PROVIDER}/`;
-	if (explicitModel && !explicitProvider && explicitModel.startsWith(defaultProviderPrefix)) {
-		provider = DEFAULT_PROVIDER;
-		model = explicitModel.slice(defaultProviderPrefix.length);
-	} else if (explicitModel && explicitProvider === DEFAULT_PROVIDER && model.startsWith(defaultProviderPrefix)) {
-		model = model.slice(defaultProviderPrefix.length);
+	// Preserve exact registered ids before treating a provider-like prefix as
+	// shorthand. Otherwise, split a qualified explicit override only when its
+	// prefix is a known provider; inherited model ids are never parsed.
+	const registry = (ctx as { modelRegistry?: ModelRegistryLike }).modelRegistry;
+	const isRegistered = (candidateProvider: string, candidateModel: string) =>
+		Boolean(registry?.find?.(candidateProvider, candidateModel));
+	if (explicitModel && !isRegistered(provider, model)) {
+		if (!explicitProvider) {
+			const separator = explicitModel.indexOf("/");
+			if (separator > 0 && separator < explicitModel.length - 1) {
+				const candidateProvider = explicitModel.slice(0, separator);
+				if (candidateProvider === ctx.model?.provider || registry?.getProvider?.(candidateProvider)) {
+					provider = candidateProvider;
+					if (!isRegistered(provider, explicitModel)) model = explicitModel.slice(separator + 1);
+				}
+			}
+		} else {
+			const providerPrefix = `${explicitProvider}/`;
+			if (model.startsWith(providerPrefix)) model = model.slice(providerPrefix.length);
+		}
 	}
 
-	if (!provider) provider = DEFAULT_PROVIDER;
 	if (!model) throw new Error("No model is active. Pass both provider and model to the subagent tool.");
+	if (!provider) throw new Error("No provider is active. Pass both provider and model to the subagent tool.");
 	return { provider, model };
 }
 
 interface ModelRegistryLike {
+	getProvider?: (provider: string) => unknown;
 	find?: (provider: string, modelId: string) => unknown;
 	getApiKeyAndHeaders?: (model: unknown) => Promise<{ ok: boolean; error?: string }>;
 	getApiKeyForProvider?: (provider: string) => Promise<string | undefined>;
