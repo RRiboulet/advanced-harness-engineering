@@ -959,7 +959,7 @@ test("overlayPathsFromRef checks out only specified paths from targetRef into wo
 test("summarize.mjs --compare aligns cells, detects regressions, computes deltas, and preserves --state", () => {
 	const resultsDir = makeTempDir("summarize-compare");
 	const summarizeCli = path.join(REPO_ROOT, "tools/bench/summarize.mjs");
-	const model = "dbx/model_service.models.1adp-gemini-4-hydrogen";
+	const model = "example/coding-model";
 	const encodedModel = encodeURIComponent(model);
 
 	const writeCell = (state: string, task: string, payload: Record<string, unknown>) => {
@@ -1189,7 +1189,7 @@ test("summarize.mjs --compare aligns cells, detects regressions, computes deltas
 test("summarize.mjs --compare reports zeroRegressionGate: false and exits non-zero when baseline cells are missing from changed", () => {
 	const resultsDir = makeTempDir("summarize-missing");
 	const summarizeCli = path.join(REPO_ROOT, "tools/bench/summarize.mjs");
-	const model = "dbx/model_service.models.1adp-gemini-4-hydrogen";
+	const model = "example/coding-model";
 	const encodedModel = encodeURIComponent(model);
 
 	try {
@@ -1245,7 +1245,7 @@ test("summarize.mjs --compare reports zeroRegressionGate: false and exits non-ze
 test("summarize.mjs --compare reports zeroRegressionGate: true when no regressions exist", () => {
 	const resultsDir = makeTempDir("summarize-pass");
 	const summarizeCli = path.join(REPO_ROOT, "tools/bench/summarize.mjs");
-	const model = "dbx/model_service.models.1adp-gemini-4-hydrogen";
+	const model = "example/coding-model";
 	const encodedModel = encodeURIComponent(model);
 
 	try {

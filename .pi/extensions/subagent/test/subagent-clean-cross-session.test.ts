@@ -22,8 +22,8 @@ function makeRecord(overrides: Partial<RunRecord> & { id: string; runDir: string
 	return {
 		task: "cross-session task",
 		cwd: "/tmp",
-		provider: "dbx",
-		model: "dbx/test",
+		provider: "example",
+		model: "example/test",
 		thinking: "medium",
 		tmuxSession: `pi-agent-${overrides.id.slice(0, 8)}`,
 		tmuxTarget: `pi-agent-${overrides.id.slice(0, 8)}:0.0`,

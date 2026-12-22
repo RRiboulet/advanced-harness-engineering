@@ -15,6 +15,7 @@ import os from "node:os";
 import { spawn } from "node:child_process";
 
 const BENCH_DIR = import.meta.dirname;
+const REPO_ROOT = path.resolve(BENCH_DIR, "../..");
 
 function usage() {
   return `usage: node tools/bench/devc-latency.mjs [options]
@@ -96,7 +97,7 @@ async function main() {
   const selected = scenarios.filter((scenario) => args.allowMutating || !scenario.mutating);
   if (args.dryRun) {
     for (const scenario of selected) {
-      console.log(`${scenario.id}\tdevc ${scenario.args.join(" ")}\truns=${args.runs ?? scenario.runs}\tcwd=${scenario.cwd ?? "/home/ubuntu"}`);
+      console.log(`${scenario.id}\tdevc ${scenario.args.join(" ")}\truns=${args.runs ?? scenario.runs}\tcwd=${scenario.cwd ?? REPO_ROOT}`);
     }
     const skipped = scenarios.length - selected.length;
     if (skipped > 0) console.log(`skipped ${skipped} mutating scenario(s); pass --allow-mutating to include them`);
@@ -106,7 +107,7 @@ async function main() {
   const results = [];
   for (const scenario of selected) {
     const runs = args.runs ?? scenario.runs ?? 1;
-    const cwd = scenario.cwd ?? "/home/ubuntu";
+    const cwd = scenario.cwd ?? REPO_ROOT;
     const timeoutMs = scenario.timeoutMs ?? 180000;
     const samples = [];
     const exitCodes = new Set();

@@ -57,7 +57,7 @@ Provides a run-scoped shared blackboard under `<git-common-dir>/pi-agents/worklo
 
 ## Package installation and container isolation
 
-- On a host working in this checkout, install by local path (`pi install /path/to/advanced-harness-engineering`), never `git:github-ct.int.automotive-wan.com/uih00686/advanced-harness-engineering`: project discovery and a git package both load `.pi/extensions`, causing duplicate tool registration errors.
+- On a host working in this checkout, install by local path (`pi install /path/to/advanced-harness-engineering`), never `git:github.com/RRiboulet/advanced-harness-engineering`: project discovery and a git package both load `.pi/extensions`, causing duplicate tool registration errors.
 - This repository's devcontainer uses a dedicated `PI_CODING_AGENT_DIR` on a private volume with no installed packages (`README.md` section "One copy of the extensions, never two").
 - Other project devcontainers bake this repo at a pinned tag under `/opt/pi-packages/advanced-harness-engineering` and point container settings there (tracked via `.devcontainer/pi-agent-setup.version`, Dockerfile `PI_AGENT_SETUP_TAG`, image label `org.advanced-harness-engineering.pi-package`, and `/opt/pi-packages/advanced-harness-engineering/.pi-agent-setup-tag`).
 

@@ -22,7 +22,7 @@ import { waitForRunStatus, withHarness } from "./lifecycle-harness.ts";
 const BASE_SPEC: ChildRpcLaunchSpec = {
 	mode: "standalone",
 	invocation: ["node", "/usr/lib/pi.js"],
-	provider: "dbx",
+	provider: "example",
 	model: "some/model",
 	thinking: "medium",
 	sessionDir: "/run/session",

@@ -80,7 +80,7 @@ async function startRuntimeHost(
 		sessionId: "delegation-runtime-test",
 		cwd,
 		trusted: options.trusted ?? true,
-		model: { provider: "dbx-claude", id: "model_service.models.1adp-opus-5-5" },
+		model: { provider: "example-anthropic", id: "frontier-model" },
 		modelRegistry: options.modelRegistry,
 		branch,
 	});
@@ -3281,7 +3281,7 @@ test("PR #22 hardening T01: hasPendingGate() matches !isCompletionGateSatisfied(
 			sessionId: "delegation-gate-parity",
 			cwd,
 			trusted: true,
-			model: { provider: "dbx-claude", id: "model_service.models.1adp-opus-5-5" },
+			model: { provider: "example-anthropic", id: "frontier-model" },
 			branch: [],
 		});
 		const runtime = registerDelegationRuntime(host.pi, { worker: false });
@@ -3797,7 +3797,7 @@ test("PR #22 review fix 3: checkRoleEnabled before session_start does not cache 
 			sessionId: "pre-session-start-check",
 			cwd,
 			trusted: true,
-			model: { provider: "dbx-claude", id: "model_service.models.1adp-opus-5-5" },
+			model: { provider: "example-anthropic", id: "frontier-model" },
 		});
 		orchestratorExtension(host.pi, { role: "parent" });
 

@@ -640,7 +640,7 @@ test("R6 adversarial: locked skill path normalization, grep/find globs, skills r
 			{ path: "../repo-dir", pattern: "best-of", glob: "**/SKILL.md" },
 			arenaLocked,
 			unlocked,
-			"/home/dev/work/repo-dir",
+			"/home/example/work/repo-dir",
 		),
 	);
 	// Empty-first-branch / empty-option brace expansions and fail-closed >128 brace cap
@@ -668,7 +668,7 @@ test("R6 adversarial: locked skill path normalization, grep/find globs, skills r
 	// Normal code searches must still remain allowed
 	assert.equal(detectLockedSkillAccess("glob", { path: ".", pattern: "*.ts" }, arenaLocked, unlocked), null);
 	assert.equal(detectLockedSkillAccess("glob", { path: ".", pattern: "*handoff*.ts" }, arenaLocked, unlocked), null);
-	assert.equal(detectLockedSkillAccess("grep", { path: "../repo-dir", pattern: "foo", glob: "*implement*.ts" }, arenaLocked, unlocked, "/home/dev/work/repo-dir"), null);
+	assert.equal(detectLockedSkillAccess("grep", { path: "../repo-dir", pattern: "foo", glob: "*implement*.ts" }, arenaLocked, unlocked, "/home/example/work/repo-dir"), null);
 });
 
 test("R8/AC8 adversarial: PI_ALLOW_CAPABILITIES is honored before UI prompt while respecting allowedCapabilities bounds", async () => {

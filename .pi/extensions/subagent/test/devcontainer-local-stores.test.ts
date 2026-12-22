@@ -73,8 +73,8 @@ test("existing credentials and catalogs survive repeated setup unchanged", (t) =
 	const auth = path.join(agentDir, "auth.json");
 	const modelsStore = path.join(agentDir, "models-store.json");
 	const models = path.join(agentDir, "models.json");
-	const authContent = '{"dbx":{"type":"api_key","key":"test-only"}}\n';
-	const storeContent = '{"dbx":{"models":[{"id":"test-model"}]}}\n';
+	const authContent = '{"example":{"type":"api_key","key":"test-only"}}\n';
+	const storeContent = '{"example":{"models":[{"id":"test-model"}]}}\n';
 	const modelsContent = '{"providers":{"test":{"models":[]}}}\n';
 	writeFileSync(auth, authContent);
 	writeFileSync(modelsStore, storeContent);

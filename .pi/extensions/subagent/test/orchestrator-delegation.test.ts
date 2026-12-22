@@ -131,7 +131,7 @@ async function startOrchestrator(
 		sessionId: "delegation-test",
 		cwd,
 		trusted: options.trusted ?? true,
-		model: options.model ?? { provider: "dbx-claude", id: "model_service.models.1adp-opus-5-5" },
+		model: options.model ?? { provider: "example-anthropic", id: "frontier-model" },
 		modelRegistry: options.modelRegistry,
 		exec: options.exec as never,
 		branch,
@@ -228,15 +228,15 @@ test("readDelegationConfig uses warn default and merges global, trusted project,
 				mode: "warn",
 				maxEditLines: 30,
 				roles: {
-					coder: { provider: "dbx-claude", model: "model_service.models.1adp-sonnet-5-5", thinking: "medium" },
+					coder: { provider: "example-anthropic", model: "sonnet-model", thinking: "medium" },
 				},
 			}),
 		);
 		const withGlobal = readDelegationConfig(projectDir, { trusted: true, agentDir, env: {} });
 		assert.equal(withGlobal.config.mode, "warn");
 		assert.equal(withGlobal.config.maxEditLines, 30);
-		assert.equal(withGlobal.config.roles.coder?.provider, "dbx-claude");
-		assert.equal(withGlobal.config.roles.coder?.model, "model_service.models.1adp-sonnet-5-5");
+		assert.equal(withGlobal.config.roles.coder?.provider, "example-anthropic");
+		assert.equal(withGlobal.config.roles.coder?.model, "sonnet-model");
 		assert.equal(withGlobal.config.roles.coder?.configuredByUser, true);
 		assert.equal(withGlobal.config.roles.coder?.inheritModel, false);
 		// Unmodified built-in role remains configuredByUser: false
@@ -475,7 +475,7 @@ test("classifyTurn classifies all 6 modes, strips !direct, and detects model men
 	assert.equal(notDirect.directBypass, false);
 });
 
-test("classifyTurn: removed internal model terms no longer trigger mention detection", () => {
+test("classifyTurn: unregistered terms do not trigger mention detection", () => {
 	const cfg = DEFAULT_DELEGATION_CONFIG;
 
 	// Retained terms still trigger detection.
@@ -488,20 +488,20 @@ test("classifyTurn: removed internal model terms no longer trigger mention detec
 	const gpt = classifyTurn("Use gpt-4 for this task", cfg);
 	assert.equal(gpt.promptHasModelMention, true, "gpt should still trigger");
 
-	// Removed internal terms must NOT trigger detection.
+	// Unregistered terms must NOT trigger detection.
 	// Note: avoid using the words "model" or "provider" in test strings
 	// since those are retained patterns.
-	const dbx = classifyTurn("Use dbx for this task", cfg);
-	assert.equal(dbx.promptHasModelMention, false, "dbx should NOT trigger");
+	const example = classifyTurn("Use example for this task", cfg);
+	assert.equal(example.promptHasModelMention, false, "example should NOT trigger");
 
-	const neon = classifyTurn("Route to neon for this", cfg);
-	assert.equal(neon.promptHasModelMention, false, "neon should NOT trigger");
+	const alternate = classifyTurn("Route to alternate for this", cfg);
+	assert.equal(alternate.promptHasModelMention, false, "alternate should NOT trigger");
 
-	const hydrogen = classifyTurn("Use hydrogen for coding", cfg);
-	assert.equal(hydrogen.promptHasModelMention, false, "hydrogen should NOT trigger");
+	const coding = classifyTurn("Use coding for this task", cfg);
+	assert.equal(coding.promptHasModelMention, false, "coding should NOT trigger");
 
-	const oneAdp = classifyTurn("Select 1adp variant for this", cfg);
-	assert.equal(oneAdp.promptHasModelMention, false, "1adp alone should NOT trigger");
+	const namespace = classifyTurn("Select namespace variant for this", cfg);
+	assert.equal(namespace.promptHasModelMention, false, "namespace alone should NOT trigger");
 });
 
 // --- 3. Discovery budget enforcement ---------------------------------------
@@ -1493,9 +1493,9 @@ test("subagent tool_call routes configured models in-place, guards explicit over
 				version: 1,
 				delegation: {
 					roles: {
-						explore: { provider: "dbx", model: "model_service.models.1adp-deepseek-4-1-flash" },
-						research: { provider: "dbx", model: "model_service.models.1adp-deepseek-4-1-flash" },
-						coder: { provider: "dbx", model: "model_service.models.1adp-gemini-4-hydrogen" },
+						explore: { provider: "example", model: "fast-model" },
+						research: { provider: "example", model: "fast-model" },
+						coder: { provider: "example", model: "coding-model" },
 					},
 				},
 			}),
@@ -1504,7 +1504,7 @@ test("subagent tool_call routes configured models in-place, guards explicit over
 		const host = await startOrchestrator(cwd, {
 			modelRegistry: {
 				getProviderAuthStatus: (provider: string) =>
-					provider === "dbx" ? { configured: true } : { configured: false },
+					provider === "example" ? { configured: true } : { configured: false },
 			},
 		});
 		await runPrompt(host, "Implement the feature");
@@ -1512,8 +1512,8 @@ test("subagent tool_call routes configured models in-place, guards explicit over
 		// Single-run explore role injects provider/model/thinking/tools
 		const exploreInput: Record<string, unknown> = { role: "explore", task: "find routes" };
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: exploreInput }), undefined);
-		assert.equal(exploreInput.provider, "dbx");
-		assert.equal(exploreInput.model, "model_service.models.1adp-deepseek-4-1-flash");
+		assert.equal(exploreInput.provider, "example");
+		assert.equal(exploreInput.model, "fast-model");
 		assert.equal(exploreInput.thinking, "medium");
 		assert.deepEqual(exploreInput.tools, ["read", "grep", "find", "ls", "bash"]);
 
@@ -1541,12 +1541,12 @@ test("subagent tool_call routes configured models in-place, guards explicit over
 		};
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: planInput }), undefined);
 		const tasks = planInput.tasks as Record<string, unknown>[];
-		assert.equal(tasks[0]?.provider, "dbx");
-		assert.equal(tasks[0]?.model, "model_service.models.1adp-deepseek-4-1-flash");
+		assert.equal(tasks[0]?.provider, "example");
+		assert.equal(tasks[0]?.model, "fast-model");
 		assert.equal(tasks[0]?.thinking, "low");
 		assert.deepEqual(tasks[0]?.tools, ["read", "grep", "find", "ls", "bash"]);
-		assert.equal(tasks[1]?.provider, "dbx");
-		assert.equal(tasks[1]?.model, "model_service.models.1adp-gemini-4-hydrogen");
+		assert.equal(tasks[1]?.provider, "example");
+		assert.equal(tasks[1]?.model, "coding-model");
 		assert.equal(tasks[1]?.thinking, "high");
 
 		// Unknown role rejected cleanly
@@ -1561,7 +1561,7 @@ test("subagent tool_call routes configured models in-place, guards explicit over
 		// Explicit provider/model with role denied when prompt has no model mention
 		const overrideRes = (await host.fire("tool_call", {
 			toolName: "subagent",
-			input: { role: "explore", provider: "dbx-claude", model: "model_service.models.1adp-opus-5-5", task: "search" },
+			input: { role: "explore", provider: "example-anthropic", model: "frontier-model", task: "search" },
 		})) as { block?: boolean; reason?: string } | undefined;
 		assert.equal(overrideRes?.block, true);
 		assert.match(overrideRes?.reason ?? "", /Omit provider\/model/);
@@ -1570,35 +1570,35 @@ test("subagent tool_call routes configured models in-place, guards explicit over
 		await runPrompt(host, "Use opus for explore on this search");
 		const allowedWithMention: Record<string, unknown> = {
 			role: "explore",
-			provider: "dbx-claude",
-			model: "model_service.models.1adp-opus-5-5",
+			provider: "example-anthropic",
+			model: "frontier-model",
 			task: "search",
 		};
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: allowedWithMention }), undefined);
-		assert.equal(allowedWithMention.provider, "dbx-claude");
-		assert.equal(allowedWithMention.model, "model_service.models.1adp-opus-5-5");
+		assert.equal(allowedWithMention.provider, "example-anthropic");
+		assert.equal(allowedWithMention.model, "frontier-model");
 
 		// Allowed when !direct AND role routing still resolves when provider/model omitted
 		await runPrompt(host, "!direct Run a check");
 		const directOverride: Record<string, unknown> = {
 			role: "explore",
-			provider: "dbx-claude",
-			model: "model_service.models.1adp-opus-5-5",
+			provider: "example-anthropic",
+			model: "frontier-model",
 			task: "search",
 		};
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: directOverride }), undefined);
 		const directRouted: Record<string, unknown> = { role: "explore", task: "search" };
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: directRouted }), undefined);
-		assert.equal(directRouted.provider, "dbx");
-		assert.equal(directRouted.model, "model_service.models.1adp-deepseek-4-1-flash");
+		assert.equal(directRouted.provider, "example");
+		assert.equal(directRouted.model, "fast-model");
 
 		// Role routing still resolves even when mode: "off"
 		await host.runCommand("delegation", "off");
 		await runPrompt(host, "Normal prompt");
 		const offRouted: Record<string, unknown> = { role: "coder", task: "write code" };
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: offRouted }), undefined);
-		assert.equal(offRouted.provider, "dbx");
-		assert.equal(offRouted.model, "model_service.models.1adp-gemini-4-hydrogen");
+		assert.equal(offRouted.provider, "example");
+		assert.equal(offRouted.model, "coding-model");
 	});
 });
 
@@ -2574,8 +2574,8 @@ test("Fix 3 (review): evaluateSubagentCall allows role + explicit provider/model
 
 	const coderInput: Record<string, unknown> = {
 		role: "coder",
-		provider: "dbx",
-		model: "model_service.models.1adp-gemini-4-hydrogen",
+		provider: "example",
+		model: "coding-model",
 		task: "implement ticket",
 	};
 
@@ -2597,8 +2597,8 @@ test("Fix 3 (review): evaluateSubagentCall allows role + explicit provider/model
 	// Role with tools default still patches missing tools while preserving explicit provider/model
 	const exploreInput: Record<string, unknown> = {
 		role: "explore",
-		provider: "dbx",
-		model: "model_service.models.1adp-gemini-4-neon",
+		provider: "example",
+		model: "alternate-model",
 		task: "triage",
 	};
 	const allowedExplore = evaluateSubagentCall(state, cfg, exploreInput, { allowExplicitModelOverride: true });
@@ -3543,11 +3543,11 @@ test("Worklog T04: configuring model on reviewer or security-reviewer defaults i
 				delegation: {
 					roles: {
 						reviewer: {
-							provider: "dbx-claude",
-							model: "model_service.models.1adp-opus-4-6",
+							provider: "example-anthropic",
+							model: "previous-frontier-model",
 						},
 						"security-reviewer": {
-							model: "model_service.models.1adp-opus-4-6",
+							model: "previous-frontier-model",
 						},
 					},
 				},
@@ -3556,10 +3556,10 @@ test("Worklog T04: configuring model on reviewer or security-reviewer defaults i
 
 		const read = readDelegationConfig(projectDir, { trusted: true, agentDir, env: {} });
 		assert.equal(read.config.roles.reviewer?.inheritModel, false);
-		assert.equal(read.config.roles.reviewer?.provider, "dbx-claude");
-		assert.equal(read.config.roles.reviewer?.model, "model_service.models.1adp-opus-4-6");
+		assert.equal(read.config.roles.reviewer?.provider, "example-anthropic");
+		assert.equal(read.config.roles.reviewer?.model, "previous-frontier-model");
 		assert.equal(read.config.roles["security-reviewer"]?.inheritModel, false);
-		assert.equal(read.config.roles["security-reviewer"]?.model, "model_service.models.1adp-opus-4-6");
+		assert.equal(read.config.roles["security-reviewer"]?.model, "previous-frontier-model");
 
 		const state = createDelegationState("review", read.config);
 		const evalReviewer = evaluateSubagentCall(state, read.config, {
@@ -3567,15 +3567,15 @@ test("Worklog T04: configuring model on reviewer or security-reviewer defaults i
 			task: "Review diff",
 		});
 		assert.equal(evalReviewer.allowed, true);
-		assert.equal(evalReviewer.patches[0]?.provider, "dbx-claude");
-		assert.equal(evalReviewer.patches[0]?.model, "model_service.models.1adp-opus-4-6");
+		assert.equal(evalReviewer.patches[0]?.provider, "example-anthropic");
+		assert.equal(evalReviewer.patches[0]?.model, "previous-frontier-model");
 
 		const evalSec = evaluateSubagentCall(state, read.config, {
 			role: "security-reviewer",
 			task: "Audit diff",
 		});
 		assert.equal(evalSec.allowed, true);
-		assert.equal(evalSec.patches[0]?.model, "model_service.models.1adp-opus-4-6");
+		assert.equal(evalSec.patches[0]?.model, "previous-frontier-model");
 
 		// Explicit inheritModel: true still opts into parent model inheritance
 		await writeFile(
@@ -3584,7 +3584,7 @@ test("Worklog T04: configuring model on reviewer or security-reviewer defaults i
 				delegation: {
 					roles: {
 						reviewer: {
-							model: "model_service.models.1adp-opus-4-6",
+							model: "previous-frontier-model",
 							inheritModel: true,
 						},
 					},
@@ -4722,7 +4722,7 @@ test("PR #22 Ticket 02: oracle spawns with zero baseline --skill flags, honors e
 				getBranch: () => [],
 				getLeafId: () => null,
 			},
-			model: { provider: "dbx", id: "parent/model" },
+			model: { provider: "example", id: "parent/model" },
 			ui: {
 				notify: () => undefined,
 				confirm: async () => true,
@@ -4828,8 +4828,8 @@ test("Ticket 02: RoleSpec.enabled defaults to true and merges across global and 
 			JSON.stringify({
 				roles: {
 					oracle: { enabled: false },
-					"custom-active": { provider: "dbx", model: "m1", description: "Custom active" },
-					"custom-disabled": { provider: "dbx", model: "m2", description: "Custom disabled", enabled: false },
+					"custom-active": { provider: "example", model: "m1", description: "Custom active" },
+					"custom-disabled": { provider: "example", model: "m2", description: "Custom disabled", enabled: false },
 				},
 			}),
 		);
@@ -5159,7 +5159,7 @@ test("PR #22 Ticket 01: mergeRoleOverride rejects reserved prototype keys and no
 				"constructor": { "enabled": false, "model": "evil" },
 				"prototype": { "enabled": false },
 				"Oracle": { "thinking": "low" },
-				"CustomRole": { "provider": "dbx", "model": "m1", "description": "Custom mixed" }
+				"CustomRole": { "provider": "example", "model": "m1", "description": "Custom mixed" }
 			}
 		}`;
 		await writeFile(path.join(agentDir, DELEGATION_CONFIG_BASENAME), rawJson, "utf8");
@@ -5182,7 +5182,7 @@ test("PR #22 Ticket 01: mergeRoleOverride rejects reserved prototype keys and no
 
 		// Mixed-case custom role is normalized to lowercase
 		assert.equal(Object.hasOwn(read.config.roles, "CustomRole"), false);
-		assert.equal(read.config.roles.customrole?.provider, "dbx");
+		assert.equal(read.config.roles.customrole?.provider, "example");
 		assert.equal(read.config.roles.customrole?.model, "m1");
 	});
 });

@@ -1,6 +1,6 @@
 # advanced-harness-engineering
 
-Harness engineering setup for the **`pi` coding agent**, hosted at `https://github-ct.int.automotive-wan.com/uih00686/advanced-harness-engineering`.
+Harness engineering setup for the **`pi` coding agent**, hosted at `https://github.com/RRiboulet/advanced-harness-engineering`.
 
 This repository provides **31 canonical Agent Skills** ([`skills/`](skills/)), **9 `pi` extensions** (`.pi/extensions/`), and devcontainer/worktree isolation tooling (`bin/`, [`.devcontainer/`](.devcontainer/devcontainer.json)).
 
@@ -14,10 +14,10 @@ Install the package either globally **or** project-locally (no `bash scripts/ins
 
 ```bash
 # Global install (available in all repos):
-pi install git:github-ct.int.automotive-wan.com/uih00686/advanced-harness-engineering
+pi install git:github.com/RRiboulet/advanced-harness-engineering
 
 # OR project-local install (inside one target repo only):
-pi install -l git:github-ct.int.automotive-wan.com/uih00686/advanced-harness-engineering
+pi install -l git:github.com/RRiboulet/advanced-harness-engineering
 ```
 
 > **Never mix user-level (`pi install ...`) and project-local (`pi install -l ...`) installs** of this package—`pi` loads both copies and exits on duplicate tool registration.
@@ -25,7 +25,7 @@ pi install -l git:github-ct.int.automotive-wan.com/uih00686/advanced-harness-eng
 ### With a local checkout (working on this repo)
 
 ```bash
-git clone https://github-ct.int.automotive-wan.com/uih00686/advanced-harness-engineering.git
+git clone https://github.com/RRiboulet/advanced-harness-engineering.git
 pi install /path/to/advanced-harness-engineering
 
 # Optional: install shared global skill routing instructions

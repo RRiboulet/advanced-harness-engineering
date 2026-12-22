@@ -62,7 +62,7 @@ function sandbox(): Sandbox {
 		JSON.stringify({
 			packages: ["/somewhere/else"],
 			theme: "seed-theme",
-			defaultProvider: "dbx",
+			defaultProvider: "example",
 			extensionChangelogVersions: { '{"source":"/somewhere/else"}': "0.0.0" },
 		}),
 	);
@@ -99,7 +99,7 @@ test("creates the per-project agent dir without packages and trusts the checkout
 	assert.equal(settings.packages, undefined, "a packages entry here recreates the worktree conflict");
 	assert.equal(settings.extensionChangelogVersions, undefined, "stale bookkeeping for a package that is not installed");
 	assert.equal(settings.theme, "seed-theme");
-	assert.equal(settings.defaultProvider, "dbx");
+	assert.equal(settings.defaultProvider, "example");
 
 	const auth = path.join(dir, "auth.json");
 	assert.equal(readFileSync(auth, "utf8"), '{"key":"seed"}\n');

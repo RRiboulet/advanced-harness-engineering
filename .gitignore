@@ -16,7 +16,7 @@ local.properties
 # Bench sessions are local transcripts, not results.
 tools/bench/results/**/sessions/
 
-# --- From agent-skills ---
+# --- Python and local artifacts ---
 *.py[cod]
 *.pyc
 __pycache__/

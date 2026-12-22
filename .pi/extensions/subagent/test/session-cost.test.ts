@@ -560,18 +560,18 @@ test("formatTokens and formatCwdForFooter match Pi built-in footer formatting", 
 	assert.equal(formatTokens(-5), "0");
 	assert.equal(formatTokens(Number.NaN), "0");
 
-	assert.equal(formatCwdForFooter("/home/dev", "/home/dev"), "~");
-	assert.equal(formatCwdForFooter("/home/dev/proj/sub", "/home/dev"), "~/proj/sub");
-	assert.equal(formatCwdForFooter("/home/dev2/proj", "/home/dev"), "/home/dev2/proj");
-	assert.equal(formatCwdForFooter("/tmp/work", "/home/dev"), "/tmp/work");
-	assert.equal(formatCwdForFooter("/home/dev/proj", ""), "/home/dev/proj");
+	assert.equal(formatCwdForFooter("/home/example", "/home/example"), "~");
+	assert.equal(formatCwdForFooter("/home/example/proj/sub", "/home/example"), "~/proj/sub");
+	assert.equal(formatCwdForFooter("/home/example2/proj", "/home/example"), "/home/example2/proj");
+	assert.equal(formatCwdForFooter("/tmp/work", "/home/example"), "/tmp/work");
+	assert.equal(formatCwdForFooter("/home/example/proj", ""), "/home/example/proj");
 });
 
 test("renderSessionCostFooterLines renders inline Σ$total on line 2 and preserves 2-to-3 line layout", () => {
 	const lines = renderSessionCostFooterLines(
 		{
-			cwd: "/home/dev/work",
-			home: "/home/dev",
+			cwd: "/home/example/work",
+			home: "/home/example",
 			branch: "feat/inline-cost",
 			sessionName: "my-session",
 			usage: {
@@ -585,7 +585,7 @@ test("renderSessionCostFooterLines renders inline Σ$total on line 2 and preserv
 			subagentCost: 3.578,
 			runCount: 4,
 			contextUsage: { tokens: 77_000, contextWindow: 1_000_000, percent: 7.7 },
-			model: { provider: "dbx-claude", id: "claude-opus", reasoning: true, contextWindow: 1_000_000 },
+			model: { provider: "example-anthropic", id: "claude-opus", reasoning: true, contextWindow: 1_000_000 },
 			thinkingLevel: "high",
 			availableProviderCount: 2,
 		},
@@ -595,19 +595,19 @@ test("renderSessionCostFooterLines renders inline Σ$total on line 2 and preserv
 	assert.equal(lines.length, 2, "must emit 2 lines when no extension statuses exist");
 	assert.equal(lines[0], "~/work (feat/inline-cost) • my-session");
 	assert.ok(lines[1]!.startsWith("↑158k ↓23k R970k CH96.1% $0.972 Σ$4.55 7.7%/1.0M"));
-	assert.ok(lines[1]!.endsWith("(dbx-claude) claude-opus • high"));
+	assert.ok(lines[1]!.endsWith("(example-anthropic) claude-opus • high"));
 	assert.equal(visibleWidth(lines[1]!), 120);
 
 	// Line 3 appears only when extensionStatuses is non-empty, sorted alphabetically and sanitized
 	const withStatuses = renderSessionCostFooterLines(
 		{
 			cwd: "/tmp/repo",
-			home: "/home/dev",
+			home: "/home/example",
 			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, latestCacheHitRate: undefined },
 			subagentCost: 0.33,
 			runCount: 1,
 			contextUsage: { tokens: null, contextWindow: 200_000, percent: null },
-			model: { provider: "dbx", id: "deepseek", reasoning: true },
+			model: { provider: "example", id: "deepseek", reasoning: true },
 			thinkingLevel: "off",
 			availableProviderCount: 1,
 			extensionStatuses: new Map([
@@ -635,13 +635,13 @@ test("renderSessionCostFooterLines applies warning/error context colors, dimming
 
 	const warnLines = renderSessionCostFooterLines(
 		{
-			cwd: "/home/dev/very/long/project/path",
-			home: "/home/dev",
+			cwd: "/home/example/very/long/project/path",
+			home: "/home/example",
 			usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, cost: 0, latestCacheHitRate: undefined },
 			subagentCost: 0,
 			runCount: 0,
 			contextUsage: { tokens: 750_000, contextWindow: 1_000_000, percent: 75.0 },
-			model: { provider: "dbx", id: "my-model", reasoning: false },
+			model: { provider: "example", id: "my-model", reasoning: false },
 			theme: ansiTheme,
 		},
 		90,
@@ -655,7 +655,7 @@ test("renderSessionCostFooterLines applies warning/error context colors, dimming
 	const errorLines = renderSessionCostFooterLines(
 		{
 			cwd: "/tmp",
-			home: "/home/dev",
+			home: "/home/example",
 			usage: { input: 500, output: 200, cacheRead: 0, cacheWrite: 0, cost: 1.25, latestCacheHitRate: undefined },
 			subagentCost: 0,
 			runCount: 0,
@@ -675,13 +675,13 @@ test("renderSessionCostFooterLines applies warning/error context colors, dimming
 	// Very narrow width truncates cleanly without throwing or exceeding width
 	const narrowLines = renderSessionCostFooterLines(
 		{
-			cwd: "/home/dev/some/deeply/nested/workspace/directory",
-			home: "/home/dev",
+			cwd: "/home/example/some/deeply/nested/workspace/directory",
+			home: "/home/example",
 			usage: { input: 158_000, output: 23_000, cacheRead: 970_000, cacheWrite: 5000, cost: 0.972, latestCacheHitRate: 96.1 },
 			subagentCost: 3.578,
 			runCount: 4,
 			contextUsage: { tokens: 77_000, contextWindow: 1_000_000, percent: 7.7 },
-			model: { provider: "dbx", id: "claude-opus", reasoning: true },
+			model: { provider: "example", id: "claude-opus", reasoning: true },
 			thinkingLevel: "high",
 			extensionStatuses: new Map([["a", "alpha beta gamma delta epsilon"]]),
 		},

@@ -69,7 +69,7 @@ function createTestHost(opts: {
 			getBranch: () => [],
 			getLeafId: () => null,
 		},
-		model: { provider: "dbx", id: "parent/model" },
+		model: { provider: "example", id: "parent/model" },
 		ui: {
 			notify: () => undefined,
 			confirm: async () => true,

@@ -117,7 +117,7 @@ function summarizeSingleState(state, resultsDir, outArg) {
   for (const row of rows) {
     const suite = row.suite ? `${row.suite.passed}/${row.suite.failed}${row.suite.green ? "" : " red"}` : "-";
     lines.push(
-      `| ${row.task} | ${row.model.replace("dbx/", "")} | ${row.wallS} | ${row.calls} | ${row.longestMs} | ${row.tokens} | ${row.errors} | ${row.passed ? "pass" : `FAIL${row.timedOut ? " (timeout)" : ""}`} | ${suite} |`,
+      `| ${row.task} | ${row.model} | ${row.wallS} | ${row.calls} | ${row.longestMs} | ${row.tokens} | ${row.errors} | ${row.passed ? "pass" : `FAIL${row.timedOut ? " (timeout)" : ""}`} | ${suite} |`,
     );
   }
   lines.push("");
@@ -334,7 +334,7 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
     else passText = `${fmtStagePass(b)} -> ${fmtStagePass(c)}`;
 
     lines.push(
-      `| ${row.task} | ${row.model.replace("dbx/", "")} | ${row.presence} | ${passText} | ${fmtPair(b?.wallS ?? null, c?.wallS ?? null, d?.wallS ?? null, 1)} | ${fmtPair(b?.tokens ?? null, c?.tokens ?? null, d?.tokens ?? null)} | ${fmtPair(b?.cost ?? null, c?.cost ?? null, d?.cost ?? null, 4)} | ${fmtPair(b?.orchestration.subagentSpawns ?? null, c?.orchestration.subagentSpawns ?? null, d?.subagentSpawns ?? null)} | ${fmtPair(b?.orchestration.subagentErrors ?? null, c?.orchestration.subagentErrors ?? null, d?.subagentErrors ?? null)} | ${fmtPair(b?.orchestration.delegationBlocks ?? null, c?.orchestration.delegationBlocks ?? null, d?.delegationBlocks ?? null)} |`,
+      `| ${row.task} | ${row.model} | ${row.presence} | ${passText} | ${fmtPair(b?.wallS ?? null, c?.wallS ?? null, d?.wallS ?? null, 1)} | ${fmtPair(b?.tokens ?? null, c?.tokens ?? null, d?.tokens ?? null)} | ${fmtPair(b?.cost ?? null, c?.cost ?? null, d?.cost ?? null, 4)} | ${fmtPair(b?.orchestration.subagentSpawns ?? null, c?.orchestration.subagentSpawns ?? null, d?.subagentSpawns ?? null)} | ${fmtPair(b?.orchestration.subagentErrors ?? null, c?.orchestration.subagentErrors ?? null, d?.subagentErrors ?? null)} | ${fmtPair(b?.orchestration.delegationBlocks ?? null, c?.orchestration.delegationBlocks ?? null, d?.delegationBlocks ?? null)} |`,
     );
   }
 
@@ -345,7 +345,7 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
     lines.push("None.");
   } else {
     for (const r of regressions) {
-      lines.push(`- \`${r.task}\` (${r.model.replace("dbx/", "")}): baseline=pass, changed=FAIL`);
+      lines.push(`- \`${r.task}\` (${r.model}): baseline=pass, changed=FAIL`);
     }
   }
 
@@ -356,7 +356,7 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
     lines.push("None.");
   } else {
     for (const m of missingChanged) {
-      lines.push(`- \`${m.task}\` (${m.model.replace("dbx/", "")}): baseline=pass, changed=MISSING`);
+      lines.push(`- \`${m.task}\` (${m.model}): baseline=pass, changed=MISSING`);
     }
   }
 

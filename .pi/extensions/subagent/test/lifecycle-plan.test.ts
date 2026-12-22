@@ -87,7 +87,7 @@ test("one fan-out launches every child with its own overrides and returns runs i
 	await withHarness({ maxConcurrent: "4" }, async (h) => {
 		const { plan, runs, text } = await callPlan(h, [
 			{ id: "alpha", task: "task alpha", cwd: ".pi", model: "model-a", thinking: "high" },
-			{ id: "beta", task: "task beta", provider: "dbx", model: "model-b", thinking: "low" },
+			{ id: "beta", task: "task beta", provider: "example", model: "model-b", thinking: "low" },
 		]);
 
 		assert.deepEqual(
@@ -102,7 +102,7 @@ test("one fan-out launches every child with its own overrides and returns runs i
 		assert.equal(runs[0].cwd, path.resolve(process.cwd(), ".pi"));
 		assert.equal(runs[0].model, "model-a");
 		assert.equal(runs[0].thinking, "high");
-		assert.equal(runs[1].provider, "dbx");
+		assert.equal(runs[1].provider, "example");
 		assert.equal(runs[1].model, "model-b");
 		assert.equal(runs[1].thinking, "low");
 		assert.equal(runs[0].planId, plan.id);
