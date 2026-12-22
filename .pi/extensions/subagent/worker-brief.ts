@@ -1,0 +1,301 @@
+/**
+ * Minimal standalone worker briefs (UCE-10).
+ *
+ * Authority comes only from the protected launch record, WorkerGrant, role
+ * ceiling, and selector/catalog inputs. Task text, workerInput, and inherited
+ * transcripts are data: they are never consulted for grants or scope. Transcript
+ * bytes remain in the existing handoff owner and are not copied into the brief.
+ */
+
+import {
+	redactSecrets,
+	sanitizeStructuredValue,
+	type AuthorizationContext,
+	type CapabilityCatalogSnapshot,
+	type ExactId,
+	type WorkerGrant,
+} from "../orchestrator/events.ts";
+
+export const WORKER_BRIEF_CONTRACT_VERSION = 1 as const;
+
+export type WorkerHandoffMode = "standalone" | "lineage" | "fork";
+export type RoleOperationCeiling = "read-only" | "ordinary" | "sensitive";
+
+export interface WorkerLaunchScope {
+	parentSessionId: ExactId;
+	workerId: ExactId;
+	runId: ExactId;
+	taskId: ExactId;
+	repoId: ExactId;
+}
+
+export interface InheritanceJustification extends WorkerLaunchScope {
+	justificationId: ExactId;
+	recordedBy: "user";
+	reason: string;
+}
+
+export interface WorkerBriefInput {
+	task: string;
+	/** Trusted launch record; must exactly match the protected grant. */
+	launch: WorkerLaunchScope;
+	artifactScope: readonly string[];
+	roleId: ExactId;
+	roleOperationCeiling: RoleOperationCeiling;
+	mode: AuthorizationContext["mode"];
+	catalog: CapabilityCatalogSnapshot;
+	grant: WorkerGrant;
+	/** Output of the eligible-skill selector, not worker-supplied authority. */
+	eligibleSkills: readonly ExactId[];
+	inputs: Record<string, unknown>;
+	completionCriteria: readonly string[];
+	verificationCriteria: readonly string[];
+	handoff?: {
+		mode: WorkerHandoffMode;
+		/** Untrusted and deliberately not copied into the brief. */
+		parentTranscript?: unknown;
+		justification?: InheritanceJustification;
+	};
+	/** Untrusted worker-controlled data; deliberately ignored in full. */
+	workerInput?: unknown;
+}
+
+export interface WorkerAuthorizationCeiling extends WorkerLaunchScope {
+	grantId: ExactId;
+	policyVersion: number;
+	catalogVersion: number;
+	duration: "once" | "session";
+	capabilities: readonly ExactId[];
+	tools: readonly ExactId[];
+	integrations: readonly ExactId[];
+	roleId: ExactId;
+	roleOperationCeiling: RoleOperationCeiling;
+	mode: AuthorizationContext["mode"];
+}
+
+export interface WorkerBrief {
+	contractVersion: typeof WORKER_BRIEF_CONTRACT_VERSION;
+	task: string;
+	repoScope: { repoId: ExactId; artifactScope: readonly string[] };
+	roleId: ExactId;
+	roleOperationCeiling: RoleOperationCeiling;
+	mode: AuthorizationContext["mode"];
+	grantedCapabilities: readonly ExactId[];
+	grantedTools: readonly ExactId[];
+	grantedIntegrations: readonly ExactId[];
+	eligibleSkills: readonly ExactId[];
+	inputs: Record<string, unknown>;
+	completionCriteria: readonly string[];
+	verificationCriteria: readonly string[];
+	authorizationCeiling: WorkerAuthorizationCeiling;
+	inheritance: {
+		mode: WorkerHandoffMode;
+		transcriptHandling: "none" | "separate";
+		justification?: InheritanceJustification;
+	};
+	authority: {
+		source: "protected-worker-grant";
+		briefGrants: false;
+		transcriptGrants: false;
+		workerInputIgnored: true;
+	};
+}
+
+const REQUIRED_FIELDS = [
+	"task",
+	"launch",
+	"artifactScope",
+	"roleId",
+	"roleOperationCeiling",
+	"mode",
+	"catalog",
+	"grant",
+	"eligibleSkills",
+	"inputs",
+	"completionCriteria",
+	"verificationCriteria",
+] as const;
+
+const AUTHORITY_INPUT_KEYS = new Set([
+	"capabilities",
+	"tools",
+	"integrations",
+	"skills",
+	"eligibleskills",
+	"repoid",
+	"runid",
+	"taskid",
+	"workerid",
+	"grant",
+	"role",
+	"roleid",
+	"mode",
+]);
+
+function cleanText(value: unknown, field: string, maxLength = 4_000): string {
+	if (typeof value !== "string") throw new Error(`Worker brief ${field} must be text`);
+	const cleaned = redactSecrets(value).trim();
+	if (!cleaned) throw new Error(`Worker brief ${field} must be non-empty`);
+	if (cleaned.length > maxLength) throw new Error(`Worker brief ${field} exceeds ${maxLength} characters`);
+	return cleaned;
+}
+
+function cleanList(value: unknown, field: string, options: { nonEmpty?: boolean; max?: number } = {}): string[] {
+	if (!Array.isArray(value)) throw new Error(`Worker brief ${field} must be an array`);
+	if (options.nonEmpty && value.length === 0) throw new Error(`Worker brief ${field} must be non-empty`);
+	const max = options.max ?? 64;
+	if (value.length > max) throw new Error(`Worker brief ${field} exceeds ${max} entries`);
+	return [
+		...new Set(value.map((entry, index) => cleanText(entry, `${field}[${index}]`, 2_000))),
+	];
+}
+
+function cleanLaunch(value: unknown): WorkerLaunchScope {
+	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Worker brief launch must be an object");
+	const launch = value as Record<string, unknown>;
+	return {
+		parentSessionId: cleanText(launch.parentSessionId, "launch.parentSessionId", 512),
+		workerId: cleanText(launch.workerId, "launch.workerId", 512),
+		runId: cleanText(launch.runId, "launch.runId", 512),
+		taskId: cleanText(launch.taskId, "launch.taskId", 512),
+		repoId: cleanText(launch.repoId, "launch.repoId", 512),
+	};
+}
+
+function validateGrantScope(launch: WorkerLaunchScope, grant: WorkerGrant): void {
+	for (const field of ["parentSessionId", "workerId", "runId", "taskId", "repoId"] as const) {
+		if (launch[field] !== grant[field]) throw new Error(`Worker grant scope mismatch: ${field}`);
+	}
+}
+
+function registeredIds(catalog: CapabilityCatalogSnapshot, kind: "capabilities" | "tools" | "integrations" | "repos"): Set<string> {
+	if (!catalog || !Array.isArray(catalog[kind])) throw new Error(`Worker brief catalog.${kind} must be an array`);
+	return new Set(catalog[kind].map((descriptor) => descriptor.id));
+}
+
+function validateCatalogScope(input: WorkerBriefInput, launch: WorkerLaunchScope): void {
+	const capabilities = registeredIds(input.catalog, "capabilities");
+	const tools = registeredIds(input.catalog, "tools");
+	const integrations = registeredIds(input.catalog, "integrations");
+	const repos = registeredIds(input.catalog, "repos");
+	for (const id of input.grant.capabilities) {
+		if (!capabilities.has(id)) throw new Error(`Worker grant capability is absent from the catalog: ${id}`);
+	}
+	for (const id of input.grant.tools) {
+		if (!tools.has(id)) throw new Error(`Worker grant tool is absent from the catalog: ${id}`);
+	}
+	for (const id of input.grant.integrations) {
+		if (!integrations.has(id)) throw new Error(`Worker grant integration is absent from the catalog: ${id}`);
+	}
+	if (!repos.has(launch.repoId)) throw new Error(`Worker launch repo is absent from the catalog: ${launch.repoId}`);
+}
+
+function cleanInputs(value: unknown): Record<string, unknown> {
+	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Worker brief inputs must be an object");
+	for (const key of Object.keys(value)) {
+		if (AUTHORITY_INPUT_KEYS.has(key.toLowerCase())) {
+			throw new Error(`Worker brief inputs cannot define authority: ${key}`);
+		}
+	}
+	const sanitized = sanitizeStructuredValue(value);
+	if (!sanitized || typeof sanitized !== "object" || Array.isArray(sanitized)) {
+		throw new Error("Worker brief inputs could not be sanitized");
+	}
+	return sanitized as Record<string, unknown>;
+}
+
+function cleanJustification(value: unknown, launch: WorkerLaunchScope): InheritanceJustification {
+	if (!value || typeof value !== "object" || Array.isArray(value)) {
+		throw new Error("lineage/fork inheritance requires a structured justification");
+	}
+	const candidate = value as Record<string, unknown>;
+	if (candidate.recordedBy !== "user") throw new Error("Inheritance justification recordedBy must be user");
+	const justification: InheritanceJustification = {
+		justificationId: cleanText(candidate.justificationId, "justification.justificationId", 512),
+		recordedBy: "user",
+		reason: cleanText(candidate.reason, "justification.reason", 2_000),
+		parentSessionId: cleanText(candidate.parentSessionId, "justification.parentSessionId", 512),
+		workerId: cleanText(candidate.workerId, "justification.workerId", 512),
+		runId: cleanText(candidate.runId, "justification.runId", 512),
+		taskId: cleanText(candidate.taskId, "justification.taskId", 512),
+		repoId: cleanText(candidate.repoId, "justification.repoId", 512),
+	};
+	for (const field of ["parentSessionId", "workerId", "runId", "taskId", "repoId"] as const) {
+		if (justification[field] !== launch[field]) throw new Error(`Inheritance justification scope mismatch: ${field}`);
+	}
+	return justification;
+}
+
+export function buildWorkerBrief(input: WorkerBriefInput): WorkerBrief {
+	if (!input || typeof input !== "object") throw new Error("Worker brief input must be an object");
+	for (const field of REQUIRED_FIELDS) {
+		if (!Object.hasOwn(input, field) || input[field] === undefined) throw new Error(`Missing worker brief field: ${field}`);
+	}
+	if (!input.grant || typeof input.grant !== "object") throw new Error("Worker brief grant must be an object");
+	const launch = cleanLaunch(input.launch);
+	validateGrantScope(launch, input.grant);
+	validateCatalogScope(input, launch);
+	if (!Number.isInteger(input.grant.policyVersion) || input.grant.policyVersion < 1) {
+		throw new Error("Worker grant policyVersion must be a positive integer");
+	}
+	if (input.grant.duration !== "once" && input.grant.duration !== "session") {
+		throw new Error("Worker grant duration must be once or session");
+	}
+	if (!["read-only", "ordinary", "sensitive"].includes(input.roleOperationCeiling)) {
+		throw new Error("Worker brief roleOperationCeiling is invalid");
+	}
+	if (!["auto", "plan", "implement", "review"].includes(input.mode)) throw new Error("Worker brief mode is invalid");
+
+	const handoffMode = input.handoff?.mode ?? "standalone";
+	if (!["standalone", "lineage", "fork"].includes(handoffMode)) throw new Error("Worker brief handoff mode is invalid");
+	const justification =
+		handoffMode === "standalone" ? undefined : cleanJustification(input.handoff?.justification, launch);
+	const capabilities = cleanList(input.grant.capabilities, "grant.capabilities");
+	const tools = cleanList(input.grant.tools, "grant.tools");
+	const integrations = cleanList(input.grant.integrations, "grant.integrations");
+	const authorizationCeiling: WorkerAuthorizationCeiling = {
+		...launch,
+		grantId: cleanText(input.grant.grantId, "grant.grantId", 512),
+		policyVersion: input.grant.policyVersion,
+		catalogVersion: input.catalog.catalogVersion,
+		duration: input.grant.duration,
+		capabilities,
+		tools,
+		integrations,
+		roleId: cleanText(input.roleId, "roleId", 512),
+		roleOperationCeiling: input.roleOperationCeiling,
+		mode: input.mode,
+	};
+	const brief: WorkerBrief = {
+		contractVersion: WORKER_BRIEF_CONTRACT_VERSION,
+		task: cleanText(input.task, "task"),
+		repoScope: {
+			repoId: launch.repoId,
+			artifactScope: cleanList(input.artifactScope, "artifactScope", { nonEmpty: true, max: 128 }),
+		},
+		roleId: authorizationCeiling.roleId,
+		roleOperationCeiling: input.roleOperationCeiling,
+		mode: input.mode,
+		grantedCapabilities: capabilities,
+		grantedTools: tools,
+		grantedIntegrations: integrations,
+		eligibleSkills: cleanList(input.eligibleSkills, "eligibleSkills"),
+		inputs: cleanInputs(input.inputs),
+		completionCriteria: cleanList(input.completionCriteria, "completionCriteria", { nonEmpty: true }),
+		verificationCriteria: cleanList(input.verificationCriteria, "verificationCriteria", { nonEmpty: true }),
+		authorizationCeiling,
+		inheritance: {
+			mode: handoffMode,
+			transcriptHandling: handoffMode === "standalone" ? "none" : "separate",
+			...(justification ? { justification } : {}),
+		},
+		authority: {
+			source: "protected-worker-grant",
+			briefGrants: false,
+			transcriptGrants: false,
+			workerInputIgnored: true,
+		},
+	};
+	// Last-mile redaction covers every free-text field, including justification.
+	return sanitizeStructuredValue(brief) as WorkerBrief;
+}

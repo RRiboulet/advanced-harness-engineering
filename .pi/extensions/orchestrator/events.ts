@@ -340,7 +340,7 @@ export {
 	type PolicySessionOptions,
 	type PolicyToolCallResult,
 } from "./policy.ts";
-export { ADVISOR_ENTRY_TYPE } from "./advisor.ts";
+export { ADVISOR_ENTRY_TYPE, redactSecrets, sanitizeStructuredValue } from "./advisor.ts";
 export { CapabilityRegistry, createCapabilityRegistry } from "./capability-registry.ts";
 export {
 	AUTHORIZATION_CONTRACT_VERSION,
@@ -363,6 +363,7 @@ export {
 	type RepoDescriptor,
 	type StructuredRejection,
 	type ToolDescriptor,
+	type WorkerGrant,
 } from "./authorization.ts";
 export {
 	CONTEXT_DELTA_KINDS,

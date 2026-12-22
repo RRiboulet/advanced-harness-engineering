@@ -45,6 +45,14 @@ import { readFile, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "@earendil-works/pi-coding-agent";
 
+export { buildWorkerBrief } from "./worker-brief.ts";
+export type {
+	InheritanceJustification,
+	WorkerBrief,
+	WorkerBriefInput,
+	WorkerLaunchScope,
+} from "./worker-brief.ts";
+
 /** Mirrors pi's `CURRENT_SESSION_VERSION`, which is exported from its entry point. */
 export const SESSION_VERSION = CURRENT_SESSION_VERSION;
 

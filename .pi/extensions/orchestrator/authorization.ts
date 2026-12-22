@@ -75,6 +75,20 @@ export interface AuthorizationDecision {
 	rejection?: StructuredRejection;
 }
 
+export interface WorkerGrant {
+	grantId: ExactId;
+	parentSessionId: ExactId;
+	workerId: ExactId;
+	runId: ExactId;
+	taskId: ExactId;
+	repoId: ExactId;
+	capabilities: readonly ExactId[];
+	tools: readonly ExactId[];
+	integrations: readonly ExactId[];
+	policyVersion: number;
+	duration: "once" | "session";
+}
+
 export interface AuthorizationApproval {
 	allowed: boolean;
 	/** Exact user-approval record ID, never a credential or invocation body. */
