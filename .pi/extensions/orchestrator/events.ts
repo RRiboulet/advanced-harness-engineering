@@ -342,6 +342,17 @@ export {
 } from "./policy.ts";
 export { ADVISOR_ENTRY_TYPE, redactSecrets, sanitizeStructuredValue } from "./advisor.ts";
 export { CapabilityRegistry, createCapabilityRegistry } from "./capability-registry.ts";
+export { createSkillRegistry } from "./skill-registry.ts";
+export type {
+	SkillDescriptor,
+	SkillEligibility,
+	SkillReferenceRejection,
+	SkillRegistry,
+	SkillSelectionContext,
+	SkillSelectionOptions,
+	SkillSelectionResult,
+	SkillTrigger,
+} from "./skill-registry.ts";
 export {
 	AUTHORIZATION_CONTRACT_VERSION,
 	createAuthorizationEngine,
