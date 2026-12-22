@@ -256,6 +256,59 @@ test("review 9: ambiguous decoded spans fail closed on any sensitive key", () =>
 	}
 });
 
+test("review 10: decoded nested assignments allow JSON whitespace before the separator", () => {
+	const cases = [
+		String.raw`{"detail":"\"pass\u0077ord\" :\"NEUTRAL_VALUE\"","safe":"keep"}`,
+		String.raw`{"detail":"\"pass\u0077ord\"\t:\"NEUTRAL_VALUE\"","safe":"keep"}`,
+		String.raw`{"detail":"\"pass\u0077ord\"\n:\"NEUTRAL_VALUE\"","safe":"keep"}`,
+		String.raw`{"detail":"\"pass\u0077ord\"\r:\"NEUTRAL_VALUE\"","safe":"keep"}`,
+		String.raw`{"detail":"\"pass\u0077ord\"\r\n:\"NEUTRAL_VALUE\"","safe":"keep"}`,
+	];
+	for (const text of cases) {
+		const redacted = redactSecrets(text);
+		const label = invocationLabel("bash", { command: text });
+		const persisted = JSON.stringify(sanitizeStructuredValue({ command: text }));
+		const input = { command: "npm test" };
+		const call = { tool: "bash", signature: loopSignature("bash", input), invocation: "npm test" };
+		const state = createLoopState();
+		recordCall(state, call);
+		recordResult(state, call, { isError: true, text });
+
+		for (const output of [redacted, label, persisted, JSON.stringify(state)]) {
+			assert.ok(!output.includes("NEUTRAL_VALUE"), `nested assignment leaked: ${text}\n${output}`);
+			assert.match(output, /\[redacted\]/u, text);
+			assert.match(output, /keep/u, `clean sibling was lost: ${text}\n${output}`);
+		}
+		assert.equal(redactSecrets(redacted), redacted, `redaction must be idempotent: ${text}`);
+	}
+});
+
+test("review 10: malformed encoded arrays have bounded scaling without hiding later credentials", () => {
+	const fragment = String.raw` [\u0041`;
+	const input = fragment.repeat(64 * 1024 / fragment.length) +
+		String.raw` {"password":"LATER_SECRET","safe":"keep"}`;
+	const started = performance.now();
+	const redacted = redactSecrets(input);
+	const elapsed = performance.now() - started;
+	assert.ok(!redacted.includes("LATER_SECRET"), "a valid credential after malformed prefixes leaked");
+	assert.match(redacted, /\[redacted\]/u);
+	assert.match(redacted, /"safe":"keep"/u, "the clean sibling after malformed prefixes was lost");
+	assert.ok(elapsed < 1_500, `64 KiB of malformed encoded arrays took ${elapsed.toFixed(1)}ms`);
+});
+
+test("review 11: mixed malformed and empty arrays do not rescan overlapping suffixes", () => {
+	const fragment = String.raw` [\u0041,[]`;
+	const input = fragment.repeat(64 * 1024 / fragment.length) +
+		String.raw` {"password":"LATER_SECRET","safe":"keep"}`;
+	const started = performance.now();
+	const redacted = redactSecrets(input);
+	const elapsed = performance.now() - started;
+	assert.ok(!redacted.includes("LATER_SECRET"), "a valid credential after mixed containers leaked");
+	assert.match(redacted, /\[redacted\]/u);
+	assert.match(redacted, /"safe":"keep"/u, "clean sibling after mixed containers was lost");
+	assert.ok(elapsed < LARGE_INPUT_BUDGET_MS, `64 KiB of mixed malformed/empty arrays took ${elapsed.toFixed(1)}ms`);
+});
+
 test("review 8: clean Unicode escapes without an assignment scan in linear time", () => {
 	const input = String.raw`{\"detail\":\"` +
 		String.raw`\u0041`.repeat(LARGE_INPUT_CHARS / 6) +

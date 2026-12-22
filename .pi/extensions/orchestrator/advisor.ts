@@ -219,7 +219,7 @@ export function isSensitiveKey(key: string): boolean {
 // every character of a long clean run makes this global scan quadratic. A key
 // immediately after a backslash remains a candidate because it may be shell-escaped.
 const ASSIGNMENT_CANDIDATE = new RegExp(
-	String.raw`(?:(?<=\\)(?=[^\\])|(?<![A-Za-z0-9_\\-]))(?:\\*["'])?${SENSITIVE_KEY_SOURCE}(?:\\*["'])?[ \t]*[:=][ \t]*`,
+	String.raw`(?:(?<=\\)(?=[^\\])|(?<![A-Za-z0-9_\\-]))(?:\\*["'])?${SENSITIVE_KEY_SOURCE}(?:\\*["'])?\s*[:=]\s*`,
 	"giu",
 );
 const KEY_CHAR = /[A-Za-z0-9_-]/u;
@@ -387,10 +387,9 @@ function assignmentAt(text: string, start: number): AssignmentMatch | null {
 		// Do not start in the middle of a larger key token.
 		return null;
 	}
-	while (text[cursor] === " " || text[cursor] === "\t") cursor += 1;
+	cursor = skipJsonWhitespace(text, cursor);
 	if (text[cursor] !== ":" && text[cursor] !== "=") return null;
-	cursor += 1;
-	while (text[cursor] === " " || text[cursor] === "\t") cursor += 1;
+	cursor = skipJsonWhitespace(text, cursor + 1);
 	return { start, key, valueStart: cursor };
 }
 
@@ -559,6 +558,10 @@ function primitiveValue(text: string, start: number): ParsedValue | null {
 			continue;
 		}
 		if (text[end] === "," || text[end] === "}" || text[end] === "]") break;
+		// Reject forbidden syntax as it is encountered. In particular, repeated
+		// malformed `[\\u....` prefixes must not each scan the remaining suffix
+		// before their backslash (or the next container opener) is noticed.
+		if (PRIMITIVE_FORBIDDEN.has(text[end]!)) return null;
 		end += 1;
 	}
 	let valueEnd = end;
@@ -680,8 +683,7 @@ function parseObject(text: string, start: number, depth: number): ParsedContaine
  * A comma can introduce another container in an array, whose own boundary is
  * checked independently.
  */
-function containerTailBoundary(text: string, end: number): boolean {
-	const endOfLine = lineEnd(text, end);
+function containerTailBoundary(text: string, end: number, endOfLine: number): boolean {
 	let cursor = end;
 	while (cursor < endOfLine) {
 		const char = text[cursor];
@@ -705,6 +707,19 @@ function containerTailBoundary(text: string, end: number): boolean {
 	return true;
 }
 
+/** Share physical line-end scans across monotonically advancing container tails. */
+function monotonicLineEndLookup(text: string): (start: number) => number {
+	let lineStart = 0;
+	let end = lineEnd(text, lineStart);
+	return (start) => {
+		while (start > end && end < text.length) {
+			lineStart = end + (text[end] === "\r" && text[end + 1] === "\n" ? 2 : 1);
+			end = lineEnd(text, lineStart);
+		}
+		return end;
+	};
+}
+
 /** Collect only fully parsed, unambiguously bounded containers. */
 function structuredRedactions(text: string): {
 	edits: RedactionEdit[];
@@ -714,16 +729,14 @@ function structuredRedactions(text: string): {
 	const edits: RedactionEdit[] = [];
 	const properties: JsonProperty[] = [];
 	const ranges: StructuredRange[] = [];
+	const lineEndAt = monotonicLineEndLookup(text);
 	let cursor = 0;
 	while (cursor < text.length) {
-		const objectStart = text.indexOf("{", cursor);
-		const arrayStart = text.indexOf("[", cursor);
-		const start = objectStart < 0
-			? arrayStart
-			: arrayStart < 0
-				? objectStart
-				: Math.min(objectStart, arrayStart);
-		if (start < 0) break;
+		// Discover either opener in one forward walk. Separate indexOf searches
+		// would both rescan the suffix whenever the nearer opener was malformed.
+		let start = cursor;
+		while (start < text.length && text[start] !== "{" && text[start] !== "[") start += 1;
+		if (start === text.length) break;
 		// A marker in ordinary prose/URL text is not an array container.  In
 		// particular, do not let its closing bracket make the suffix look like
 		// an ambiguous credential tail.
@@ -743,14 +756,16 @@ function structuredRedactions(text: string): {
 		edits.push(...parsed.edits);
 		properties.push(...parsed.properties);
 		ranges.push({ start, end: parsed.end });
-		const tailEnd = lineEnd(text, parsed.end);
 		const hasSensitiveValue = parsed.edits.length > 0 || parsed.properties.some((item) => isSensitiveKey(item.key));
-		if (hasSensitiveValue && !containerTailBoundary(text, parsed.end)) {
-			// Keep fields whose internal delimiters were proved, but do not
-			// retain an ambiguous suffix attached to the container.
-			edits.push({ start: parsed.end, end: tailEnd, replacement: "" });
-			cursor = tailEnd;
-			continue;
+		if (hasSensitiveValue) {
+			const tailEnd = lineEndAt(parsed.end);
+			if (!containerTailBoundary(text, parsed.end, tailEnd)) {
+				// Keep fields whose internal delimiters were proved, but do not
+				// retain an ambiguous suffix attached to the container.
+				edits.push({ start: parsed.end, end: tailEnd, replacement: "" });
+				cursor = tailEnd;
+				continue;
+			}
 		}
 		cursor = parsed.end;
 	}
