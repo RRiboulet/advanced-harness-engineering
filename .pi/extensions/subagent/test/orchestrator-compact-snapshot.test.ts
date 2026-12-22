@@ -6,8 +6,8 @@
 // alone. What the model loses is its own context, and the snapshot is the only
 // repair: one `orchestrator:compact-snapshot` custom message after a successful
 // compaction, no message when there is nothing to report, none after a failure,
-// and no `session_before_compact` handler anywhere — compaction itself stays
-// pi's.
+// and no custom compaction without an explicit pair — compaction itself stays
+// Pi's by default.
 //
 // The bound is tested twice on purpose: the pure builder's, so a huge input is
 // still bounded, and the wiring's, so the handler actually goes through it.
@@ -231,7 +231,7 @@ test("session_before_compact and session_compact handlers are registered", async
 	});
 });
 
-test("session_before_compact invokes the configured explore model with compact-snapshot state and records usage", async () => {
+test("session_before_compact invokes only the explicit compaction model with compact-snapshot state and records usage", async () => {
 	await withTempAgentDir(() => withTempDir(async (cwd) => {
 		const todosDir = path.join(cwd, "todos");
 		await mkdir(todosDir, { recursive: true });
@@ -293,6 +293,7 @@ test("session_before_compact invokes the configured explore model with compact-s
 
 			assert.deepEqual(findCalls, [{ provider: "example", id: "fast-model" }]);
 			assert.equal(completeCalls.length, 1);
+			assert.equal(completeCalls[0]!.model, fakeModel, "only the configured compaction model is completed");
 			const promptText = String(
 				(completeCalls[0]!.context as { messages: Array<{ content: Array<{ text: string }> }> }).messages[0]!.content[0]!.text,
 			);
@@ -350,6 +351,54 @@ test("session_before_compact leaves compaction to pi when no model is configured
 		});
 		assert.equal(result, undefined);
 		assert.equal(findCalled, false, "no provider-specific fallback may be selected implicitly");
+	}));
+});
+
+test("session_before_compact ignores an explicit explore role when no compaction pair is configured", async () => {
+	await withTempAgentDir(() => withTempDir(async (cwd) => {
+		await mkdir(path.join(cwd, ".pi"), { recursive: true });
+		await writeFile(
+			gateConfigPath(cwd),
+			JSON.stringify({
+				version: 1,
+				delegation: {
+					roles: { explore: { provider: "explore-provider", model: "explore-model" } },
+				},
+			}),
+		);
+		const findCalls: Array<{ provider: string; id: string }> = [];
+		let completeCalls = 0;
+		const host = await startHost({
+			cwd,
+			modelRegistry: {
+				find(provider: string, id: string) {
+					findCalls.push({ provider, id });
+					return { provider, id };
+				},
+				complete: async () => {
+					completeCalls += 1;
+					throw new Error("explore must not be used for compaction");
+				},
+			},
+		});
+		await host.fire("session_start", {});
+		const result = await host.fire("session_before_compact", {
+			type: "session_before_compact",
+			preparation: {
+				firstKeptEntryId: "entry-explore-role",
+				messagesToSummarize: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }],
+				turnPrefixMessages: [],
+				isSplitTurn: false,
+				tokensBefore: 10000,
+			},
+			branchEntries: [],
+			reason: "manual",
+			willRetry: false,
+			signal: new AbortController().signal,
+		});
+		assert.equal(result, undefined, "Pi built-in compaction proceeds without a custom target");
+		assert.deepEqual(findCalls, [], "the explicit explore role is not selected implicitly");
+		assert.equal(completeCalls, 0);
 	}));
 });
 

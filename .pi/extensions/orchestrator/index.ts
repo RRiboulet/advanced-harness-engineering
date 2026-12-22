@@ -542,7 +542,7 @@ export default function orchestratorExtension(
 
 	/**
 	 * Offload compaction summarization only to an explicitly configured
-	 * `compaction` or `explore` role model, incorporating active orchestrator state.
+	 * `compaction.provider`/`compaction.model` pair, incorporating active orchestrator state.
 	 * Without one, or on any failure (missing model, missing complete API, abort,
 	 * empty summary, or thrown error), return `undefined` so Pi's built-in
 	 * compaction proceeds.
