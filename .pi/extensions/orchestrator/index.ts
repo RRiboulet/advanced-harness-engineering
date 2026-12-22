@@ -252,7 +252,7 @@ export default function orchestratorExtension(
 	registerWorkspace(pi);
 	if (!worker) {
 		pi.on("input", async (event) => {
-			policy.handleInput(event, pi);
+			return policy.handleInput(event, pi);
 		});
 		// R6 skill locks and central R7 hard denies run FIRST so they always block
 		// immediately before delegation-runtime or the loop breaker.
@@ -720,6 +720,20 @@ ${conversationText}
 			// Pi replaced the conversation structure. Record that unavoidable rebuild
 			// before restoring a bounded snapshot as a new, deduplicated delta.
 			contextDeltas?.rebuild({ reason: "sdk-compaction" });
+			const currentSkillWorkflow = policy.getCurrentSkillWorkflow();
+			if (currentSkillWorkflow) {
+				emitDelta({
+					kind: "skill",
+					payload: {
+						skill: currentSkillWorkflow.skillId,
+						skillId: currentSkillWorkflow.skillId,
+						workflowId: currentSkillWorkflow.workflowId,
+						state: currentSkillWorkflow.state,
+						activatedBy: currentSkillWorkflow.activatedBy,
+						action: "compaction-restore",
+					},
+				});
+			}
 			const snapshot = await buildCurrentCompactSnapshot(ctx);
 			if (contextDeltas) {
 				if (!snapshot.empty) {

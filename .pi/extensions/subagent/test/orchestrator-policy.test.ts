@@ -9,6 +9,7 @@ import orchestratorExtension from "../../orchestrator/index.ts";
 import {
 	DEFAULT_USER_ONLY_SKILLS,
 	POLICY_SKILL_UNLOCK_ENTRY_TYPE,
+	POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
 	buildCapabilityPromptTitle,
 	createPolicySession,
 	detectHostIntegrityViolation,
@@ -164,7 +165,7 @@ test("policy: detectRequiredCapabilities classifies git:push, gh:write, env:depl
 
 // --- R6 / AC6: Runtime lock on disable-model-invocation: true skills --------
 
-test("R6/AC6: blocks direct and nested codemode reads/searches of user-only skills until unlocked by user input", async () => {
+test("R6/AC6: blocks direct and nested codemode reads/searches until explicit user workflow activation", async () => {
 	await withIsolatedPolicyEnv({}, async (cwd) => {
 		const host = await startParentHost(cwd, { hasUI: false });
 
@@ -203,20 +204,25 @@ test("R6/AC6: blocks direct and nested codemode reads/searches of user-only skil
 			undefined,
 		);
 
-		// Extension-sourced input must NOT unlock
-		await host.fire("input", { text: "/to-spec", source: "extension" });
+		// Extension-sourced input is handled and must NOT unlock or reach skill expansion.
+		const agentInput = await host.fire("input", { text: "/to-spec", source: "extension" });
+		assert.deepEqual(agentInput, { action: "handled" });
 		const stillBlocked = (await host.fire("tool_call", {
 			toolName: "read",
 			input: { path: "skills/to-spec/SKILL.md" },
 		})) as { block?: boolean } | undefined;
 		assert.equal(stillBlocked?.block, true);
 
-		// Explicit user input unlocks to-spec and persists entry
+		// Explicit user input activates one workflow and persists its exact scope.
 		await host.fire("input", { text: "/skill:to-spec build feature X", source: "interactive" });
-		assert.ok(
-			host.appended.some((e) => e.customType === POLICY_SKILL_UNLOCK_ENTRY_TYPE),
-			"expected skill unlock entry appended to branch",
-		);
+		const activation = host.appended.find((entry) => entry.customType === POLICY_SKILL_WORKFLOW_ENTRY_TYPE);
+		assert.ok(activation, "expected workflow activation entry appended to branch");
+		const data = activation.data as Record<string, unknown>;
+		assert.equal(data.skillId, "to-spec");
+		assert.equal(data.state, "active");
+		assert.equal(data.activatedBy, "user");
+		assert.match(String(data.workflowId), /^workflow:/);
+		assert.equal(host.appended.some((entry) => entry.customType === POLICY_SKILL_UNLOCK_ENTRY_TYPE), false);
 		assert.equal(
 			await host.fire("tool_call", {
 				toolName: "read",
@@ -228,7 +234,7 @@ test("R6/AC6: blocks direct and nested codemode reads/searches of user-only skil
 	});
 });
 
-test("R6/AC6: skill unlock state reconstructs across session_start and session_tree branch switches", async () => {
+test("R6/AC6: workflow state relocks on reconstruction and legacy history requires explicit resumption", async () => {
 	await withIsolatedPolicyEnv({}, async (cwd) => {
 		const branch: Record<string, unknown>[] = [];
 		const host = await startParentHost(cwd, { branch });
@@ -248,7 +254,7 @@ test("R6/AC6: skill unlock state reconstructs across session_start and session_t
 		})) as { block?: boolean } | undefined;
 		assert.equal(relocked?.block, true);
 
-		// Simulate reloading a branch that has the unlock entry
+		// Legacy unlocks remain visible history but provide no authority on restart.
 		branch.push({
 			type: "custom",
 			id: "u-1",
@@ -256,6 +262,36 @@ test("R6/AC6: skill unlock state reconstructs across session_start and session_t
 			data: { skill: "implement", at: Date.now() },
 		});
 		await host.fire("session_start", {});
+		const legacyBlocked = (await host.fire("tool_call", {
+			toolName: "read",
+			input: { path: "skills/implement/SKILL.md" },
+		})) as { block?: boolean } | undefined;
+		assert.equal(legacyBlocked?.block, true);
+		assert.equal(branch.some((entry) => entry.id === "u-1"), true, "legacy audit history was erased");
+
+		// Explicit user invocation creates a fresh workflow after the upgrade.
+		await host.fire("input", { text: "/implement explicit-reactivation", source: "interactive" });
+		const activation = host.appended.findLast(
+			(entry) => entry.customType === POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
+		);
+		const workflowId = String((activation?.data as Record<string, unknown>).workflowId);
+		assert.equal(
+			await host.fire("tool_call", { toolName: "read", input: { path: "skills/implement/SKILL.md" } }),
+			undefined,
+		);
+
+		// Even new active history grants nothing after a restart until the user resumes it.
+		await host.fire("session_start", {});
+		const restartedBlocked = (await host.fire("tool_call", {
+			toolName: "read",
+			input: { path: "skills/implement/SKILL.md" },
+		})) as { block?: boolean } | undefined;
+		assert.equal(restartedBlocked?.block, true);
+		const resumed = await host.fire("input", {
+			text: `/skill-workflow resume implement ${workflowId}`,
+			source: "interactive",
+		});
+		assert.deepEqual(resumed, { action: "handled" });
 		assert.equal(
 			await host.fire("tool_call", { toolName: "read", input: { path: "skills/implement/SKILL.md" } }),
 			undefined,

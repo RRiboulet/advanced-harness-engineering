@@ -9,6 +9,14 @@
 - **`arena` (ours)**: user-invoked (`/arena`, pi: `/skill:arena`) parallel runner that launches competing implementations in isolated worktrees and synthesizes or races to a verified winner.
 - **`prevent-recurrence` (ours)**: adapts the correction-to-check loop, ordered ladder (`architecture` -> `type` -> `lint` -> `test` -> `prose`), rule table, ratchet, and diagnostic rules from `pstack`'s `/correct`, plus the judgment boundary from `principle-encode-lessons-in-structure`, paired with `scripts/rule-table.mjs` and lint-locality checks. Model-invoked (and `/skill:prevent-recurrence` works); Python recipes live in `references/python.md` and JS/TS recipes in `references/js-ts.md`. It stops at the check, proof, and `AGENTS.md` row without starting a review or committing.
 
+## User-only skill workflow activation
+
+User-invoked skills keep their existing `/<name>` and `/skill:<name>` entry points. Explicit interactive or RPC user invocation activates only the named skill for one current workflow; agent/extension-sourced invocation is handled and denied. Ordinary turns and compaction retain that workflow, while another explicit skill invocation changes the current workflow scope without granting the previous skill access to the new one.
+
+The activation message names the exact `workflow:` ID. Use `/skill-workflow status` to inspect current and historical state, `/skill-workflow resume <skill> <workflow:ID>` for explicit resumption, and `/skill-workflow complete <skill> <workflow:ID>` or `/skill-workflow abandon <skill> <workflow:ID>` for terminal transitions. Completion and abandonment relock the skill. A later explicit `/skill:<name>` starts a fresh workflow; terminal workflow IDs cannot be resumed.
+
+Restart and branch reconstruction preserve audit history but grant no current activation. Legacy `orchestrator-policy-skill-unlock` entries are evidence only and require explicit user reactivation. Skill activation never grants a capability, tool, integration, repository, or worker authority. See the [unified capability execution contract](../specs/2026-12-22-unified-capability-execution-and-context-architecture.md) for the normative Q23 state machine.
+
 ## Repository overrides over adapted skill bodies
 
 Four repository rules override generic skill defaults (each skill notes this in place):

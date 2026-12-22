@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import * as path from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, InputEventResult } from "@earendil-works/pi-coding-agent";
 
 import {
 	createAuthorizationEngine,
@@ -28,6 +28,16 @@ import {
 } from "./capability-registry.ts";
 import type { ContextDeltaEmitter } from "./context-delta.ts";
 import {
+	LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE,
+	POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
+	SkillWorkflowStore,
+	isExplicitSkillUserSource,
+	parseSkillWorkflowCommand,
+	type SkillActivation,
+	type SkillWorkflowRecord,
+	type SkillWorkflowTransition,
+} from "./skill-workflow.ts";
+import {
 	createPolicyFileLoader,
 	defaultGlobalPolicyFile,
 	isPolicyFilePath,
@@ -36,7 +46,8 @@ import {
 	type PolicyFileLoader,
 } from "./policy-files.ts";
 
-export const POLICY_SKILL_UNLOCK_ENTRY_TYPE = "orchestrator-policy-skill-unlock";
+export const POLICY_SKILL_UNLOCK_ENTRY_TYPE = LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE;
+export { POLICY_SKILL_WORKFLOW_ENTRY_TYPE } from "./skill-workflow.ts";
 export const ALLOW_CAPABILITIES_ENV = "PI_ALLOW_CAPABILITIES";
 
 export const DEFAULT_USER_ONLY_SKILLS = [
@@ -80,6 +91,9 @@ export interface PolicySessionOptions {
 	emitDelta?: ContextDeltaEmitter;
 	/** Visible warning sink for ignored invalid/widening file constructs. */
 	onPolicyWarning?: (message: string) => void;
+	/** Deterministic test seams; production uses random workflow IDs and Date.now. */
+	createSkillWorkflowId?: () => string;
+	now?: () => number;
 	/** Shared typed registry and decision spy used by both parent and worker adapters. */
 	registry?: CapabilityRegistry;
 	onAuthorizationDecision?: (decision: AuthorizationDecision) => void;
@@ -94,7 +108,10 @@ export interface PolicySession {
 	reconstruct(
 		ctx: Pick<ExtensionContext, "cwd" | "sessionManager"> & Partial<Pick<ExtensionContext, "ui">>,
 	): void;
-	handleInput(event: { text?: unknown; source?: unknown }, pi: Pick<ExtensionAPI, "appendEntry">): void;
+	handleInput(
+		event: { text?: unknown; source?: unknown },
+		pi: Pick<ExtensionAPI, "appendEntry" | "sendMessage">,
+	): InputEventResult | undefined;
 	/** R6 (user-only skill locks) + R7 (host-integrity invariants). */
 	evaluateInvariants(event: Record<string, unknown>): PolicyToolCallResult | undefined;
 	/** R8 + R10 (interactive/headless capability consent). */
@@ -108,6 +125,8 @@ export interface PolicySession {
 	): Promise<PolicyToolCallResult | undefined>;
 	wasBlocked(event: object): boolean;
 	getUnlockedSkills(): ReadonlySet<string>;
+	getCurrentSkillWorkflow(): SkillActivation | undefined;
+	getSkillWorkflows(): readonly SkillActivation[];
 	getSessionCapabilities(): ReadonlySet<Capability>;
 	getAuthorizationDecisions(): readonly AuthorizationDecision[];
 	/** Reload versioned files at the public policy seam; production hooks call this automatically. */
@@ -165,19 +184,11 @@ export function parseUserSkillSlashCommand(text: string): string | null {
 }
 
 /**
- * Reconstruct unlocked user-only skills from the active session branch.
+ * Legacy unlock entries are audit evidence only. Current authority comes only
+ * from an explicit user transition in SkillWorkflowStore, never this history.
  */
-export function reconstructUnlockedSkills(branch: readonly unknown[]): Set<string> {
-	const unlocked = new Set<string>();
-	if (!Array.isArray(branch)) return unlocked;
-	for (const entry of branch) {
-		if (!isRecord(entry)) continue;
-		if (entry.type !== "custom" || entry.customType !== POLICY_SKILL_UNLOCK_ENTRY_TYPE) continue;
-		if (!isRecord(entry.data) || typeof entry.data.skill !== "string") continue;
-		const name = entry.data.skill.trim().toLowerCase();
-		if (name) unlocked.add(name);
-	}
-	return unlocked;
+export function reconstructUnlockedSkills(_branch: readonly unknown[]): Set<string> {
+	return new Set();
 }
 
 function collectPathStrings(input: Record<string, unknown>): string[] {
@@ -1270,7 +1281,10 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	const runId = policyId("run", `run:${actor}`);
 	const taskId = policyId("task", `task:${actor}`);
 	let userOnlySkills = discoverUserOnlySkills();
-	let unlockedSkills = new Set<string>();
+	const workflows = new SkillWorkflowStore({
+		...(options.createSkillWorkflowId ? { createWorkflowId: options.createSkillWorkflowId } : {}),
+		...(options.now ? { now: options.now } : {}),
+	});
 	let sessionCwd: string | undefined;
 	let sessionId = policyId("session", "session:unknown");
 	let repoId = policyId("repo", process.cwd());
@@ -1423,29 +1437,117 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		} catch {
 			branch = [];
 		}
-		unlockedSkills = reconstructUnlockedSkills(branch);
+		workflows.reconstruct(branch);
 		sessionCapabilities.clear();
 		sessionRules.length = 0;
 	};
 
+	const sendWorkflowMessage = (
+		pi: Pick<ExtensionAPI, "appendEntry" | "sendMessage">,
+		content: string,
+	): void => {
+		try {
+			pi.sendMessage?.(
+				{ customType: "orchestrator-skill-workflow", content: redactSecrets(content), display: true },
+				{ triggerTurn: false },
+			);
+		} catch {
+			// Status delivery is diagnostic; the persisted transition remains authoritative.
+		}
+	};
+
+	const workflowCommit = (
+		pi: Pick<ExtensionAPI, "appendEntry" | "sendMessage">,
+	): ((record: SkillWorkflowRecord) => void) => {
+		return (record) => pi.appendEntry?.(POLICY_SKILL_WORKFLOW_ENTRY_TYPE, record);
+	};
+
+	const emitWorkflowTransition = (transition: SkillWorkflowTransition): void => {
+		if (!transition.changed || !transition.activation || !transition.record) return;
+		const activation = transition.activation;
+		options.emitDelta?.({
+			kind: "skill",
+			payload: {
+				skill: activation.skillId,
+				skillId: activation.skillId,
+				workflowId: activation.workflowId,
+				state: activation.state,
+				activatedBy: activation.activatedBy,
+				action: transition.record.action,
+			},
+		});
+	};
+
+	const activationMessage = (transition: SkillWorkflowTransition): string => {
+		const activation = transition.activation;
+		if (!activation) return transition.rejection?.remedy ?? "No skill workflow authority changed.";
+		if (activation.state !== "active") {
+			return `Skill workflow ${activation.workflowId} for ${activation.skillId} is ${activation.state}; the skill is relocked.`;
+		}
+		return [
+			`Skill workflow ${activation.workflowId} is active for ${activation.skillId} only.`,
+			`Complete: /skill-workflow complete ${activation.skillId} ${activation.workflowId}`,
+			`Abandon: /skill-workflow abandon ${activation.skillId} ${activation.workflowId}`,
+		].join("\n");
+	};
+
+	const workflowStatus = (): string => {
+		const current = workflows.getCurrentSkillWorkflow();
+		const records = workflows.getSkillWorkflows();
+		const lines = [
+			current
+				? `Current: ${current.skillId} ${current.workflowId} (${current.state})`
+				: "No current skill workflow. Historical entries grant no access.",
+		];
+		for (const record of records.slice(-16)) {
+			lines.push(`- ${record.skillId} ${record.workflowId}: ${record.state}`);
+		}
+		lines.push("User activation: /skill:<name>. Explicit resumption: /skill-workflow resume <skill> <workflow:ID>.");
+		return lines.join("\n");
+	};
+
 	const handleInput = (
 		event: { text?: unknown; source?: unknown },
-		pi: Pick<ExtensionAPI, "appendEntry">,
-	): void => {
-		if (event.source === "extension") return;
+		pi: Pick<ExtensionAPI, "appendEntry" | "sendMessage">,
+	): InputEventResult | undefined => {
 		const text = typeof event.text === "string" ? event.text : "";
-		const skill = parseUserSkillSlashCommand(text);
-		if (!skill || !userOnlySkills.has(skill)) return;
-		const changed = !unlockedSkills.has(skill);
-		unlockedSkills.add(skill);
-		pi.appendEntry?.(POLICY_SKILL_UNLOCK_ENTRY_TYPE, { skill, at: Date.now() });
-		if (changed) {
-			options.emitDelta?.({
-				kind: "skill",
-				deltaId: `skill:${skill}:user-active`,
-				payload: { skill, state: "active", activatedBy: "user" },
-			});
+		const command = parseSkillWorkflowCommand(text);
+		if (command) {
+			// Handled prevents both command execution and any subsequent skill expansion
+			// when the source is an agent/extension rather than the explicit user.
+			if (!isExplicitSkillUserSource(event.source)) return { action: "handled" };
+			if (command.type === "invalid") {
+				sendWorkflowMessage(pi, command.remedy);
+				return { action: "handled" };
+			}
+			if (command.type === "status") {
+				sendWorkflowMessage(pi, workflowStatus());
+				return { action: "handled" };
+			}
+			const commit = workflowCommit(pi);
+			const transition =
+				command.type === "resume"
+					? workflows.resume(command.skillId, command.workflowId, event.source, commit)
+					: command.type === "complete"
+						? workflows.complete(command.skillId, command.workflowId, event.source, commit)
+						: workflows.abandon(command.skillId, command.workflowId, event.source, commit);
+			emitWorkflowTransition(transition);
+			sendWorkflowMessage(pi, transition.rejection?.remedy ?? activationMessage(transition));
+			return { action: "handled" };
 		}
+
+		const skill = parseUserSkillSlashCommand(text);
+		if (!skill || !userOnlySkills.has(skill)) return undefined;
+		if (!isExplicitSkillUserSource(event.source)) return { action: "handled" };
+		const transition = workflows.activate(skill, event.source, workflowCommit(pi));
+		emitWorkflowTransition(transition);
+		if (transition.rejection) {
+			sendWorkflowMessage(pi, transition.rejection.remedy);
+			return { action: "handled" };
+		}
+		if (transition.changed) sendWorkflowMessage(pi, activationMessage(transition));
+		// Explicit user invocation continues to Pi's normal /skill: expansion.
+		return undefined;
 	};
 
 	const block = (event: Record<string, unknown>, reason: string): PolicyToolCallResult => {
@@ -1541,11 +1643,12 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			);
 		}
 
-		const lockedSkill = detectLockedSkillAccess(toolName, event.input, userOnlySkills, unlockedSkills, sessionCwd);
+		const currentUnlockedSkills = workflows.getUnlockedSkills();
+		const lockedSkill = detectLockedSkillAccess(toolName, event.input, userOnlySkills, currentUnlockedSkills, sessionCwd);
 		if (lockedSkill) {
 			return block(
 				event,
-				`Skill "${lockedSkill}" is user-only (disable-model-invocation: true) and locked for this session. Do not read or invoke it directly; suggest that the user run \`/skill:${lockedSkill}\` instead.`,
+				`Skill "${lockedSkill}" is user-only (disable-model-invocation: true) and locked outside its current workflow. Do not read or invoke it directly; ask the user to run \`/skill:${lockedSkill}\` or check \`/skill-workflow status\`.`,
 			);
 		}
 
@@ -1726,7 +1829,9 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		evaluateCapabilities,
 		evaluateToolCall,
 		wasBlocked: (event: object) => blockedEvents.has(event),
-		getUnlockedSkills: () => new Set(unlockedSkills),
+		getUnlockedSkills: () => workflows.getUnlockedSkills(),
+		getCurrentSkillWorkflow: () => workflows.getCurrentSkillWorkflow(),
+		getSkillWorkflows: () => workflows.getSkillWorkflows(),
 		getSessionCapabilities: () => new Set(sessionCapabilities),
 		getAuthorizationDecisions: () => engine.getDecisions(),
 		reloadPolicy,

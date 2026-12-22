@@ -358,6 +358,24 @@ export {
 	type RepoPolicyContext,
 } from "./policy-files.ts";
 export { createSkillRegistry } from "./skill-registry.ts";
+export {
+	LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE,
+	POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
+	SKILL_WORKFLOW_CONTRACT_VERSION,
+	SkillWorkflowStore,
+	isExplicitSkillUserSource,
+	parseSkillWorkflowCommand,
+	reconstructSkillWorkflows,
+	type SkillActivation,
+	type SkillWorkflowAction,
+	type SkillWorkflowCommand,
+	type SkillWorkflowCommit,
+	type SkillWorkflowRecord,
+	type SkillWorkflowRejection,
+	type SkillWorkflowState,
+	type SkillWorkflowStoreOptions,
+	type SkillWorkflowTransition,
+} from "./skill-workflow.ts";
 export type {
 	SkillDescriptor,
 	SkillEligibility,
