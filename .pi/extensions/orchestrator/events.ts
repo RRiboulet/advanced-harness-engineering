@@ -341,6 +341,29 @@ export {
 	type PolicyToolCallResult,
 } from "./policy.ts";
 export { ADVISOR_ENTRY_TYPE } from "./advisor.ts";
+export { CapabilityRegistry, createCapabilityRegistry } from "./capability-registry.ts";
+export {
+	AUTHORIZATION_CONTRACT_VERSION,
+	createAuthorizationEngine,
+	type AuthorizationApproval,
+	type AuthorizationContext,
+	type AuthorizationDecision,
+	type AuthorizationEngine,
+	type AuthorizationEngineOptions,
+	type AuthorizeOptions,
+	type CapabilityCatalogSnapshot,
+	type CapabilityDescriptor,
+	type DispatchRequest,
+	type DispatchResult,
+	type ExactId,
+	type IntegrationDescriptor,
+	type OperationClass,
+	type OperationClassification,
+	type PermissionRule,
+	type RepoDescriptor,
+	type StructuredRejection,
+	type ToolDescriptor,
+} from "./authorization.ts";
 export {
 	CONTEXT_DELTA_KINDS,
 	registerContextDeltaRuntime,
