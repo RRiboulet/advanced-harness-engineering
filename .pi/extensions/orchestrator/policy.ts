@@ -18,6 +18,7 @@ import {
 	type AuthorizationDecision,
 	type AuthorizationEngine,
 	type PermissionRule,
+	type PolicyFileFailure,
 } from "./authorization.ts";
 import { redactSecrets } from "./advisor.ts";
 import {
@@ -26,6 +27,14 @@ import {
 	type CapabilityRegistry,
 } from "./capability-registry.ts";
 import type { ContextDeltaEmitter } from "./context-delta.ts";
+import {
+	createPolicyFileLoader,
+	defaultGlobalPolicyFile,
+	isPolicyFilePath,
+	resolveRepoPolicyContext,
+	sessionPolicyFile,
+	type PolicyFileLoader,
+} from "./policy-files.ts";
 
 export const POLICY_SKILL_UNLOCK_ENTRY_TYPE = "orchestrator-policy-skill-unlock";
 export const ALLOW_CAPABILITIES_ENV = "PI_ALLOW_CAPABILITIES";
@@ -69,6 +78,8 @@ export interface PolicySessionOptions {
 	getAllowCapabilitiesEnv?: () => string | undefined;
 	/** Model-facing notification only; policy state remains in this session. */
 	emitDelta?: ContextDeltaEmitter;
+	/** Visible warning sink for ignored invalid/widening file constructs. */
+	onPolicyWarning?: (message: string) => void;
 	/** Shared typed registry and decision spy used by both parent and worker adapters. */
 	registry?: CapabilityRegistry;
 	onAuthorizationDecision?: (decision: AuthorizationDecision) => void;
@@ -80,7 +91,9 @@ export interface PolicySessionOptions {
 }
 
 export interface PolicySession {
-	reconstruct(ctx: Pick<ExtensionContext, "cwd" | "sessionManager">): void;
+	reconstruct(
+		ctx: Pick<ExtensionContext, "cwd" | "sessionManager"> & Partial<Pick<ExtensionContext, "ui">>,
+	): void;
 	handleInput(event: { text?: unknown; source?: unknown }, pi: Pick<ExtensionAPI, "appendEntry">): void;
 	/** R6 (user-only skill locks) + R7 (host-integrity invariants). */
 	evaluateInvariants(event: Record<string, unknown>): PolicyToolCallResult | undefined;
@@ -97,6 +110,8 @@ export interface PolicySession {
 	getUnlockedSkills(): ReadonlySet<string>;
 	getSessionCapabilities(): ReadonlySet<Capability>;
 	getAuthorizationDecisions(): readonly AuthorizationDecision[];
+	/** Reload versioned files at the public policy seam; production hooks call this automatically. */
+	reloadPolicy(): void;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1261,6 +1276,12 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	let repoId = policyId("repo", process.cwd());
 	let executionCounter = 0;
 	let reconstructionGeneration = 0;
+	let fallbackPolicyVersion = 1;
+	let policyLoader: PolicyFileLoader | undefined;
+	let loadedFileRules: PermissionRule[] = [];
+	let policyFilePaths: string[] = [];
+	let policyResolutionFailure: PolicyFileFailure | undefined;
+	let notifyPolicyWarning: ((message: string) => void) | undefined;
 	const sessionCapabilities = new Set<Capability>();
 	const sessionRules: PermissionRule[] = [];
 	const blockedEvents = new WeakSet<object>();
@@ -1300,19 +1321,100 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		register("host:socket-chmod", "hard-denied", toolId, "local");
 		register("host:destructive-root", "hard-denied", toolId, "local");
 	}
+	for (const toolId of ["bash", "powershell", "write", "edit"]) {
+		register("host:policy-file", "hard-denied", toolId, registry.getTool(toolId)?.integrationId ?? "local");
+	}
 	const engine: AuthorizationEngine = createAuthorizationEngine(registry, {
 		onDecision: options.onAuthorizationDecision,
-		getTrustedRules: () => sessionRules,
+		getTrustedRules: () => [...loadedFileRules, ...sessionRules],
+		getPolicyFailures: () => [
+			...(policyLoader?.snapshot.failures ?? []),
+			...(policyResolutionFailure ? [policyResolutionFailure] : []),
+		],
 	});
 
-	const reconstruct = (ctx: Pick<ExtensionContext, "cwd" | "sessionManager">): void => {
+	const warnPolicy = (message: string): void => {
+		const safe = redactSecrets(message);
+		try {
+			options.onPolicyWarning?.(safe);
+			notifyPolicyWarning?.(safe);
+		} catch {
+			// Warning sinks are diagnostic and never decide authorization.
+		}
+	};
+
+	const reloadPolicy = (): void => {
+		if (!policyLoader) return;
+		try {
+			const snapshot = policyLoader.reload();
+			loadedFileRules = [...snapshot.rules];
+			policyFilePaths = [...snapshot.filePaths];
+			policyResolutionFailure = undefined;
+		} catch (error) {
+			loadedFileRules = [];
+			policyResolutionFailure = {
+				ruleId: `policy-file:repo:${policyId("path", policyFilePaths.join("\n"))}`,
+				code: "policy-invalid",
+				source: "permission",
+				decidedBy: "repo",
+				retryable: false,
+				remedy: `Reload a valid versioned policy after repairing the repository policy file. ${redactSecrets(error instanceof Error ? error.message : String(error))}`,
+				equivalenceKey: "policy-file:repo:reload",
+			};
+			warnPolicy(policyResolutionFailure.remedy);
+		}
+	};
+
+	const reconstruct = (
+		ctx: Pick<ExtensionContext, "cwd" | "sessionManager"> & Partial<Pick<ExtensionContext, "ui">>,
+	): void => {
 		reconstructionGeneration += 1;
+		fallbackPolicyVersion += 1;
 		sessionCwd = ctx.cwd;
 		repoId = policyId("repo", ctx.cwd);
+		policyLoader = undefined;
+		loadedFileRules = [];
+		policyResolutionFailure = undefined;
+		notifyPolicyWarning = (message) => ctx.ui?.notify?.(message, "warning");
+		let sessionFile: string | undefined;
 		try {
 			sessionId = policyId("session", ctx.sessionManager?.getSessionId?.() || "session:unknown");
+			sessionFile = ctx.sessionManager?.getSessionFile?.();
 		} catch {
 			sessionId = policyId("session", "session:unknown");
+		}
+		policyFilePaths = [
+			defaultGlobalPolicyFile(),
+			path.join(ctx.cwd, ".pi", "permissions.json"),
+			...(sessionFile ? [sessionPolicyFile(sessionFile)] : []),
+		];
+		try {
+			const repo = resolveRepoPolicyContext(ctx.cwd);
+			repoId = repo.id;
+			if (!registry.getRepo(repo.id)) {
+				registry.registerRepo({ id: repo.id, activation: "Review the exact repository rule with /permissions." });
+			}
+			policyLoader = createPolicyFileLoader({
+				registry,
+				repo: { id: repo.id, filePath: repo.filePath },
+				globalFile: defaultGlobalPolicyFile(),
+				...(sessionFile ? { sessionFile: sessionPolicyFile(sessionFile) } : {}),
+				onWarning: warnPolicy,
+			});
+			reloadPolicy();
+		} catch (error) {
+			policyLoader = undefined;
+			loadedFileRules = [];
+			policyResolutionFailure = {
+				ruleId: `policy-file:repo:${policyId("path", ctx.cwd)}`,
+				code: "policy-invalid",
+				source: "permission",
+				decidedBy: "repo",
+				retryable: false,
+				remedy: `Resolve the canonical repository and repair its versioned policy file before reloading. ${redactSecrets(error instanceof Error ? error.message : String(error))}`,
+				equivalenceKey: "policy-file:repo:identity",
+			};
+			warnPolicy(policyResolutionFailure.remedy);
 		}
 		userOnlySkills = discoverUserOnlySkills(ctx.cwd);
 		let branch: readonly unknown[] = [];
@@ -1401,14 +1503,43 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			toolId: policyId("tool", toolName),
 			integrationId: policyId("integration", integrationOverride ?? integrationForTool(toolName)),
 			...(parentToolCallId ? { parentToolCallId } : {}),
-			policyVersion: options.policyVersion ?? 1,
+			policyVersion: options.policyVersion ?? policyLoader?.snapshot.version ?? fallbackPolicyVersion,
 			catalogVersion: registry.catalogVersion,
 		};
 	};
 
+	const policyMutationTarget = (event: Record<string, unknown>, toolName: string): string | null => {
+		if (policyFilePaths.length === 0) return null;
+		const cwd = sessionCwd ?? process.cwd();
+		if (toolName === "write" || toolName === "edit") {
+			for (const candidate of collectPathStrings(isRecord(event.input) ? event.input : {})) {
+				if (isPolicyFilePath(candidate, policyFilePaths, cwd)) return candidate;
+			}
+			return null;
+		}
+		if (toolName !== "bash" && toolName !== "powershell") return null;
+		const command = isRecord(event.input) && typeof event.input.command === "string" ? event.input.command : "";
+		if (!command) return null;
+		for (const file of policyFilePaths) {
+			if (command.includes(file) || command.includes(path.basename(file))) return file;
+		}
+		return null;
+	};
+
 	const evaluateInvariants = (event: Record<string, unknown>): PolicyToolCallResult | undefined => {
+		reloadPolicy();
 		const toolName = typeof event.toolName === "string" ? event.toolName : "";
 		if (!toolName) return undefined;
+
+		const policyTarget = policyMutationTarget(event, toolName);
+		if (policyTarget) {
+			const decision = engine.authorize(contextFor(event), "host:policy-file");
+			return blockDecision(
+				event,
+				decision,
+				`Policy file "${redactSecrets(policyTarget)}" is trusted-user only; agents cannot grant, delete, reset, or override it. `,
+			);
+		}
 
 		const lockedSkill = detectLockedSkillAccess(toolName, event.input, userOnlySkills, unlockedSkills, sessionCwd);
 		if (lockedSkill) {
@@ -1598,5 +1729,6 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		getUnlockedSkills: () => new Set(unlockedSkills),
 		getSessionCapabilities: () => new Set(sessionCapabilities),
 		getAuthorizationDecisions: () => engine.getDecisions(),
+		reloadPolicy,
 	};
 }

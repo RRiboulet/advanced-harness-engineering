@@ -139,10 +139,31 @@ export interface DispatchResult {
 	result?: unknown;
 }
 
+export interface AuthorizationCeiling {
+	ruleId: ExactId;
+	code: ExactId;
+	source: StructuredRejection["source"];
+	decidedBy: StructuredRejection["decidedBy"];
+	retryable?: boolean;
+	remedy: string;
+	equivalenceKey?: ExactId;
+}
+
+/** A trusted file/version failure. The loader redacts paths before constructing remedies. */
+export interface PolicyFileFailure extends AuthorizationCeiling {
+	source: "permission";
+	decidedBy: "session" | "repo" | "global";
+	retryable: false;
+}
+
 export interface AuthorizationEngineOptions {
 	onDecision?: (decision: AuthorizationDecision) => void;
 	/** Trusted policy-session rules. Never populated from dispatch/request input. */
 	getTrustedRules?: () => readonly PermissionRule[];
+	/** Trusted role/mode/worker intersections for the normalized request context. */
+	getTrustedCeilings?: (context: AuthorizationContext) => readonly AuthorizationCeiling[];
+	/** Trusted versioned-file failures; malformed policy never disappears from a decision. */
+	getPolicyFailures?: () => readonly PolicyFileFailure[];
 }
 
 export interface AuthorizationEngine {
@@ -240,6 +261,41 @@ function normalizeContext(context: AuthorizationContext, catalogVersion: number)
 			policyVersion: Number.isSafeInteger(candidate.policyVersion) && candidate.policyVersion >= 0 ? candidate.policyVersion : 0,
 			catalogVersion,
 		},
+	};
+}
+
+const REJECTION_SOURCES = new Set(["permission", "role", "mode", "workflow", "integration", "host", "worker"]);
+const REJECTION_DECIDERS = new Set(["session", "repo", "global", "default", "integration"]);
+
+function normalizeCeiling(value: AuthorizationCeiling, policyFile: boolean): AuthorizationCeiling {
+	const candidate = value as AuthorizationCeiling & Record<string, unknown>;
+	const scope = candidate?.decidedBy;
+	const valid =
+		isCanonicalExactId(candidate?.ruleId) &&
+		isCanonicalExactId(candidate?.code) &&
+		REJECTION_SOURCES.has(candidate?.source) &&
+		REJECTION_DECIDERS.has(candidate?.decidedBy) &&
+		(candidate?.retryable === undefined || typeof candidate.retryable === "boolean") &&
+		typeof candidate?.remedy === "string" &&
+		candidate.remedy.trim().length > 0 &&
+		candidate.remedy.length <= 2048 &&
+		(candidate?.equivalenceKey === undefined || isCanonicalExactId(candidate.equivalenceKey)) &&
+		(!policyFile ||
+			(candidate.source === "permission" &&
+				(candidate.decidedBy === "session" || candidate.decidedBy === "repo" || candidate.decidedBy === "global") &&
+				candidate.retryable === false));
+	if (valid) return clone(candidate);
+	return {
+		ruleId: safeRecordId(candidate?.ruleId, policyFile ? "policy-file" : "ceiling"),
+		code: policyFile ? "policy-invalid" : "ceiling-invalid",
+		source: policyFile ? "permission" : "integration",
+		decidedBy:
+			policyFile && (scope === "session" || scope === "repo" || scope === "global") ? scope : "default",
+		retryable: false,
+		remedy: policyFile
+			? "Repair the versioned policy file and reload a valid policy version before retrying."
+			: "Provide a valid trusted role, mode, or worker ceiling before retrying.",
+		equivalenceKey: policyFile ? "policy-file:invalid" : "ceiling:invalid",
 	};
 }
 
@@ -366,15 +422,29 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 			approvalRecord && isCanonicalExactId(approvalRecord.scopeKey) ? approvalRecord.scopeKey : undefined;
 		const approvalValid =
 			hasApproval && approvalAllowed !== undefined && approvalRuleId !== undefined && approvalScope === approvalScopeKey;
+		const trustedCeilings = (this.options.getTrustedCeilings?.(decisionContext) ?? []).map((ceiling) =>
+			normalizeCeiling(ceiling, false),
+		);
+		const policyFailures = (this.options.getPolicyFailures?.() ?? []).map((failure) =>
+			normalizeCeiling(failure, true),
+		);
 		const matchedRuleIds = uniqueSorted([
 			...applicable.map((rule) => rule.id),
+			...trustedCeilings.map((ceiling) => ceiling.ruleId),
+			...policyFailures.map((failure) => failure.ruleId),
 			...(approvalValid && approvalRuleId ? [approvalRuleId] : []),
 		]);
 		const equivalenceKey =
 			classificationKeys.length === 1 ? classificationKeys[0]! : `combined:${digest(classificationKeys.join("+"))}`;
-		const deny = applicable.find((rule) => rule.effect === "deny");
+		const scopeRank = { session: 1, global: 2, repo: 3 } as const;
+		const deny = applicable
+			.filter((rule) => rule.effect === "deny")
+			.sort((left, right) => scopeRank[right.scope] - scopeRank[left.scope] || left.id.localeCompare(right.id))[0];
 		const exactAllow = applicable.some(
-			(rule) => rule.effect === "allow" && rule.scope === "session" && rule.duration === "session",
+			(rule) =>
+				rule.effect === "allow" &&
+				((rule.scope === "session" && rule.duration === "session") ||
+					(rule.scope === "global" && rule.duration === "persistent" && operationClass === "ordinary")),
 		);
 		let rejection: StructuredRejection | undefined;
 		const reject = (
@@ -410,6 +480,24 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 				"default",
 				false,
 				"Provide the exact serializable invocation input as an immutable snapshot before retrying.",
+			);
+		} else if (policyFailures.length > 0) {
+			const failure = [...policyFailures].sort((left, right) => left.ruleId.localeCompare(right.ruleId))[0]!;
+			reject(
+				failure.code,
+				"permission",
+				failure.decidedBy,
+				false,
+				failure.remedy,
+			);
+		} else if (trustedCeilings.length > 0) {
+			const ceiling = [...trustedCeilings].sort((left, right) => left.ruleId.localeCompare(right.ruleId))[0]!;
+			reject(
+				ceiling.code,
+				ceiling.source,
+				ceiling.decidedBy,
+				ceiling.retryable === true,
+				ceiling.remedy,
 			);
 		} else if (deny) {
 			reject(

@@ -342,6 +342,21 @@ export {
 } from "./policy.ts";
 export { ADVISOR_ENTRY_TYPE, redactSecrets, sanitizeStructuredValue } from "./advisor.ts";
 export { CapabilityRegistry, createCapabilityRegistry, isCanonicalExactId } from "./capability-registry.ts";
+export {
+	POLICY_FILE_BASENAME,
+	POLICY_FILE_VERSION,
+	createPolicyFileLoader,
+	defaultGlobalPolicyFile,
+	resolveRepoPolicyContext,
+	sessionPolicyFile,
+	type PolicyFileDocument,
+	type PolicyFileLoader,
+	type PolicyFileLoaderOptions,
+	type PolicyFileRule,
+	type PolicyFileScope,
+	type PolicySnapshot,
+	type RepoPolicyContext,
+} from "./policy-files.ts";
 export { createSkillRegistry } from "./skill-registry.ts";
 export type {
 	SkillDescriptor,
@@ -357,6 +372,7 @@ export {
 	AUTHORIZATION_CONTRACT_VERSION,
 	createAuthorizationEngine,
 	type AuthorizationApproval,
+	type AuthorizationCeiling,
 	type AuthorizationContext,
 	type AuthorizationDecision,
 	type AuthorizationEngine,
@@ -371,6 +387,7 @@ export {
 	type OperationClass,
 	type OperationClassification,
 	type PermissionRule,
+	type PolicyFileFailure,
 	type RepoDescriptor,
 	type StructuredRejection,
 	type ToolDescriptor,

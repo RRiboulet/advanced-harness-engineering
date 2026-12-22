@@ -59,7 +59,7 @@ export interface CapabilityCatalogSnapshot {
 }
 
 const OPERATION_CLASSES: ReadonlySet<string> = new Set(["ordinary", "sensitive", "unknown", "hard-denied"]);
-const EXACT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,511}$/u;
+const EXACT_ID_PATTERN = /^[A-Za-z0-9/][A-Za-z0-9._:/-]{0,511}$/u;
 const SECRET_ASSIGNMENT_PATTERN =
 	/["']?(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|authorization|cookie|access|refresh)["']?\s*[:=]/iu;
 
@@ -68,7 +68,11 @@ export function isCanonicalExactId(value: unknown): value is ExactId {
 		typeof value === "string" &&
 		EXACT_ID_PATTERN.test(value) &&
 		!SECRET_ASSIGNMENT_PATTERN.test(value) &&
-		!value.includes("*")
+		!value.includes("*") &&
+		(!value.startsWith("/") ||
+			(!value.includes("//") &&
+				!(value.length > 1 && value.endsWith("/")) &&
+				!value.split("/").some((segment) => segment === "." || segment === "..")))
 	);
 }
 
