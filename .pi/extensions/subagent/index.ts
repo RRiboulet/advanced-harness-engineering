@@ -251,6 +251,8 @@ import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	getAgentDir,
+	loadSkills,
+	SettingsManager,
 	truncateHead,
 	truncateTail,
 	type ExtensionAPI,
@@ -523,7 +525,7 @@ interface RunRecord {
 	stepId?: string;
 	/** Optional declarative role tag for orchestration consumers. */
 	role?: string;
-	/** Optional explicit tool allowlist passed to child `pi --tools`. */
+	/** Resolved exact tool loadout shared by the child launch and worker brief. */
 	tools?: string[];
 	/** Selected exact skill paths passed to child `pi --skill`. */
 	skills?: string[];
@@ -554,21 +556,56 @@ function workerExecutionMode(role: string | undefined): AuthorizationContext["mo
 		: "implement";
 }
 
-function effectiveWorkerTools(requested: readonly string[] | undefined, activeTools: readonly string[]): string[] {
-	const clean = (values: readonly string[]): string[] =>
-		[...new Set(values.filter((value) => typeof value === "string").map((value) => value.trim()).filter(Boolean))];
-	const requestedTools = clean(requested ?? activeTools);
-	for (const tool of [...requestedTools, ...clean(activeTools)]) {
-		if (!/^-?[A-Za-z0-9][A-Za-z0-9_.:-]*$/u.test(tool)) {
+const FALLBACK_CHILD_DEFAULT_TOOLS = ["read", "bash", "edit", "write"] as const;
+
+interface WorkerToolResolutionContext {
+	activeTools: readonly string[];
+	cwd: string;
+	trusted: boolean;
+}
+
+function cleanWorkerTools(values: readonly string[]): string[] {
+	return values.filter((value) => typeof value === "string").map((value) => value.trim()).filter(Boolean);
+}
+
+function childDefaultTools(cwd: string, trusted: boolean): string[] {
+	const configured = SettingsManager.create(cwd, getAgentDir(), { projectTrusted: trusted }).getDefaultTools();
+	return configured ? cleanWorkerTools(configured) : [...FALLBACK_CHILD_DEFAULT_TOOLS];
+}
+
+/**
+ * Resolve the exact loadout shared by the brief and child argv. Plain lists
+ * replace the selection; an omitted list retains the parent's active snapshot.
+ * Modifiers alone are applied in order to the CHILD's configured defaults, as
+ * Pi does, rather than to the parent's potentially different active tools.
+ */
+function resolveWorkerTools(
+	requested: readonly string[] | undefined,
+	context: WorkerToolResolutionContext,
+): string[] {
+	const requestedTools = cleanWorkerTools(requested ?? context.activeTools);
+	const modifiers = requestedTools.filter((tool) => tool.startsWith("+") || tool.startsWith("-"));
+	if (modifiers.length > 0 && modifiers.length !== requestedTools.length) {
+		throw new Error("Worker tool names cannot be mixed with +name or -name entries");
+	}
+	const base = modifiers.length > 0 ? childDefaultTools(context.cwd, context.trusted) : requestedTools;
+	for (const tool of [...requestedTools, ...base]) {
+		if (!/^[+-]?[A-Za-z0-9][A-Za-z0-9_.:-]*$/u.test(tool)) {
 			throw new Error(`Invalid exact worker tool ID: ${tool}`);
 		}
 	}
-	const excluded = new Set(
-		requestedTools.filter((tool) => tool.startsWith("-")).map((tool) => tool.slice(1).toLowerCase()),
-	);
-	const positive = requestedTools.filter((tool) => !tool.startsWith("-"));
-	const base = positive.length > 0 ? positive : clean(activeTools);
-	return [...new Set(base.filter((tool) => !excluded.has(tool.toLowerCase())))];
+	if (modifiers.length === 0) return [...new Set(requestedTools)];
+
+	const resolved = [...base];
+	for (const entry of requestedTools) {
+		const name = entry.slice(1);
+		const index = resolved.indexOf(name);
+		if (entry.startsWith("+") && index === -1) resolved.push(name);
+		else if (entry.startsWith("-") && index !== -1) resolved.splice(index, 1);
+	}
+	// Deduplicate only AFTER ordered evaluation; the same final list is used in
+	// the brief and passed as a plain allowlist so transcript state cannot widen it.
+	return [...new Set(resolved)];
 }
 
 function workerRepoId(cwd: string): string {
@@ -594,7 +631,7 @@ function buildRunWorkerBrief(
 	const registry = createCapabilityRegistry();
 	const repoId = workerRepoId(run.cwd);
 	registry.registerRepo({ id: repoId, activation: "Select this exact repository in /permissions." });
-	const tools = effectiveWorkerTools(run.tools, activeTools);
+	const tools = resolveWorkerTools(run.tools, { activeTools, cwd: run.cwd, trusted: run.trusted });
 	for (const tool of tools) {
 		if (registry.getTool(tool)) continue;
 		registry.registerTool({
@@ -876,7 +913,7 @@ function sanitizeTools(tools: readonly string[] | undefined): string[] | undefin
 		.filter((tool): tool is string => typeof tool === "string")
 		.map((tool) => tool.trim())
 		.filter((tool) => tool.length > 0);
-	return cleaned.length > 0 ? cleaned : undefined;
+	return cleaned;
 }
 
 function sanitizeSkills(skills: readonly string[] | undefined): string[] | undefined {
@@ -1030,19 +1067,43 @@ function createDefaultWorkerSkillRegistry(
 			throw new Error("Cannot mount an entire skills directory; select exact eligible skills so user-only skills remain locked.");
 		}
 		const id = extractSkillNameFromEntry(entry);
+		const directPath = path.isAbsolute(entry) ? entry : path.resolve(cwd, entry);
+		const direct = existingSkillFile(directPath);
+		const directIsFile = existsSync(directPath) && statSync(directPath).isFile();
 		const file = resolveExplicitSkillFile(entry, cwd);
-		if (id && file) add(id, file, path.isAbsolute(entry) ? file : entry);
+		if (id && file) {
+			// A bare name resolved through the harness catalog must not be forwarded
+			// as a child-cwd-relative path. Preserve a relative reference only when
+			// that exact file is directly addressable from the child's cwd.
+			const mountPath = !path.isAbsolute(entry) && directIsFile && direct && path.resolve(direct) === path.resolve(file)
+				? entry
+				: file;
+			add(id, file, mountPath);
+		}
 	}
+
+	// Validate the exact files with the same loader the child uses. This catches
+	// frontmatter name/description errors, actual user-only flags, duplicate files,
+	// and cross-reference name collisions before a worker is spawned.
+	const loaded = loadSkills({
+		cwd,
+		skillPaths: [...candidates.values()].map((candidate) => candidate.file),
+		includeDefaults: false,
+	});
+	if (loaded.diagnostics.length > 0) {
+		const detail = loaded.diagnostics.map((diagnostic) => `${diagnostic.type}: ${diagnostic.message}`).join("; ");
+		throw new Error(String(sanitizeWorkerContext(`Skill reference rejected (${detail})`)));
+	}
+	const loadedByFile = new Map(loaded.skills.map((skill) => [path.resolve(skill.filePath), skill]));
 	for (const [id, candidate] of candidates) {
 		const { file, mountPath } = candidate;
-		let invocation: SkillDescriptor["invocation"] = userOnly.has(id.toLowerCase()) ? "user-only" : "agent-loadable";
-		try {
-			const raw = readFileSync(file, "utf8");
-			const frontmatter = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? "";
-			if (/^disable-model-invocation\s*:\s*true\s*$/im.test(frontmatter)) invocation = "user-only";
-		} catch {
-			throw new Error(`Skill ${id} could not be read; reference rejected.`);
+		const actual = loadedByFile.get(path.resolve(file));
+		if (!actual) throw new Error(`Skill ${id} did not resolve to exactly one loadable file; reference rejected.`);
+		if (actual.name !== id) {
+			throw new Error(`Skill reference ${id} resolves to a different skill name ${actual.name}; reference rejected.`);
 		}
+		const invocation: SkillDescriptor["invocation"] =
+			userOnly.has(id.toLowerCase()) || actual.disableModelInvocation ? "user-only" : "agent-loadable";
 		registry.registerSkill({
 			id,
 			path: mountPath,
@@ -3559,7 +3620,7 @@ const installWidget = (): void => {
 				if (!run.workerBrief) throw new Error("Worker brief is missing; refusing to launch without one.");
 				const initialPrompt = buildChildTaskPrompt(run.workerBrief);
 
-				const launchTools = run.tools && run.tools.length > 0 ? run.tools : undefined;
+				const launchTools = run.tools;
 
 				const childExtensionPath = resolveChildExtensionPath(run.cwd, EXTENSION_PATH, run.trusted);
 				const extraExtensions = resolveWorkerExtensions(childExtensionPath);
@@ -3836,7 +3897,7 @@ const installWidget = (): void => {
 		const thinking = params.thinking ?? pi.getThinkingLevel();
 		const mode = (params.handoff ?? "standalone") as LaunchMode;
 		const role = sanitizeRole(params.role);
-		const tools = sanitizeTools(params.tools);
+		const requestedTools = sanitizeTools(params.tools);
 		const executionMode = workerExecutionMode(role);
 		const skillSelection = resolveWorkerSkills(role, params.skills, cwd, {
 			registry: deps.skillRegistry,
@@ -3850,6 +3911,9 @@ const installWidget = (): void => {
 		const runDir = path.join(sessionRunsDir, id);
 		const resultPath = path.join(runDir, "result.json");
 		const tmuxSession = tmuxSessionName(id);
+		const trusted = isSameOrDescendant(path.resolve(ctx.cwd), cwd) && ctx.isProjectTrusted();
+		const activeTools = getActiveToolsForWorkerBrief();
+		const tools = resolveWorkerTools(requestedTools, { activeTools, cwd, trusted });
 		const run: RunRecord = {
 			id,
 			task: params.task,
@@ -3862,14 +3926,14 @@ const installWidget = (): void => {
 			attachCommand: "",
 			runDir,
 			resultPath,
-			trusted: false,
+			trusted,
 			status: "queued",
 			deliveryState: "unconsumed",
 			createdAt: Date.now(),
 			mode,
 			attempt: 1,
 			...(role ? { role } : {}),
-			...(tools ? { tools } : {}),
+			tools,
 			...(skills ? { skills } : {}),
 			eligibleSkills,
 			executionMode,
@@ -3877,7 +3941,6 @@ const installWidget = (): void => {
 			maxTurns,
 			...(params.source?.trim() ? { source: params.source.trim() } : {}),
 		};
-		run.trusted = isSameOrDescendant(path.resolve(ctx.cwd), cwd) && ctx.isProjectTrusted();
 		updateAttachCommand(run);
 
 		await mkdir(runDir, { recursive: true, mode: 0o700 });
@@ -3885,7 +3948,6 @@ const installWidget = (): void => {
 
 		// Snapshot the handoff now, while the parent's branch is the one the
 		// user just asked about, rather than at launch once the run is dequeued.
-		const activeTools = getActiveToolsForWorkerBrief();
 		if (usesSessionFile(mode)) {
 			await requireInheritanceJustification(run, ctx);
 			run.workerBrief = buildRunWorkerBrief(run, ctx, activeTools);
@@ -3959,7 +4021,7 @@ const installWidget = (): void => {
 			planId: plan.id,
 			stepId: step.id,
 			...(step.role ? { role: step.role } : {}),
-			...(step.tools && step.tools.length > 0 ? { tools: [...step.tools] } : {}),
+			...(step.tools ? { tools: [...step.tools] } : {}),
 			...(step.skills && step.skills.length > 0 ? { skills: [...step.skills] } : {}),
 			eligibleSkills: [...(step.eligibleSkills ?? [])],
 			executionMode: step.executionMode,
@@ -4616,7 +4678,7 @@ const installWidget = (): void => {
 					const selectedModel = resolveModel(ctx, item.provider, item.model);
 					await validateModelSelection(ctx, selectedModel, hasExplicitModelOverride(item.provider, item.model));
 					const role = sanitizeRole(item.role);
-					const tools = sanitizeTools(item.tools);
+					const requestedTools = sanitizeTools(item.tools);
 					const executionMode = workerExecutionMode(role);
 					const skillSelection = resolveWorkerSkills(role, item.skills, cwd, {
 						registry: deps.skillRegistry,
@@ -4626,6 +4688,9 @@ const installWidget = (): void => {
 					const eligibleSkills = skillSelection.eligibleSkillIds;
 					const capabilities = sanitizeCapabilities(item.capabilities);
 					const maxTurns = resolveMaxTurns(item.maxTurns, role);
+					const trusted = isSameOrDescendant(path.resolve(ctx.cwd), cwd) && ctx.isProjectTrusted();
+					const activeTools = getActiveToolsForWorkerBrief();
+					const tools = resolveWorkerTools(requestedTools, { activeTools, cwd, trusted });
 					specs.push({
 						id: item.id,
 						task: item.task,
@@ -4634,9 +4699,9 @@ const installWidget = (): void => {
 						model: selectedModel.model,
 						thinking: item.thinking ?? pi.getThinkingLevel(),
 						handoff: item.handoff ?? "standalone",
-						trusted: isSameOrDescendant(path.resolve(ctx.cwd), cwd) && ctx.isProjectTrusted(),
+						trusted,
 						...(role ? { role } : {}),
-						...(tools ? { tools } : {}),
+						tools,
 						...(skills ? { skills } : {}),
 						eligibleSkills,
 						executionMode,
@@ -5337,8 +5402,15 @@ const installWidget = (): void => {
 						mode: executionMode,
 					});
 					const resumedSkills = resumedSelection.paths;
+					const activeTools = getActiveToolsForWorkerBrief();
+					const tools = resolveWorkerTools(previous.tools, {
+						activeTools,
+						cwd: previous.cwd,
+						trusted: previous.trusted,
+					});
 					const run: RunRecord = {
 						...previous,
+						tools,
 						...(resumedSkills ? { skills: resumedSkills } : { skills: undefined }),
 						eligibleSkills: resumedSelection.eligibleSkillIds,
 						executionMode,
@@ -5390,7 +5462,7 @@ const installWidget = (): void => {
 
 					await mkdir(runDir, { recursive: true, mode: 0o700 });
 					await mkdir(path.join(runDir, "session"), { recursive: true, mode: 0o700 });
-					await writeRunWorkerBrief(run, ctx, getActiveToolsForWorkerBrief());
+					await writeRunWorkerBrief(run, ctx, activeTools);
 					// Only the child's new turns are charged to this attempt.
 					run.usageFromLine = await countSessionLines(sessionFile);
 

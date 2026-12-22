@@ -336,7 +336,7 @@ export function buildPlan(id: string, specs: PlanStepSpec[], options: PlanOption
 			handoff: spec.handoff,
 			trusted: spec.trusted,
 			...(role ? { role } : {}),
-			...(tools && tools.length > 0 ? { tools } : {}),
+			...(tools ? { tools } : {}),
 			...(skills ? { skills } : {}),
 			eligibleSkills: [...(spec.eligibleSkills ?? [])],
 			executionMode: spec.executionMode,

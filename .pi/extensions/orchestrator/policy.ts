@@ -13,6 +13,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 
 import {
 	createAuthorizationEngine,
+	freezeInvocationInput,
 	type AuthorizationContext,
 	type AuthorizationDecision,
 	type AuthorizationEngine,
@@ -1259,10 +1260,11 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	let sessionId = policyId("session", "session:unknown");
 	let repoId = policyId("repo", process.cwd());
 	let executionCounter = 0;
+	let reconstructionGeneration = 0;
 	const sessionCapabilities = new Set<Capability>();
 	const sessionRules: PermissionRule[] = [];
 	const blockedEvents = new WeakSet<object>();
-	const invariantDecisions = new WeakMap<object, { decision: AuthorizationDecision; prefix: string }>();
+	const invocations = new WeakMap<object, { input: unknown; valid: boolean; frozen: boolean }>();
 
 	const register = (
 		operation: string,
@@ -1282,8 +1284,13 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			equivalenceKey: `${operation}:v1`,
 		});
 	};
-	for (const tool of registry.snapshot().tools) {
-		register(`tool:${tool.id}`, tool.defaultClass, tool.id, tool.integrationId);
+	// Generic tool operations are explicit only for Pi's known built-in catalog.
+	// Extension operations must arrive through their own tool/integration-bound
+	// classification; an ordinary descriptor default never classifies an unknown operation.
+	for (const builtIn of createCapabilityRegistry().snapshot().tools) {
+		const tool = registry.getTool(builtIn.id);
+		if (!tool || tool.integrationId !== builtIn.integrationId) continue;
+		register(`tool:${builtIn.id}`, builtIn.defaultClass, builtIn.id, builtIn.integrationId);
 	}
 	for (const toolId of ["bash", "powershell"]) {
 		register("shell:ordinary", "ordinary", toolId, "local");
@@ -1299,6 +1306,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	});
 
 	const reconstruct = (ctx: Pick<ExtensionContext, "cwd" | "sessionManager">): void => {
+		reconstructionGeneration += 1;
 		sessionCwd = ctx.cwd;
 		repoId = policyId("repo", ctx.cwd);
 		try {
@@ -1417,9 +1425,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		const violation = detectHostIntegrityViolation(cmd);
 		if (violation) {
 			const decision = engine.authorize(contextFor(event, "local"), `host:${violation.kind}`);
-			const prefix = `${violation.reason} `;
-			invariantDecisions.set(event, { decision, prefix });
-			return blockDecision(event, decision, prefix);
+			return blockDecision(event, decision, `${violation.reason} `);
 		}
 		return undefined;
 	};
@@ -1427,12 +1433,51 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	const authorizeOperation = async (
 		event: Record<string, unknown>,
 		ctx: Pick<ExtensionContext, "hasUI" | "ui">,
-		operation: string,
+		operation?: string,
 		capability?: Capability,
 		integrationOverride?: string,
 	): Promise<PolicyToolCallResult | undefined> => {
+		const generation = reconstructionGeneration;
+		const invocation = invocations.get(event) ?? { input: event.input, valid: true, frozen: false };
 		const context = contextFor(event, integrationOverride);
-		let decision = engine.authorize(context, operation);
+		const declaredOperation =
+			isRecord(invocation.input) && typeof invocation.input.operation === "string"
+				? invocation.input.operation.trim()
+				: "";
+		const toolName = typeof event.toolName === "string" ? event.toolName : "unknown";
+		// Accept a declared operation only within its registered tool/integration
+		// binding. Unknown names are hashed rather than falling back to a descriptor
+		// default or persisting caller-supplied text in a session rule or prompt.
+		const requestedOperation = declaredOperation || `tool:${toolName || "unknown"}`;
+		const boundClassifications = registry.classificationsFor(requestedOperation, {
+			toolId: context.toolId,
+			integrationId: context.integrationId,
+		});
+		const resolvedOperation = operation ??
+			(boundClassifications.length > 0
+				? requestedOperation
+				: `unknown:${createHash("sha256").update(requestedOperation).digest("hex")}`);
+		const authorizationOptions = () => ({
+			input: invocation.input,
+			inputValid: invocation.valid,
+			unknownOperationFloor: operation === undefined && boundClassifications.length === 0,
+		});
+		let decision = engine.authorize(context, resolvedOperation, authorizationOptions());
+		const requiresImmutableInvocation =
+			toolName === "bash" || toolName === "powershell" || decision.operationClass !== "ordinary";
+		if (requiresImmutableInvocation && !invocation.frozen) {
+			// Shell text can change its operation class, and non-ordinary operations need
+			// an immutable approval/integrity binding. This remains synchronous and
+			// post-delegation, before any prompt or execution; ordinary non-shell tools
+			// keep supporting downstream metadata annotations.
+			invocation.frozen = true;
+			try {
+				freezeInvocationInput(invocation.input);
+			} catch {
+				invocation.valid = false;
+			}
+			decision = engine.authorize(context, resolvedOperation, authorizationOptions());
+		}
 		const prefix = capability ? `Capability "${capability}" ` : "";
 		if (decision.allowed) return undefined;
 		if (decision.rejection?.code !== "approval-required") return blockDecision(event, decision, prefix);
@@ -1443,11 +1488,11 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			return blockDecision(event, decision, `${prefix}Interactive UI select() is unavailable. `);
 		}
 
-		const command = isRecord(event.input) && typeof event.input.command === "string" ? event.input.command : "";
+		const command = isRecord(invocation.input) && typeof invocation.input.command === "string" ? invocation.input.command : "";
 		const title = capability
 			? buildCapabilityPromptTitle(capability, command)
 			: [
-					`Authorize operation "${redactSecrets(operation)}"?`,
+					`Authorize operation "${redactSecrets(resolvedOperation)}"?`,
 					`Tool: ${redactSecrets(context.toolId)}`,
 					`Repository: ${redactSecrets(context.repoId)}`,
 					`Approval scope: ${decision.approvalScopeKey}`,
@@ -1466,13 +1511,23 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			ruleId: `approval:${allowed ? (choice === "Allow for session" ? "session" : "once") : "denied"}:${decision.approvalScopeKey}`,
 			scopeKey: decision.approvalScopeKey,
 		};
-		decision = engine.authorize(context, operation, { approval });
-		if (choice === "Allow for session" && decision.allowed) {
+		decision = engine.authorize(context, resolvedOperation, {
+			...authorizationOptions(),
+			approval,
+			requestStillCurrent: generation === reconstructionGeneration,
+		});
+		if (!decision.allowed) return blockDecision(event, decision, prefix);
+		// Recheck after delegation and before installing any grant. The invocation
+		// itself is frozen, while reconstruction invalidates the response generation.
+		const invariant = evaluateInvariants(event);
+		if (invariant) return invariant;
+		if (choice === "Allow for session") {
 			const rule: PermissionRule = {
 				id: `rule:session:${decision.approvalScopeKey}`,
 				scope: "session",
 				effect: "allow",
 				duration: "session",
+				operation: resolvedOperation,
 				...(capability ? { capabilityId: capability } : {}),
 				toolId: context.toolId,
 				integrationId: context.integrationId,
@@ -1489,20 +1544,26 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 				payload: { capability: permissionId, scope: "session", state: "granted" },
 			});
 		}
-		return decision.allowed ? undefined : blockDecision(event, decision, prefix);
+		return undefined;
 	};
 
 	const evaluateCapabilities = async (
 		event: Record<string, unknown>,
 		ctx: Pick<ExtensionContext, "hasUI" | "ui">,
 	): Promise<PolicyToolCallResult | undefined> => {
-		const invariant = invariantDecisions.get(event);
-		if (invariant) return blockDecision(event, invariant.decision, invariant.prefix);
+		// Capture Pi's actual validated args object after delegation's legitimate
+		// patches. Non-ordinary authorization freezes this same object before any
+		// prompt, so replacing event.input cannot change the approved execution.
+		invocations.set(event, { input: event.input, valid: true, frozen: false });
+		// Recheck after delegation rather than trusting the first invariant hook's snapshot.
+		const invariant = evaluateInvariants(event);
+		if (invariant) return invariant;
 		const toolName = typeof event.toolName === "string" ? event.toolName : "";
 		if (toolName !== "bash" && toolName !== "powershell") {
-			return await authorizeOperation(event, ctx, `tool:${toolName || "unknown"}`);
+			return await authorizeOperation(event, ctx);
 		}
-		const cmd = isRecord(event.input) && typeof event.input.command === "string" ? event.input.command : "";
+		const input = invocations.get(event)?.input;
+		const cmd = isRecord(input) && typeof input.command === "string" ? input.command : "";
 		const required = detectRequiredCapabilities(cmd);
 		if (required.length === 0) return await authorizeOperation(event, ctx, "shell:ordinary");
 		for (const capability of required) {

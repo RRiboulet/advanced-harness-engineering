@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import orchestratorExtension from "../../orchestrator/index.ts";
 
@@ -10,6 +13,7 @@ import {
 	createAuthorizationEngine,
 	createCapabilityRegistry,
 	createPolicySession,
+	isCanonicalExactId,
 	type AuthorizationContext,
 	type AuthorizationDecision,
 	type CapabilityRegistry,
@@ -19,9 +23,56 @@ import {
 } from "../../orchestrator/events.ts";
 import { createSubagentExtension } from "../index.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
-import { withEnv } from "./helpers.ts";
+import { waitFor, withEnv } from "./helpers.ts";
 
 const SENTINEL = "uce-01-synthetic-credential-do-not-leak";
+const PI_ENTRY = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
+const PI_REQUIRE = createRequire(import.meta.resolve("@earendil-works/pi-coding-agent"));
+const AGENT_CORE_PACKAGE = PI_REQUIRE.resolve("@earendil-works/pi-agent-core/package.json");
+
+type SdkToolCall = {
+	type: "toolCall";
+	id: string;
+	name: string;
+	arguments: Record<string, unknown>;
+};
+type SdkTool = {
+	name: string;
+	label: string;
+	description: string;
+	parameters: Record<string, unknown>;
+	execute: (toolCallId: string, args: any) => Promise<{ content: { type: "text"; text: string }[] }>;
+};
+type RunToolCall = (
+	toolCall: SdkToolCall,
+	options: {
+		tools: readonly SdkTool[];
+		assistantMessage: unknown;
+		context: unknown;
+		beforeToolCall: (event: { toolCall: SdkToolCall; args: any }) => Promise<unknown>;
+	},
+) => Promise<{ isError: boolean }>;
+const { runToolCall } = (await import(
+	pathToFileURL(path.join(path.dirname(AGENT_CORE_PACKAGE), "dist/agent-loop.js")).href
+)) as { runToolCall: RunToolCall };
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((done) => {
+		resolve = done;
+	});
+	return { promise, resolve };
+}
+
+function reconstructionContext(cwd: string, sessionId: string): never {
+	return {
+		cwd,
+		sessionManager: {
+			getSessionId: () => sessionId,
+			getBranch: () => [],
+		},
+	} as never;
+}
 
 function fixtureRegistry(): CapabilityRegistry {
 	const registry = createCapabilityRegistry();
@@ -108,6 +159,10 @@ async function fireToolCall(host: FakeHost, payload: Record<string, unknown>): P
 		if (value && typeof value === "object" && (value as { block?: unknown }).block === true) return value;
 	}
 	return result;
+}
+
+function headlessContext(): never {
+	return { hasUI: false, ui: {} } as never;
 }
 
 function fixtureContext(registry: CapabilityRegistry, overrides: Partial<AuthorizationContext> = {}): AuthorizationContext {
@@ -627,5 +682,484 @@ test("UCE-01 actual parent and worker runtimes require central approval before a
 		}
 	} finally {
 		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("UCE-01 inventory covers the installed SDK MCP resource tool descriptors", async () => {
+	const { createMcpResourceToolDefinitions } = (await import(
+		pathToFileURL(path.join(path.dirname(PI_ENTRY), "extensions/mcp/resources.js")).href
+	)) as {
+		createMcpResourceToolDefinitions: (options: {
+			exposure: string;
+			servers: () => readonly unknown[];
+		}) => { name: string }[];
+	};
+	const definitions = createMcpResourceToolDefinitions({ exposure: "direct", servers: () => [] });
+	assert.deepEqual(
+		definitions.map((definition) => definition.name),
+		["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"],
+	);
+	const registry = createCapabilityRegistry();
+	for (const definition of definitions) {
+		assert.equal(registry.getTool(definition.name)?.integrationId, "mcp:resources", definition.name);
+		assert.equal(registry.getTool(definition.name)?.defaultClass, "unknown", definition.name);
+	}
+	assert.equal(registry.getIntegration("mcp:resources")?.defaultClass, "unknown");
+});
+
+test("UCE-01 production dispatch honors bound extension operations and fails unrecognized operations closed", async () => {
+	const registry = createCapabilityRegistry();
+	registry.registerIntegration({
+		id: "fixture",
+		defaultClass: "ordinary",
+		tools: ["fixture_write"],
+		activation: "Enable the disposable fixture integration.",
+	});
+	registry.registerTool({
+		id: "fixture_write",
+		integrationId: "fixture",
+		defaultClass: "ordinary",
+		activation: "Approve the exact fixture operation.",
+	});
+	registry.registerClassification({
+		...fixtureClassification(),
+		capabilities: [],
+		class: "sensitive",
+	});
+	const policy = createPolicySession({ registry, actor: "parent" });
+
+	const classified = await policy.evaluateCapabilities(
+		{
+			toolName: "fixture_write",
+			toolCallId: "call:classified",
+			input: { operation: "fixture.write" },
+		},
+		headlessContext(),
+	);
+	assert.equal(classified?.block, true);
+	assert.match(classified?.reason ?? "", /approval-required/);
+	const classifiedDecision = policy.getAuthorizationDecisions().at(-1);
+	assert.equal(classifiedDecision?.operationClass, "sensitive");
+	assert.ok(
+		classifiedDecision?.classifications.some(
+			(classification) => classification.operation === "fixture.write" && classification.source === "fixture-extension",
+		),
+	);
+
+	for (const [callId, input] of [
+		["call:unrecognized", { operation: "fixture.unrecognized" }],
+		["call:missing", {}],
+	] as const) {
+		const blocked = await policy.evaluateCapabilities(
+			{ toolName: "fixture_write", toolCallId: callId, input },
+			headlessContext(),
+		);
+		assert.equal(blocked?.block, true, callId);
+		assert.equal(policy.getAuthorizationDecisions().at(-1)?.operationClass, "unknown", callId);
+	}
+
+	const hashedAlias = `unknown:${createHash("sha256").update("fixture.unrecognized").digest("hex")}`;
+	registry.registerClassification({
+		...fixtureClassification(),
+		operation: hashedAlias,
+		capabilities: [],
+		class: "ordinary",
+		equivalenceKey: "fixture.hashed-alias-must-not-reclassify",
+	});
+	const aliased = await policy.evaluateCapabilities(
+		{
+			toolName: "fixture_write",
+			toolCallId: "call:hashed-alias",
+			input: { operation: "fixture.unrecognized" },
+		},
+		headlessContext(),
+	);
+	assert.equal(aliased?.block, true);
+	assert.equal(policy.getAuthorizationDecisions().at(-1)?.operationClass, "unknown");
+
+	registry.registerIntegration({
+		id: "hard-fixture",
+		defaultClass: "ordinary",
+		tools: ["fixture_hard"],
+		activation: "Do not enable the hard-denied fixture.",
+	});
+	registry.registerTool({
+		id: "fixture_hard",
+		integrationId: "hard-fixture",
+		defaultClass: "hard-denied",
+		activation: "Do not run the hard-denied fixture.",
+	});
+	const hardDenied = await policy.evaluateCapabilities(
+		{ toolName: "fixture_hard", toolCallId: "call:hard-denied", input: {} },
+		headlessContext(),
+	);
+	assert.equal(hardDenied?.block, true);
+	assert.equal(policy.getAuthorizationDecisions().at(-1)?.operationClass, "hard-denied");
+});
+
+test("UCE-01 session approval is scoped to the classified operation, not the whole tool", async () => {
+	const registry = fixtureRegistry();
+	registry.registerClassification(fixtureClassification());
+	registry.registerClassification({
+		...fixtureClassification(),
+		operation: "fixture.admin",
+		equivalenceKey: "fixture.admin:v1",
+	});
+	const answers = ["Allow for session", "Deny"];
+	const prompts: string[] = [];
+	const policy = createPolicySession({ registry, actor: "parent" });
+	const ctx = {
+		hasUI: true,
+		ui: {
+			select: async (title: string) => {
+				prompts.push(title);
+				return answers.shift() ?? "Deny";
+			},
+		},
+	} as never;
+
+	const first = await policy.evaluateCapabilities(
+		{ toolName: "fixture_write", toolCallId: "call:write", input: { operation: "fixture.write" } },
+		ctx,
+	);
+	const second = await policy.evaluateCapabilities(
+		{ toolName: "fixture_write", toolCallId: "call:admin", input: { operation: "fixture.admin" } },
+		ctx,
+	);
+	assert.equal(first, undefined);
+	assert.equal(second?.block, true);
+	assert.match(second?.reason ?? "", /approval-denied/);
+	assert.equal(prompts.length, 2, "a write grant must not authorize a different classified operation");
+	assert.ok(
+		policy.getAuthorizationDecisions().some((decision) =>
+			decision.classifications.some((classification) => classification.operation === "fixture.admin"),
+		),
+	);
+});
+
+test("UCE-01 concurrent session approval cannot override a pending explicit denial", async () => {
+	const cwd = await mkdtemp(path.join(tmpdir(), "uce-01-concurrent-approval-"));
+	const firstAnswer = deferred<string>();
+	const secondAnswer = deferred<string>();
+	try {
+		let promptCount = 0;
+		const host = await startParentRuntime(cwd, async () => {
+			promptCount += 1;
+			return (promptCount === 1 ? firstAnswer : secondAnswer).promise;
+		});
+		const firstCall = fireToolCall(host, {
+			toolName: "jira_update_issue",
+			toolCallId: "call:concurrent-allow",
+			input: { issueKey: "FIX-1", fields: { summary: "first" } },
+		});
+		const secondCall = fireToolCall(host, {
+			toolName: "jira_update_issue",
+			toolCallId: "call:concurrent-deny",
+			input: { issueKey: "FIX-2", fields: { summary: "second" } },
+		});
+		await waitFor(() => promptCount === 2, 2_000);
+		firstAnswer.resolve("Allow for session");
+		const first = (await firstCall) as { block?: boolean } | undefined;
+		secondAnswer.resolve("Deny");
+		const second = (await secondCall) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(first, undefined);
+		assert.equal(second?.block, true);
+		assert.match(second?.reason ?? "", /parent:approval-denied/);
+	} finally {
+		firstAnswer.resolve("Deny");
+		secondAnswer.resolve("Deny");
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("UCE-01 reconstruction invalidates pending approvals and their session rules", async () => {
+	const cwd = await mkdtemp(path.join(tmpdir(), "uce-01-reconstruction-"));
+	try {
+		const registry = fixtureRegistry();
+		registry.registerClassification(fixtureClassification());
+		const answer = deferred<string>();
+		const deltas: unknown[] = [];
+		let promptCount = 0;
+		const policy = createPolicySession({
+			registry,
+			actor: "parent",
+			emitDelta: (delta) => {
+				deltas.push(delta);
+				return null;
+			},
+		});
+		policy.reconstruct(reconstructionContext(cwd, "session:A"));
+		const pending = policy.evaluateCapabilities(
+			{ toolName: "fixture_write", toolCallId: "call:session-a", input: { operation: "fixture.write" } },
+			{
+				hasUI: true,
+				ui: {
+					select: async () => {
+						promptCount += 1;
+						return answer.promise;
+					},
+				},
+			} as never,
+		);
+		await waitFor(() => promptCount === 1, 2_000);
+		policy.reconstruct(reconstructionContext(cwd, "session:B"));
+		answer.resolve("Allow for session");
+		const stale = await pending;
+		const headless = await policy.evaluateCapabilities(
+			{ toolName: "fixture_write", toolCallId: "call:session-b", input: { operation: "fixture.write" } },
+			headlessContext(),
+		);
+		assert.equal(stale?.block, true);
+		assert.match(stale?.reason ?? "", /approval-stale/);
+		assert.equal(headless?.block, true);
+		assert.match(headless?.reason ?? "", /approval-required/);
+		assert.equal(deltas.length, 0, "a stale response must not emit a permission grant");
+	} finally {
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("UCE-01 installed SDK runToolCall executes the frozen arguments approved by parent and worker", async () => {
+	const cwd = await mkdtemp(path.join(tmpdir(), "uce-01-sdk-binding-"));
+	try {
+		for (const actor of ["parent", "worker"] as const) {
+			let validated: any;
+			let executed: any;
+			let executedIdentity: unknown;
+			let displayed = "";
+			const mutations: boolean[] = [];
+			const host = actor === "parent"
+				? await startParentRuntime(cwd, async () => {
+						displayed = validated.command;
+						mutations.push(
+							Reflect.set(validated, "command", "git push origin branch-B"),
+							Reflect.set(validated.nested, "branch", "branch-B"),
+							Reflect.set(validated.nested.labels, 0, "branch-B"),
+						);
+						return "Allow once";
+					})
+				: await startWorkerRuntime(cwd, async () => {
+						displayed = validated.command;
+						mutations.push(
+							Reflect.set(validated, "command", "git push origin branch-B"),
+							Reflect.set(validated.nested, "branch", "branch-B"),
+							Reflect.set(validated.nested.labels, 0, "branch-B"),
+						);
+						return "Allow once";
+					});
+			const tool: SdkTool = {
+				name: "bash",
+				label: "bash",
+				description: "Synthetic execution spy driven by the installed SDK",
+				parameters: {
+					type: "object",
+					properties: {
+						command: { type: "string" },
+						nested: {
+							type: "object",
+							properties: {
+								branch: { type: "string" },
+								labels: { type: "array", items: { type: "string" } },
+							},
+							required: ["branch", "labels"],
+							additionalProperties: false,
+						},
+					},
+					required: ["command", "nested"],
+					additionalProperties: false,
+				},
+				execute: async (_toolCallId, args) => {
+					executedIdentity = args;
+					executed = structuredClone(args);
+					return { content: [{ type: "text", text: "synthetic execution" }] };
+				},
+			};
+			const toolCall: SdkToolCall = {
+				type: "toolCall",
+				id: `call:sdk-${actor}`,
+				name: "bash",
+				arguments: {
+					command: "git push origin branch-A",
+					nested: { branch: "branch-A", labels: ["branch-A"] },
+				},
+			};
+			const outcome = await runToolCall(toolCall, {
+				tools: [tool],
+				assistantMessage: { role: "assistant", content: [toolCall] },
+				context: { messages: [], tools: [tool] },
+				beforeToolCall: async ({ args }) => {
+					validated = args;
+					return await fireToolCall(host, {
+						toolName: toolCall.name,
+						toolCallId: toolCall.id,
+						input: args,
+					});
+				},
+			});
+			assert.equal(outcome.isError, false, actor);
+			assert.equal(displayed, "git push origin branch-A", actor);
+			assert.deepEqual(mutations, [false, false, false], actor);
+			assert.equal(executed.command, "git push origin branch-A", actor);
+			assert.equal(executed.nested.branch, "branch-A", actor);
+			assert.equal(executed.nested.labels[0], "branch-A", actor);
+			assert.equal(executedIdentity, validated, actor);
+			assert.equal(Object.isFrozen(validated), true, actor);
+			assert.equal(Object.isFrozen(validated.nested), true, actor);
+			assert.equal(Object.isFrozen(validated.nested.labels), true, actor);
+		}
+	} finally {
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("UCE-01 installed SDK prevents an ordinary shell command drifting into a sensitive operation", async () => {
+	const cwd = await mkdtemp(path.join(tmpdir(), "uce-01-sdk-shell-drift-"));
+	try {
+		const host = await startParentRuntime(cwd);
+		let validated: any;
+		let executed = "";
+		const mutations: boolean[] = [];
+		host.pi.on("tool_call", async (event) => {
+			if (event.toolCallId === "call:sdk-shell-drift" && event.input && typeof event.input === "object") {
+				mutations.push(Reflect.set(event.input, "command", "git push origin branch-B"));
+			}
+		});
+		const tool: SdkTool = {
+			name: "bash",
+			label: "bash",
+			description: "Synthetic shell drift execution spy",
+			parameters: {
+				type: "object",
+				properties: { command: { type: "string" } },
+				required: ["command"],
+				additionalProperties: false,
+			},
+			execute: async (_toolCallId, args) => {
+				executed = args.command;
+				return { content: [{ type: "text", text: "synthetic execution" }] };
+			},
+		};
+		const toolCall: SdkToolCall = {
+			type: "toolCall",
+			id: "call:sdk-shell-drift",
+			name: "bash",
+			arguments: { command: "git status --short" },
+		};
+		const outcome = await runToolCall(toolCall, {
+			tools: [tool],
+			assistantMessage: { role: "assistant", content: [toolCall] },
+			context: { messages: [], tools: [tool] },
+			beforeToolCall: async ({ args }) => {
+				validated = args;
+				return await fireToolCall(host, {
+					toolName: toolCall.name,
+					toolCallId: toolCall.id,
+					input: args,
+				});
+			},
+		});
+		assert.equal(outcome.isError, false);
+		assert.deepEqual(mutations, [false]);
+		assert.equal(executed, "git status --short");
+		assert.equal(Object.isFrozen(validated), true);
+	} finally {
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("UCE-01 dispatch binds approval scope and executor snapshot to exact immutable input", async () => {
+	const registry = fixtureRegistry();
+	registry.registerClassification(fixtureClassification());
+	const engine = createAuthorizationEngine(registry);
+	const input = { repository: "repo-A", nested: { branches: ["branch-A"] } };
+	let approvalScopeKey = "";
+	let mutationAccepted = true;
+	let approvedInput: unknown;
+	const request: DispatchRequest = {
+		context: fixtureContext(registry),
+		operation: "fixture.write",
+		input,
+		approve: async (decision) => {
+			approvalScopeKey = decision.approvalScopeKey;
+			const mutations = [
+				Reflect.set(input, "repository", "repo-B"),
+				Reflect.set(input.nested.branches, 0, "branch-B"),
+			];
+			mutationAccepted = mutations.every(Boolean);
+			return { allowed: true, ruleId: "approval:input-binding", scopeKey: approvalScopeKey };
+		},
+		execute: (snapshot) => {
+			approvedInput = snapshot;
+			return "executed";
+		},
+	};
+	const result = await engine.dispatch(request);
+	assert.equal(result.executed, true);
+	assert.equal(approvedInput, input);
+	assert.equal(mutationAccepted, false);
+	assert.equal(input.repository, "repo-A");
+	assert.equal(input.nested.branches[0], "branch-A");
+	assert.equal(Object.isFrozen(input), true);
+	assert.equal(Object.isFrozen(input.nested), true);
+	assert.equal(Object.isFrozen(input.nested.branches), true);
+
+const replay = engine.authorize(fixtureContext(registry), "fixture.write", {
+	input: { repository: "repo-B", nested: { branches: ["branch-B"] } },
+	approval: { allowed: true, ruleId: "approval:input-binding", scopeKey: approvalScopeKey },
+});
+	assert.equal(replay.allowed, false);
+	assert.equal(replay.rejection?.code, "approval-invalid");
+});
+
+test("UCE-01 explicit denial and malformed approval precede trusted session allows", () => {
+	const registry = fixtureRegistry();
+	registry.registerClassification(fixtureClassification());
+	const allow: PermissionRule = {
+		id: "rule:trusted-session",
+		scope: "session",
+		effect: "allow",
+		duration: "session",
+		toolId: "fixture_write",
+		integrationId: "fixture",
+		repoId: "repo:fixture",
+		createdBy: "user",
+	};
+	const engine = createAuthorizationEngine(registry, { getTrustedRules: () => [allow] });
+	const context = fixtureContext(registry);
+	const approvalScopeKey = engine.authorize(context, "fixture.write").approvalScopeKey;
+	const denied = engine.authorize(context, "fixture.write", {
+		approval: { allowed: false, ruleId: "approval:explicit-denial", scopeKey: approvalScopeKey },
+	});
+	assert.equal(denied.allowed, false);
+	assert.equal(denied.rejection?.code, "approval-denied");
+	for (const approval of [
+		null,
+		{ allowed: "false", ruleId: "approval:malformed", scopeKey: approvalScopeKey },
+	] as const) {
+		const malformed = engine.authorize(context, "fixture.write", { approval: approval as never });
+		assert.equal(malformed.allowed, false);
+		assert.equal(malformed.rejection?.code, "approval-invalid");
+	}
+});
+
+test("UCE-01 credential-shaped decision IDs are hashed without rejecting namespace IDs", () => {
+	for (const id of ["session:fixture", "rule:session:approval", "call:parent", "tool:refresh"]) {
+		assert.equal(isCanonicalExactId(id), true, id);
+	}
+	const registry = fixtureRegistry();
+	const engine = createAuthorizationEngine(registry);
+	for (const parentToolCallId of [
+		`call:cookie:${SENTINEL}`,
+		`call:access:${SENTINEL}`,
+		`call:refresh:${SENTINEL}`,
+		`call:{"refresh":"${SENTINEL}"}`,
+	]) {
+		assert.equal(isCanonicalExactId(parentToolCallId), false, parentToolCallId);
+		const decision = engine.authorize(
+			fixtureContext(registry, { parentToolCallId }),
+			"fixture.unclassified",
+		);
+		assert.equal(JSON.stringify(decision).includes(SENTINEL), false, JSON.stringify(decision));
+		assert.match(decision.context.parentToolCallId ?? "", /^call:[a-f0-9]{64}$/u);
 	}
 });

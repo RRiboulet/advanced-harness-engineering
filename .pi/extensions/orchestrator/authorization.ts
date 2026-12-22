@@ -5,6 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { serialize } from "node:v8";
 
 import {
 	CapabilityRegistry,
@@ -53,6 +54,8 @@ export interface PermissionRule {
 	capabilityId?: ExactId;
 	toolId?: ExactId;
 	integrationId?: ExactId;
+	/** Trusted session allows are limited to the exact classified operation. */
+	operation?: ExactId;
 	repoId: ExactId;
 	workerId?: ExactId;
 	createdBy: "user";
@@ -106,15 +109,26 @@ export interface AuthorizeOptions {
 	/** Caller-supplied restrictions only; allow entries are ignored to prevent self-grants. */
 	rules?: readonly PermissionRule[];
 	approval?: AuthorizationApproval;
+	/** Exact validated invocation input; only its digest enters the approval scope. */
+	input?: unknown;
+	/** Set by the adaptation layer if the actual input could not be frozen. */
+	inputValid?: boolean;
+	/** Set false when a session reconstruction makes a pending response stale. */
+	requestStillCurrent?: boolean;
+	/** Raise the operation-class floor to unknown without hiding descriptor/classifier floors. */
+	unknownOperationFloor?: boolean;
 }
 
 export interface DispatchRequest {
 	context: AuthorizationContext;
 	operation: ExactId;
+	/** Exact invocation input, frozen before approval and passed to the trusted executor. */
+	input?: unknown;
 	/** Caller-supplied denies only; trusted allows come from the engine composition root. */
 	rules?: readonly PermissionRule[];
 	approve?: (decision: AuthorizationDecision) => Promise<AuthorizationApproval> | AuthorizationApproval;
-	execute: () => Promise<unknown> | unknown;
+	/** Trusted executor contract: use this immutable snapshot, not mutable ambient request state. */
+	execute: (input: unknown) => Promise<unknown> | unknown;
 	/** Untrusted skill text is accepted at this seam only to prove it is ignored. */
 	skillInstructions?: string;
 }
@@ -154,6 +168,28 @@ function uniqueSorted(values: Iterable<string>): string[] {
 
 function digest(value: string): string {
 	return createHash("sha256").update(value).digest("hex");
+}
+
+function invocationDigest(value: unknown): string {
+	return createHash("sha256").update(serialize(value)).digest("hex");
+}
+
+/** Freeze the actual invocation object, including nested arrays and objects. */
+export function freezeInvocationInput<T>(value: T): T {
+	const seen = new WeakSet<object>();
+	const visit = (current: unknown): void => {
+		if (current === null || (typeof current !== "object" && typeof current !== "function")) return;
+		const object = current as object;
+		if (seen.has(object)) return;
+		seen.add(object);
+		for (const key of Reflect.ownKeys(object)) {
+			const descriptor = Object.getOwnPropertyDescriptor(object, key);
+			if (descriptor && "value" in descriptor) visit(descriptor.value);
+		}
+		Object.freeze(object);
+	};
+	visit(value);
+	return value;
 }
 
 function safeRecordId(value: unknown, prefix: string): ExactId {
@@ -218,6 +254,7 @@ function validRule(rule: PermissionRule): boolean {
 		(rule.capabilityId === undefined || isCanonicalExactId(rule.capabilityId)) &&
 		(rule.toolId === undefined || isCanonicalExactId(rule.toolId)) &&
 		(rule.integrationId === undefined || isCanonicalExactId(rule.integrationId)) &&
+		(rule.operation === undefined || isCanonicalExactId(rule.operation)) &&
 		(rule.workerId === undefined || isCanonicalExactId(rule.workerId))
 	);
 }
@@ -246,34 +283,47 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 	authorize(context: AuthorizationContext, operation: ExactId, options: AuthorizeOptions = {}): AuthorizationDecision {
 		const normalized = normalizeContext(context, this.registry.catalogVersion);
 		const decisionContext = normalized.context;
+		let inputDigest = "none";
+		let inputValid = options.inputValid !== false;
+		if (!inputValid) {
+			inputDigest = "invalid";
+		} else if (Object.prototype.hasOwnProperty.call(options, "input")) {
+			try {
+				inputDigest = invocationDigest(options.input);
+			} catch {
+				inputValid = false;
+				inputDigest = "invalid";
+			}
+		}
 		const registered = this.registry.classificationsFor(operation, {
 			toolId: decisionContext.toolId,
 			integrationId: decisionContext.integrationId,
 		});
-		const classifications: OperationClassification[] =
-			registered.length > 0
-				? registered.map(clone)
-				: [
+		const needsUnknownFloor = registered.length === 0 || options.unknownOperationFloor === true;
+		const classifications: OperationClassification[] = [
+			...(needsUnknownFloor
+				? [
 						{
 							operation: "unknown:operation",
-							class: "unknown",
+							class: "unknown" as const,
 							capabilities: [],
 							source: "central-registry",
 							readOnlyDeclarationTrusted: false,
 							equivalenceKey: `unknown:${digest(operation)}`,
 						},
-					];
+					]
+				: []),
+			...registered.map(clone),
+		];
 		const descriptorClasses: OperationClass[] = [];
-		if (registered.length > 0) {
-			const tool = this.registry.getTool(decisionContext.toolId);
-			const integration = this.registry.getIntegration(decisionContext.integrationId);
-			if (tool) descriptorClasses.push(tool.defaultClass);
-			if (integration) descriptorClasses.push(integration.defaultClass);
-			for (const classification of classifications) {
-				for (const capability of classification.capabilities) {
-					const descriptor = this.registry.getCapability(capability);
-					if (descriptor) descriptorClasses.push(descriptor.defaultClass);
-				}
+		const tool = this.registry.getTool(decisionContext.toolId);
+		const integration = this.registry.getIntegration(decisionContext.integrationId);
+		if (tool) descriptorClasses.push(tool.defaultClass);
+		if (integration) descriptorClasses.push(integration.defaultClass);
+		for (const classification of classifications) {
+			for (const capability of classification.capabilities) {
+				const descriptor = this.registry.getCapability(capability);
+				if (descriptor) descriptorClasses.push(descriptor.defaultClass);
 			}
 		}
 		const operationClass = [...classifications.map((classification) => classification.class), ...descriptorClasses].reduce<OperationClass>(
@@ -292,6 +342,7 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 			if (rule.capabilityId && !capabilities.has(rule.capabilityId)) return false;
 			if (rule.toolId && rule.toolId !== decisionContext.toolId) return false;
 			if (rule.integrationId && rule.integrationId !== decisionContext.integrationId) return false;
+			if (rule.operation && rule.operation !== operation) return false;
 			if (rule.workerId && rule.workerId !== decisionContext.workerId) return false;
 			return true;
 		});
@@ -301,14 +352,20 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 				operation: digest(operation),
 				context: decisionContext,
 				classifications: classificationKeys,
+				inputDigest,
 			}),
 		)}`;
 		const approval = options.approval;
-		const approvalAllowed = approval && typeof approval.allowed === "boolean" ? approval.allowed : undefined;
-		const approvalRuleId = approval && isCanonicalExactId(approval.ruleId) ? approval.ruleId : undefined;
-		const approvalScope = approval && isCanonicalExactId(approval.scopeKey) ? approval.scopeKey : undefined;
+		const hasApproval = Object.prototype.hasOwnProperty.call(options, "approval");
+		const approvalRecord = approval && typeof approval === "object" ? approval : undefined;
+		const approvalAllowed =
+			approvalRecord && typeof approvalRecord.allowed === "boolean" ? approvalRecord.allowed : undefined;
+		const approvalRuleId =
+			approvalRecord && isCanonicalExactId(approvalRecord.ruleId) ? approvalRecord.ruleId : undefined;
+		const approvalScope =
+			approvalRecord && isCanonicalExactId(approvalRecord.scopeKey) ? approvalRecord.scopeKey : undefined;
 		const approvalValid =
-			approvalAllowed !== undefined && approvalRuleId !== undefined && approvalScope === approvalScopeKey;
+			hasApproval && approvalAllowed !== undefined && approvalRuleId !== undefined && approvalScope === approvalScopeKey;
 		const matchedRuleIds = uniqueSorted([
 			...applicable.map((rule) => rule.id),
 			...(approvalValid && approvalRuleId ? [approvalRuleId] : []),
@@ -346,6 +403,14 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 				false,
 				"Provide a canonical, secret-free authorization context before retrying.",
 			);
+		} else if (!inputValid) {
+			reject(
+				"input-invalid",
+				"integration",
+				"default",
+				false,
+				"Provide the exact serializable invocation input as an immutable snapshot before retrying.",
+			);
 		} else if (deny) {
 			reject(
 				"permission-denied",
@@ -354,16 +419,17 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 				false,
 				"Ask the user to review the exact deny with /permissions; approval cannot override it.",
 			);
-		} else if ((operationClass === "sensitive" || operationClass === "unknown") && !exactAllow) {
-			if (!approval) {
-				reject(
-					"approval-required",
-					"permission",
-					"default",
-					true,
-					"Approve the exact displayed operation and repository scope through the user-only authorization prompt.",
-				);
-			} else if (!approvalValid) {
+		} else if (options.requestStillCurrent === false) {
+			reject(
+				"approval-stale",
+				"permission",
+				"session",
+				false,
+				"The session was reconstructed while approval was pending; review and approve the current request again.",
+			);
+		} else if (operationClass === "sensitive" || operationClass === "unknown") {
+			// Explicit responses and malformed approvals take precedence over every session allow.
+			if (hasApproval && !approvalValid) {
 				reject(
 					"approval-invalid",
 					"permission",
@@ -371,13 +437,21 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 					false,
 					"Ask the user to approve the exact operation and scope again; malformed or replayed approval was rejected.",
 				);
-			} else if (!approvalAllowed) {
+			} else if (hasApproval && !approvalAllowed) {
 				reject(
 					"approval-denied",
 					"permission",
 					"session",
 					false,
 					"Ask the user to approve the exact operation and scope before retrying.",
+				);
+			} else if (!hasApproval && !exactAllow) {
+				reject(
+					"approval-required",
+					"permission",
+					"default",
+					true,
+					"Approve the exact displayed operation and repository scope through the user-only authorization prompt.",
 				);
 			}
 		}
@@ -395,13 +469,28 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 	}
 
 	async dispatch(request: DispatchRequest): Promise<DispatchResult> {
-		// Capture every authority-bearing input before awaiting user interaction.
+		// Capture every authority-bearing input before awaiting user interaction. The
+		// executor receives this same frozen object; replacing request.input cannot
+		// substitute different arguments after approval.
 		const context = clone(request.context);
 		const operation = request.operation;
 		const rules = clone(request.rules ?? []);
 		const approve = request.approve;
 		const execute = request.execute;
-		let decision = this.authorize(context, operation, { rules });
+		const input = request.input;
+		const hasInput = Object.prototype.hasOwnProperty.call(request, "input");
+		let inputValid = true;
+		try {
+			freezeInvocationInput(input);
+		} catch {
+			inputValid = false;
+		}
+		const options = (): AuthorizeOptions => ({
+			rules,
+			inputValid,
+			...(hasInput ? { input } : {}),
+		});
+		let decision = this.authorize(context, operation, options());
 		if (decision.rejection?.code === "approval-required" && approve) {
 			let approval: AuthorizationApproval;
 			try {
@@ -409,12 +498,12 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 			} catch {
 				approval = { allowed: false, ruleId: "approval:unavailable", scopeKey: decision.approvalScopeKey };
 			}
-			decision = this.authorize(context, operation, { rules, approval });
+			decision = this.authorize(context, operation, { ...options(), approval });
 		}
-		// Deliberately do not inspect request.skillInstructions or execution inputs:
-		// neither can create a rule, catalog entry, approval, or grant.
+		// Skill text never creates authority. Request drift is rejected by the frozen
+		// snapshot and digest; a trusted executor must consume that snapshot directly.
 		if (!decision.allowed) return { decision, executed: false };
-		const result = await execute();
+		const result = await execute(input);
 		return { decision, executed: true, result };
 	}
 

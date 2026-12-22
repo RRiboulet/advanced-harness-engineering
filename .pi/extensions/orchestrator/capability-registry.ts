@@ -60,7 +60,8 @@ export interface CapabilityCatalogSnapshot {
 
 const OPERATION_CLASSES: ReadonlySet<string> = new Set(["ordinary", "sensitive", "unknown", "hard-denied"]);
 const EXACT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,511}$/u;
-const SECRET_ASSIGNMENT_PATTERN = /(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|authorization)\s*[:=]/iu;
+const SECRET_ASSIGNMENT_PATTERN =
+	/["']?(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|authorization|cookie|access|refresh)["']?\s*[:=]/iu;
 
 export function isCanonicalExactId(value: unknown): value is ExactId {
 	return (
@@ -142,6 +143,12 @@ const MCP_TOOL_NAMES: Readonly<Record<string, readonly string[]>> = {
 function mcpToolId(server: string, tool: string): string {
 	return `mcp__${server.replace(/[^A-Za-z0-9_]/gu, "_")}__${tool}`;
 }
+
+const MCP_RESOURCE_TOOL_NAMES = [
+	"list_mcp_resources",
+	"list_mcp_resource_templates",
+	"read_mcp_resource",
+] as const;
 
 /** One catalog owner. Exact duplicate registrations are idempotent; conflicts fail closed. */
 export class CapabilityRegistry {
@@ -385,6 +392,12 @@ export class CapabilityRegistry {
 				activation: "Approve the exact environment credential read; never display its contents.",
 			},
 			{ id: "web", defaultClass: "unknown", tools: ["web_search", "web_fetch"], activation: "Approve the exact web operation." },
+			{
+				id: "mcp:resources",
+				defaultClass: "unknown",
+				tools: [...MCP_RESOURCE_TOOL_NAMES],
+				activation: "Enable MCP resources and approve the exact resource operation and server scope.",
+			},
 			...Object.entries(MCP_TOOL_NAMES).map(([name, tools]) => ({
 				id: `mcp:${name}`,
 				defaultClass: "unknown" as const,
@@ -414,6 +427,14 @@ export class CapabilityRegistry {
 		}
 		for (const id of ["web_search", "web_fetch"]) {
 			this.registerTool({ id, integrationId: "web", defaultClass: "unknown", activation: `Approve ${id}.` });
+		}
+		for (const id of MCP_RESOURCE_TOOL_NAMES) {
+			this.registerTool({
+				id,
+				integrationId: "mcp:resources",
+				defaultClass: "unknown",
+				activation: `Enable MCP resources and approve the exact ${id} operation and server scope.`,
+			});
 		}
 		for (const [server, tools] of Object.entries(MCP_TOOL_NAMES)) {
 			for (const tool of tools) {

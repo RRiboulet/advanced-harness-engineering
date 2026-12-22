@@ -7,6 +7,8 @@
  * bytes remain in the existing handoff owner and are not copied into the brief.
  */
 
+import { createHash } from "node:crypto";
+
 import {
 	redactSecrets,
 	sanitizeStructuredValue,
@@ -124,10 +126,8 @@ const REQUIRED_FIELDS = [
 const WORKER_SECRET_QUERY_KEY = String.raw`access|refresh|session|cookie|code|token|access[_-]?token|refresh[_-]?token|api[_-]?key|secret|password|authorization`;
 const WORKER_SECRET_QUERY = new RegExp(`([?&](?:${WORKER_SECRET_QUERY_KEY})=)[^&#\\s]*`, "giu");
 
-/** Redact credential-shaped query values that the general redactor does not own. */
-function redactWorkerText(value: string): string {
-	return redactSecrets(value.replace(WORKER_SECRET_QUERY, "$1[redacted]"));
-}
+/** Candidate keys are validated by normalizedKey/isWorkerSecretKey below. */
+const WORKER_ASSIGNMENT_CANDIDATE = /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]+)(?=\\*["']?(\s*)([:=])(\s*))/giu;
 
 function normalizedKey(key: string): string {
 	return key.toLowerCase().replace(/[^a-z0-9]/gu, "");
@@ -139,9 +139,55 @@ function isWorkerSecretKey(key: string): boolean {
 }
 
 /**
+ * Reuse the shared assignment/JSON scanner for worker-only credential keys.
+ * Renaming a key to a unique `*password` placeholder lets that scanner own
+ * quoting, escaped JSON, and fail-closed boundaries; restore the key afterward.
+ */
+function redactWorkerText(value: string): string {
+	const queryRedacted = value.replace(WORKER_SECRET_QUERY, "$1[redacted]");
+	// A digest-scoped prefix avoids both collisions and adversarial repeated
+	// prefix scans. It contains only regex-safe hexadecimal/underscore characters.
+	const placeholderPrefix = `WORKERCONTEXT${createHash("sha256").update(queryRedacted).digest("hex")}_`;
+	const originalKeys = new Map<string, string>();
+	let placeholderIndex = 0;
+	const rewritten = queryRedacted.replace(
+		WORKER_ASSIGNMENT_CANDIDATE,
+		(match: string, key: string, beforeSeparator: string, separator: string, whitespace: string, offset: number) => {
+			if (!isWorkerSecretKey(key)) return match;
+			const before = queryRedacted[offset - 1] ?? "";
+			const after = queryRedacted[offset + key.length] ?? "";
+			const quoted = before === '"' || before === "'" || after === '"' || after === "'";
+			// Unquoted, compact session namespaces (session:fixture and
+			// rule:session:…) are identifiers, not free-text assignments.
+			if (
+				normalizedKey(key) === "session" &&
+				separator === ":" &&
+				beforeSeparator === "" &&
+				whitespace === "" &&
+				!quoted
+			) {
+				return match;
+			}
+			const placeholder = `${placeholderPrefix}${placeholderIndex++}password`;
+			originalKeys.set(placeholder, key);
+			return placeholder;
+		},
+	);
+	let redacted = redactSecrets(rewritten);
+	if (originalKeys.size > 0) {
+		redacted = redacted.replace(
+			new RegExp(`${placeholderPrefix}\\d+password`, "gu"),
+			(placeholder) => originalKeys.get(placeholder) ?? placeholder,
+		);
+	}
+	return redacted;
+}
+
+/**
  * Last-mile worker-context sanitizer. In addition to the shared redactor, drop
- * ambient session/cookie/OAuth fields and redact their URL query forms. This is
- * deliberately fail-closed: worker context is data, not a place for credentials.
+ * ambient session/cookie/OAuth fields and redact their URL, free-text assignment,
+ * and serialized forms. This is deliberately fail-closed: worker context is data,
+ * not a place for credentials.
  */
 export function sanitizeWorkerContext(value: unknown): unknown {
 	const visit = (item: unknown, depth: number, seen: Set<object>): unknown => {
@@ -322,8 +368,8 @@ export function buildWorkerBrief(input: WorkerBriefInput): WorkerBrief {
 		input.capabilityCeiling ?? input.grant.capabilities,
 		"capabilityCeiling",
 	);
-	const tools = cleanList(input.grant.tools, "grant.tools");
-	const integrations = cleanList(input.grant.integrations, "grant.integrations");
+	const tools = cleanList(input.grant.tools, "grant.tools", { max: Number.MAX_SAFE_INTEGER });
+	const integrations = cleanList(input.grant.integrations, "grant.integrations", { max: Number.MAX_SAFE_INTEGER });
 	const authorizationCeiling: WorkerAuthorizationCeiling = {
 		...launch,
 		grantId: cleanText(input.grant.grantId, "grant.grantId", 512),
