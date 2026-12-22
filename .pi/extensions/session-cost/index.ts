@@ -7,7 +7,6 @@ import {
 	formatSessionCostStatus,
 	readSubagentSessionCost,
 	renderSessionCostFooterLines,
-	sumMainSessionCost,
 	summarizeMainSessionUsage,
 	type SubagentSessionCostResult,
 	type TranscriptCostCache,
@@ -43,7 +42,11 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 	let footerInstalled = false;
 	let footerTui: Pick<TUI, "requestRender"> | undefined;
 	let statusInstalled = false;
-	let subagentState = { cost: 0, runCount: 0 };
+	let subagentState: {
+		cost: number | null;
+		runCount: number;
+		usage?: SubagentSessionCostResult;
+	} = { cost: 0, runCount: 0 };
 
 	const stopPollTimer = (): void => {
 		if (pollTimer !== undefined) {
@@ -80,21 +83,24 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 		try {
 			const entries = ctx.sessionManager?.getEntries?.() ?? [];
 			const sessionId = ctx.sessionManager?.getSessionId?.() ?? "";
-			const mainCost = sumMainSessionCost(entries);
+			const mainUsage = summarizeMainSessionUsage(entries);
+			const mainCost = mainUsage.cost;
 			const subagent = await readSubagentCost(getAgentDir(), sessionId, cache);
 
 			if (!active || myGeneration !== generation || mySeq !== refreshSeq || !ctx.hasUI) {
 				return;
 			}
 
-			subagentState = { cost: subagent.cost, runCount: subagent.runCount };
+			subagentState = { cost: subagent.cost, runCount: subagent.runCount, usage: subagent };
 
 			if (footerInstalled) {
 				footerTui?.requestRender();
 			} else {
 				const text = formatSessionCostStatus({
 					mainCost,
+					mainUsage,
 					subagentCost: subagent.cost,
+					subagentUsage: subagent,
 					runCount: subagent.runCount,
 				});
 				ctx.ui.setStatus(STATUS_KEY, text);
@@ -199,6 +205,7 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 									sessionName,
 									usage,
 									subagentCost: subagentState.cost,
+									subagentUsage: subagentState.usage,
 									runCount: subagentState.runCount,
 									contextUsage: currentCtx.getContextUsage?.(),
 									model: currentCtx.model,

@@ -66,7 +66,6 @@ import { Type } from "typebox";
 
 import {
 	ADVISOR_ENTRY_TYPE,
-	ADVISOR_SECTION,
 	ADVISOR_VERSION,
 	advisorSkipReason,
 	buildAdvisorDigest,
@@ -75,6 +74,8 @@ import {
 	formatAdvisorRecord,
 	formatAdvisorSection,
 	readAdvisorState,
+	redactSecrets,
+	sanitizeStructuredValue,
 	toPiUsage,
 	type AdvisorRecord,
 } from "./advisor.ts";
@@ -99,6 +100,12 @@ import {
 } from "./gate.ts";
 import { ORCHESTRATION_EVENTS, ORCHESTRATOR_CUSTOM_TYPES, publishOrchestrationEvent, subscribeOrchestrationEvent, type LiveRunStatus } from "./events.ts";
 import { buildCompactSnapshot } from "./compact-snapshot.ts";
+import {
+	registerContextDeltaRuntime,
+	type ContextDeltaEmitter,
+	type ContextDeltaRuntime,
+	type ContextDeltaRuntimeOptions,
+} from "./context-delta.ts";
 import { createPolicySession } from "./policy.ts";
 import { isWorkerRole, ORCHESTRATOR_ROLE, type OrchestratorRole } from "./role.ts";
 import { registerWorkspace, resolveWorkspaceToolExposure } from "./workspace-runtime.ts";
@@ -156,7 +163,11 @@ export default function orchestratorExtension(
 	// A test seam, and nothing else: the role is a process-level fact, so the only
 	// caller that overrides it is a test that needs the worker path without
 	// mutating this process's environment after the module was loaded.
-	deps: { role?: OrchestratorRole; subagentRole?: string } = {},
+	deps: {
+		role?: OrchestratorRole;
+		subagentRole?: string;
+		contextDeltaOptions?: Omit<ContextDeltaRuntimeOptions, "actor">;
+	} = {},
 ) {
 	/** A delegated worker reports and never acts; see the header. */
 	const worker = isWorkerRole(deps.role ?? ORCHESTRATOR_ROLE);
@@ -223,8 +234,14 @@ export default function orchestratorExtension(
 		return true;
 	};
 
+	// Producers close over this slot; delivery is registered last so every
+	// before_agent_start producer has emitted before the runtime flushes in order.
+	let contextDeltas: ContextDeltaRuntime | null = null;
+	const emitDelta: ContextDeltaEmitter = (input) => contextDeltas?.publish(input) ?? null;
+
 	const policy = createPolicySession({
 		consumeOverride: consumePendingOverride,
+		emitDelta,
 	});
 
 	// Registered first on purpose: pi stops at the first `tool_call` handler
@@ -263,6 +280,7 @@ export default function orchestratorExtension(
 		},
 		hasSettleOverride: () => overrideConsumedInSettle || pendingOverride !== null,
 		isPolicyBlocked: (event) => policy.wasBlocked(event),
+		emitDelta,
 	});
 	if (!worker) {
 		// R8 + R10 (capability consent) run AFTER delegation-runtime's synchronous
@@ -276,6 +294,7 @@ export default function orchestratorExtension(
 	const worklog = registerWorklogRuntime(pi, {
 		isDelegatedWorker: worker,
 		...(deps.subagentRole !== undefined ? { subagentRole: deps.subagentRole } : {}),
+		emitDelta,
 	});
 	/** True from a parked settlement until the wake it earns. In-memory only: a
 	 *  reload rebuilds the live set, not the fact that a particular turn parked, so
@@ -570,7 +589,10 @@ export default function orchestratorExtension(
 				? preparation.turnPrefixMessages
 				: [];
 			const allMessages = [...messagesToSummarize, ...turnPrefixMessages];
-			const conversationText = serializeConversation(convertToLlm(allMessages));
+			// Sanitize while message content is still structured. Serializing first
+			// adds escape layers which can hide credential keys from a text scan.
+			const sanitizedMessages = sanitizeStructuredValue(allMessages) as typeof allMessages;
+			const conversationText = serializeConversation(convertToLlm(sanitizedMessages));
 
 			let snapshotText = "";
 			try {
@@ -581,10 +603,10 @@ export default function orchestratorExtension(
 			}
 
 			const previousContext = preparation.previousSummary
-				? `\n\nPrevious session summary for context:\n${preparation.previousSummary}`
+				? `\n\nPrevious session summary for context:\n${redactSecrets(preparation.previousSummary)}`
 				: "";
 			const customFocus = event.customInstructions
-				? `\n\nAdditional compaction instructions:\n${event.customInstructions}`
+				? `\n\nAdditional compaction instructions:\n${redactSecrets(event.customInstructions)}`
 				: "";
 			const orchestratorContext = snapshotText
 				? `\n\nActive orchestrator state (preserve key goals, open todos, gate blocks, live runs, and worklog tags):\n${snapshotText}`
@@ -596,7 +618,9 @@ export default function orchestratorExtension(
 					content: [
 						{
 							type: "text" as const,
-							text: `You are a conversation summarizer. Create a concise, accurate summary of this conversation that captures:${previousContext}${customFocus}${orchestratorContext}
+							// Custom compaction bypasses context-delta delivery. Redact the complete
+							// request here so every conversation and instruction source is covered.
+							text: redactSecrets(`You are a conversation summarizer. Create a concise, accurate summary of this conversation that captures:${previousContext}${customFocus}${orchestratorContext}
 
 1. The main goals and objectives discussed
 2. Key decisions made and their rationale
@@ -609,7 +633,7 @@ Format the summary as structured markdown with clear sections.
 
 <conversation>
 ${conversationText}
-</conversation>`,
+</conversation>`),
 						},
 					],
 					timestamp: Date.now(),
@@ -631,7 +655,7 @@ ${conversationText}
 			if (!isRecord(response)) return;
 			if (response.stopReason === "aborted" || response.stopReason === "error") return;
 
-			const summary = Array.isArray(response.content)
+			const rawSummary = Array.isArray(response.content)
 				? response.content
 						.filter(
 							(c): c is { type: "text"; text: string } =>
@@ -641,6 +665,9 @@ ${conversationText}
 						.join("\n")
 						.trim()
 				: "";
+			// Pi persists the returned summary as the compaction entry. Do not let a
+			// provider echo credentials from the request into that audit record.
+			const summary = redactSecrets(rawSummary);
 			if (!summary) return;
 
 			if (isRecord(response.usage) && typeof pi.appendUsage === "function") {
@@ -688,9 +715,19 @@ ${conversationText}
 	 */
 	pi.on("session_compact", async (_event, ctx) => {
 		try {
+			// Pi replaced the conversation structure. Record that unavoidable rebuild
+			// before restoring a bounded snapshot as a new, deduplicated delta.
+			contextDeltas?.rebuild({ reason: "sdk-compaction" });
 			const snapshot = await buildCurrentCompactSnapshot(ctx);
-			// Nothing to report: no empty message, which would only spend context on a
-			// sentence saying there is nothing to say.
+			if (contextDeltas) {
+				if (!snapshot.empty) {
+					emitDelta({ kind: "progress", payload: { source: "compaction", text: snapshot.text } });
+				}
+				// Flush even when the optional snapshot is empty: pending permission and
+				// restored mode are required by the next automatic continuation.
+				contextDeltas.flush(ctx);
+				return;
+			}
 			if (snapshot.empty) return;
 			pi.sendMessage(
 				{
@@ -701,8 +738,6 @@ ${conversationText}
 				{ triggerTurn: false },
 			);
 		} catch (error) {
-			// Compaction already succeeded; a snapshot that cannot be built must not
-			// turn that into a failure. The next settlement still reads the branch.
 			ctx.ui.notify(
 				`orchestrator snapshot: ${error instanceof Error ? error.message : String(error)}`,
 				"warning",
@@ -816,25 +851,18 @@ ${conversationText}
 		recordAdvisorUsage(record);
 
 		if (record.status === "ok" && record.verdict) {
-			const sections = event.systemPromptOptions?.sections;
-			if (sections && typeof sections === "object" && !Array.isArray(sections)) {
-				// Additive section patch (no full `systemPrompt` override, no model change).
-				// Note: section patches still change the rendered system prompt and can
-				// invalidate the cached prefix on providers that replay system prompts.
-				sections[ADVISOR_SECTION] = formatAdvisorSection(record);
-				return;
-			}
-			// The section is the only delivery channel this extension uses. A host that
-			// offered no mutable sections gets a notice that the verdict was recorded
-			// but not attached, rather than a second, quieter channel invented for it.
-			pi.sendMessage(
-				{
-					customType: ADVISOR_NOTICE_TYPE,
-					content: `The orchestration advisor returned a verdict, but this host offered no prompt sections to attach it to; it is recorded in the session and /gate shows it.`,
-					display: true,
+			// The advisor record remains authoritative. Only its bounded model-facing
+			// rendering is produced here, as an append-only progress delta.
+			emitDelta({
+				kind: "progress",
+				deltaId: `advisor:${record.trigger.kind}:${record.trigger.key}`,
+				payload: {
+					source: "advisor",
+					trigger: { kind: record.trigger.kind, key: record.trigger.key },
+					model: record.model,
+					text: formatAdvisorSection(record),
 				},
-				{ triggerTurn: false },
-			);
+			});
 			return;
 		}
 
@@ -1237,6 +1265,13 @@ ${conversationText}
 	});
 
 	// --- The override ------------------------------------------------------
+
+	// --- Cache-first context delivery -------------------------------------
+
+	contextDeltas = registerContextDeltaRuntime(pi, {
+		...deps.contextDeltaOptions,
+		actor: worker ? "worker" : "parent",
+	});
 
 	// --- /gate -------------------------------------------------------------
 

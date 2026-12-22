@@ -298,6 +298,17 @@ export function resolveSubagentWaitRef(raw: string, kind: "run" | "plan"): strin
 
 /** Cross-extension imports from `orchestrator` go through `events.ts`. */
 export {
+	createUsageAccumulator,
+	normalizeRunUsage,
+	readSessionUsage,
+	reconcileUsageSnapshots,
+	sumUsage,
+	sumUsageAttributions,
+	usageFromProvider,
+	type RunUsage,
+	type UsageAccumulator,
+} from "../subagent/usage.ts";
+export {
 	READ_ONLY_WORKER_BASH_ROLES,
 	READ_ONLY_WORKER_TOOLS,
 	READ_ONLY_WORKER_TOOL_ROLES,
@@ -329,6 +340,13 @@ export {
 	type PolicySessionOptions,
 	type PolicyToolCallResult,
 } from "./policy.ts";
+export { ADVISOR_ENTRY_TYPE } from "./advisor.ts";
+export {
+	CONTEXT_DELTA_KINDS,
+	registerContextDeltaRuntime,
+	type ContextDeltaEmitter,
+	type ContextDeltaInput,
+} from "./context-delta.ts";
 export {
 	LOOP_BLOCKS_PER_TURN,
 	createLoopState,

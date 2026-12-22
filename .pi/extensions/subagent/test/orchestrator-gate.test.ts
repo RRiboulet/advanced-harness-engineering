@@ -2439,12 +2439,13 @@ test("R4 default + !direct: a live run only notifies, never parks or wakes", asy
 			"!direct notifies about the live run instead of parking",
 		);
 
+		const messagesBeforeSettle = host.messages.length;
 		emitOrchestration(host, ORCHESTRATION_EVENTS.runSettled, {
 			runId: "run-direct-1",
 			status: "completed",
 			finishedAt: 2,
 		});
-		assert.equal(host.messages.length, 0, "no wake: !direct never parked");
+		assert.equal(host.messages.length, messagesBeforeSettle, "no wake: !direct never parked; earlier mode deltas are unrelated");
 	});
 });
 

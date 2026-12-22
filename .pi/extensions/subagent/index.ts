@@ -270,7 +270,7 @@ import {
 import { createStatusWidget, type PlanHeaderSummary, type StatusRow } from "./widget.ts";
 import { renderLifecycleCall, renderLifecycleResult } from "./cards.ts";
 import { formatRunLabel } from "./tui-format.ts";
-import { formatUsage, readSessionUsage, type RunUsage } from "./usage.ts";
+import { formatUsage, isCompleteUsage, readSessionUsage, reconcileUsageSnapshots, type RunUsage } from "./usage.ts";
 import {
 	buildChildTaskPrompt,
 	buildRunReport,
@@ -296,6 +296,7 @@ import {
 	rejectPendingPlanStep,
 	resolvePlan,
 	settlePlanStep,
+	syncPlanUsage,
 	type FailurePolicy,
 	type PlanRecord,
 	type PlanStepRun,
@@ -310,6 +311,7 @@ import {
 } from "./turn-budget.ts";
 import {
 	ALL_CAPABILITIES,
+	CONTEXT_DELTA_KINDS,
 	LOOP_BLOCKS_PER_TURN,
 	ORCHESTRATION_EVENTS,
 	createLoopState,
@@ -325,11 +327,14 @@ import {
 	publishOrchestrationEvent,
 	recordCall,
 	recordResult,
+	registerContextDeltaRuntime,
 	resetLoopTurn,
 	resolveSubagentWaitRef,
 	subscribeOrchestrationEvent,
 	type Capability,
 	type ChildActivitySummary,
+	type ContextDeltaEmitter,
+	type ContextDeltaInput,
 	type RoleEnabledCheckPayload,
 	type RoleEnabledCheckResult,
 	type SubagentDispatchPayload,
@@ -1293,8 +1298,14 @@ function planProgress(plan: PlanRecord): string {
  * and the REASON once it is over (a stop reason otherwise reaches nobody — the
  * error is on a run and the reason on the plan).
  */
-function planListRow(plan: PlanRecord): ListRow {
+function planListRow(plan: PlanRecord, runs?: Map<string, RunRecord>): ListRow {
+	if (runs) {
+		syncPlanUsage(plan, [...runs.values()]
+			.filter((run) => run.planId === plan.id)
+			.map((run) => ({ runId: run.id, stepId: run.stepId, sessionFile: run.sessionFile, usage: run.usage })));
+	}
 	const durationText = formatDuration(plan.createdAt, plan.finishedAt);
+	const usageText = formatUsage(plan.usage);
 	const note = plan.status === "running" ? planProgress(plan) : plan.reason ?? planProgress(plan);
 	const firstLine = oneLineNote(note, 100);
 	return {
@@ -1302,6 +1313,7 @@ function planListRow(plan: PlanRecord): ListRow {
 		label: "plan",
 		status: plan.status,
 		...(durationText === undefined ? {} : { durationText }),
+		...(usageText === undefined ? {} : { usageText }),
 		createdAt: plan.createdAt,
 		...(plan.finishedAt === undefined ? {} : { finishedAt: plan.finishedAt }),
 		// A running plan competes with the live runs for the same budget slots;
@@ -1322,10 +1334,17 @@ function planListRow(plan: PlanRecord): ListRow {
  * step's own status cannot say which it is.
  */
 function planSummary(plan: PlanRecord, runs?: Map<string, RunRecord>): string {
+	if (runs) {
+		syncPlanUsage(plan, [...runs.values()]
+			.filter((run) => run.planId === plan.id)
+			.map((run) => ({ runId: run.id, stepId: run.stepId, sessionFile: run.sessionFile, usage: run.usage })));
+	}
 	const duration = formatDuration(plan.createdAt, plan.finishedAt);
+	const planUsage = formatUsage(plan.usage);
 	const lines = [
 		`plan ${plan.id}  ${plan.status}${duration ? ` · ${duration}` : ""}`,
 		`  policy: ${plan.policy} · ${planProgress(plan)}`,
+		...(planUsage ? [`  plan usage: ${planUsage}`] : []),
 	];
 	if (plan.reason) lines.push(`  reason: ${plan.reason}`);
 	for (const [index, step] of plan.steps.entries()) {
@@ -1335,9 +1354,18 @@ function planSummary(plan: PlanRecord, runs?: Map<string, RunRecord>): string {
 		const run = runId ? runs?.get(runId) : undefined;
 		const runState = step.status === "running" && run && run.status !== "running" ? ` · run ${run.status}` : "";
 		const error = oneLineNote(step.error, 120);
+		const taskUsage = formatUsage(step.usage);
 		lines.push(
-			`  ${index + 1}. ${step.id}  ${step.status}${waits}  ${runId ?? "—"}${attempt}${runState}${error ? ` — ${error}` : ""}`,
+			`  ${index + 1}. ${step.id}  ${step.status}${waits}  ${runId ?? "—"}${attempt}${runState}${taskUsage ? ` · task usage: ${taskUsage}` : ""}${error ? ` — ${error}` : ""}`,
 		);
+		for (const [attemptIndex, attemptRunId] of step.runIds.entries()) {
+			const attemptRun = runs?.get(attemptRunId);
+			const attemptNumber = attemptRun?.attempt ?? attemptIndex + 1;
+			const attemptUsage = formatUsage(attemptRun?.usage);
+			lines.push(
+				`    attempt ${attemptNumber} ${attemptRunId} ${attemptRun?.status ?? "unknown"}${attemptUsage ? ` · ${attemptUsage}` : ""}`,
+			);
+		}
 	}
 	return lines.join("\n");
 }
@@ -1532,13 +1560,35 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 			// Because buildChildPiArgs launches workers with --no-extensions and only this
 			// extension, orchestrator/index.ts is not loaded in real worker processes; enforce
 			// role-specific tool restrictions (`write`/`edit` blocked for read-only roles),
-			// shared capability policy, and loop-breaker directly here
+			// shared capability policy, loop-breaker, and context-delta runtime directly here
 			// (both top-level and nested codemode tool calls carrying parentToolCallId).
 			const childRole = sanitizeRole(process.env.PI_SUBAGENT_ROLE);
 			const allowedCapabilities = parseChildCapabilitiesEnv(process.env[CAPABILITIES_ENV]);
 			const childMaxTurns = parseChildMaxTurnsEnv(process.env[MAX_TURNS_ENV]);
 			const childTurnBudget = createTurnBudgetGuard(childMaxTurns);
-			const childPolicy = createPolicySession({ allowedCapabilities });
+			const childContextDeltas = registerContextDeltaRuntime(pi, { actor: "worker" });
+			const latestChildDeltas = new Map<ContextDeltaInput["kind"], ContextDeltaInput>();
+			const emitChildDelta: ContextDeltaEmitter = (input) => {
+				const delta = childContextDeltas.publish(input);
+				if (delta) latestChildDeltas.set(input.kind, { kind: input.kind, payload: delta.payload });
+				return delta;
+			};
+			let childContextBuilt = false;
+			pi.on("before_agent_start", () => {
+				childContextBuilt = true;
+			});
+			pi.on("session_compact", (_event, ctx) => {
+				childContextDeltas.rebuild({ reason: "sdk-compaction" });
+				// Rebuild clears replay fingerprints but remembers delivered IDs. Re-publish
+				// current state without its old ID so compaction cannot strand a grant or
+				// the latest progress advisory in the discarded context.
+				for (const kind of CONTEXT_DELTA_KINDS) {
+					const current = latestChildDeltas.get(kind);
+					if (current) childContextDeltas.publish({ kind, payload: current.payload });
+				}
+				childContextDeltas.flush(ctx);
+			});
+			const childPolicy = createPolicySession({ allowedCapabilities, emitDelta: emitChildDelta });
 			const childLoop = createLoopState();
 			const workerToolResultText = (content: unknown): string => {
 				if (typeof content === "string") return content;
@@ -1626,7 +1676,7 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 				});
 			});
 
-			pi.on("turn_end", (event) => {
+			pi.on("turn_end", (event, ctx) => {
 				const rawOutcome = (event as { outcome?: unknown }).outcome;
 				const outcome =
 					rawOutcome === "aborted" || rawOutcome === "error" || rawOutcome === "completed"
@@ -1634,7 +1684,22 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 						: "completed";
 				const hasToolResults = Array.isArray(event.toolResults) && event.toolResults.length > 0;
 				const warning = childTurnBudget.onTurnEnd({ outcome, hasToolResults });
+				if (childContextBuilt) {
+					if (warning) {
+						emitChildDelta({
+							kind: "progress",
+							payload: { source: warning.customType, text: warning.content },
+						});
+					}
+					// Deliver every pending producer delta at this active turn boundary.
+					// The canonical SDK append reaches the next assistant projection;
+					// embedded hosts retain synchronous delivery through the fake seam.
+					childContextDeltas.flush(ctx);
+					return undefined;
+				}
 				if (!warning) return undefined;
+				// Embedded hosts that drive turn_end without Pi's context-build seam retain
+				// the original synchronous advisory. Real RPC workers always build first.
 				const priorEntries = Array.isArray(event.entries) ? event.entries : [];
 				return {
 					entries: [
@@ -2297,6 +2362,11 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 
 	const persist = (): Promise<void> => {
 		if (!runsIndexPath) return Promise.resolve();
+		for (const plan of plans.values()) {
+			syncPlanUsage(plan, [...runs.values()]
+				.filter((run) => run.planId === plan.id)
+				.map((run) => ({ runId: run.id, stepId: run.stepId, sessionFile: run.sessionFile, usage: run.usage })));
+		}
 		const runSnapshot = [...runs.values()];
 		const planSnapshot = [...plans.values()];
 		persistChain = persistChain
@@ -2424,7 +2494,8 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 	 */
 	const captureRunUsage = async (run: RunRecord): Promise<void> => {
 		const sessionFile = await findChildSessionFile(run);
-		run.usage = (await readSessionUsage(sessionFile, { fromLine: run.usageFromLine ?? 0 })) ?? run.usage;
+		const transcriptUsage = await readSessionUsage(sessionFile, { fromLine: run.usageFromLine ?? 0 });
+		run.usage = reconcileUsageSnapshots(run.usage, transcriptUsage);
 		// Remember a discovered path: it makes the child session visible to
 		// subagent_status and subagent_clean, which otherwise would not know one
 		// exists until the run reported a result.
@@ -2570,7 +2641,8 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 	 * the main agent learns the run ended.
 	 */
 	const recordSubagentUsage = (run: RunRecord): void => {
-		if (!run.usage) return;
+		const usage = run.usage;
+		if (!isCompleteUsage(usage)) return;
 		if (typeof pi.appendUsage !== "function") return;
 		try {
 			pi.appendUsage({
@@ -2578,12 +2650,12 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 				provider: run.provider,
 				model: run.model,
 				usage: {
-					input: run.usage.input,
-					output: run.usage.output,
-					cacheRead: run.usage.cacheRead,
-					cacheWrite: run.usage.cacheWrite,
-					totalTokens: run.usage.totalTokens,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: run.usage.cost },
+					input: usage.input,
+					output: usage.output,
+					cacheRead: usage.cacheRead,
+					cacheWrite: usage.cacheWrite,
+					totalTokens: usage.totalTokens,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: usage.cost },
 				},
 				note: run.role ? `${run.role} (${run.id})` : run.id,
 			});
@@ -3522,14 +3594,27 @@ const installWidget = (): void => {
 		const collected: RunRecord[] = [];
 		const seen = new Set<string>();
 		for (const step of plan.steps) {
-			const runId = step.runIds.at(-1);
-			if (!runId || seen.has(runId)) continue;
-			const stepRun = runs.get(runId);
-			if (stepRun) {
-				seen.add(runId);
-				collected.push(stepRun);
+			for (const runId of step.runIds) {
+				if (seen.has(runId)) continue;
+				const stepRun = runs.get(runId);
+				if (stepRun) {
+					seen.add(runId);
+					collected.push(stepRun);
+				}
 			}
 		}
+		// Reconciliation can adopt a run before the plan index records its id.
+		for (const run of [...runs.values()].sort((a, b) => a.createdAt - b.createdAt)) {
+			if (run.planId !== plan.id || seen.has(run.id)) continue;
+			seen.add(run.id);
+			collected.push(run);
+		}
+		syncPlanUsage(plan, collected.map((run) => ({
+			runId: run.id,
+			stepId: run.stepId,
+			sessionFile: run.sessionFile,
+			usage: run.usage,
+		})));
 		return collected;
 	};
 
@@ -4612,7 +4697,7 @@ const installWidget = (): void => {
 					...runsArray
 						.filter((run) => !(run.planId !== undefined && planIds.has(run.planId)))
 						.map((run) => ({ ...listRow(run), run })),
-					...plansArray.map((plan) => ({ ...planListRow(plan), plan })),
+					...plansArray.map((plan) => ({ ...planListRow(plan, runs), plan })),
 				].sort((a, b) => a.createdAt - b.createdAt);
 				const text = renderRunList({
 					runs: entries,

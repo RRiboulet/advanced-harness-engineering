@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ChildActivitySummary, ChildPassedCommandSummary } from "../orchestrator/events.ts";
 import { extractNonZeroSkippedTestCount, extractTextFromContent } from "../orchestrator/skipped-tests.ts";
-import type { RunUsage } from "./usage.ts";
+import { sumUsage as addRunUsage, usageFromProvider, type RunUsage } from "./usage.ts";
 
 export type SubagentActivityPhase = "starting" | "active" | "waiting" | "done";
 export type SubagentActivityScope = "agent" | "provider" | "streaming" | "tool";
@@ -645,15 +645,8 @@ async function diffGitSnapshots(
 }
 
 function addUsage(base: RunUsage | undefined, delta: RunUsage, totalTurns: number): RunUsage {
-	return {
-		input: (base?.input ?? 0) + delta.input,
-		output: (base?.output ?? 0) + delta.output,
-		cacheRead: (base?.cacheRead ?? 0) + delta.cacheRead,
-		cacheWrite: (base?.cacheWrite ?? 0) + delta.cacheWrite,
-		totalTokens: (base?.totalTokens ?? 0) + delta.totalTokens,
-		cost: (base?.cost ?? 0) + delta.cost,
-		turns: totalTurns,
-	};
+	// Both inputs came from usageFromProvider, so the result is defined.
+	return addRunUsage(base, delta, totalTurns)!;
 }
 
 function countTextLines(text: unknown): number {
@@ -810,23 +803,8 @@ function extractToolResultText(result: unknown): string {
 	return extractTextFromContent(result.content);
 }
 
-function toUsageNumber(value: unknown): number {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
-}
-
 function parseRpcUsage(raw: unknown, turns: number): RunUsage | undefined {
-	if (!isRecord(raw)) return undefined;
-	const costObj = isRecord(raw.cost) ? raw.cost : undefined;
-	const cost = costObj ? toUsageNumber(costObj.total) : toUsageNumber(raw.cost);
-	return {
-		input: toUsageNumber(raw.input),
-		output: toUsageNumber(raw.output),
-		cacheRead: toUsageNumber(raw.cacheRead),
-		cacheWrite: toUsageNumber(raw.cacheWrite),
-		totalTokens: toUsageNumber(raw.totalTokens),
-		cost,
-		turns,
-	};
+	return usageFromProvider(raw, turns);
 }
 
 function extractToolScope(args: unknown): string | undefined {
@@ -903,8 +881,13 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 	let phase: SubagentActivityPhase = "starting";
 	let activeToolName: string | undefined;
 	let activeScope: string | undefined;
+	let completedAssistantUsage: RunUsage | undefined;
+	let completedNestedUsage: RunUsage | undefined;
 	let completedUsage: RunUsage | undefined;
 	let latestUsage: RunUsage | undefined;
+	const nestedUsageContributions = new Map<string, { parentCallId: string; usage: RunUsage }>();
+	const nestedAggregateCallIds = new Set<string>();
+	let anonymousNestedUsageSeq = 0;
 	let sessionFile: string | undefined;
 	let sessionId: string | undefined;
 	let lastAssistant: Record<string, unknown> | undefined;
@@ -959,6 +942,44 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		options.onStreamEvent?.({ runId: options.runId, ts, seq, record: stamped });
 		pendingStreamLines.push(`${JSON.stringify(stamped)}\n`);
 		void scheduleStreamDrain();
+	};
+
+	const recomputeCompletedUsage = (): void => {
+		completedNestedUsage = undefined;
+		for (const contribution of nestedUsageContributions.values()) {
+			completedNestedUsage = addRunUsage(completedNestedUsage, contribution.usage);
+		}
+		completedUsage = addRunUsage(completedAssistantUsage, completedNestedUsage, turns);
+		latestUsage = completedUsage ? { ...completedUsage } : undefined;
+	};
+
+	const recordNestedUsage = (
+		raw: unknown,
+		key?: unknown,
+		parentToolCallId?: unknown,
+		aggregate = false,
+	): void => {
+		const parsed = parseRpcUsage(raw, 0);
+		if (!parsed) return;
+		const suppliedKey = typeof key === "string" && key.length > 0 ? key : undefined;
+		const suppliedParent = typeof parentToolCallId === "string" && parentToolCallId.length > 0
+			? parentToolCallId
+			: suppliedKey;
+		const parentCallId = suppliedParent ?? `anonymous-${++anonymousNestedUsageSeq}`;
+		const contributionKey = suppliedKey ?? `anonymous-${anonymousNestedUsageSeq}`;
+		if (!aggregate && nestedAggregateCallIds.has(parentCallId)) return;
+		if (aggregate && suppliedKey) {
+			// A top-level toolResult contains the sum of all nested calls beneath
+			// it. Replace their live estimates with that aggregate; adding both
+			// would bill the same nested model work twice.
+			for (const [candidateKey, contribution] of nestedUsageContributions) {
+				if (contribution.parentCallId === suppliedKey) nestedUsageContributions.delete(candidateKey);
+			}
+			nestedAggregateCallIds.add(suppliedKey);
+		}
+		nestedUsageContributions.set(contributionKey, { parentCallId, usage: parsed });
+		recomputeCompletedUsage();
+		notifySnapshot();
 	};
 
 	const buildActivitySummary = (): ChildActivitySummary | undefined => activityTracker.getSummary();
@@ -1325,11 +1346,27 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 				lastAssistant = message;
 				const parsedUsage = parseRpcUsage(message.usage, turns);
 				if (parsedUsage) {
-					completedUsage = addUsage(completedUsage, parsedUsage, turns);
-					latestUsage = { ...completedUsage };
+					completedAssistantUsage = addUsage(completedAssistantUsage, parsedUsage, turns);
+					recomputeCompletedUsage();
 				}
+			} else if (message?.role === "toolResult") {
+				recordNestedUsage(
+					message.usage,
+					message.toolCallId ?? record.toolCallId,
+					message.toolCallId ?? record.toolCallId,
+					true,
+				);
 			}
 			notifySnapshot();
+			return;
+		}
+
+		if (type === "usage" && record.kind === "advisor") {
+			const advisorId = record.id ?? record.usageId;
+			recordNestedUsage(
+				record.usage,
+				typeof advisorId === "string" && advisorId ? `advisor:${advisorId}` : undefined,
+			);
 			return;
 		}
 
@@ -1347,6 +1384,8 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		}
 
 		if (type === "tool_execution_end") {
+			const resultUsage = isRecord(record.result) ? record.result.usage : undefined;
+			recordNestedUsage(record.usage ?? resultUsage, record.toolCallId, record.parentToolCallId);
 			activityTracker.onEnd({
 				toolCallId: record.toolCallId,
 				toolName: record.toolName,

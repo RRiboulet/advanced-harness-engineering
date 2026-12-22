@@ -128,6 +128,7 @@ import {
 	type RunsSnapshotPayload,
 } from "./events.ts";
 import { isWorkerRole, ORCHESTRATOR_ROLE } from "./role.ts";
+import type { ContextDeltaEmitter } from "./context-delta.ts";
 import { resolveWorkspaceToolExposure } from "./workspace-runtime.ts";
 
 export const DELEGATION_GATE_MESSAGE_TYPE = "orchestrator-delegation-gate";
@@ -150,6 +151,8 @@ export interface DelegationRuntimeOptions {
 	consumeSettleOverride?: () => boolean;
 	hasSettleOverride?: () => boolean;
 	isPolicyBlocked?: (event: object) => boolean;
+	/** Append dynamic mode/budget state without rewriting the system-prompt prefix. */
+	emitDelta?: ContextDeltaEmitter;
 }
 
 export interface DelegationRuntimeHandle {
@@ -854,19 +857,42 @@ export function registerDelegationRuntime(
 			}
 		}
 
-		if ((isPromptStart || event.messageType === "custom") && config.mode !== "off") {
+		const dynamicContext = isPromptStart || event.messageType === "custom";
+		let sectionText = "";
+		if (dynamicContext && config.mode !== "off") {
+			sectionText = formatDelegationSection(config);
+			const cwd = ctx.cwd || process.cwd();
+			const qualityYamlPath = path.join(cwd, ".agent", "quality.yaml");
+			const qgPath = resolveQualityGatePath();
+			if (qgPath && fs.existsSync(qualityYamlPath) && fs.existsSync(qgPath)) {
+				const quotedQgPath = /[\s"'\\$`!#&*()|;<>?[\]{}~]/.test(qgPath)
+					? `'${qgPath.replace(/'/g, `'\\''`)}'`
+					: qgPath;
+				sectionText += `\nQuality gate: run \`node ${quotedQgPath} --stage <stage>\` (caches passing .agent/quality.yaml checks by working-tree hash).`;
+			}
+		}
+
+		if (dynamicContext && options.emitDelta) {
+			// One producer emission covers the complete changed mode/budget state.
+			// The runtime deduplicates identical builds and appends changes instead of
+			// mutating sections.delegation or replacing the original prompt prefix.
+			options.emitDelta({
+				kind: "mode",
+				payload: {
+					source: "delegation",
+					mode: config.mode,
+					turnMode: state.turnMode,
+					directBypass: state.directBypass,
+					discovery: { count: state.discoveryCount, budget: state.discoveryBudget },
+					section: config.mode === "off" ? null : sectionText,
+					directive: config.mode === "off" ? null : formatTurnDirective(state, config),
+				},
+			});
+		} else if (dynamicContext && config.mode !== "off") {
+			// Standalone users of this runtime retain the legacy delivery contract.
+			// The orchestrator supplies emitDelta and therefore never takes this path.
 			const sections = event.systemPromptOptions?.sections;
 			if (isRecord(sections)) {
-				let sectionText = formatDelegationSection(config);
-				const cwd = ctx.cwd || process.cwd();
-				const qualityYamlPath = path.join(cwd, ".agent", "quality.yaml");
-				const qgPath = resolveQualityGatePath();
-				if (qgPath && fs.existsSync(qualityYamlPath) && fs.existsSync(qgPath)) {
-					const quotedQgPath = /[\s"'\\$`!#&*()|;<>?[\]{}~]/.test(qgPath)
-						? `'${qgPath.replace(/'/g, `'\\''`)}'`
-						: qgPath;
-					sectionText += `\nQuality gate: run \`node ${quotedQgPath} --stage <stage>\` (caches passing .agent/quality.yaml checks by working-tree hash).`;
-				}
 				sections[DELEGATION_SECTION] = sectionText;
 			} else if (!warnedMissingSections) {
 				warnedMissingSections = true;
@@ -879,7 +905,7 @@ export function registerDelegationRuntime(
 
 		syncParentWriteTool(ctx);
 
-		if ((isPromptStart || reclassified) && config.mode !== "off") {
+		if (!options.emitDelta && (isPromptStart || reclassified) && config.mode !== "off") {
 			return {
 				message: {
 					customType: DELEGATION_TURN_MESSAGE_TYPE,

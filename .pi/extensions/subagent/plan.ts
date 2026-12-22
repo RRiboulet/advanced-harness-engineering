@@ -65,6 +65,8 @@
 // edges, where one child failing must not abandon unrelated children. A caller
 // that wants fail-fast plan semantics asks for `stop` explicitly.
 
+import { canonicalUsage, normalizeRunUsage, sumUsageAttributions, type RunUsage } from "./usage.ts";
+
 export type FailurePolicy = "stop" | "continue";
 export type PlanStatus = "running" | "completed" | "failed" | "cancelled";
 export type PlanStepStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
@@ -129,6 +131,8 @@ export interface PlanStepState {
 	error?: string;
 	startedAt?: number;
 	finishedAt?: number;
+	/** Derived from this task's attempt runs; unknown fields remain null. */
+	usage?: RunUsage;
 }
 
 export interface PlanRecord {
@@ -147,6 +151,89 @@ export interface PlanRecord {
 	reason?: string;
 	/** In the order the caller requested, which is the order results are returned in. */
 	steps: PlanStepState[];
+	/** Derived from all attempt runs, with shared transcript ranges deduplicated. */
+	usage?: RunUsage;
+}
+
+export interface PlanUsageAttempt {
+	runId: string;
+	stepId?: string;
+	sessionFile?: string;
+	usage?: RunUsage;
+}
+
+const PLAN_USAGE_METRICS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "cost"] as const;
+const MAX_PLAN_USAGE_WARNINGS = 50;
+
+function sameUsage(a: RunUsage | undefined, b: RunUsage | undefined): boolean {
+	return JSON.stringify(canonicalUsage(a)) === JSON.stringify(canonicalUsage(b));
+}
+
+/** Keep an earlier known baseline visible while the new cumulative view is incomplete. */
+function preserveIncompleteBaseline(previousRaw: RunUsage, nextRaw: RunUsage): RunUsage {
+	const previous = normalizeRunUsage(previousRaw)!;
+	const next = normalizeRunUsage(nextRaw)!;
+	if (!next.incomplete) return next;
+	const merged: RunUsage = {
+		...next,
+		turns: Math.max(previous.turns, next.turns),
+		incomplete: true,
+		warnings: [...new Set([...(previous.warnings ?? []), ...(next.warnings ?? [])])].slice(0, MAX_PLAN_USAGE_WARNINGS),
+	};
+	for (const name of PLAN_USAGE_METRICS) {
+		const before = previous[name];
+		const current = next[name];
+		if (before !== null && (current === null || before > current)) merged[name] = before;
+	}
+	return normalizeRunUsage(merged) ?? merged;
+}
+
+function assignDerivedUsage(owner: { usage?: RunUsage }, usage: RunUsage | undefined): boolean {
+	// Pruned attempt records must not erase a previously persisted known baseline.
+	if (!usage) return false;
+	const next = owner.usage ? preserveIncompleteBaseline(owner.usage, usage) : usage;
+	if (sameUsage(owner.usage, next)) return false;
+	owner.usage = next;
+	return true;
+}
+
+function deriveAttemptUsage(
+	attempts: readonly PlanUsageAttempt[],
+	expectedRunIds: readonly string[],
+): RunUsage | undefined {
+	const byRunId = new Map(attempts.map((attempt) => [attempt.runId, attempt]));
+	const expected = [...new Set([...expectedRunIds, ...attempts.map((attempt) => attempt.runId)])];
+	const missing = expected.filter((runId) => !byRunId.get(runId)?.usage).length;
+	const usage = sumUsageAttributions(attempts.map((attempt) => ({
+		sessionFile: attempt.sessionFile,
+		usage: attempt.usage,
+	})));
+	if (missing === 0) return usage;
+	const warning = missing === 1
+		? "expected plan attempt is missing usage; accounting incomplete"
+		: `${missing} expected plan attempts are missing usage; accounting incomplete`;
+	if (!usage) return normalizeRunUsage({ incomplete: true, warnings: [warning] });
+	const normalized = normalizeRunUsage(usage)!;
+	normalized.incomplete = true;
+	normalized.warnings = [...new Set([...(normalized.warnings ?? []), warning])].slice(0, MAX_PLAN_USAGE_WARNINGS);
+	return normalized;
+}
+
+/** Attach derived usage to the existing plan/task records, not a parallel store. */
+export function syncPlanUsage(plan: PlanRecord, attempts: Iterable<PlanUsageAttempt>): boolean {
+	const all = [...attempts];
+	let changed = assignDerivedUsage(
+		plan,
+		deriveAttemptUsage(all, plan.steps.flatMap((step) => step.runIds)),
+	);
+	for (const step of plan.steps) {
+		const taskAttempts = all.filter((attempt) => attempt.stepId === step.id || step.runIds.includes(attempt.runId));
+		changed = assignDerivedUsage(
+			step,
+			deriveAttemptUsage(taskAttempts, step.runIds),
+		) || changed;
+	}
+	return changed;
 }
 
 export type PlanBuild = { ok: true; plan: PlanRecord } | { ok: false; error: string };

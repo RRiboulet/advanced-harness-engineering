@@ -290,7 +290,12 @@ test("RPC / non-TUI mode falls back to setStatus without calling setFooter", asy
 		h.setEntries([{ type: "message", message: { role: "assistant", usage: { cost: { total: 0.81 } } } }]);
 		await writeSessionRuns(agentDir, sessionId, [{ id: "r1", status: "completed", usage: { cost: 3.74 } }]);
 		await h.fire("turn_end");
-		await waitFor(() => h.statuses.get("session-cost") === "Total $4.55 (main $0.810 + sub $3.74 · 1 run)");
+		await waitFor(() => h.statuses.get("session-cost")?.startsWith("Total $4.55 (main $0.810 + sub $3.74 · 1 run)") === true);
+		const status = h.statuses.get("session-cost") ?? "";
+		assert.match(status, /main .*↑unknown/);
+		assert.match(status, /sub .*↑unknown/);
+		assert.match(status, /cost \$0\.810000/);
+		assert.match(status, /cost \$3\.740000/);
 
 		await h.fire("session_shutdown");
 		assert.equal(h.statuses.has("session-cost"), false, "session_shutdown must clear session-cost status in RPC mode");

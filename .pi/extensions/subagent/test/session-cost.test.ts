@@ -99,21 +99,21 @@ async function writeRuns(agentDir: string, sessionId: string, payload: unknown):
 
 test("readSubagentSessionCost returns zeros for missing, empty, or corrupt runs.json", async () => {
 	await withTempDir(async (agentDir) => {
-		assert.deepEqual(await readSubagentSessionCost(agentDir, "missing-session"), {
+		assert.partialDeepStrictEqual(await readSubagentSessionCost(agentDir, "missing-session"), {
 			cost: 0,
 			runCount: 0,
 			hasLiveRuns: false,
 		});
 
 		await writeRuns(agentDir, "empty-session", "");
-		assert.deepEqual(await readSubagentSessionCost(agentDir, "empty-session"), {
+		assert.partialDeepStrictEqual(await readSubagentSessionCost(agentDir, "empty-session"), {
 			cost: 0,
 			runCount: 0,
 			hasLiveRuns: false,
 		});
 
 		await writeRuns(agentDir, "corrupt-session", "{not valid json");
-		assert.deepEqual(await readSubagentSessionCost(agentDir, "corrupt-session"), {
+		assert.partialDeepStrictEqual(await readSubagentSessionCost(agentDir, "corrupt-session"), {
 			cost: 0,
 			runCount: 0,
 			hasLiveRuns: false,
@@ -129,21 +129,21 @@ test("readSubagentSessionCost supports array, { runs: [...] }, and { runs: { id:
 		];
 
 		await writeRuns(agentDir, "arr", runs);
-		assert.deepEqual(await readSubagentSessionCost(agentDir, "arr"), {
+		assert.partialDeepStrictEqual(await readSubagentSessionCost(agentDir, "arr"), {
 			cost: 1.0,
 			runCount: 2,
 			hasLiveRuns: false,
 		});
 
 		await writeRuns(agentDir, "obj-arr", { runs });
-		assert.deepEqual(await readSubagentSessionCost(agentDir, "obj-arr"), {
+		assert.partialDeepStrictEqual(await readSubagentSessionCost(agentDir, "obj-arr"), {
 			cost: 1.0,
 			runCount: 2,
 			hasLiveRuns: false,
 		});
 
 		await writeRuns(agentDir, "obj-map", { runs: { r1: runs[0], r2: runs[1] } });
-		assert.deepEqual(await readSubagentSessionCost(agentDir, "obj-map"), {
+		assert.partialDeepStrictEqual(await readSubagentSessionCost(agentDir, "obj-map"), {
 			cost: 1.0,
 			runCount: 2,
 			hasLiveRuns: false,
@@ -262,7 +262,8 @@ test("readSubagentSessionCost caches child JSONL reads by (filePath, fromLine, m
 		// Different fromLine on same file creates a distinct cache entry (and misses previous entry)
 		await writeRuns(agentDir, sessionId, [{ id: "r1", status: "running", sessionFile: childFile, usageFromLine: 1, usage: null }]);
 		const diffOffset = await readSubagentSessionCost(agentDir, sessionId, cache);
-		assert.equal(diffOffset.cost, 0);
+		assert.equal(diffOffset.cost, null, "a baseline past the available usage is unknown, not zero");
+		assert.equal(diffOffset.incomplete, true);
 		assert.equal(cache.size, 2);
 
 		// Append new line -> size/mtime changes -> cache misses and parses updated file (also exercises maxEntries=2 eviction)
@@ -394,7 +395,7 @@ test("readSubagentSessionCost discovers live standalone sessionFile via agentDir
 	});
 });
 
-test("readSubagentSessionCost degrades cleanly to $0 when live standalone session dir does not exist yet", async () => {
+test("readSubagentSessionCost marks missing live standalone telemetry unknown instead of zero", async () => {
 	await withTempDir(async (agentDir) => {
 		const sessionId = "standalone-missing-dir";
 		await writeRuns(agentDir, sessionId, [
@@ -417,7 +418,9 @@ test("readSubagentSessionCost degrades cleanly to $0 when live standalone sessio
 		const res = await readSubagentSessionCost(agentDir, sessionId);
 		assert.equal(res.runCount, 2);
 		assert.equal(res.hasLiveRuns, true);
-		assert.equal(res.cost, 0);
+		assert.equal(res.cost, null);
+		assert.equal(res.incomplete, true);
+		assert.ok(res.warnings?.length);
 	});
 });
 
@@ -458,7 +461,17 @@ test("readSubagentSessionCost supports sole .jsonl fallback, skips discovery for
 		const res = await readSubagentSessionCost(agentDir, sessionId);
 		assert.equal(res.runCount, 3);
 		assert.equal(res.hasLiveRuns, true);
-		assert.ok(Math.abs(res.cost - 0.5) < 1e-12, `expected deduplicated 0.5, got ${res.cost}`);
+		assert.equal(res.cost, null, "the running lineage run has no readable telemetry");
+		assert.equal(res.incomplete, true);
+
+		// Without that incomplete lineage record, the discovered + resumed ranges
+		// still reconcile to exactly one copy of the shared $0.50 baseline.
+		await writeRuns(agentDir, sessionId, [
+			{ id: "r1", status: "interrupted", mode: "standalone", runDir: run1Dir, sessionFile: null, usageFromLine: 0, usage: null },
+			{ id: "r2", status: "running", mode: "resume", resumeOf: "r1", sessionFile: soleFile, usageFromLine: 1, usage: null },
+		]);
+		const deduped = await readSubagentSessionCost(agentDir, sessionId);
+		assert.ok(Math.abs(deduped.cost - 0.5) < 1e-12, `expected deduplicated 0.5, got ${deduped.cost}`);
 	});
 });
 
@@ -728,6 +741,6 @@ test("readSubagentSessionCost treats canonical subagents/ as authoritative when 
 		// Even when canonical runs.json is emptied to [] by subagent_clean, legacy runs must not resurface.
 		await writeFile(path.join(canonicalDir, "runs.json"), "[]", "utf8");
 		const afterClean = await readSubagentSessionCost(agentDir, sessionId);
-		assert.deepEqual(afterClean, { cost: 0, runCount: 0, hasLiveRuns: false });
+		assert.partialDeepStrictEqual(afterClean, { cost: 0, runCount: 0, hasLiveRuns: false });
 	});
 });

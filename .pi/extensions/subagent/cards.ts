@@ -11,7 +11,7 @@ import type { RunRecord } from "./index.ts";
 import type { PlanRecord } from "./plan.ts";
 import { formatElapsedDuration, type SubagentStatusKind } from "./status.ts";
 import { computePlanWaves, formatRunLabel, sanitizeAnsiForTui, statusGlyph } from "./tui-format.ts";
-import type { RunUsage } from "./usage.ts";
+import { formatUsage, type RunUsage } from "./usage.ts";
 
 export type LifecycleToolName =
 	| "subagent"
@@ -64,12 +64,6 @@ function formatShortTarget(id: unknown): string {
 	return `#${trimmed.slice(0, 4)}`;
 }
 
-function formatTokens(count: number): string {
-	if (count < 1000) return count.toString();
-	if (count < 10_000) return `${(count / 1000).toFixed(1)}k`;
-	return `${Math.round(count / 1000)}k`;
-}
-
 function formatRunMetrics(run: RunRecord, now: number): string {
 	const parts: string[] = [];
 	const start = run.startedAt ?? run.createdAt;
@@ -79,10 +73,8 @@ function formatRunMetrics(run: RunRecord, now: number): string {
 	}
 	const usage: RunUsage | undefined = run.usage;
 	if (usage) {
-		if (usage.totalTokens > 0) parts.push(`${formatTokens(usage.totalTokens)} tok`);
-		const turns = usage.turns > 0 ? usage.turns : (run.activity?.turns ?? 0);
-		if (turns > 0) parts.push(`${turns} turn${turns === 1 ? "" : "s"}`);
-		if (usage.cost > 0) parts.push(`$${usage.cost.toFixed(6)}`);
+		const formatted = formatUsage(usage);
+		if (formatted) parts.push(formatted);
 	} else if ((run.activity?.turns ?? 0) > 0) {
 		const turns = run.activity!.turns;
 		parts.push(`${turns} turn${turns === 1 ? "" : "s"}`);

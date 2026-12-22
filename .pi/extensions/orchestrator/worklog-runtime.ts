@@ -30,6 +30,7 @@ import {
 	type RunSettledPayload,
 } from "./events.ts";
 import { isWorkerRole, ORCHESTRATOR_ROLE } from "./role.ts";
+import type { ContextDeltaEmitter } from "./context-delta.ts";
 import { readOpenTodos, type TodoRead } from "./todo-state.ts";
 import type { GitRun, ScopeResult } from "./workspace.ts";
 import { resolveWorkspaceToolExposure } from "./workspace-runtime.ts";
@@ -105,6 +106,8 @@ export interface WorklogRuntimeOptions {
 	/** `pi.exec` in production; a real-git double in tests. */
 	run?: GitRun;
 	now?: () => number;
+	/** Append digest state through the cache-first runtime when wired by the orchestrator. */
+	emitDelta?: ContextDeltaEmitter;
 }
 
 export interface WorklogRuntime {
@@ -824,10 +827,19 @@ export function registerWorklogRuntime(
 				nextBySession,
 			);
 
+			const content = `${header}${openTag}${body}${closeTag}`;
+			if (options.emitDelta) {
+				options.emitDelta({
+					kind: "worklog",
+					deltaId: `worklog:${activeRun.runId}:${lastIncludedId}`,
+					payload: { runId: activeRun.runId, text: content },
+				});
+				return;
+			}
 			return {
 				message: {
 					customType: WORKLOG_DIGEST_MESSAGE_TYPE,
-					content: `${header}${openTag}${body}${closeTag}`,
+					content,
 					display: false,
 				},
 			};

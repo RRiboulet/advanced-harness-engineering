@@ -1,0 +1,254 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import { test } from "node:test";
+
+import { redactSecrets, sanitizeStructuredValue } from "../../orchestrator/advisor.ts";
+import { CONTEXT_DELTA_MESSAGE_TYPE } from "../../orchestrator/context-delta.ts";
+import orchestratorExtension from "../../orchestrator/index.ts";
+import {
+	createLoopState,
+	invocationLabel,
+	loopSignature,
+	recordCall,
+	recordResult,
+} from "../../orchestrator/loop.ts";
+import { createFakeHost } from "./fake-pi.ts";
+import { withEnv } from "./helpers.ts";
+
+const FIXED_NOW = 1_800_000_000_000;
+
+test("review 1: credential keys, authorization schemes, and unquoted punctuation cannot leak", () => {
+	const cases = [
+		{
+			text: "Authorization: token SYNTHETIC_AUTH",
+			expected: "Authorization: token [redacted]",
+		},
+		{
+			text: 'Authorization: "token SYNTHETIC_AUTH_QUOTED"',
+			expected: 'Authorization: "token [redacted]"',
+		},
+		{ text: "SECRET_KEY=SYNTHETIC_KEY", expected: "SECRET_KEY=[redacted]" },
+		{ text: 'SECRET_KEY="SYNTHETIC_KEY_QUOTED"', expected: 'SECRET_KEY="[redacted]"' },
+		{ text: "password=my,SYNTHETIC_SUFFIX", expected: "password=[redacted]" },
+		{ text: "password=my;SYNTHETIC_SUFFIX", expected: "password=[redacted]" },
+		{ text: 'password="my,SYNTHETIC_SUFFIX"', expected: 'password="[redacted]"' },
+		{
+			text: '{"password":"my,SYNTHETIC_SUFFIX","safe":"keep"}',
+			expected: '{"password":"[redacted]","safe":"keep"}',
+		},
+		{
+			text: '{"password":my,"safe":"keep"}',
+			expected: '{"password":[redacted],"safe":"keep"}',
+		},
+	] as const;
+
+	for (const { text, expected } of cases) {
+		const redacted = redactSecrets(text);
+		assert.equal(redacted, expected, text);
+		assert.equal(redactSecrets(redacted), redacted, `redaction must be idempotent: ${text}`);
+		assert.doesNotMatch(redacted, /SYNTHETIC_/u, text);
+	}
+});
+
+test("review 1: ambiguous credential boundaries fail closed across quoting and escaping permutations", () => {
+	const cases = [
+		{
+			text: "Authorization: SYNTHETIC_BARE # expired",
+			expected: "Authorization: [redacted]",
+		},
+		{
+			text: "Authorization: Digest SYNTHETIC_DIGEST # expired",
+			expected: "Authorization: [redacted]",
+		},
+		{
+			text: "Authorization: Bearer SYNTHETIC_BEARER # expired",
+			expected: "Authorization: Bearer [redacted]",
+		},
+		{
+			text: "Authorization: Basic SYNTHETIC_BASIC # expired",
+			expected: "Authorization: Basic [redacted]",
+		},
+		{ text: 'password="my",SYNTHETIC_COMMA', expected: 'password="[redacted]"' },
+		{ text: "password='my',SYNTHETIC_COMMA", expected: "password='[redacted]'" },
+		{ text: 'password="my"SYNTHETIC_TAIL', expected: 'password="[redacted]"' },
+		{ text: "export SECRET_KEY='a'SYNTHETIC_TAIL", expected: "export SECRET_KEY='[redacted]'" },
+		{ text: 'export SECRET_KEY="a"SYNTHETIC_TAIL', expected: 'export SECRET_KEY="[redacted]"' },
+		{
+			text: String.raw`{"password":"my\"SYNTHETIC_JSON","safe":"keep"}`,
+			expected: String.raw`{"password":"[redacted]","safe":"keep"}`,
+		},
+		{
+			text: String.raw`{"safe":"keep","password":"my\"SYNTHETIC_JSON"}`,
+			expected: String.raw`{"safe":"keep","password":"[redacted]"}`,
+		},
+		{
+			text: String.raw`curl --data "{\"password\":\"SYNTHETIC_JSON\",\"safe\":\"keep\"}"`,
+			expected: String.raw`curl --data "{\"password\":\"[redacted]\",\"safe\":\"keep\"}"`,
+		},
+		{
+			text: String.raw`curl --data "{\"safe\":\"keep\",\"password\":\"my\\\"SYNTHETIC_JSON\"}"`,
+			expected: String.raw`curl --data "{\"safe\":\"keep\",\"password\":\"[redacted]\"}"`,
+		},
+	] as const;
+
+	for (const { text, expected } of cases) {
+		const redacted = redactSecrets(text);
+		assert.equal(redacted, expected, text);
+		assert.equal(redactSecrets(redacted), redacted, `redaction must be idempotent: ${text}`);
+		assert.doesNotMatch(redacted, /SYNTHETIC_/u, text);
+	}
+});
+
+test("review 2: continued assignments and shell-escaped Unicode credential keys fail closed", () => {
+	const cases = [
+		"export SECRET_KEY='a'\\\nSYNTHETIC_CONTINUED",
+		String.raw`curl --data "{\"pass\\u0077ord\":\"SYNTHETIC_UNICODE\",\"safe\":\"keep\"}"`,
+	];
+
+	for (const text of cases) {
+		const redacted = redactSecrets(text);
+		assert.doesNotMatch(redacted, /SYNTHETIC_/u, text);
+		assert.match(redacted, /\[redacted\]/u, text);
+		assert.equal(redactSecrets(redacted), redacted, `redaction must be idempotent: ${text}`);
+	}
+});
+
+test("review 3: nested JSON encoding and credential-key continuations fail closed", () => {
+	const original = String.raw`curl --data "{\"pass\\u0077ord\":\"SYNTHETIC_UNICODE\",\"safe\":\"keep\"}"`;
+	const cases = [
+		JSON.stringify({ command: original }),
+		JSON.stringify({ nested: JSON.stringify({ command: original }) }),
+		"export SEC\\\nRET_KEY=SYNTHETIC_KEY",
+		"export SEC\\\r\nRET_KEY=SYNTHETIC_KEY",
+		"export SEC\\\nRET\\\n_KEY=SYNTHETIC_KEY",
+	];
+
+	for (const text of cases) {
+		const redacted = redactSecrets(text);
+		assert.doesNotMatch(redacted, /SYNTHETIC_/u, text);
+		assert.match(redacted, /\[redacted\]/u, text);
+		assert.equal(redactSecrets(redacted), redacted, `redaction must be idempotent: ${text}`);
+	}
+});
+
+test("review 3: invocation labels sanitize structured values before truncation", () => {
+	const original = String.raw`curl --data "{\"pass\\u0077ord\":\"SYNTHETIC_UNICODE\",\"safe\":\"keep\"}"`;
+	const command = original.replace("keep", `keep${"x".repeat(180)}`);
+	const label = invocationLabel("bash", { command });
+	assert.ok(label.length <= 161, `label length was ${label.length}`);
+	assert.doesNotMatch(label, /SYNTHETIC_UNICODE/u);
+	assert.match(label, /\[redacted\]/u);
+});
+
+test("review 3: structured sensitive keys are removed before JSON serialization", () => {
+	const continuedKey = "SEC\\\nRET_KEY";
+	const encodedKey = String.raw`pass\u0077ord`;
+	const sanitized = sanitizeStructuredValue({
+		[continuedKey]: "SYNTHETIC_CONTINUED",
+		[encodedKey]: "SYNTHETIC_ENCODED",
+		safe: "keep",
+	});
+	const serialized = JSON.stringify(sanitized);
+	assert.doesNotMatch(serialized, /SYNTHETIC_/u);
+	assert.match(serialized, /\[redacted\]/u);
+	assert.match(serialized, /keep/u);
+	assert.equal(JSON.stringify(sanitizeStructuredValue(JSON.parse(serialized))), serialized);
+});
+
+test("review 3: loop error evidence is redacted before first-line truncation", () => {
+	const original = String.raw`curl --data "{\"pass\\u0077ord\":\"SYNTHETIC_UNICODE\",\"safe\":\"keep\"}"`;
+	const error = original.replace("keep", `keep${"x".repeat(180)}`);
+	const input = { command: "npm test" };
+	const call = { tool: "bash", signature: loopSignature("bash", input), invocation: "npm test" };
+	const state = createLoopState();
+	recordCall(state, call);
+	recordResult(state, call, { isError: true, text: error });
+	const persisted = JSON.stringify(state);
+	assert.doesNotMatch(persisted, /SYNTHETIC_UNICODE/u);
+	assert.match(persisted, /\[redacted\]/u);
+});
+
+test("review 1: the compaction producer redacts reviewer triggers in delivery and audit", async () => {
+	const cwd = await mkdtemp(path.join(tmpdir(), "uce13-redaction-review-"));
+	try {
+		const todosDir = path.join(cwd, "todos");
+		await mkdir(todosDir, { recursive: true });
+		const titles = [
+			"Authorization: token SYNTHETIC_AUTH",
+			'Authorization: "token SYNTHETIC_AUTH_QUOTED"',
+			"SECRET_KEY=SYNTHETIC_KEY",
+			"password=my,SYNTHETIC_SUFFIX",
+			'password="my,SYNTHETIC_QUOTED_SUFFIX"',
+			"Authorization: SYNTHETIC_BARE # expired",
+			"Authorization: Digest SYNTHETIC_DIGEST # expired",
+			'password="my",SYNTHETIC_COMMA',
+			"password='my',SYNTHETIC_COMMA",
+			"export SECRET_KEY='a'SYNTHETIC_TAIL",
+			'middleware SET token="abc"SYNTHETIC_TAIL',
+			String.raw`curl --data "{\"password\":\"SYNTHETIC_JSON\",\"safe\":\"keep\"}"`,
+			String.raw`curl --data "{\"safe\":\"keep\",\"password\":\"my\\\"SYNTHETIC_JSON\"}"`,
+		];
+		await Promise.all(
+			titles.map((title, index) =>
+				writeFile(
+					path.join(todosDir, `aaaa000${index}.md`),
+					`${JSON.stringify({ id: `aaaa000${index}`, title, status: "open" })}\n`,
+				),
+			),
+		);
+
+		await withEnv({ PI_TODO_PATH: todosDir }, async () => {
+			const host = createFakeHost({ sessionId: "compaction-redaction-review-triggers", cwd });
+			orchestratorExtension(host.pi, { contextDeltaOptions: { idSeed: "fixed", now: () => FIXED_NOW } });
+			await host.fire("session_start", { reason: "startup" });
+			await host.fire("session_compact", { reason: "manual" });
+
+			const deliveries = host.messages.filter(
+				(entry) => entry.message.customType === CONTEXT_DELTA_MESSAGE_TYPE,
+			);
+			assert.ok(
+				deliveries.some((entry) => String(entry.message.content).includes('kind="progress"')),
+				"the real compaction producer must emit its progress delta",
+			);
+			for (const persisted of [JSON.stringify(host.messages), JSON.stringify(host.appended)]) {
+				assert.doesNotMatch(persisted, /SYNTHETIC_/u);
+				assert.match(persisted, /\[redacted\]/u);
+			}
+		});
+	} finally {
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("review 2: compaction delivery and audit redact a shell-escaped Unicode password key", async () => {
+	const cwd = await mkdtemp(path.join(tmpdir(), "uce13-redaction-review-unicode-"));
+	try {
+		const todosDir = path.join(cwd, "todos");
+		await mkdir(todosDir, { recursive: true });
+		const title = String.raw`curl --data "{\"pass\\u0077ord\":\"SYNTHETIC_UNICODE\",\"safe\":\"keep\"}"`;
+		await writeFile(
+			path.join(todosDir, "aaaaaaaa.md"),
+			`${JSON.stringify({ id: "aaaaaaaa", title, status: "open" })}\n`,
+		);
+
+		await withEnv({ PI_TODO_PATH: todosDir }, async () => {
+			const host = createFakeHost({ sessionId: "compaction-redaction-review-unicode", cwd });
+			orchestratorExtension(host.pi, { contextDeltaOptions: { idSeed: "fixed", now: () => FIXED_NOW } });
+			await host.fire("session_start", { reason: "startup" });
+			await host.fire("session_compact", { reason: "manual" });
+
+			assert.ok(
+				host.messages.some((entry) => String(entry.message.content).includes('kind="progress"')),
+				"the real compaction producer must emit its progress delta",
+			);
+			for (const persisted of [JSON.stringify(host.messages), JSON.stringify(host.appended)]) {
+				assert.doesNotMatch(persisted, /SYNTHETIC_UNICODE/u);
+				assert.match(persisted, /\[redacted\]/u);
+			}
+		});
+	} finally {
+		await rm(cwd, { recursive: true, force: true });
+	}
+});

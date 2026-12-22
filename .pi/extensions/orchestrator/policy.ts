@@ -11,6 +11,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
+import type { ContextDeltaEmitter } from "./context-delta.ts";
+
 export const POLICY_SKILL_UNLOCK_ENTRY_TYPE = "orchestrator-policy-skill-unlock";
 export const ALLOW_CAPABILITIES_ENV = "PI_ALLOW_CAPABILITIES";
 
@@ -51,6 +53,8 @@ export interface PolicySessionOptions {
 	allowedCapabilities?: ReadonlySet<Capability>;
 	/** Optional env reader for testing without mutating `process.env`. */
 	getAllowCapabilitiesEnv?: () => string | undefined;
+	/** Model-facing notification only; policy state remains in this session. */
+	emitDelta?: ContextDeltaEmitter;
 }
 
 export interface PolicySession {
@@ -1232,8 +1236,16 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		const text = typeof event.text === "string" ? event.text : "";
 		const skill = parseUserSkillSlashCommand(text);
 		if (!skill || !userOnlySkills.has(skill)) return;
+		const changed = !unlockedSkills.has(skill);
 		unlockedSkills.add(skill);
 		pi.appendEntry?.(POLICY_SKILL_UNLOCK_ENTRY_TYPE, { skill, at: Date.now() });
+		if (changed) {
+			options.emitDelta?.({
+				kind: "skill",
+				deltaId: `skill:${skill}:user-active`,
+				payload: { skill, state: "active", activatedBy: "user" },
+			});
+		}
 	};
 
 	const block = (event: Record<string, unknown>, reason: string): PolicyToolCallResult => {
@@ -1306,6 +1318,11 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 				);
 				if (choice === "Allow for session") {
 					sessionCapabilities.add(cap);
+					options.emitDelta?.({
+						kind: "permission",
+						deltaId: `permission:${cap}:session-granted`,
+						payload: { capability: cap, scope: "session", state: "granted" },
+					});
 					continue;
 				}
 				if (choice === "Allow once") {

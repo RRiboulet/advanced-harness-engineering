@@ -361,6 +361,51 @@ test("finalizeRun: records child usage via public pi.appendUsage", async () => {
 	});
 });
 
+test("finalizeRun: incomplete usage stays visible but never enters numeric-only pi.appendUsage as zero", async () => {
+	await withTempAgentDir(async (agentDir) => {
+		const { host, hooks } = await setupDirectExtension(agentDir);
+		const runDir = path.join(agentDir, "run-usage-incomplete");
+		await mkdir(runDir, { recursive: true });
+		const sessionFile = path.join(runDir, "child.jsonl");
+		await writeFile(
+			sessionFile,
+			[
+				JSON.stringify({ type: "session", version: 3, id: "child-incomplete" }),
+				JSON.stringify({
+					type: "message",
+					message: {
+						role: "assistant",
+						content: [{ type: "text", text: "done" }],
+						usage: { input: 50, output: 10, cacheRead: 5, totalTokens: 65, cost: { total: 0.001 } },
+					},
+				}),
+			].join("\n") + "\n",
+			"utf8",
+		);
+		const run = makeRun(runDir, { id: "run-usage-incomplete", sessionFile });
+		hooks.runs.set(run.id, run);
+		await hooks.finalizeRun(run, {
+			version: 1,
+			status: "completed",
+			output: "Done.",
+			finishedAt: Date.now(),
+			sessionFile,
+		});
+
+		assert.equal(host.usageEntries.length, 0, "null cacheWrite must not be coerced into Pi's numeric buckets");
+		assert.equal(run.usage?.input, 50);
+		assert.equal(run.usage?.output, 10);
+		assert.equal(run.usage?.cacheWrite, null);
+		assert.equal(run.usage?.cost, 0.001, "known cost is independent of the unknown cache bucket");
+		assert.equal(run.usage?.cacheHitRate, null);
+		const summary = __test__.runSummary(run);
+		assert.match(summary, /Wunknown/);
+		assert.match(summary, /CHunknown/);
+		assert.match(summary, /cost \$0\.001000/);
+		assert.doesNotMatch(summary, /W0|CH0\.0%|\$0\.000000/);
+	});
+});
+
 test("finalizeRun: skips pi.appendUsage gracefully when absent on minimal test stub", async () => {
 	await withTempAgentDir(async (agentDir) => {
 		let hooks: SubagentTestHooks | undefined;
