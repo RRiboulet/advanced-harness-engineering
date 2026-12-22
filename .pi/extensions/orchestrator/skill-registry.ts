@@ -26,6 +26,8 @@ export interface SkillTrigger extends SkillEligibility {
 
 export interface SkillDescriptor {
 	id: ExactId;
+	/** Exact SKILL.md path mounted by the production worker launcher. */
+	path?: ExactId;
 	invocation: SkillInvocation;
 	triggers: readonly SkillTrigger[];
 	eligibility: SkillEligibility;
@@ -117,6 +119,7 @@ function normalizeDescriptor(descriptor: SkillDescriptor): SkillDescriptor {
 	triggers.sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
 	return {
 		id: exactId(descriptor.id, "skill ID"),
+		...(descriptor.path !== undefined ? { path: exactId(descriptor.path, "skill path") } : {}),
 		invocation: descriptor.invocation,
 		triggers,
 		eligibility: eligibility(descriptor.eligibility, `skill ${descriptor.id} eligibility`),

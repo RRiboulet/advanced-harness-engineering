@@ -45,6 +45,8 @@ export interface WorkerBriefInput {
 	mode: AuthorizationContext["mode"];
 	catalog: CapabilityCatalogSnapshot;
 	grant: WorkerGrant;
+	/** Requested ceiling only; unlike grant.capabilities, this is not approval. */
+	capabilityCeiling?: readonly ExactId[];
 	/** Output of the eligible-skill selector, not worker-supplied authority. */
 	eligibleSkills: readonly ExactId[];
 	inputs: Record<string, unknown>;
@@ -66,6 +68,8 @@ export interface WorkerAuthorizationCeiling extends WorkerLaunchScope {
 	catalogVersion: number;
 	duration: "once" | "session";
 	capabilities: readonly ExactId[];
+	/** Requested operations remain subject to approval; this never grants them. */
+	capabilityCeiling: readonly ExactId[];
 	tools: readonly ExactId[];
 	integrations: readonly ExactId[];
 	roleId: ExactId;
@@ -81,6 +85,7 @@ export interface WorkerBrief {
 	roleOperationCeiling: RoleOperationCeiling;
 	mode: AuthorizationContext["mode"];
 	grantedCapabilities: readonly ExactId[];
+	capabilityCeiling: readonly ExactId[];
 	grantedTools: readonly ExactId[];
 	grantedIntegrations: readonly ExactId[];
 	eligibleSkills: readonly ExactId[];
@@ -116,6 +121,51 @@ const REQUIRED_FIELDS = [
 	"verificationCriteria",
 ] as const;
 
+const WORKER_SECRET_QUERY_KEY = String.raw`access|refresh|session|cookie|code|token|access[_-]?token|refresh[_-]?token|api[_-]?key|secret|password|authorization`;
+const WORKER_SECRET_QUERY = new RegExp(`([?&](?:${WORKER_SECRET_QUERY_KEY})=)[^&#\\s]*`, "giu");
+
+/** Redact credential-shaped query values that the general redactor does not own. */
+function redactWorkerText(value: string): string {
+	return redactSecrets(value.replace(WORKER_SECRET_QUERY, "$1[redacted]"));
+}
+
+function normalizedKey(key: string): string {
+	return key.toLowerCase().replace(/[^a-z0-9]/gu, "");
+}
+
+/** Session/cookie and OAuth access/refresh values are never brief inputs. */
+function isWorkerSecretKey(key: string): boolean {
+	return /^(?:cookie|session|access|refresh)(?:cookie|token|key|secret|id)?$/u.test(normalizedKey(key));
+}
+
+/**
+ * Last-mile worker-context sanitizer. In addition to the shared redactor, drop
+ * ambient session/cookie/OAuth fields and redact their URL query forms. This is
+ * deliberately fail-closed: worker context is data, not a place for credentials.
+ */
+export function sanitizeWorkerContext(value: unknown): unknown {
+	const visit = (item: unknown, depth: number, seen: Set<object>): unknown => {
+		if (typeof item === "string") return redactWorkerText(item);
+		if (!item || typeof item !== "object") return item;
+		if (depth >= 100) return "[depth-limited]";
+		if (seen.has(item)) return "[circular]";
+		seen.add(item);
+		try {
+			if (Array.isArray(item)) return item.map((entry) => visit(entry, depth + 1, seen));
+			if (item instanceof Date) return item;
+			const cleaned: Record<string, unknown> = {};
+			for (const key of Object.keys(item)) {
+				if (isWorkerSecretKey(key)) continue;
+				cleaned[redactWorkerText(key)] = visit((item as Record<string, unknown>)[key], depth + 1, seen);
+			}
+			return cleaned;
+		} finally {
+			seen.delete(item);
+		}
+	};
+	return sanitizeStructuredValue(visit(value, 0, new Set<object>()));
+}
+
 const AUTHORITY_INPUT_KEYS = new Set([
 	"capabilities",
 	"tools",
@@ -134,7 +184,7 @@ const AUTHORITY_INPUT_KEYS = new Set([
 
 function cleanText(value: unknown, field: string, maxLength = 4_000): string {
 	if (typeof value !== "string") throw new Error(`Worker brief ${field} must be text`);
-	const cleaned = redactSecrets(value).trim();
+	const cleaned = redactWorkerText(value).trim();
 	if (!cleaned) throw new Error(`Worker brief ${field} must be non-empty`);
 	if (cleaned.length > maxLength) throw new Error(`Worker brief ${field} exceeds ${maxLength} characters`);
 	return cleaned;
@@ -175,6 +225,13 @@ function registeredIds(catalog: CapabilityCatalogSnapshot, kind: "capabilities" 
 
 function validateCatalogScope(input: WorkerBriefInput, launch: WorkerLaunchScope): void {
 	const capabilities = registeredIds(input.catalog, "capabilities");
+	const capabilityCeiling = new Set(input.capabilityCeiling ?? input.grant.capabilities);
+	for (const id of capabilityCeiling) {
+		if (!capabilities.has(id)) throw new Error(`Worker capability ceiling is absent from the catalog: ${id}`);
+	}
+	for (const id of input.grant.capabilities) {
+		if (!capabilityCeiling.has(id)) throw new Error(`Worker grant exceeds its capability ceiling: ${id}`);
+	}
 	const tools = registeredIds(input.catalog, "tools");
 	const integrations = registeredIds(input.catalog, "integrations");
 	const repos = registeredIds(input.catalog, "repos");
@@ -192,12 +249,22 @@ function validateCatalogScope(input: WorkerBriefInput, launch: WorkerLaunchScope
 
 function cleanInputs(value: unknown): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Worker brief inputs must be an object");
-	for (const key of Object.keys(value)) {
-		if (AUTHORITY_INPUT_KEYS.has(key.toLowerCase())) {
-			throw new Error(`Worker brief inputs cannot define authority: ${key}`);
+	const visit = (item: unknown, depth: number, seen: Set<object>): void => {
+		if (!item || typeof item !== "object" || depth >= 100 || seen.has(item)) return;
+		seen.add(item);
+		try {
+			for (const [key, entry] of Object.entries(item)) {
+				if (AUTHORITY_INPUT_KEYS.has(key.toLowerCase())) {
+					throw new Error(`Worker brief inputs cannot define authority: ${key}`);
+				}
+				visit(entry, depth + 1, seen);
+			}
+		} finally {
+			seen.delete(item);
 		}
-	}
-	const sanitized = sanitizeStructuredValue(value);
+	};
+	visit(value, 0, new Set<object>());
+	const sanitized = sanitizeWorkerContext(value);
 	if (!sanitized || typeof sanitized !== "object" || Array.isArray(sanitized)) {
 		throw new Error("Worker brief inputs could not be sanitized");
 	}
@@ -251,6 +318,10 @@ export function buildWorkerBrief(input: WorkerBriefInput): WorkerBrief {
 	const justification =
 		handoffMode === "standalone" ? undefined : cleanJustification(input.handoff?.justification, launch);
 	const capabilities = cleanList(input.grant.capabilities, "grant.capabilities");
+	const capabilityCeiling = cleanList(
+		input.capabilityCeiling ?? input.grant.capabilities,
+		"capabilityCeiling",
+	);
 	const tools = cleanList(input.grant.tools, "grant.tools");
 	const integrations = cleanList(input.grant.integrations, "grant.integrations");
 	const authorizationCeiling: WorkerAuthorizationCeiling = {
@@ -260,6 +331,7 @@ export function buildWorkerBrief(input: WorkerBriefInput): WorkerBrief {
 		catalogVersion: input.catalog.catalogVersion,
 		duration: input.grant.duration,
 		capabilities,
+		capabilityCeiling,
 		tools,
 		integrations,
 		roleId: cleanText(input.roleId, "roleId", 512),
@@ -277,6 +349,7 @@ export function buildWorkerBrief(input: WorkerBriefInput): WorkerBrief {
 		roleOperationCeiling: input.roleOperationCeiling,
 		mode: input.mode,
 		grantedCapabilities: capabilities,
+		capabilityCeiling,
 		grantedTools: tools,
 		grantedIntegrations: integrations,
 		eligibleSkills: cleanList(input.eligibleSkills, "eligibleSkills"),
@@ -297,5 +370,5 @@ export function buildWorkerBrief(input: WorkerBriefInput): WorkerBrief {
 		},
 	};
 	// Last-mile redaction covers every free-text field, including justification.
-	return sanitizeStructuredValue(brief) as WorkerBrief;
+	return sanitizeWorkerContext(brief) as WorkerBrief;
 }

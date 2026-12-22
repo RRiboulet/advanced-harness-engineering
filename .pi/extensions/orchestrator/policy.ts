@@ -2,15 +2,28 @@
  * Shared capability, host-integrity, and user-only skill lock policy.
  *
  * Zero-side-effect ESM module: performs no filesystem reads, timers, or env
- * mutations at import time, and has no imports from other extension files so
- * both the parent orchestrator and future worker runtimes can share it without
- * circular dependencies.
+ * mutations at import time. Parent and worker runtimes share this policy-session
+ * adapter, which delegates every capability decision to the central engine.
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
+import {
+	createAuthorizationEngine,
+	type AuthorizationContext,
+	type AuthorizationDecision,
+	type AuthorizationEngine,
+	type PermissionRule,
+} from "./authorization.ts";
+import { redactSecrets } from "./advisor.ts";
+import {
+	createCapabilityRegistry,
+	isCanonicalExactId,
+	type CapabilityRegistry,
+} from "./capability-registry.ts";
 import type { ContextDeltaEmitter } from "./context-delta.ts";
 
 export const POLICY_SKILL_UNLOCK_ENTRY_TYPE = "orchestrator-policy-skill-unlock";
@@ -47,14 +60,22 @@ export interface PolicyToolCallResult {
 }
 
 export interface PolicySessionOptions {
-	/** One-shot override consumer from the parent orchestrator (`orchestrator_override`). */
+	/** @deprecated Soft-gate overrides never bypass central authorization. */
 	consumeOverride?: () => boolean;
-	/** Optional bounded capability allowlist for workers. */
+	/** @deprecated Legacy request metadata only; never an authorization grant. */
 	allowedCapabilities?: ReadonlySet<Capability>;
-	/** Optional env reader for testing without mutating `process.env`. */
+	/** @deprecated Legacy environment is ignored as authority. */
 	getAllowCapabilitiesEnv?: () => string | undefined;
 	/** Model-facing notification only; policy state remains in this session. */
 	emitDelta?: ContextDeltaEmitter;
+	/** Shared typed registry and decision spy used by both parent and worker adapters. */
+	registry?: CapabilityRegistry;
+	onAuthorizationDecision?: (decision: AuthorizationDecision) => void;
+	actor?: "parent" | "worker";
+	role?: string;
+	workerId?: string;
+	mode?: AuthorizationContext["mode"];
+	policyVersion?: number;
 }
 
 export interface PolicySession {
@@ -74,6 +95,7 @@ export interface PolicySession {
 	wasBlocked(event: object): boolean;
 	getUnlockedSkills(): ReadonlySet<string>;
 	getSessionCapabilities(): ReadonlySet<Capability>;
+	getAuthorizationDecisions(): readonly AuthorizationDecision[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1190,7 +1212,7 @@ export function parseAllowedCapabilitiesEnv(raw?: string): Set<Capability> | "*"
 const CAPABILITY_COMMAND_PREVIEW_MAX_CHARS = 180;
 
 export function buildCapabilityPromptTitle(capability: Capability, command: string): string {
-	const normalized = command.replace(/\s+/g, " ").trim();
+	const normalized = redactSecrets(command).replace(/\s+/g, " ").trim();
 	const preview =
 		normalized.length > CAPABILITY_COMMAND_PREVIEW_MAX_CHARS
 			? `${normalized.slice(0, CAPABILITY_COMMAND_PREVIEW_MAX_CHARS - 1)}…`
@@ -1208,15 +1230,82 @@ export function buildCapabilityPromptTitle(capability: Capability, command: stri
 	return lines.join("\n");
 }
 
+function policyId(prefix: string, value: unknown): string {
+	if (isCanonicalExactId(value)) return value;
+	const text = typeof value === "string" ? value : String(value);
+	return `${prefix}:${createHash("sha256").update(text).digest("hex")}`;
+}
+
+function capabilityIntegration(capability: Capability): string {
+	if (capability === "git:push") return "git";
+	if (capability === "gh:write") return "gh";
+	return "local";
+}
+
 export function createPolicySession(options: PolicySessionOptions = {}): PolicySession {
+	const registry = options.registry ?? createCapabilityRegistry();
+	const actor =
+		options.actor ??
+		(process.env.PI_SUBAGENT_CHILD === "1" || process.env.PI_TMUX_SUBAGENT_CHILD === "1" ? "worker" : "parent");
+	const role = policyId(
+		"role",
+		options.role ?? (actor === "worker" ? process.env.PI_SUBAGENT_ROLE || "coder" : "parent"),
+	);
+	const runId = policyId("run", `run:${actor}`);
+	const taskId = policyId("task", `task:${actor}`);
 	let userOnlySkills = discoverUserOnlySkills();
 	let unlockedSkills = new Set<string>();
 	let sessionCwd: string | undefined;
+	let sessionId = policyId("session", "session:unknown");
+	let repoId = policyId("repo", process.cwd());
+	let executionCounter = 0;
 	const sessionCapabilities = new Set<Capability>();
+	const sessionRules: PermissionRule[] = [];
 	const blockedEvents = new WeakSet<object>();
+	const invariantDecisions = new WeakMap<object, { decision: AuthorizationDecision; prefix: string }>();
+
+	const register = (
+		operation: string,
+		className: "ordinary" | "sensitive" | "unknown" | "hard-denied",
+		toolId: string,
+		integrationId: string,
+		capabilities: readonly Capability[] = [],
+	): void => {
+		registry.registerClassification({
+			operation,
+			class: className,
+			capabilities,
+			source: `orchestrator-policy:${toolId}`,
+			toolId,
+			integrationId,
+			readOnlyDeclarationTrusted: false,
+			equivalenceKey: `${operation}:v1`,
+		});
+	};
+	for (const tool of registry.snapshot().tools) {
+		register(`tool:${tool.id}`, tool.defaultClass, tool.id, tool.integrationId);
+	}
+	for (const toolId of ["bash", "powershell"]) {
+		register("shell:ordinary", "ordinary", toolId, "local");
+		for (const capability of ALL_CAPABILITIES) {
+			register(`shell:${capability}`, "sensitive", toolId, capabilityIntegration(capability), [capability]);
+		}
+		register("host:socket-chmod", "hard-denied", toolId, "local");
+		register("host:destructive-root", "hard-denied", toolId, "local");
+	}
+	const engine: AuthorizationEngine = createAuthorizationEngine(registry, {
+		onDecision: options.onAuthorizationDecision,
+		getTrustedRules: () => sessionRules,
+	});
 
 	const reconstruct = (ctx: Pick<ExtensionContext, "cwd" | "sessionManager">): void => {
 		sessionCwd = ctx.cwd;
+		repoId = policyId("repo", ctx.cwd);
+		try {
+			sessionId = policyId("session", ctx.sessionManager?.getSessionId?.() || "session:unknown");
+		} catch {
+			sessionId = policyId("session", "session:unknown");
+		}
 		userOnlySkills = discoverUserOnlySkills(ctx.cwd);
 		let branch: readonly unknown[] = [];
 		try {
@@ -1226,6 +1315,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		}
 		unlockedSkills = reconstructUnlockedSkills(branch);
 		sessionCapabilities.clear();
+		sessionRules.length = 0;
 	};
 
 	const handleInput = (
@@ -1250,7 +1340,62 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 
 	const block = (event: Record<string, unknown>, reason: string): PolicyToolCallResult => {
 		blockedEvents.add(event);
-		return { block: true, reason };
+		return { block: true, reason: redactSecrets(reason) };
+	};
+
+	const blockDecision = (
+		event: Record<string, unknown>,
+		decision: AuthorizationDecision,
+		prefix = "",
+	): PolicyToolCallResult => {
+		const rejection = decision.rejection;
+		return block(
+			event,
+			`${prefix}${decision.context.actor}:${rejection?.code ?? "authorization-denied"}: ${
+				rejection?.remedy ?? "The central authorization engine denied this operation."
+			}`,
+		);
+	};
+
+	const integrationForTool = (toolName: string): string => {
+		const descriptor = registry.getTool(toolName);
+		if (descriptor) return descriptor.integrationId;
+		if (toolName.startsWith("mcp__")) {
+			const server = toolName.split("__")[1] ?? "unknown";
+			return `mcp:${server === "chrome_devtools" ? "chrome-devtools" : server}`;
+		}
+		return "unknown";
+	};
+
+	const contextFor = (event: Record<string, unknown>, integrationOverride?: string): AuthorizationContext => {
+		const toolName = typeof event.toolName === "string" ? event.toolName : "unknown";
+		const callId =
+			(typeof event.toolCallId === "string" && event.toolCallId) ||
+			(typeof event.parentToolCallId === "string" && event.parentToolCallId) ||
+			"call";
+		const parentToolCallId =
+			typeof event.parentToolCallId === "string" && event.parentToolCallId
+				? policyId("call", event.parentToolCallId)
+				: undefined;
+		const workerId =
+			actor === "worker" ? policyId("worker", options.workerId ?? `worker:${sessionId}`) : undefined;
+		return {
+			sessionId,
+			executionId: policyId("execution", `${callId}:${++executionCounter}`),
+			runId,
+			taskId,
+			repoId,
+			actor,
+			...(workerId ? { workerId } : {}),
+			role,
+			mode: options.mode ?? "auto",
+			modeSource: "none",
+			toolId: policyId("tool", toolName),
+			integrationId: policyId("integration", integrationOverride ?? integrationForTool(toolName)),
+			...(parentToolCallId ? { parentToolCallId } : {}),
+			policyVersion: options.policyVersion ?? 1,
+			catalogVersion: registry.catalogVersion,
+		};
 	};
 
 	const evaluateInvariants = (event: Record<string, unknown>): PolicyToolCallResult | undefined => {
@@ -1271,72 +1416,105 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 
 		const violation = detectHostIntegrityViolation(cmd);
 		if (violation) {
-			if (options.consumeOverride?.()) return undefined;
-			return block(event, violation.reason);
+			const decision = engine.authorize(contextFor(event, "local"), `host:${violation.kind}`);
+			const prefix = `${violation.reason} `;
+			invariantDecisions.set(event, { decision, prefix });
+			return blockDecision(event, decision, prefix);
+		}
+		return undefined;
+	};
+
+	const authorizeOperation = async (
+		event: Record<string, unknown>,
+		ctx: Pick<ExtensionContext, "hasUI" | "ui">,
+		operation: string,
+		capability?: Capability,
+		integrationOverride?: string,
+	): Promise<PolicyToolCallResult | undefined> => {
+		const context = contextFor(event, integrationOverride);
+		let decision = engine.authorize(context, operation);
+		const prefix = capability ? `Capability "${capability}" ` : "";
+		if (decision.allowed) return undefined;
+		if (decision.rejection?.code !== "approval-required") return blockDecision(event, decision, prefix);
+		if (!ctx.hasUI) {
+			return blockDecision(event, decision, `${prefix}Non-interactive mode; no ambient environment grant is accepted. `);
+		}
+		if (typeof ctx.ui?.select !== "function") {
+			return blockDecision(event, decision, `${prefix}Interactive UI select() is unavailable. `);
 		}
 
-		return undefined;
+		const command = isRecord(event.input) && typeof event.input.command === "string" ? event.input.command : "";
+		const title = capability
+			? buildCapabilityPromptTitle(capability, command)
+			: [
+					`Authorize operation "${redactSecrets(operation)}"?`,
+					`Tool: ${redactSecrets(context.toolId)}`,
+					`Repository: ${redactSecrets(context.repoId)}`,
+					`Approval scope: ${decision.approvalScopeKey}`,
+				].join("\n");
+		let choice: string | undefined;
+		try {
+			choice = await ctx.ui.select(title, ["Allow once", "Allow for session", "Deny"], {
+				blockedKind: "permission",
+			});
+		} catch {
+			choice = undefined;
+		}
+		const allowed = choice === "Allow once" || choice === "Allow for session";
+		const approval = {
+			allowed,
+			ruleId: `approval:${allowed ? (choice === "Allow for session" ? "session" : "once") : "denied"}:${decision.approvalScopeKey}`,
+			scopeKey: decision.approvalScopeKey,
+		};
+		decision = engine.authorize(context, operation, { approval });
+		if (choice === "Allow for session" && decision.allowed) {
+			const rule: PermissionRule = {
+				id: `rule:session:${decision.approvalScopeKey}`,
+				scope: "session",
+				effect: "allow",
+				duration: "session",
+				...(capability ? { capabilityId: capability } : {}),
+				toolId: context.toolId,
+				integrationId: context.integrationId,
+				repoId: context.repoId,
+				...(context.workerId ? { workerId: context.workerId } : {}),
+				createdBy: "user",
+			};
+			sessionRules.push(rule);
+			if (capability) sessionCapabilities.add(capability);
+			const permissionId = capability ?? decision.classifications[0]?.equivalenceKey ?? decision.approvalScopeKey;
+			options.emitDelta?.({
+				kind: "permission",
+				deltaId: `permission:${permissionId}:session-granted`,
+				payload: { capability: permissionId, scope: "session", state: "granted" },
+			});
+		}
+		return decision.allowed ? undefined : blockDecision(event, decision, prefix);
 	};
 
 	const evaluateCapabilities = async (
 		event: Record<string, unknown>,
 		ctx: Pick<ExtensionContext, "hasUI" | "ui">,
 	): Promise<PolicyToolCallResult | undefined> => {
+		const invariant = invariantDecisions.get(event);
+		if (invariant) return blockDecision(event, invariant.decision, invariant.prefix);
 		const toolName = typeof event.toolName === "string" ? event.toolName : "";
-		if (toolName !== "bash" && toolName !== "powershell") return undefined;
-		const cmd = isRecord(event.input) && typeof event.input.command === "string" ? event.input.command : "";
-		if (!cmd) return undefined;
-
-		const required = detectRequiredCapabilities(cmd);
-		if (required.length === 0) return undefined;
-
-		for (const cap of required) {
-			if (options.allowedCapabilities && !options.allowedCapabilities.has(cap)) {
-				return block(
-					event,
-					`Capability "${cap}" was not delegated to this worker (not in allowedCapabilities).`,
-				);
-			}
-			if (sessionCapabilities.has(cap)) continue;
-
-			const envRaw = options.getAllowCapabilitiesEnv
-				? options.getAllowCapabilitiesEnv()
-				: process.env[ALLOW_CAPABILITIES_ENV];
-			const envAllowed = parseAllowedCapabilitiesEnv(envRaw);
-			if (envAllowed === "*" || envAllowed.has(cap)) {
-				continue;
-			}
-
-			if (ctx.hasUI) {
-				if (typeof ctx.ui?.select !== "function") {
-					return block(event, `Capability "${cap}" denied: interactive UI select() is unavailable.`);
-				}
-				const choice = await ctx.ui.select(
-					buildCapabilityPromptTitle(cap, cmd),
-					["Allow once", "Allow for session", "Deny"],
-					{ blockedKind: "permission" },
-				);
-				if (choice === "Allow for session") {
-					sessionCapabilities.add(cap);
-					options.emitDelta?.({
-						kind: "permission",
-						deltaId: `permission:${cap}:session-granted`,
-						payload: { capability: cap, scope: "session", state: "granted" },
-					});
-					continue;
-				}
-				if (choice === "Allow once") {
-					continue;
-				}
-				return block(event, `Capability "${cap}" was denied by the user.`);
-			}
-
-			return block(
-				event,
-				`Capability "${cap}" is blocked in non-interactive mode (no UI). Set ${ALLOW_CAPABILITIES_ENV}=${cap} or run interactively to grant consent.`,
-			);
+		if (toolName !== "bash" && toolName !== "powershell") {
+			return await authorizeOperation(event, ctx, `tool:${toolName || "unknown"}`);
 		}
-
+		const cmd = isRecord(event.input) && typeof event.input.command === "string" ? event.input.command : "";
+		const required = detectRequiredCapabilities(cmd);
+		if (required.length === 0) return await authorizeOperation(event, ctx, "shell:ordinary");
+		for (const capability of required) {
+			const result = await authorizeOperation(
+				event,
+				ctx,
+				`shell:${capability}`,
+				capability,
+				capabilityIntegration(capability),
+			);
+			if (result) return result;
+		}
 		return undefined;
 	};
 
@@ -1358,5 +1536,6 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		wasBlocked: (event: object) => blockedEvents.has(event),
 		getUnlockedSkills: () => new Set(unlockedSkills),
 		getSessionCapabilities: () => new Set(sessionCapabilities),
+		getAuthorizationDecisions: () => engine.getDecisions(),
 	};
 }

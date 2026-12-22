@@ -1432,7 +1432,8 @@ test("RB-7: classifyCommitOrPrCommand and delegation-runtime gate gh pr merge th
 	recordFileMutation(state, cfg, "src/a.ts", 80, 100);
 	assert.deepEqual(evaluateCompletionGate(state, cfg).pending, ["tests", "code-review"]);
 
-	// Runtime integration: gh pr merge blocked when tests/review pending, allowed once verified
+	// Runtime integration: gh pr merge is blocked while tests/review are pending;
+	// clearing those soft gates does not replace central authorization.
 	await withTempDir(async (cwd) => {
 		const host = await startOrchestrator(cwd);
 		await runPrompt(host, "Merge PR after verifying");
@@ -1484,11 +1485,14 @@ test("RB-7: classifyCommitOrPrCommand and delegation-runtime gate gh pr merge th
 		});
 
 		await withEnv({ PI_ALLOW_CAPABILITIES: "gh:write" }, async () => {
-			const allowedMerge = await host.fire("tool_call", {
+			const mergeAfterVerified = (await host.fire("tool_call", {
 				toolName: "bash",
 				input: { command: "gh pr merge 42 --merge" },
-			});
-			assert.equal(allowedMerge, undefined);
+			})) as { block?: boolean; reason?: string } | undefined;
+			assert.equal(mergeAfterVerified?.block, true, "legacy exact entries cannot authorize a headless merge");
+			assert.match(mergeAfterVerified?.reason ?? "", /gh:write/);
+			assert.match(mergeAfterVerified?.reason ?? "", /no ambient environment grant|approval-required/i);
+			assert.doesNotMatch(mergeAfterVerified?.reason ?? "", /tests|code-review/i);
 		});
 	});
 });

@@ -92,6 +92,8 @@ export interface PlanStepSpec {
 	role?: string;
 	tools?: string[];
 	skills?: string[];
+	eligibleSkills?: string[];
+	executionMode?: "auto" | "plan" | "implement" | "review";
 	capabilities?: string[];
 	maxTurns?: number;
 	dependsOn?: string[];
@@ -118,6 +120,8 @@ export interface PlanStepState {
 	role?: string;
 	tools?: string[];
 	skills?: string[];
+	eligibleSkills?: string[];
+	executionMode?: "auto" | "plan" | "implement" | "review";
 	capabilities?: string[];
 	maxTurns?: number;
 	dependsOn: string[];
@@ -334,6 +338,8 @@ export function buildPlan(id: string, specs: PlanStepSpec[], options: PlanOption
 			...(role ? { role } : {}),
 			...(tools && tools.length > 0 ? { tools } : {}),
 			...(skills ? { skills } : {}),
+			eligibleSkills: [...(spec.eligibleSkills ?? [])],
+			executionMode: spec.executionMode,
 			...(spec.capabilities && spec.capabilities.length > 0 ? { capabilities: [...spec.capabilities] } : {}),
 			...(spec.maxTurns !== undefined ? { maxTurns: spec.maxTurns } : {}),
 			dependsOn: [...new Set((spec.dependsOn ?? []).map((dep) => dep.trim()))],

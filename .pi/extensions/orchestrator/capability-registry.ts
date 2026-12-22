@@ -41,6 +41,9 @@ export interface OperationClassification {
 	class: OperationClass;
 	capabilities: readonly ExactId[];
 	source: ExactId;
+	/** Binding is optional for catalog import compatibility, but the engine ignores unbound classifiers. */
+	toolId?: ExactId;
+	integrationId?: ExactId;
 	readOnlyDeclarationTrusted: boolean;
 	/** Stable, secret-free operation identity; never a call/run ID or input body. */
 	equivalenceKey: ExactId;
@@ -56,10 +59,20 @@ export interface CapabilityCatalogSnapshot {
 }
 
 const OPERATION_CLASSES: ReadonlySet<string> = new Set(["ordinary", "sensitive", "unknown", "hard-denied"]);
+const EXACT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,511}$/u;
+const SECRET_ASSIGNMENT_PATTERN = /(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|authorization)\s*[:=]/iu;
+
+export function isCanonicalExactId(value: unknown): value is ExactId {
+	return (
+		typeof value === "string" &&
+		EXACT_ID_PATTERN.test(value) &&
+		!SECRET_ASSIGNMENT_PATTERN.test(value) &&
+		!value.includes("*")
+	);
+}
 
 function requiredText(value: string, label: string): string {
-	if (typeof value !== "string" || !value.trim()) throw new Error(`${label} must be a non-empty exact ID`);
-	if (value.length > 512 || /[\u0000-\u001f\u007f]/u.test(value)) throw new Error(`${label} is not a canonical exact ID`);
+	if (!isCanonicalExactId(value)) throw new Error(`${label} must be a non-empty canonical exact ID`);
 	return value;
 }
 
@@ -84,6 +97,50 @@ function clone<T>(value: T): T {
 
 function byId<T extends { id: string }>(left: T, right: T): number {
 	return left.id.localeCompare(right.id);
+}
+
+/** Pinned MCP manifests use Pi's canonical `mcp__<server>__<tool>` IDs. */
+const MCP_TOOL_NAMES: Readonly<Record<string, readonly string[]>> = {
+	playwright: [
+		"browser_annotate", "browser_click", "browser_close", "browser_console_messages", "browser_cookie_clear",
+		"browser_cookie_delete", "browser_cookie_get", "browser_cookie_list", "browser_cookie_set", "browser_drag",
+		"browser_drop", "browser_emulate_media", "browser_evaluate", "browser_file_upload", "browser_fill_form",
+		"browser_find", "browser_get_config", "browser_handle_dialog", "browser_hide_highlight", "browser_highlight",
+		"browser_hover", "browser_localstorage_clear", "browser_localstorage_delete", "browser_localstorage_get",
+		"browser_localstorage_list", "browser_localstorage_set", "browser_navigate", "browser_navigate_back",
+		"browser_network_request", "browser_network_requests", "browser_network_state_set", "browser_press_key",
+		"browser_resize", "browser_resume", "browser_route", "browser_route_list", "browser_run_code_unsafe",
+		"browser_select_option", "browser_sessionstorage_clear", "browser_sessionstorage_delete",
+		"browser_sessionstorage_get", "browser_sessionstorage_list", "browser_sessionstorage_set",
+		"browser_set_storage_state", "browser_snapshot", "browser_start_recording", "browser_storage_state",
+		"browser_tabs", "browser_take_screenshot", "browser_type", "browser_unroute", "browser_wait_for",
+	],
+	"chrome-devtools": [
+		"analyze_heapsnapshot_contexts", "click", "click_at", "close_heapsnapshot", "close_page",
+		"compare_heapsnapshots", "configure_webauthn", "drag", "emulate", "evaluate", "evaluate_script",
+		"execute_3p_developer_tool", "execute_webmcp_tool", "fill", "fill_form", "get_css_styles",
+		"get_devtools_comments", "get_heapsnapshot_class_nodes", "get_heapsnapshot_details",
+		"get_heapsnapshot_dominators", "get_heapsnapshot_duplicate_strings", "get_heapsnapshot_edges",
+		"get_heapsnapshot_object_details", "get_heapsnapshot_retainers", "get_heapsnapshot_retaining_paths",
+		"get_heapsnapshot_summary", "get_network_request", "get_os_app_state", "get_tab_id", "handle_dialog",
+		"hover", "install_extension", "install_pwa", "launch_pwa", "lighthouse_audit", "list_3p_developer_tools",
+		"list_console_messages", "get_console_message", "list_extensions", "list_network_requests", "list_pages",
+		"list_webmcp_tools", "mock_network", "navigate", "navigate_page", "new_page", "open_devtools",
+		"performance_analyze_insight", "performance_start_trace", "performance_stop_trace", "press_key",
+		"query_heapsnapshot_objects", "reload_extension", "remove_network_mock", "resize_page",
+		"resolve_devtools_comment", "reveal_in_devtools", "screencast_start", "screencast_stop", "screenshot",
+		"select_page", "set_logpoints", "take_heapsnapshot", "take_screenshot", "take_snapshot",
+		"trigger_extension_action", "type_text", "uninstall_extension", "uninstall_pwa", "upload_file", "wait_for",
+	],
+	openapi: ["fetch_swagger_info", "list_endpoints", "get_endpoint_details", "execute_api_request", "validate_api_response"],
+	docker: [
+		"docker_compose", "docker_compose_control", "docker_container", "docker_container_control", "docker_db",
+		"docker_db_admin", "docker_exec", "docker_health", "docker_logs", "docker_resource",
+	],
+};
+
+function mcpToolId(server: string, tool: string): string {
+	return `mcp__${server.replace(/[^A-Za-z0-9_]/gu, "_")}__${tool}`;
 }
 
 /** One catalog owner. Exact duplicate registrations are idempotent; conflicts fail closed. */
@@ -171,11 +228,33 @@ export class CapabilityRegistry {
 			class: operationClass(classification.class, "classification"),
 			capabilities: exactIds(classification.capabilities, "classification capabilities"),
 			source: requiredText(classification.source, "classifier source"),
+			...(classification.toolId !== undefined
+				? { toolId: requiredText(classification.toolId, "classifier tool ID") }
+				: {}),
+			...(classification.integrationId !== undefined
+				? { integrationId: requiredText(classification.integrationId, "classifier integration ID") }
+				: {}),
 			readOnlyDeclarationTrusted: classification.readOnlyDeclarationTrusted === true,
 			equivalenceKey: requiredText(classification.equivalenceKey, "classification equivalence key"),
 		};
+		if (normalized.toolId && !this.tools.has(normalized.toolId)) {
+			throw new Error(`Unknown tool ${normalized.toolId} in classifier`);
+		}
+		if (normalized.integrationId && !this.integrations.has(normalized.integrationId)) {
+			throw new Error(`Unknown integration ${normalized.integrationId} in classifier`);
+		}
 		for (const capability of normalized.capabilities) {
-			if (!this.capabilities.has(capability)) throw new Error(`Unknown capability ${capability} in classifier`);
+			const descriptor = this.capabilities.get(capability);
+			if (!descriptor) throw new Error(`Unknown capability ${capability} in classifier`);
+			if (normalized.toolId && !descriptor.tools.includes(normalized.toolId)) {
+				throw new Error(`Classifier tool ${normalized.toolId} is not bound to capability ${capability}`);
+			}
+			if (
+				normalized.integrationId &&
+				!descriptor.integrations.includes(normalized.integrationId)
+			) {
+				throw new Error(`Classifier integration ${normalized.integrationId} is not bound to capability ${capability}`);
+			}
 		}
 		let bySource = this.classifications.get(normalized.operation);
 		const existing = bySource?.get(normalized.source);
@@ -215,8 +294,16 @@ export class CapabilityRegistry {
 		return [...this.integrations.values()].sort(byId).map(clone);
 	}
 
-	classificationsFor(operation: ExactId): readonly OperationClassification[] {
+	classificationsFor(
+		operation: ExactId,
+		binding?: { toolId: ExactId; integrationId: ExactId },
+	): readonly OperationClassification[] {
 		return [...(this.classifications.get(operation)?.values() ?? [])]
+			.filter(
+				(classification) =>
+					!binding ||
+					(classification.toolId === binding.toolId && classification.integrationId === binding.integrationId),
+			)
 			.sort((left, right) => left.source.localeCompare(right.source) || left.equivalenceKey.localeCompare(right.equivalenceKey))
 			.map(clone);
 	}
@@ -263,6 +350,8 @@ export class CapabilityRegistry {
 			"find",
 			"glob",
 			"ls",
+			"codemode",
+			"tool_search",
 			"todo",
 			"subagent",
 			"subagent_wait",
@@ -271,8 +360,12 @@ export class CapabilityRegistry {
 			"subagent_interrupt",
 			"subagent_resume",
 			"subagent_clean",
-			"worklog",
+			"orchestrator_worklog",
+			"orchestrator_workspace",
+			"orchestrator_reserve",
+			"orchestrator_message",
 			"orchestrator_record_review",
+			"orchestrator_override",
 		];
 		const integrations: IntegrationDescriptor[] = [
 			{ id: "local", defaultClass: "ordinary", tools: localTools, activation: "Use the local built-in tool catalog." },
@@ -292,22 +385,23 @@ export class CapabilityRegistry {
 				activation: "Approve the exact environment credential read; never display its contents.",
 			},
 			{ id: "web", defaultClass: "unknown", tools: ["web_search", "web_fetch"], activation: "Approve the exact web operation." },
-			...["playwright", "chrome-devtools", "openapi", "docker"].map((name) => ({
+			...Object.entries(MCP_TOOL_NAMES).map(([name, tools]) => ({
 				id: `mcp:${name}`,
 				defaultClass: "unknown" as const,
-				tools: [],
+				tools: tools.map((tool) => mcpToolId(name, tool)),
 				activation: `Enable and approve the exact ${name} MCP operation.`,
 			})),
 		];
 		for (const descriptor of integrations) this.registerIntegration(descriptor);
 
 		for (const id of localTools) {
-			const ordinary = !["bash", "powershell", "subagent", "subagent_resume"].includes(id);
+			// Known local workflow tools are ordinary; sensitive work inside shell,
+			// codemode, and workers is classified at the actual operation seam.
 			this.registerTool({
 				id,
 				integrationId: "local",
-				defaultClass: ordinary ? "ordinary" : "unknown",
-				activation: `Approve the exact ${id} operation and scope.`,
+				defaultClass: "ordinary",
+				activation: `Use the exact ${id} operation within its workflow and role ceilings.`,
 			});
 		}
 		for (const id of jiraTools) {
@@ -320,6 +414,17 @@ export class CapabilityRegistry {
 		}
 		for (const id of ["web_search", "web_fetch"]) {
 			this.registerTool({ id, integrationId: "web", defaultClass: "unknown", activation: `Approve ${id}.` });
+		}
+		for (const [server, tools] of Object.entries(MCP_TOOL_NAMES)) {
+			for (const tool of tools) {
+				const id = mcpToolId(server, tool);
+				this.registerTool({
+					id,
+					integrationId: `mcp:${server}`,
+					defaultClass: "unknown",
+					activation: `Enable and approve the exact ${server} MCP operation ${tool}.`,
+				});
+			}
 		}
 
 		for (const [id, integrationsForCapability] of [

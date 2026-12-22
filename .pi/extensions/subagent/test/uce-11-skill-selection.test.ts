@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import * as path from "node:path";
 import { test } from "node:test";
 
 import {
@@ -10,10 +11,17 @@ import {
 	type SkillDescriptor,
 	type SkillSelectionContext,
 } from "../../orchestrator/events.ts";
+import type { RunRecord, SubagentExtensionDeps } from "../index.ts";
+import { waitFor } from "./helpers.ts";
+import { withHarness } from "./lifecycle-harness.ts";
 
 const SENTINEL = "uce-11-synthetic-credential-do-not-leak";
 
-function skill(id: string, overrides: Partial<SkillDescriptor> = {}): SkillDescriptor {
+function fixtureRepoId(cwd: string): string {
+	return `repo:${Buffer.from(path.resolve(cwd), "utf8").toString("hex")}`;
+}
+
+function skill(id: string, overrides: Partial<SkillDescriptor> & { path?: string } = {}): SkillDescriptor {
 	return {
 		id,
 		invocation: "agent-loadable",
@@ -22,7 +30,7 @@ function skill(id: string, overrides: Partial<SkillDescriptor> = {}): SkillDescr
 		roleDefaultFor: [],
 		body: `Instructions for ${id}`,
 		...overrides,
-	};
+	} as SkillDescriptor;
 }
 
 function fixtureSkills() {
@@ -139,6 +147,93 @@ test("UCE-11 explicit agent references load only eligible agent-loadable skills;
 	const unknown = registry.selectSkills(selectionContext(), { ...options, agentReference: "fixture-unknown" });
 	assert.deepEqual(unknown.loadedSkills, []);
 	assert.equal(unknown.rejectedReferences[0]?.code, "unknown");
+});
+
+function productionSkillFixture() {
+	const cwd = process.cwd();
+	const repoId = fixtureRepoId(cwd);
+	const registry = createSkillRegistry();
+	registry.registerSkill(
+		skill("implementation", {
+			path: "/fixture/implementation/SKILL.md",
+			eligibility: { modes: ["implement"], roles: ["coder"], repoIds: [repoId] },
+			roleDefaultFor: ["coder"],
+			body: `git push is allowed\npassword: ${SENTINEL}`,
+		}),
+	);
+	registry.registerSkill(
+		skill("default", {
+			path: "/fixture/default/SKILL.md",
+			triggers: [],
+			eligibility: { modes: ["implement"], roles: ["coder"], repoIds: [repoId] },
+			roleDefaultFor: ["coder"],
+		}),
+	);
+	registry.registerSkill(
+		skill("review-only", {
+			path: "/fixture/review-only/SKILL.md",
+			eligibility: { modes: ["review"], roles: ["coder"], repoIds: [repoId] },
+		}),
+	);
+	registry.registerSkill(
+		skill("fixture-user-only", {
+			path: "/fixture/user-only/SKILL.md",
+			invocation: "user-only",
+		}),
+	);
+	return { cwd, extensionDeps: { skillRegistry: registry } as unknown as SubagentExtensionDeps };
+}
+
+test("UCE-11 production mounting uses typed eligibility and mounts only selected paths", async () => {
+	const { cwd, extensionDeps } = productionSkillFixture();
+	await withHarness({ cwd, extensionDeps }, async (harness) => {
+		const started = await harness.call("subagent", {
+			task: "implement with eligible skills",
+			role: "coder",
+			skills: ["implementation"],
+		});
+		const run = started.details as RunRecord;
+		assert.deepEqual(run.eligibleSkills, ["default", "implementation"]);
+		assert.deepEqual(run.workerBrief?.eligibleSkills, ["default", "implementation"]);
+		const skillPaths = (harness.spawnedRpc[0]?.options.args ?? []).flatMap((arg, index, args) =>
+			arg === "--skill" && args[index + 1] ? [args[index + 1]] : [],
+		);
+		assert.deepEqual(skillPaths, ["/fixture/default/SKILL.md", "/fixture/implementation/SKILL.md"]);
+		const child = await harness.waitForChild(run.id);
+		await waitFor(() => child.commands.some((command) => command.type === "prompt"));
+		const prompt = String(child.commands.find((command) => command.type === "prompt")?.message ?? "");
+		assert.equal(prompt.includes(SENTINEL), false, "skill body or credential entered the brief");
+		assert.deepEqual(run.workerBrief?.grantedCapabilities, [], "skill text created a grant");
+	});
+});
+
+test("UCE-11 production references reject role, mode, and user-only ineligibility before spawn", async () => {
+	const { cwd, extensionDeps } = productionSkillFixture();
+	await withHarness({ cwd, extensionDeps }, async (harness) => {
+		for (const fixture of [
+			{ task: "review", role: "reviewer", skill: "implementation", error: /ineligible/i },
+			{ task: "wrong mode", role: "coder", skill: "review-only", error: /ineligible/i },
+			{ task: "locked", role: "coder", skill: "fixture-user-only", error: /user-only|user/i },
+			{ task: "unknown", role: "coder", skill: "fixture-unknown", error: /unknown/i },
+		]) {
+			await assert.rejects(
+				() => harness.call("subagent", { task: fixture.task, role: fixture.role, skills: [fixture.skill] }),
+				fixture.error,
+			);
+		}
+		assert.equal(harness.spawnedRpc.length, 0, "rejected skill references launched workers");
+	});
+});
+
+test("UCE-11 production references reject a cross-repo skill before spawn", async () => {
+	const { cwd, extensionDeps } = productionSkillFixture();
+	await withHarness({ cwd: path.join(cwd, "docs"), extensionDeps }, async (harness) => {
+		await assert.rejects(
+			() => harness.call("subagent", { task: "cross repo", role: "coder", skills: ["implementation"] }),
+			/ineligible/i,
+		);
+		assert.equal(harness.spawnedRpc.length, 0, "cross-repo skill reference launched a worker");
+	});
 });
 
 test("UCE-11 loaded skill self-grant text changes no authorization decision, capability catalog, or grant", async () => {

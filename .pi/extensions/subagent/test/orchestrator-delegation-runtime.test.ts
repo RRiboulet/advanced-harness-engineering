@@ -4606,13 +4606,18 @@ for (const mode of ["enforce"] as const) {
 					isError: false,
 					content: [],
 				});
+				// Clearing soft delegation gates does not clear central authorization.
+				// The legacy exact environment entry remains parseable during migration,
+				// but cannot authorize this headless push.
 				await withEnv({ PI_ALLOW_CAPABILITIES: "git:push" }, async () => {
-					const pushAfterCleanCommit = await host.fire("tool_call", {
+					const pushAfterCleanCommit = (await host.fire("tool_call", {
 						toolName: "bash",
 						toolCallId: "bash-push-clean",
 						input: { command: "git push origin main" },
-					});
-					assert.equal(pushAfterCleanCommit, undefined);
+					})) as { block?: boolean; reason?: string } | undefined;
+					assert.equal(pushAfterCleanCommit?.block, true);
+					assert.match(pushAfterCleanCommit?.reason ?? "", /git:push/);
+					assert.match(pushAfterCleanCommit?.reason ?? "", /no ambient environment grant|approval-required/i);
 				});
 			},
 			{ delegationEnv: mode },

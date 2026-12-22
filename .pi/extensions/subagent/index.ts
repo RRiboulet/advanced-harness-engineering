@@ -64,6 +64,8 @@
 //     `SessionManager.forkFrom`, which copies every entry and would therefore
 //     adopt the source file's last line as the active branch. Runs carry a
 //     `usageFromLine` baseline so inherited turns are not billed to the child.
+//     Every launch receives a sanitized standalone brief; lineage/fork also
+//     requires exact-scope user justification before the session file is written.
 //     `subagent_clean` retains a run dir that still owns a live run's session
 //     file, because a resumed run keeps its ancestor's transcript.
 // 13. Turn-level interrupt (see interrupt.ts): `subagent_interrupt({ id })`
@@ -208,7 +210,7 @@
 
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, type Dirent } from "node:fs";
+import { existsSync, readFileSync, statSync, type Dirent } from "node:fs";
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -220,6 +222,7 @@ import {
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	buildChildRpcPiArgs,
+	buildWorkerBrief,
 	countSessionLines,
 	forkLiveBranch,
 	getPiInvocationParts,
@@ -227,9 +230,13 @@ import {
 	resolveChildExtensionPath,
 	seedLineageSession,
 	usesSessionFile,
+	type InheritanceJustification,
 	type LaunchMode,
 	type ParentBranchEntry,
+	type WorkerBrief,
+	type WorkerLaunchScope,
 } from "./handoff.ts";
+import { sanitizeWorkerContext } from "./worker-brief.ts";
 import {
 	defaultSpawnRpc,
 	startRpcWorker,
@@ -313,6 +320,8 @@ import {
 	ALL_CAPABILITIES,
 	CONTEXT_DELTA_KINDS,
 	LOOP_BLOCKS_PER_TURN,
+	createCapabilityRegistry,
+	createSkillRegistry,
 	ORCHESTRATION_EVENTS,
 	createLoopState,
 	createPolicySession,
@@ -331,13 +340,19 @@ import {
 	resetLoopTurn,
 	resolveSubagentWaitRef,
 	subscribeOrchestrationEvent,
+	type AuthorizationContext,
 	type Capability,
 	type ChildActivitySummary,
 	type ContextDeltaEmitter,
 	type ContextDeltaInput,
 	type RoleEnabledCheckPayload,
 	type RoleEnabledCheckResult,
+	type SkillDescriptor,
+	type SkillRegistry,
+	type SkillSelectionContext,
+	type SkillSelectionResult,
 	type SubagentDispatchPayload,
+	type WorkerGrant,
 } from "../orchestrator/events.ts";
 
 const ATTACH_FLAG = "attach-subagent";
@@ -510,9 +525,17 @@ interface RunRecord {
 	role?: string;
 	/** Optional explicit tool allowlist passed to child `pi --tools`. */
 	tools?: string[];
-	/** Optional explicit skill paths/directories passed to child `pi --skill`. */
+	/** Selected exact skill paths passed to child `pi --skill`. */
 	skills?: string[];
-	/** Bounded capability allowlist delegated to child worker. */
+	/** Exact eligible skill IDs selected by the parent, never by the worker. */
+	eligibleSkills?: string[];
+	/** Execution-mode ceiling recorded in the standalone brief. */
+	executionMode?: AuthorizationContext["mode"];
+	/** Complete sanitized brief delivered in the worker's initial prompt. */
+	workerBrief?: WorkerBrief;
+	/** User-recorded approval for lineage/fork transcript inheritance. */
+	inheritanceJustification?: InheritanceJustification;
+	/** Requested capability ceiling; this is not an authorization grant. */
 	capabilities?: Capability[];
 	/** Per-run turn ceiling before wrap-up steer and hard abort. */
 	maxTurns?: number;
@@ -522,6 +545,121 @@ interface RunRecord {
 	activitySummary?: ChildActivitySummary;
 	/** Set on session_shutdown when an active RPC child was killed without killOnShutdown. */
 	rpcTerminatedOnShutdown?: boolean;
+}
+
+function workerExecutionMode(role: string | undefined): AuthorizationContext["mode"] {
+	const normalized = sanitizeRole(role);
+	return normalized === "reviewer" || normalized === "security-reviewer" || normalized === "explore" || normalized === "research" || normalized === "oracle"
+		? "review"
+		: "implement";
+}
+
+function effectiveWorkerTools(requested: readonly string[] | undefined, activeTools: readonly string[]): string[] {
+	const clean = (values: readonly string[]): string[] =>
+		[...new Set(values.filter((value) => typeof value === "string").map((value) => value.trim()).filter(Boolean))];
+	const requestedTools = clean(requested ?? activeTools);
+	for (const tool of [...requestedTools, ...clean(activeTools)]) {
+		if (!/^-?[A-Za-z0-9][A-Za-z0-9_.:-]*$/u.test(tool)) {
+			throw new Error(`Invalid exact worker tool ID: ${tool}`);
+		}
+	}
+	const excluded = new Set(
+		requestedTools.filter((tool) => tool.startsWith("-")).map((tool) => tool.slice(1).toLowerCase()),
+	);
+	const positive = requestedTools.filter((tool) => !tool.startsWith("-"));
+	const base = positive.length > 0 ? positive : clean(activeTools);
+	return [...new Set(base.filter((tool) => !excluded.has(tool.toLowerCase())))];
+}
+
+function workerRepoId(cwd: string): string {
+	return `repo:${Buffer.from(path.resolve(cwd), "utf8").toString("hex")}`;
+}
+
+function workerLaunchScope(run: RunRecord, ctx: ExtensionContext): WorkerLaunchScope {
+	return {
+		parentSessionId: ctx.sessionManager.getSessionId(),
+		workerId: run.id,
+		runId: run.id,
+		taskId: run.stepId ?? run.id,
+		repoId: workerRepoId(run.cwd),
+	};
+}
+
+/** Build the brief from the parent's run record, never from task/transcript authority claims. */
+function buildRunWorkerBrief(
+	run: RunRecord,
+	ctx: ExtensionContext,
+	activeTools: readonly string[],
+): WorkerBrief {
+	const registry = createCapabilityRegistry();
+	const repoId = workerRepoId(run.cwd);
+	registry.registerRepo({ id: repoId, activation: "Select this exact repository in /permissions." });
+	const tools = effectiveWorkerTools(run.tools, activeTools);
+	for (const tool of tools) {
+		if (registry.getTool(tool)) continue;
+		registry.registerTool({
+			id: tool,
+			integrationId: "local",
+			defaultClass: "unknown",
+			activation: `Approve the exact ${tool} operation and scope.`,
+		});
+	}
+	const catalog = registry.snapshot();
+	const integrations = [
+		...new Set(tools.map((tool) => registry.getTool(tool)?.integrationId).filter((id): id is string => Boolean(id))),
+	].sort();
+	const launch = workerLaunchScope(run, ctx);
+	const grant: WorkerGrant = {
+		grantId: `grant:${randomUUID()}`,
+		...launch,
+		// The legacy capabilities parameter is a request ceiling, not approval.
+		capabilities: [],
+		tools,
+		integrations,
+		policyVersion: 1,
+		duration: "session",
+	};
+	const roleId = run.role ?? "worker";
+	const handoffMode = run.mode === "resume" ? "standalone" : run.mode ?? "standalone";
+	return buildWorkerBrief({
+		task: run.task,
+		launch,
+		artifactScope: ["."],
+		roleId,
+		roleOperationCeiling: isReadOnlySubagentRole(roleId)
+			? "read-only"
+			: roleId === "coder"
+				? "sensitive"
+				: "ordinary",
+		mode: run.executionMode ?? workerExecutionMode(roleId),
+		catalog,
+		grant,
+		capabilityCeiling: run.capabilities ?? [],
+		eligibleSkills: run.eligibleSkills ?? [],
+		inputs: {},
+		completionCriteria: [
+			"Complete the bounded task without exceeding the recorded repo, role, mode, grant, or skill scope.",
+		],
+		verificationCriteria: ["Run focused verification and report the actual commands and results."],
+		handoff: {
+			mode: handoffMode,
+			...(run.inheritanceJustification ? { justification: run.inheritanceJustification } : {}),
+		},
+	});
+}
+
+async function writeRunWorkerBrief(
+	run: RunRecord,
+	ctx: ExtensionContext,
+	activeTools: readonly string[],
+): Promise<void> {
+	run.workerBrief ??= buildRunWorkerBrief(run, ctx, activeTools);
+	const initialPrompt = buildChildTaskPrompt(run.workerBrief);
+	await writeFile(path.join(run.runDir, "brief.json"), `${JSON.stringify(run.workerBrief, null, 2)}\n`, {
+		encoding: "utf8",
+		mode: 0o600,
+	});
+	await writeFile(path.join(run.runDir, "task.md"), initialPrompt, { encoding: "utf8", mode: 0o600 });
 }
 
 /**
@@ -594,6 +732,44 @@ function attachToSubagentAndExit(rawTarget: string): never {
 	process.exit(result.status ?? (result.signal ? 1 : 0));
 }
 
+/** Record explicit user approval for the exact inheritance scope. */
+async function requireInheritanceJustification(
+	run: RunRecord,
+	ctx: ExtensionContext,
+): Promise<InheritanceJustification> {
+	const mode = run.mode ?? "standalone";
+	const launch = workerLaunchScope(run, ctx);
+	if (run.inheritanceJustification) {
+		const existing = run.inheritanceJustification;
+		if (existing.recordedBy !== "user" || !existing.justificationId.trim() || !existing.reason.trim()) {
+			throw new Error("Inheritance justification must be non-empty and recorded by the user.");
+		}
+		for (const field of ["parentSessionId", "workerId", "runId", "taskId", "repoId"] as const) {
+			if (existing[field] !== launch[field]) throw new Error(`Inheritance justification scope mismatch: ${field}`);
+		}
+		return existing;
+	}
+	if (!ctx.hasUI || typeof ctx.ui?.confirm !== "function") {
+		throw new Error(`${mode} inheritance requires a structured justification recorded by the user through an interactive UI.`);
+	}
+	const approved = await ctx.ui.confirm(
+		"Approve worker transcript inheritance",
+		`Allow ${mode} inheritance for this exact parent/worker/run/task/repo scope?\n${JSON.stringify(launch)}\n` +
+			"The complete standalone brief is still required. Transcript content never supplies grants or widens authority.",
+	);
+	if (!approved) {
+		throw new Error(`${mode} inheritance requires a structured justification recorded by the user.`);
+	}
+	const justification: InheritanceJustification = {
+		justificationId: `justification:${randomUUID()}`,
+		recordedBy: "user",
+		reason: `User explicitly approved ${mode} inheritance for this exact worker scope; transcript content grants no authority.`,
+		...launch,
+	};
+	run.inheritanceJustification = justification;
+	return justification;
+}
+
 /**
  * Materialise the child's session file for a handoff mode and record how many
  * leading lines the run inherited.
@@ -607,7 +783,8 @@ async function prepareHandoffSession(run: RunRecord, ctx: ExtensionContext): Pro
 	// `resume` never reaches here: the `subagent` tool's enum excludes it and
 	// `subagent_resume` handles its own baseline. See subagent_resume.
 	const mode = run.mode ?? "standalone";
-	if (!usesSessionFile(mode)) return;
+	if (!usesSessionFile(mode) || mode === "resume") return;
+	await requireInheritanceJustification(run, ctx);
 
 	const parentFile = ctx.sessionManager.getSessionFile();
 	if (!parentFile) throw new Error("The parent session has no session file to hand off from.");
@@ -793,49 +970,171 @@ function resolveSkillFileSync(skillName: string, cwd: string): string | undefine
 	return undefined;
 }
 
+interface ResolvedWorkerSkills {
+	paths: string[] | undefined;
+	eligibleSkillIds: string[];
+}
+
+interface ResolveWorkerSkillOptions {
+	registry?: SkillRegistry;
+	mode: AuthorizationContext["mode"];
+}
+
+function harnessSkillsRoot(): string {
+	return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+}
+
+function existingSkillFile(candidate: string): string | undefined {
+	if (!existsSync(candidate)) return undefined;
+	let file = candidate;
+	if (statSync(candidate).isDirectory()) file = path.join(candidate, "SKILL.md");
+	if (!existsSync(file) || !statSync(file).isFile()) return undefined;
+	return file;
+}
+
+function resolveExplicitSkillFile(entry: string, cwd: string): string | undefined {
+	const direct = existingSkillFile(path.isAbsolute(entry) ? entry : path.resolve(cwd, entry));
+	if (direct) return direct;
+	const name = extractSkillNameFromEntry(entry);
+	return name ? resolveSkillFileSync(name, cwd) : undefined;
+}
+
+/** Build descriptors only for actual files; explicit unknown IDs remain unknown to the selector. */
+function createDefaultWorkerSkillRegistry(
+	role: string | undefined,
+	explicitSkills: readonly string[],
+	cwd: string,
+): SkillRegistry {
+	const registry = createSkillRegistry();
+	const harnessRoot = harnessSkillsRoot();
+	const userOnly = new Set([
+		...discoverUserOnlySkills(),
+		...discoverUserOnlySkills(cwd),
+		...discoverUserOnlySkills(harnessRoot),
+	]);
+	const baseline = getRoleBaselineSkills(role);
+	const candidates = new Map<string, { file: string; mountPath: string }>();
+	const add = (id: string, file: string, mountPath = file): void => {
+		const existing = candidates.get(id);
+		if (existing && path.resolve(existing.file) !== path.resolve(file)) {
+			throw new Error(`Conflicting paths for exact skill ID ${id}; reference rejected.`);
+		}
+		candidates.set(id, { file, mountPath });
+	};
+	for (const name of baseline) {
+		const file = resolveSkillFileSync(name, cwd);
+		if (file) add(name, file);
+	}
+	for (const entry of explicitSkills) {
+		if (isSkillsRootEntry(entry)) {
+			throw new Error("Cannot mount an entire skills directory; select exact eligible skills so user-only skills remain locked.");
+		}
+		const id = extractSkillNameFromEntry(entry);
+		const file = resolveExplicitSkillFile(entry, cwd);
+		if (id && file) add(id, file, path.isAbsolute(entry) ? file : entry);
+	}
+	for (const [id, candidate] of candidates) {
+		const { file, mountPath } = candidate;
+		let invocation: SkillDescriptor["invocation"] = userOnly.has(id.toLowerCase()) ? "user-only" : "agent-loadable";
+		try {
+			const raw = readFileSync(file, "utf8");
+			const frontmatter = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? "";
+			if (/^disable-model-invocation\s*:\s*true\s*$/im.test(frontmatter)) invocation = "user-only";
+		} catch {
+			throw new Error(`Skill ${id} could not be read; reference rejected.`);
+		}
+		registry.registerSkill({
+			id,
+			path: mountPath,
+			invocation,
+			triggers: [],
+			eligibility: {},
+			roleDefaultFor: role && baseline.includes(id) ? [role] : [],
+			body: "",
+		});
+	}
+	return registry;
+}
+
+function workerSkillReference(registry: SkillRegistry, entry: string, cwd: string): string {
+	const name = extractSkillNameFromEntry(entry);
+	const candidates = [...new Set([entry, name, path.resolve(cwd, entry)].filter((id): id is string => Boolean(id)))];
+	for (const candidate of candidates) {
+		if (registry.getSkill(candidate)) return candidate;
+	}
+	return name ?? entry;
+}
+
 function resolveWorkerSkills(
 	role: string | undefined,
 	explicitSkills: readonly string[] | undefined,
 	cwd: string,
-): string[] | undefined {
+	options: ResolveWorkerSkillOptions,
+): ResolvedWorkerSkills {
 	const cleanedExplicit = sanitizeSkills(explicitSkills) ?? [];
-	const userOnly = discoverUserOnlySkills(cwd);
-
+	const registry = options.registry ?? createDefaultWorkerSkillRegistry(role, cleanedExplicit, cwd);
+	const normalizedRole = role ?? "worker";
+	const intent: SkillSelectionContext["intent"] =
+		normalizedRole === "reviewer" || normalizedRole === "security-reviewer"
+			? "review"
+			: normalizedRole === "explore" || normalizedRole === "research" || normalizedRole === "oracle"
+				? "research"
+				: "implementation";
+	const context: SkillSelectionContext = {
+		mode: options.mode,
+		role: normalizedRole,
+		repoId: workerRepoId(cwd),
+		intent,
+	};
+	const selections: SkillSelectionResult[] = [registry.selectSkills(context)];
+	const referenceOrder: string[] = [];
 	for (const entry of cleanedExplicit) {
-		if (isSkillsRootEntry(entry) && userOnly.size > 0) {
-			throw new Error(
-				"Cannot mount entire skills directory on subagent workers because it contains user-only (disable-model-invocation: true) skills.",
+		const reference = workerSkillReference(registry, entry, cwd);
+		if (!referenceOrder.includes(reference)) referenceOrder.push(reference);
+		const selected = registry.selectSkills(context, {
+			includeAutomatic: false,
+			includeRoleDefaults: false,
+			agentReference: reference,
+		});
+		selections.push(selected);
+		for (const rejection of selected.rejectedReferences) {
+			const message = sanitizeWorkerContext(
+				`Skill reference "${entry}" rejected (${rejection.code}): ${rejection.remedy}`,
 			);
-		}
-		const candidateName = extractSkillNameFromEntry(entry);
-		if (candidateName && userOnly.has(candidateName)) {
-			throw new Error(
-				`Skill "${candidateName}" is user-only (disable-model-invocation: true) and cannot be mounted on subagent workers.`,
-			);
+			throw new Error(String(message));
 		}
 	}
-
-	const baselineNames = getRoleBaselineSkills(role);
-	const merged: string[] = [];
-	const seenCanonical = new Set<string>();
-
-	for (const name of baselineNames) {
-		const resolved = resolveSkillFileSync(name, cwd);
-		if (!resolved) continue;
-		const canonical = path.resolve(resolved);
-		if (seenCanonical.has(canonical)) continue;
-		seenCanonical.add(canonical);
-		merged.push(resolved);
+	const loaded = new Map<string, SkillDescriptor>();
+	for (const selection of selections) {
+		for (const descriptor of selection.loadedSkills) loaded.set(descriptor.id, descriptor);
 	}
-
-	for (const entry of cleanedExplicit) {
-		const canonical = path.resolve(cwd, entry);
-		if (seenCanonical.has(canonical)) continue;
-		seenCanonical.add(canonical);
-		merged.push(entry);
+	const baselineRank = new Map(getRoleBaselineSkills(role).map((id, index) => [id, index]));
+	const automaticRank = new Map(selections[0]!.loadedSkills.map((descriptor, index) => [descriptor.id, index]));
+	const explicitRank = new Map(referenceOrder.map((id, index) => [id, index]));
+	const orderGroup = (id: string): number =>
+		baselineRank.has(id) ? 0 : automaticRank.has(id) ? 1 : explicitRank.has(id) ? 2 : 3;
+	const orderRank = (id: string): number =>
+		baselineRank.get(id) ?? automaticRank.get(id) ?? explicitRank.get(id) ?? Number.MAX_SAFE_INTEGER;
+	const ordered = [...loaded.values()].sort((left, right) => {
+		return (
+			orderGroup(left.id) - orderGroup(right.id) ||
+			orderRank(left.id) - orderRank(right.id) ||
+			left.id.localeCompare(right.id)
+		);
+	});
+	const paths: string[] = [];
+	const seenPaths = new Set<string>();
+	for (const descriptor of ordered) {
+		if (!descriptor.path) throw new Error(`Selected skill ${descriptor.id} has no exact mount path.`);
+		const canonical = path.resolve(cwd, descriptor.path);
+		if (seenPaths.has(canonical)) continue;
+		seenPaths.add(canonical);
+		paths.push(descriptor.path);
 	}
-
-	return merged.length > 0 ? merged : undefined;
+	return {
+		paths: paths.length > 0 ? paths : undefined,
+		eligibleSkillIds: [...loaded.keys()].sort(),
+	};
 }
 
 const WORKER_EXTENSION_SCHEME_RE = /^(?:builtin|npm|git|https?|file)$/i;
@@ -1532,6 +1831,8 @@ export interface SubagentTestHooks {
 }
 
 export interface SubagentExtensionDeps {
+	/** Authoritative typed skill catalog; production defaults to discovered exact files. */
+	skillRegistry?: SkillRegistry;
 	spawnRpc?: SpawnRpcFn;
 	uiHooks?: RpcWorkerUiHooks;
 	attachAndExit?: (target: string) => never;
@@ -2841,6 +3142,17 @@ const registerManagementTools = (): void => {
 	}
 };
 
+const getActiveToolsForWorkerBrief = (): readonly string[] => {
+	try {
+		return pi.getActiveTools();
+	} catch (error) {
+		// An unbound host must still be able to launch. An empty snapshot is a
+		// conservative brief input, not a grant or a reason to lose the run.
+		console.error(`[subagent] could not snapshot tools for worker brief: ${error instanceof Error ? error.message : String(error)}`);
+		return [];
+	}
+};
+
 // --- Live widget (local patch 14) ---------------------------------------------
 //
 // The classifier is display-only, so none of this decides anything about a run:
@@ -3244,13 +3556,8 @@ const installWidget = (): void => {
 					await cancelBeforeLaunch(run);
 					return;
 				}
-				const promptPath = path.join(run.runDir, "task.md");
-				let initialPrompt = "";
-				try {
-					initialPrompt = await readFile(promptPath, "utf8");
-				} catch {
-					initialPrompt = buildChildTaskPrompt(run.task);
-				}
+				if (!run.workerBrief) throw new Error("Worker brief is missing; refusing to launch without one.");
+				const initialPrompt = buildChildTaskPrompt(run.workerBrief);
 
 				const launchTools = run.tools && run.tools.length > 0 ? run.tools : undefined;
 
@@ -3530,7 +3837,13 @@ const installWidget = (): void => {
 		const mode = (params.handoff ?? "standalone") as LaunchMode;
 		const role = sanitizeRole(params.role);
 		const tools = sanitizeTools(params.tools);
-		const skills = resolveWorkerSkills(role, params.skills, cwd);
+		const executionMode = workerExecutionMode(role);
+		const skillSelection = resolveWorkerSkills(role, params.skills, cwd, {
+			registry: deps.skillRegistry,
+			mode: executionMode,
+		});
+		const skills = skillSelection.paths;
+		const eligibleSkills = skillSelection.eligibleSkillIds;
 		const capabilities = sanitizeCapabilities(params.capabilities);
 		const maxTurns = resolveMaxTurns(params.maxTurns, role);
 		const id = randomUUID();
@@ -3558,6 +3871,8 @@ const installWidget = (): void => {
 			...(role ? { role } : {}),
 			...(tools ? { tools } : {}),
 			...(skills ? { skills } : {}),
+			eligibleSkills,
+			executionMode,
 			...(capabilities ? { capabilities } : {}),
 			maxTurns,
 			...(params.source?.trim() ? { source: params.source.trim() } : {}),
@@ -3567,16 +3882,16 @@ const installWidget = (): void => {
 
 		await mkdir(runDir, { recursive: true, mode: 0o700 });
 		await mkdir(path.join(runDir, "session"), { recursive: true, mode: 0o700 });
-		await writeFile(path.join(runDir, "task.md"), buildChildTaskPrompt(params.task), {
-			encoding: "utf8",
-			mode: 0o600,
-		});
 
 		// Snapshot the handoff now, while the parent's branch is the one the
 		// user just asked about, rather than at launch once the run is dequeued.
+		const activeTools = getActiveToolsForWorkerBrief();
 		if (usesSessionFile(mode)) {
+			await requireInheritanceJustification(run, ctx);
+			run.workerBrief = buildRunWorkerBrief(run, ctx, activeTools);
 			await prepareHandoffSession(run, ctx);
 		}
+		await writeRunWorkerBrief(run, ctx, activeTools);
 
 		await startRun(run);
 		return run;
@@ -3646,6 +3961,8 @@ const installWidget = (): void => {
 			...(step.role ? { role: step.role } : {}),
 			...(step.tools && step.tools.length > 0 ? { tools: [...step.tools] } : {}),
 			...(step.skills && step.skills.length > 0 ? { skills: [...step.skills] } : {}),
+			eligibleSkills: [...(step.eligibleSkills ?? [])],
+			executionMode: step.executionMode,
 			...(step.capabilities && step.capabilities.length > 0
 				? { capabilities: [...step.capabilities] as Capability[] }
 				: {}),
@@ -3699,19 +4016,19 @@ const installWidget = (): void => {
 		try {
 			await mkdir(run.runDir, { recursive: true, mode: 0o700 });
 			await mkdir(path.join(run.runDir, "session"), { recursive: true, mode: 0o700 });
-			await writeFile(path.join(run.runDir, "task.md"), buildChildTaskPrompt(run.task), {
-				encoding: "utf8",
-				mode: 0o600,
-			});
+			if (!sessionContext) throw new Error("No parent session context is available for a worker brief.");
+			const activeTools = getActiveToolsForWorkerBrief();
 			if (usesSessionFile(run.mode ?? "standalone")) {
+				await requireInheritanceJustification(run, sessionContext);
+				run.workerBrief = buildRunWorkerBrief(run, sessionContext, activeTools);
 				// `sessionContext` is the CURRENT session's ctx, refreshed by every
 				// `ensureSessionPaths` call. A plan resumed after a reload must hand off
 				// from the branch the loading session is on, never from whatever context
 				// created the plan — that context is stale, and forking it would seed the
 				// child with a conversation the user has already left.
-				if (!sessionContext) throw new Error("No parent session context is available for a handoff step.");
 				await prepareHandoffSession(run, sessionContext);
 			}
+			await writeRunWorkerBrief(run, sessionContext, activeTools);
 			// A sibling failure under `failurePolicy: "stop"`, `subagent_cancel`, or
 			// `session_shutdown` may have ended the plan or step while async setup
 			// (`mkdir` / `writeFile` / `prepareHandoffSession`) was in flight. Re-check
@@ -4300,7 +4617,13 @@ const installWidget = (): void => {
 					await validateModelSelection(ctx, selectedModel, hasExplicitModelOverride(item.provider, item.model));
 					const role = sanitizeRole(item.role);
 					const tools = sanitizeTools(item.tools);
-					const skills = resolveWorkerSkills(role, item.skills, cwd);
+					const executionMode = workerExecutionMode(role);
+					const skillSelection = resolveWorkerSkills(role, item.skills, cwd, {
+						registry: deps.skillRegistry,
+						mode: executionMode,
+					});
+					const skills = skillSelection.paths;
+					const eligibleSkills = skillSelection.eligibleSkillIds;
 					const capabilities = sanitizeCapabilities(item.capabilities);
 					const maxTurns = resolveMaxTurns(item.maxTurns, role);
 					specs.push({
@@ -4315,6 +4638,8 @@ const installWidget = (): void => {
 						...(role ? { role } : {}),
 						...(tools ? { tools } : {}),
 						...(skills ? { skills } : {}),
+						eligibleSkills,
+						executionMode,
 						...(capabilities ? { capabilities } : {}),
 						maxTurns,
 						dependsOn: item.dependsOn,
@@ -5006,10 +5331,17 @@ const installWidget = (): void => {
 					const id = randomUUID();
 					const runDir = path.join(sessionRunsDir, id);
 					const tmuxSession = tmuxSessionName(id);
-					const resumedSkills = sanitizeSkills(previous.skills);
+					const executionMode = previous.executionMode ?? workerExecutionMode(previous.role);
+					const resumedSelection = resolveWorkerSkills(previous.role, previous.skills, previous.cwd, {
+						registry: deps.skillRegistry,
+						mode: executionMode,
+					});
+					const resumedSkills = resumedSelection.paths;
 					const run: RunRecord = {
 						...previous,
 						...(resumedSkills ? { skills: resumedSkills } : { skills: undefined }),
+						eligibleSkills: resumedSelection.eligibleSkillIds,
+						executionMode,
 						id,
 						// The follow-up becomes this attempt's task; the original stays on the
 						// ancestor record, which `resumeOf` points at. Appending instead
@@ -5046,6 +5378,8 @@ const installWidget = (): void => {
 						// gets a fresh channel, so inheriting one would report a blocked run that
 						// is not blocked and point subagent_answer at a dead request.
 						mode: "resume",
+						workerBrief: undefined,
+						inheritanceJustification: undefined,
 						resumeOf: previous.id,
 						attempt: (previous.attempt ?? 1) + 1,
 						planId: undefined,
@@ -5056,10 +5390,7 @@ const installWidget = (): void => {
 
 					await mkdir(runDir, { recursive: true, mode: 0o700 });
 					await mkdir(path.join(runDir, "session"), { recursive: true, mode: 0o700 });
-					await writeFile(path.join(runDir, "task.md"), buildChildTaskPrompt(message), {
-						encoding: "utf8",
-						mode: 0o600,
-					});
+					await writeRunWorkerBrief(run, ctx, getActiveToolsForWorkerBrief());
 					// Only the child's new turns are charged to this attempt.
 					run.usageFromLine = await countSessionLines(sessionFile);
 

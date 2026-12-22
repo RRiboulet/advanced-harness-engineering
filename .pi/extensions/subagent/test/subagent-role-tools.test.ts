@@ -303,13 +303,16 @@ test("single subagent run with modifier tools preserves modifier syntax and omit
 });
 
 test("single subagent run forwards minimal startup flags, persists trimmed skills, and preserves skills on resume", async () => {
-	await withHarness({}, async (h) => {
+	await withHarness({}, async (h, agentDir) => {
+		const absoluteSkill = path.join(agentDir, "abs", "skills", "review", "SKILL.md");
+		await mkdir(path.dirname(absoluteSkill), { recursive: true });
+		await writeFile(absoluteSkill, "---\nname: review\ndescription: fixture\n---\n", "utf8");
 		const started = await h.call("subagent", {
 			task: "run with skills",
-			skills: [" skills/tdd/SKILL.md ", "", "  ", "/abs/skills/review/SKILL.md", "skills/tdd/SKILL.md"],
+			skills: [" skills/tdd/SKILL.md ", "", "  ", absoluteSkill, "skills/tdd/SKILL.md"],
 		});
 		const run = started.details as unknown as RunRecord & { skills?: string[] };
-		assert.deepEqual(run.skills, ["skills/tdd/SKILL.md", "/abs/skills/review/SKILL.md"]);
+		assert.deepEqual(run.skills, ["skills/tdd/SKILL.md", absoluteSkill]);
 
 		const spawned = h.spawnedRpc.at(-1);
 		assert.ok(spawned, "child RPC process was spawned");
@@ -318,7 +321,7 @@ test("single subagent run forwards minimal startup flags, persists trimmed skill
 		}
 		assert.equal(flagValue(spawned.options.args, "--mode"), "rpc");
 		const skillFlags = spawned.options.args.flatMap((a, i, arr) => (a === "--skill" && arr[i + 1] ? [arr[i + 1]] : []));
-		assert.deepEqual(skillFlags, ["skills/tdd/SKILL.md", "/abs/skills/review/SKILL.md"]);
+		assert.deepEqual(skillFlags, ["skills/tdd/SKILL.md", absoluteSkill]);
 
 		// Finish run with an existing session file, then resume and verify skills persist onto resumed run and args.
 		const sessionFile = path.join(run.runDir, "session", "standalone.jsonl");
@@ -331,12 +334,12 @@ test("single subagent run forwards minimal startup flags, persists trimmed skill
 			message: "continue with same skills",
 		});
 		const resumedRun = resumed.details as unknown as RunRecord & { skills?: string[] };
-		assert.deepEqual(resumedRun.skills, ["skills/tdd/SKILL.md", "/abs/skills/review/SKILL.md"]);
+		assert.deepEqual(resumedRun.skills, ["skills/tdd/SKILL.md", absoluteSkill]);
 
 		const resumedSpawned = h.spawnedRpc.at(-1);
 		assert.ok(resumedSpawned, "resumed child RPC process was spawned");
 		const resumedSkills = resumedSpawned.options.args.flatMap((a, i, arr) => (a === "--skill" && arr[i + 1] ? [arr[i + 1]] : []));
-		assert.deepEqual(resumedSkills, ["skills/tdd/SKILL.md", "/abs/skills/review/SKILL.md"]);
+		assert.deepEqual(resumedSkills, ["skills/tdd/SKILL.md", absoluteSkill]);
 	});
 });
 

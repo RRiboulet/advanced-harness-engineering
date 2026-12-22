@@ -37,13 +37,16 @@
 // live branch, the child silently resumes the wrong branch. Writing the live
 // branch ourselves - ancestors first, live leaf last - is what makes the
 // branch correct, and it is also a deterministic snapshot taken in the parent
-// process rather than asynchronously inside the child.
+// process rather than asynchronously inside the child. Inherited entries are
+// secret-sanitized; the production caller records exact-scope user justification
+// and validates the complete worker brief before calling the fork writer.
 
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "@earendil-works/pi-coding-agent";
+import { sanitizeWorkerContext } from "./worker-brief.ts";
 
 export { buildWorkerBrief } from "./worker-brief.ts";
 export type {
@@ -433,10 +436,17 @@ export async function forkLiveBranch(options: {
 }): Promise<ForkResult> {
 	const id = options.id ?? randomUUID();
 	const header = buildSessionHeader({ id, cwd: options.cwd, parentSession: options.parentSession });
-	const body = options.branch.map((entry) => JSON.stringify(entry)).join("\n");
+	const branch = options.branch.map((entry) => {
+		const sanitized = sanitizeWorkerContext(entry);
+		if (!sanitized || typeof sanitized !== "object" || Array.isArray(sanitized)) {
+			throw new Error("Inherited transcript entry could not be sanitized");
+		}
+		return sanitized as ParentBranchEntry;
+	});
+	const body = branch.map((entry) => JSON.stringify(entry)).join("\n");
 	const content = body.length > 0 ? `${JSON.stringify(header)}\n${body}\n` : `${JSON.stringify(header)}\n`;
 	await writeFile(options.sessionFile, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
-	return { sessionFile: options.sessionFile, inheritedEntries: options.branch.length };
+	return { sessionFile: options.sessionFile, inheritedEntries: branch.length };
 }
 
 /**

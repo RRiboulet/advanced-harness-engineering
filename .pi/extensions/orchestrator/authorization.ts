@@ -4,8 +4,11 @@
  * bodies and skill instructions never enter decision records or grant authority.
  */
 
+import { createHash } from "node:crypto";
+
 import {
 	CapabilityRegistry,
+	isCanonicalExactId,
 	type ExactId,
 	type OperationClass,
 	type OperationClassification,
@@ -22,7 +25,7 @@ export type {
 	ToolDescriptor,
 } from "./capability-registry.ts";
 
-export const AUTHORIZATION_CONTRACT_VERSION = 1 as const;
+export const AUTHORIZATION_CONTRACT_VERSION = 2 as const;
 
 export interface AuthorizationContext {
 	sessionId: ExactId;
@@ -69,6 +72,8 @@ export interface AuthorizationDecision {
 	contractVersion: typeof AUTHORIZATION_CONTRACT_VERSION;
 	allowed: boolean;
 	operationClass: OperationClass;
+	/** Secret-free binding to the exact operation and authorization context. */
+	approvalScopeKey: ExactId;
 	context: AuthorizationContext;
 	classifications: readonly OperationClassification[];
 	matchedRuleIds: readonly ExactId[];
@@ -93,9 +98,12 @@ export interface AuthorizationApproval {
 	allowed: boolean;
 	/** Exact user-approval record ID, never a credential or invocation body. */
 	ruleId: ExactId;
+	/** Must equal the approvalScopeKey shown to the user for this exact request. */
+	scopeKey: ExactId;
 }
 
 export interface AuthorizeOptions {
+	/** Caller-supplied restrictions only; allow entries are ignored to prevent self-grants. */
 	rules?: readonly PermissionRule[];
 	approval?: AuthorizationApproval;
 }
@@ -103,6 +111,7 @@ export interface AuthorizeOptions {
 export interface DispatchRequest {
 	context: AuthorizationContext;
 	operation: ExactId;
+	/** Caller-supplied denies only; trusted allows come from the engine composition root. */
 	rules?: readonly PermissionRule[];
 	approve?: (decision: AuthorizationDecision) => Promise<AuthorizationApproval> | AuthorizationApproval;
 	execute: () => Promise<unknown> | unknown;
@@ -118,6 +127,8 @@ export interface DispatchResult {
 
 export interface AuthorizationEngineOptions {
 	onDecision?: (decision: AuthorizationDecision) => void;
+	/** Trusted policy-session rules. Never populated from dispatch/request input. */
+	getTrustedRules?: () => readonly PermissionRule[];
 }
 
 export interface AuthorizationEngine {
@@ -139,6 +150,76 @@ function clone<T>(value: T): T {
 
 function uniqueSorted(values: Iterable<string>): string[] {
 	return [...new Set(values)].sort();
+}
+
+function digest(value: string): string {
+	return createHash("sha256").update(value).digest("hex");
+}
+
+function safeRecordId(value: unknown, prefix: string): ExactId {
+	return isCanonicalExactId(value) ? value : `${prefix}:${digest(typeof value === "string" ? value : String(value))}`;
+}
+
+function normalizeContext(context: AuthorizationContext, catalogVersion: number): { context: AuthorizationContext; valid: boolean } {
+	const candidate = context as AuthorizationContext & Record<string, unknown>;
+	const requiredIds = [
+		candidate.sessionId,
+		candidate.executionId,
+		candidate.runId,
+		candidate.taskId,
+		candidate.repoId,
+		candidate.role,
+		candidate.toolId,
+		candidate.integrationId,
+	];
+	const valid =
+		requiredIds.every(isCanonicalExactId) &&
+		(candidate.actor === "parent" || candidate.actor === "worker") &&
+		(candidate.workerId === undefined || isCanonicalExactId(candidate.workerId)) &&
+		(candidate.parentToolCallId === undefined || isCanonicalExactId(candidate.parentToolCallId)) &&
+		["auto", "plan", "implement", "review"].includes(candidate.mode) &&
+		["explicit", "inferred", "none"].includes(candidate.modeSource) &&
+		Number.isSafeInteger(candidate.policyVersion) &&
+		candidate.policyVersion >= 0;
+	const mode = ["auto", "plan", "implement", "review"].includes(candidate.mode) ? candidate.mode : "auto";
+	const modeSource = ["explicit", "inferred", "none"].includes(candidate.modeSource) ? candidate.modeSource : "none";
+	return {
+		valid,
+		context: {
+			sessionId: safeRecordId(candidate.sessionId, "session"),
+			executionId: safeRecordId(candidate.executionId, "execution"),
+			runId: safeRecordId(candidate.runId, "run"),
+			taskId: safeRecordId(candidate.taskId, "task"),
+			repoId: safeRecordId(candidate.repoId, "repo"),
+			actor: candidate.actor === "parent" ? "parent" : "worker",
+			...(candidate.workerId !== undefined ? { workerId: safeRecordId(candidate.workerId, "worker") } : {}),
+			role: safeRecordId(candidate.role, "role"),
+			mode,
+			modeSource,
+			toolId: safeRecordId(candidate.toolId, "tool"),
+			integrationId: safeRecordId(candidate.integrationId, "integration"),
+			...(candidate.parentToolCallId !== undefined
+				? { parentToolCallId: safeRecordId(candidate.parentToolCallId, "call") }
+				: {}),
+			policyVersion: Number.isSafeInteger(candidate.policyVersion) && candidate.policyVersion >= 0 ? candidate.policyVersion : 0,
+			catalogVersion,
+		},
+	};
+}
+
+function validRule(rule: PermissionRule): boolean {
+	return (
+		isCanonicalExactId(rule?.id) &&
+		isCanonicalExactId(rule.repoId) &&
+		(rule.scope === "session" || rule.scope === "repo" || rule.scope === "global") &&
+		(rule.effect === "allow" || rule.effect === "deny") &&
+		(rule.duration === "once" || rule.duration === "session" || rule.duration === "persistent") &&
+		rule.createdBy === "user" &&
+		(rule.capabilityId === undefined || isCanonicalExactId(rule.capabilityId)) &&
+		(rule.toolId === undefined || isCanonicalExactId(rule.toolId)) &&
+		(rule.integrationId === undefined || isCanonicalExactId(rule.integrationId)) &&
+		(rule.workerId === undefined || isCanonicalExactId(rule.workerId))
+	);
 }
 
 class CentralAuthorizationEngine implements AuthorizationEngine {
@@ -163,28 +244,50 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 	}
 
 	authorize(context: AuthorizationContext, operation: ExactId, options: AuthorizeOptions = {}): AuthorizationDecision {
-		const decisionContext = clone({ ...context, catalogVersion: this.registry.catalogVersion });
-		const registered = this.registry.classificationsFor(operation);
+		const normalized = normalizeContext(context, this.registry.catalogVersion);
+		const decisionContext = normalized.context;
+		const registered = this.registry.classificationsFor(operation, {
+			toolId: decisionContext.toolId,
+			integrationId: decisionContext.integrationId,
+		});
 		const classifications: OperationClassification[] =
 			registered.length > 0
 				? registered.map(clone)
 				: [
 						{
-							operation,
+							operation: "unknown:operation",
 							class: "unknown",
 							capabilities: [],
 							source: "central-registry",
 							readOnlyDeclarationTrusted: false,
-							equivalenceKey: `unknown:${operation}`,
+							equivalenceKey: `unknown:${digest(operation)}`,
 						},
 					];
-		const operationClass = classifications.reduce<OperationClass>(
+		const descriptorClasses: OperationClass[] = [];
+		if (registered.length > 0) {
+			const tool = this.registry.getTool(decisionContext.toolId);
+			const integration = this.registry.getIntegration(decisionContext.integrationId);
+			if (tool) descriptorClasses.push(tool.defaultClass);
+			if (integration) descriptorClasses.push(integration.defaultClass);
+			for (const classification of classifications) {
+				for (const capability of classification.capabilities) {
+					const descriptor = this.registry.getCapability(capability);
+					if (descriptor) descriptorClasses.push(descriptor.defaultClass);
+				}
+			}
+		}
+		const operationClass = [...classifications.map((classification) => classification.class), ...descriptorClasses].reduce<OperationClass>(
 			(strictest, classification) =>
-				CLASS_RANK[classification.class] > CLASS_RANK[strictest] ? classification.class : strictest,
+				CLASS_RANK[classification] > CLASS_RANK[strictest] ? classification : strictest,
 			"ordinary",
 		);
 		const capabilities = new Set(classifications.flatMap((classification) => classification.capabilities));
-		const applicable = (options.rules ?? []).filter((rule) => {
+		const candidateRules = [
+			...(options.rules ?? []).filter((rule) => rule?.effect === "deny"),
+			...(this.options.getTrustedRules?.() ?? []),
+		];
+		const applicable = candidateRules.filter((rule) => {
+			if (!validRule(rule)) return false;
 			if (rule.repoId !== decisionContext.repoId) return false;
 			if (rule.capabilityId && !capabilities.has(rule.capabilityId)) return false;
 			if (rule.toolId && rule.toolId !== decisionContext.toolId) return false;
@@ -192,55 +295,90 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 			if (rule.workerId && rule.workerId !== decisionContext.workerId) return false;
 			return true;
 		});
+		const classificationKeys = classifications.map((classification) => classification.equivalenceKey).sort();
+		const approvalScopeKey = `approval:${digest(
+			JSON.stringify({
+				operation: digest(operation),
+				context: decisionContext,
+				classifications: classificationKeys,
+			}),
+		)}`;
+		const approval = options.approval;
+		const approvalAllowed = approval && typeof approval.allowed === "boolean" ? approval.allowed : undefined;
+		const approvalRuleId = approval && isCanonicalExactId(approval.ruleId) ? approval.ruleId : undefined;
+		const approvalScope = approval && isCanonicalExactId(approval.scopeKey) ? approval.scopeKey : undefined;
+		const approvalValid =
+			approvalAllowed !== undefined && approvalRuleId !== undefined && approvalScope === approvalScopeKey;
 		const matchedRuleIds = uniqueSorted([
 			...applicable.map((rule) => rule.id),
-			...(options.approval ? [options.approval.ruleId] : []),
+			...(approvalValid && approvalRuleId ? [approvalRuleId] : []),
 		]);
-		const equivalenceKey = classifications.map((classification) => classification.equivalenceKey).sort().join("+");
+		const equivalenceKey =
+			classificationKeys.length === 1 ? classificationKeys[0]! : `combined:${digest(classificationKeys.join("+"))}`;
 		const deny = applicable.find((rule) => rule.effect === "deny");
+		const exactAllow = applicable.some(
+			(rule) => rule.effect === "allow" && rule.scope === "session" && rule.duration === "session",
+		);
 		let rejection: StructuredRejection | undefined;
+		const reject = (
+			code: ExactId,
+			source: StructuredRejection["source"],
+			decidedBy: StructuredRejection["decidedBy"],
+			retryable: boolean,
+			remedy: string,
+		): void => {
+			rejection = { contractVersion: AUTHORIZATION_CONTRACT_VERSION, code, source, decidedBy, retryable, remedy, equivalenceKey };
+		};
 
 		if (operationClass === "hard-denied") {
-			rejection = {
-				contractVersion: AUTHORIZATION_CONTRACT_VERSION,
-				code: "hard-denied",
-				source: "host",
-				decidedBy: "default",
-				retryable: false,
-				remedy: "Do not retry this operation; ask the user to choose a different exact operation.",
-				equivalenceKey,
-			};
+			reject(
+				"hard-denied",
+				"host",
+				"default",
+				false,
+				"Do not retry this operation; ask the user to choose a different exact operation.",
+			);
+		} else if (!normalized.valid) {
+			reject(
+				"context-invalid",
+				"integration",
+				"default",
+				false,
+				"Provide a canonical, secret-free authorization context before retrying.",
+			);
 		} else if (deny) {
-			rejection = {
-				contractVersion: AUTHORIZATION_CONTRACT_VERSION,
-				code: "permission-denied",
-				source: "permission",
-				decidedBy: deny.scope,
-				retryable: false,
-				remedy: "Ask the user to review the exact deny with /permissions; approval cannot override it.",
-				equivalenceKey,
-			};
-		} else if (operationClass === "sensitive" || operationClass === "unknown") {
-			if (!options.approval) {
-				rejection = {
-					contractVersion: AUTHORIZATION_CONTRACT_VERSION,
-					code: "approval-required",
-					source: "permission",
-					decidedBy: "default",
-					retryable: true,
-					remedy: `Approve the exact ${operation} operation for ${decisionContext.repoId} through the user-only authorization prompt.`,
-					equivalenceKey,
-				};
-			} else if (!options.approval.allowed) {
-				rejection = {
-					contractVersion: AUTHORIZATION_CONTRACT_VERSION,
-					code: "approval-denied",
-					source: "permission",
-					decidedBy: "session",
-					retryable: false,
-					remedy: "Ask the user to approve the exact operation and scope before retrying.",
-					equivalenceKey,
-				};
+			reject(
+				"permission-denied",
+				"permission",
+				deny.scope,
+				false,
+				"Ask the user to review the exact deny with /permissions; approval cannot override it.",
+			);
+		} else if ((operationClass === "sensitive" || operationClass === "unknown") && !exactAllow) {
+			if (!approval) {
+				reject(
+					"approval-required",
+					"permission",
+					"default",
+					true,
+					"Approve the exact displayed operation and repository scope through the user-only authorization prompt.",
+				);
+			} else if (!approvalValid) {
+				reject(
+					"approval-invalid",
+					"permission",
+					"session",
+					false,
+					"Ask the user to approve the exact operation and scope again; malformed or replayed approval was rejected.",
+				);
+			} else if (!approvalAllowed) {
+				reject(
+					"approval-denied",
+					"permission",
+					"session",
+					false,
+					"Ask the user to approve the exact operation and scope before retrying.",
+				);
 			}
 		}
 
@@ -248,6 +386,7 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 			contractVersion: AUTHORIZATION_CONTRACT_VERSION,
 			allowed: rejection === undefined,
 			operationClass,
+			approvalScopeKey,
 			context: decisionContext,
 			classifications: clone(classifications),
 			matchedRuleIds,
@@ -256,23 +395,26 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 	}
 
 	async dispatch(request: DispatchRequest): Promise<DispatchResult> {
-		let decision = this.authorize(request.context, request.operation, { rules: request.rules });
-		if (decision.rejection?.code === "approval-required" && request.approve) {
+		// Capture every authority-bearing input before awaiting user interaction.
+		const context = clone(request.context);
+		const operation = request.operation;
+		const rules = clone(request.rules ?? []);
+		const approve = request.approve;
+		const execute = request.execute;
+		let decision = this.authorize(context, operation, { rules });
+		if (decision.rejection?.code === "approval-required" && approve) {
 			let approval: AuthorizationApproval;
 			try {
-				approval = await request.approve(clone(decision));
+				approval = await approve(clone(decision));
 			} catch {
-				approval = { allowed: false, ruleId: "approval:unavailable" };
+				approval = { allowed: false, ruleId: "approval:unavailable", scopeKey: decision.approvalScopeKey };
 			}
-			decision = this.authorize(request.context, request.operation, {
-				rules: request.rules,
-				approval,
-			});
+			decision = this.authorize(context, operation, { rules, approval });
 		}
 		// Deliberately do not inspect request.skillInstructions or execution inputs:
 		// neither can create a rule, catalog entry, approval, or grant.
 		if (!decision.allowed) return { decision, executed: false };
-		const result = await request.execute();
+		const result = await execute();
 		return { decision, executed: true, result };
 	}
 

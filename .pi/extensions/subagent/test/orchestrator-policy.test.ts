@@ -265,7 +265,7 @@ test("R6/AC6: skill unlock state reconstructs across session_start and session_t
 
 // --- R7 / AC7: Hard-blocked host-integrity invariants -----------------------
 
-test("R7/AC7: hard-blocks world-writable socket chmod even with UI or PI_ALLOW_CAPABILITIES=*, bypassable once via orchestrator_override", async () => {
+test("R7/AC7: hard-blocks world-writable socket chmod despite UI, PI_ALLOW_CAPABILITIES=*, and orchestrator_override", async () => {
 	await withIsolatedPolicyEnv({ PI_ALLOW_CAPABILITIES: "*" }, async (cwd) => {
 		await mkdir(path.join(cwd, ".pi"), { recursive: true });
 		await writeFile(
@@ -291,23 +291,23 @@ test("R7/AC7: hard-blocks world-writable socket chmod even with UI or PI_ALLOW_C
 		assert.match(blocked?.reason ?? "", /sg docker -c/);
 		assert.equal(selectCalls, 0, "hard-blocked invariant must not prompt UI");
 
-		// Grant one-shot orchestrator_override
+		// Keep the legacy override entry point for soft workflow gates, but it is
+		// not authority over host-integrity or central authorization decisions.
 		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "deliberate host diagnostic" });
-		assert.equal(
-			await host.fire("tool_call", {
-				toolName: "bash",
-				input: { command: "chmod 666 /var/run/docker.sock" },
-			}),
-			undefined,
-			"one-shot override permits the invariant once",
-		);
+		const overrideBlocked = (await host.fire("tool_call", {
+			toolName: "bash",
+			input: { command: "chmod 666 /var/run/docker.sock" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(overrideBlocked?.block, true, "override must not permit the invariant once");
+		assert.match(overrideBlocked?.reason ?? "", /hard-denied/);
 
-		// Second call is blocked again
+		// Replaying the same protected operation is blocked again.
 		const blockedAgain = (await host.fire("tool_call", {
 			toolName: "bash",
 			input: { command: "chmod 666 /var/run/docker.sock" },
 		})) as { block?: boolean } | undefined;
 		assert.equal(blockedAgain?.block, true);
+		assert.equal(selectCalls, 0, "hard-blocked invariant must never prompt UI");
 	});
 });
 
@@ -399,7 +399,7 @@ test("R10/AC10: env:deploy UI prompt surfaces the 4-item read-only pre-flight ch
 	});
 });
 
-test("R8/AC8: headless (!ctx.hasUI) fails closed unless PI_ALLOW_CAPABILITIES permits the capability", async () => {
+test("R8/AC8: headless (!ctx.hasUI) fails closed and ignores exact or wildcard PI_ALLOW_CAPABILITIES entries", async () => {
 	await withIsolatedPolicyEnv({}, async (cwd) => {
 		const host = await startParentHost(cwd, { hasUI: false });
 
@@ -423,22 +423,25 @@ test("R8/AC8: headless (!ctx.hasUI) fails closed unless PI_ALLOW_CAPABILITIES pe
 		}
 	});
 
-	await withIsolatedPolicyEnv({ PI_ALLOW_CAPABILITIES: "git:push, env:deploy" }, async (cwd) => {
-		const host = await startParentHost(cwd, { hasUI: false });
-		assert.equal(
-			await host.fire("tool_call", { toolName: "bash", input: { command: "git push origin dev" } }),
-			undefined,
-		);
-		assert.equal(
-			await host.fire("tool_call", { toolName: "bash", input: { command: "./deploy.sh" } }),
-			undefined,
-		);
-		const ghBlocked = (await host.fire("tool_call", {
-			toolName: "bash",
-			input: { command: "gh pr merge 1" },
-		})) as { block?: boolean } | undefined;
-		assert.equal(ghBlocked?.block, true);
-	});
+	for (const legacyEntries of ["git:push, env:deploy", "*"]) {
+		await withIsolatedPolicyEnv({ PI_ALLOW_CAPABILITIES: legacyEntries }, async (cwd) => {
+			const host = await startParentHost(cwd, { hasUI: false });
+			for (const [cap, cmd] of [
+				["git:push", "git push origin dev"],
+				["gh:write", "gh pr merge 1"],
+				["env:deploy", "./deploy.sh"],
+				["system:sudo", "sudo id"],
+			] as const) {
+				const blocked = (await host.fire("tool_call", {
+					toolName: "bash",
+					input: { command: cmd },
+				})) as { block?: boolean; reason?: string } | undefined;
+				assert.equal(blocked?.block, true, `${cap} must ignore legacy entries ${legacyEntries}`);
+				assert.match(blocked?.reason ?? "", new RegExp(cap));
+				assert.match(blocked?.reason ?? "", /no ambient environment grant|approval-required/i);
+			}
+		});
+	}
 });
 
 // --- Adversarial regression tests for security & policy review findings ----
@@ -671,41 +674,44 @@ test("R6 adversarial: locked skill path normalization, grep/find globs, skills r
 	assert.equal(detectLockedSkillAccess("grep", { path: "../repo-dir", pattern: "foo", glob: "*implement*.ts" }, arenaLocked, unlocked, "/home/example/work/repo-dir"), null);
 });
 
-test("R8/AC8 adversarial: PI_ALLOW_CAPABILITIES is honored before UI prompt while respecting allowedCapabilities bounds", async () => {
-	let selectCalled = false;
+test("R8/AC8 adversarial: legacy environment and allowedCapabilities cannot bypass central UI authorization", async () => {
+	let selectCalls = 0;
 	const uiCtx = {
 		hasUI: true,
 		ui: {
 			select: async () => {
-				selectCalled = true;
+				selectCalls += 1;
 				return "Deny";
 			},
 		},
 	} as unknown as Parameters<ReturnType<typeof createPolicySession>["evaluateCapabilities"]>[1];
 
-	// 1. Bounded worker with PI_ALLOW_CAPABILITIES=git:push skips UI prompt
+	// Legacy compatibility inputs remain accepted by the adapter, but neither an
+	// exact environment entry nor a caller-supplied capability set is a grant.
 	const allowedSession = createPolicySession({
 		allowedCapabilities: new Set(["git:push"]),
 		getAllowCapabilitiesEnv: () => "git:push",
 	});
-	const ok = await allowedSession.evaluateCapabilities(
+	const legacyAllowed = await allowedSession.evaluateCapabilities(
 		{ toolName: "bash", input: { command: "git push origin dev" } },
 		uiCtx,
 	);
-	assert.equal(ok, undefined);
-	assert.equal(selectCalled, false, "must not prompt UI when PI_ALLOW_CAPABILITIES already permits it");
+	assert.equal(legacyAllowed?.block, true);
+	assert.match(legacyAllowed?.reason ?? "", /git:push/);
+	assert.match(legacyAllowed?.reason ?? "", /approval-denied/);
+	assert.equal(selectCalls, 1, "legacy inputs must not suppress the explicit user prompt");
 
-	// 2. Worker WITHOUT git:push in allowedCapabilities is STILL blocked even if PI_ALLOW_CAPABILITIES=git:push
 	const deniedSession = createPolicySession({
 		allowedCapabilities: new Set(),
 		getAllowCapabilitiesEnv: () => "git:push",
 	});
-	const blocked = await deniedSession.evaluateCapabilities(
+	const legacyDenied = await deniedSession.evaluateCapabilities(
 		{ toolName: "bash", input: { command: "git push origin dev" } },
 		uiCtx,
 	);
-	assert.equal(blocked?.block, true);
-	assert.match(blocked?.reason ?? "", /allowedCapabilities/);
+	assert.equal(legacyDenied?.block, true);
+	assert.match(legacyDenied?.reason ?? "", /approval-denied/);
+	assert.equal(selectCalls, 2, "an empty legacy set must not replace central authorization");
 });
 
 test("buildCapabilityPromptTitle collapses huge multi-line commands and stays <= 4 lines", () => {

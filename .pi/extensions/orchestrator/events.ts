@@ -341,7 +341,7 @@ export {
 	type PolicyToolCallResult,
 } from "./policy.ts";
 export { ADVISOR_ENTRY_TYPE, redactSecrets, sanitizeStructuredValue } from "./advisor.ts";
-export { CapabilityRegistry, createCapabilityRegistry } from "./capability-registry.ts";
+export { CapabilityRegistry, createCapabilityRegistry, isCanonicalExactId } from "./capability-registry.ts";
 export { createSkillRegistry } from "./skill-registry.ts";
 export type {
 	SkillDescriptor,

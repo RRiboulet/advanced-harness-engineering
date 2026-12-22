@@ -44,6 +44,7 @@ import { randomUUID } from "node:crypto";
 import { open, rename, rm, stat, writeFile } from "node:fs/promises";
 
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-works/pi-coding-agent";
+import { sanitizeWorkerContext, type WorkerBrief } from "./worker-brief.ts";
 
 /** The report contract version this build understands. */
 export const CHILD_REPORT_VERSION = 1;
@@ -383,7 +384,9 @@ Rules:
   question the parent must answer. Do not invent entries: leave a list out when
   it does not apply.`;
 
-/** The task prompt every child receives: the task, then the report contract. */
-export function buildChildTaskPrompt(task: string): string {
-	return `# Delegated task\n\n${task}\n\n${CHILD_REPORT_INSTRUCTION}\n`;
+/** The task prompt every child receives: the sanitized brief, then the report contract. */
+export function buildChildTaskPrompt(task: string | WorkerBrief): string {
+	const sanitized = sanitizeWorkerContext(task);
+	const body = typeof sanitized === "string" ? sanitized : JSON.stringify(sanitized, null, 2);
+	return `# Delegated task\n\n${body}\n\n${CHILD_REPORT_INSTRUCTION}\n`;
 }

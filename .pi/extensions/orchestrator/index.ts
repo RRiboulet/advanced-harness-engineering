@@ -239,8 +239,10 @@ export default function orchestratorExtension(
 	let contextDeltas: ContextDeltaRuntime | null = null;
 	const emitDelta: ContextDeltaEmitter = (input) => contextDeltas?.publish(input) ?? null;
 
+	// Parent and worker both reach the same central engine through this adapter.
+	// Override consumption remains a soft delegation/gate concern, never authorization.
 	const policy = createPolicySession({
-		consumeOverride: consumePendingOverride,
+		actor: "parent",
 		emitDelta,
 	});
 
@@ -252,8 +254,8 @@ export default function orchestratorExtension(
 		pi.on("input", async (event) => {
 			policy.handleInput(event, pi);
 		});
-		// R6 (user-only skill locks) and R7 (host-integrity invariants) run FIRST
-		// so they always block immediately before delegation-runtime or loop breaker.
+		// R6 skill locks and central R7 hard denies run FIRST so they always block
+		// immediately before delegation-runtime or the loop breaker.
 		pi.on("tool_call", async (event) => {
 			return policy.evaluateInvariants(event);
 		});
@@ -283,9 +285,9 @@ export default function orchestratorExtension(
 		emitDelta,
 	});
 	if (!worker) {
-		// R8 + R10 (capability consent) run AFTER delegation-runtime's synchronous
-		// checks so we never prompt for capabilities on commands delegation-runtime
-		// already rejects synchronously (e.g. unverified gh pr merge / git push).
+		// Central R8 + R10 authorization runs AFTER delegation-runtime's synchronous
+		// checks so we never prompt on commands delegation already rejected. Unlike
+		// the legacy shell-only hook, this adapter classifies every tool/integration.
 		pi.on("tool_call", async (event, ctx) => {
 			if (policy.wasBlocked(event) || delegation.wasBlocked(event)) return;
 			return await policy.evaluateCapabilities(event, ctx);
