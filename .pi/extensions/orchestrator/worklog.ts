@@ -14,6 +14,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, rm, unlink, utimes } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { redactSecrets } from "./advisor.ts";
 import {
 	WORKSPACE_DIRNAME,
 	isSafeId,
@@ -1383,14 +1384,17 @@ export function collectAuthorizedSupersededIds(entries: readonly WorklogEntry[])
 }
 
 export function sanitizeWorklogText(text: string): string {
-	return text
+	const cleaned = text
 		.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
 		.replace(/\x9b[0-9;?]*[ -/]*[@-~]/g, "")
 		.replace(/\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)/g, "")
 		.replace(/\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)/g, "")
 		.replace(/\x1b[ -/]*[@-~]/g, "")
 		.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f]/g, "")
-		.replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
+		.replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "");
+	// Redact while shell continuations and structured boundaries are intact;
+	// whitespace normalization can otherwise make a credential unrecognizable.
+	return redactSecrets(cleaned)
 		.replace(/\s+/gu, " ")
 		.trim();
 }

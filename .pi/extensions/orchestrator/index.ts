@@ -840,8 +840,10 @@ ${conversationText}
 			fallbackFrom: call.fallbackFrom,
 			called: call.called,
 			status: call.status,
-			reason: call.reason,
-			verdict: call.verdict,
+			// Provider-controlled text remains untrusted at the persistence and
+			// delivery boundary, even if a call path changes its own filtering.
+			reason: redactSecrets(call.reason),
+			verdict: call.verdict === null ? null : redactSecrets(call.verdict),
 			usage: call.usage,
 			digest,
 			latencyMs: call.latencyMs,

@@ -147,9 +147,55 @@ const REDACTIONS: readonly { pattern: RegExp; replace: string }[] = [
 	// `i` so a lowercase scheme is caught too; the scheme is kept, the token is not.
 	{ pattern: /\bBearer\s+[A-Za-z0-9\-._~+/]{12,}=*/giu, replace: "Bearer [redacted]" },
 	{ pattern: /\bBasic\s+[A-Za-z0-9+/]{8,}={0,2}/giu, replace: "Basic [redacted]" },
-	// URL userinfo: keep the scheme and host, redact `user:password@`.
-	{ pattern: /\b([a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/giu, replace: "$1[redacted]@" },
 ];
+
+const URL_SCHEME_START = /[A-Za-z]/iu;
+const URL_SCHEME_CHAR = /[A-Za-z0-9+.-]/iu;
+const WORD_CHAR = /[A-Za-z0-9_]/iu;
+
+/**
+ * Redact URL userinfo without retrying overlapping scheme candidates. Each
+ * `://` marker owns a disjoint scheme run and userinfo span, so every character
+ * is inspected only a bounded number of times—even for base64 such as `A+A+…`.
+ */
+function redactUrlUserinfo(text: string): string {
+	let output = "";
+	let copied = 0;
+	let search = 0;
+	while (search < text.length) {
+		const marker = text.indexOf("://", search);
+		if (marker < 0) break;
+		let runStart = marker;
+		while (runStart > 0 && URL_SCHEME_CHAR.test(text[runStart - 1]!)) runStart -= 1;
+		let schemeStart = -1;
+		for (let index = runStart; index < marker; index += 1) {
+			if (!URL_SCHEME_START.test(text[index]!)) continue;
+			// The old expression used `\b`: a scheme starts at a word boundary.
+			if (index > 0 && WORD_CHAR.test(text[index - 1]!)) continue;
+			schemeStart = index;
+			break;
+		}
+		const userStart = marker + 3;
+		let cursor = userStart;
+		while (cursor < text.length && !/[\s\/:@]/u.test(text[cursor]!)) cursor += 1;
+		if (schemeStart < 0 || cursor === userStart || text[cursor] !== ":") {
+			search = userStart;
+			continue;
+		}
+		const passwordStart = cursor + 1;
+		cursor = passwordStart;
+		while (cursor < text.length && !/[\s\/@]/u.test(text[cursor]!)) cursor += 1;
+		if (cursor === passwordStart || text[cursor] !== "@") {
+			search = userStart;
+			continue;
+		}
+		const end = cursor + 1;
+		output += text.slice(copied, userStart) + "[redacted]@";
+		copied = end;
+		search = end;
+	}
+	return output + text.slice(copied);
+}
 
 /** Keys whose values are credentials even when the value has no known token shape. */
 const SENSITIVE_KEY_SOURCE = String.raw`[A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?key|access[_-]?token|private[_-]?key|secret(?:[_-]?(?:access[_-]?key|key))?|token|password|passwd|authorization)`;
@@ -169,8 +215,11 @@ export function isSensitiveKey(key: string): boolean {
  * the key/value syntax in a shell-embedded JSON document, not a reason to skip
  * the assignment.
  */
+// Start only at the beginning of a key or escape run. Retrying the candidate at
+// every character of a long clean run makes this global scan quadratic. A key
+// immediately after a backslash remains a candidate because it may be shell-escaped.
 const ASSIGNMENT_CANDIDATE = new RegExp(
-	String.raw`(?:\\*["'])?${SENSITIVE_KEY_SOURCE}(?:\\*["'])?[ \t]*[:=][ \t]*`,
+	String.raw`(?:(?<=\\)(?=[^\\])|(?<![A-Za-z0-9_\\-]))(?:\\*["'])?${SENSITIVE_KEY_SOURCE}(?:\\*["'])?[ \t]*[:=][ \t]*`,
 	"giu",
 );
 const KEY_CHAR = /[A-Za-z0-9_-]/u;
@@ -374,6 +423,95 @@ function decodeKey(raw: string, quote: string): string {
 	return decoded.replace(/\\(["'\\])/gu, "$1").replace(/''/gu, "'");
 }
 
+const HEX_CHAR = /[0-9A-Fa-f]/u;
+const SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
+	'"': '"',
+	"'": "'",
+	"/": "/",
+	b: "\b",
+	f: "\f",
+	n: "\n",
+	r: "\r",
+	t: "\t",
+};
+
+/**
+ * Decode at most 32 escape layers in one monotonic pass per layer. Backslash
+ * runs are consumed as runs, so clean Unicode text is never retried at each
+ * overlapping suffix. Invalid escapes make the result undecodable; callers
+ * decide whether the original span is assignment-shaped and must fail closed.
+ */
+function decodeUnicodeLayers(raw: string): string | null {
+	let decoded = raw;
+	for (let depth = 0; depth < 32; depth += 1) {
+		let output = "";
+		let copied = 0;
+		let cursor = 0;
+		let changed = false;
+		let valid = true;
+		while (cursor < decoded.length) {
+			if (decoded[cursor] !== "\\") {
+				cursor += 1;
+				continue;
+			}
+			let runEnd = cursor + 1;
+			while (decoded[runEnd] === "\\") runEnd += 1;
+			const slashes = runEnd - cursor;
+			const escaped = decoded[runEnd];
+			output += decoded.slice(copied, cursor) + "\\".repeat(Math.floor(slashes / 2));
+			changed ||= slashes > 1;
+			if (slashes % 2 === 0) {
+				cursor = runEnd;
+				copied = cursor;
+				continue;
+			}
+			if (escaped === undefined) {
+				valid = false;
+				cursor = runEnd;
+				copied = cursor;
+				continue;
+			}
+			if (escaped === "u") {
+				const hex = decoded.slice(runEnd + 1, runEnd + 5);
+				if (hex.length !== 4 || ![...hex].every((char) => HEX_CHAR.test(char))) {
+					valid = false;
+					cursor = runEnd + 1;
+					copied = cursor;
+					continue;
+				}
+				output += String.fromCharCode(Number.parseInt(hex, 16));
+				cursor = runEnd + 5;
+				changed = true;
+				copied = cursor;
+				continue;
+			}
+			const replacement = SIMPLE_ESCAPES[escaped];
+			if (replacement === undefined) {
+				valid = false;
+				cursor = runEnd + 1;
+				copied = cursor;
+				continue;
+			}
+			output += replacement;
+			cursor = runEnd + 1;
+			changed = true;
+			copied = cursor;
+		}
+		if (!valid) return null;
+		output += decoded.slice(copied);
+		if (!changed) return decoded;
+		decoded = output;
+	}
+	return null;
+}
+
+/** Whether an undecodable span has an actual or Unicode-encoded assignment separator. */
+function assignmentShaped(text: string): boolean {
+	if (text.includes("=") || text.includes(":")) return true;
+	const lower = text.toLowerCase();
+	return lower.includes("\\u003d") || lower.includes("\\u003a");
+}
+
 /** Keep only an explicitly recognised auth scheme; all other values fail closed. */
 function redactAuthorizationValue(value: string): string {
 	const match = /^(\s*)([A-Za-z][A-Za-z0-9_-]*)([ \t]+)([\s\S]*)$/u.exec(value);
@@ -390,6 +528,25 @@ function quotedReplacement(text: string, scan: QuoteScan, authorization: boolean
 		redacted +
 		(scan.closed ? text.slice(scan.contentEnd, scan.end) : "")
 	);
+}
+
+/** Strictly decode a quoted value before another serialization layer can hide an assignment. */
+function decodedValueRedactions(text: string, scan: QuoteScan, depth: number): RedactionEdit[] {
+	if (!scan.closed) return [];
+	const inner = text.slice(scan.contentStart, scan.contentEnd);
+	if (!inner.includes("\\")) return [];
+	const decoded = decodeUnicodeLayers(inner);
+	if (decoded === null) {
+		return assignmentShaped(inner)
+			? [{ start: scan.start, end: scan.end, replacement: quotedReplacement(text, scan, false) }]
+			: [];
+	}
+	if (decoded === inner) return [];
+	const redacted = depth >= 32 ? "[redacted]" : redactSecretsAtDepth(decoded, depth + 1);
+	if (redacted === decoded) return [];
+	// The decoded contents are ambiguous at this layer, so fail closed over the
+	// complete encoded value while retaining its original quoting style.
+	return [{ start: scan.start, end: scan.end, replacement: quotedReplacement(text, scan, false) }];
 }
 
 function primitiveValue(text: string, start: number): ParsedValue | null {
@@ -436,7 +593,13 @@ function parseValue(text: string, start: number, depth: number): ParsedValue | n
 	const quoted = scanQuoted(text, valueStart);
 	if (quoted) {
 		return quoted.closed
-			? { start: valueStart, end: quoted.end, quoted, edits: [], properties: [] }
+			? {
+					start: valueStart,
+					end: quoted.end,
+					quoted,
+					edits: decodedValueRedactions(text, quoted, depth),
+					properties: [],
+				}
 			: null;
 	}
 	return primitiveValue(text, valueStart);
@@ -639,9 +802,11 @@ function freeRedactions(
 	text: string,
 	properties: readonly JsonProperty[],
 	ranges: readonly StructuredRange[],
+	structuredEdits: readonly RedactionEdit[],
 ): RedactionEdit[] {
 	const edits: RedactionEdit[] = [];
 	let search = 0;
+	let coveredIndex = 0;
 	while (search < text.length) {
 		ASSIGNMENT_CANDIDATE.lastIndex = search;
 		const candidate = ASSIGNMENT_CANDIDATE.exec(text);
@@ -654,6 +819,17 @@ function freeRedactions(
 			const end = assignmentLineEnd(text, candidate.index);
 			edits.push({ start: candidate.index, end, replacement: "[redacted]" });
 			search = Math.max(end, candidate.index + 1);
+			continue;
+		}
+		// Structured edits are produced from left to right. Do not reinterpret an
+		// escape suffix inside an already-redacted value as a new free assignment.
+		while (coveredIndex < structuredEdits.length && structuredEdits[coveredIndex]!.end <= match.start) {
+			coveredIndex += 1;
+		}
+		const covered = coveredIndex < structuredEdits.length &&
+			structuredEdits[coveredIndex]!.start <= match.start && match.start < structuredEdits[coveredIndex]!.end;
+		if (covered) {
+			search = Math.max(match.valueStart, candidate.index + 1);
 			continue;
 		}
 		// A property already handled by the structural parser must not be
@@ -684,6 +860,88 @@ function freeRedactions(
 	return edits;
 }
 
+/** Find a decoded sensitive key without making any delimiter or quoting assumptions. */
+function containsSensitiveKey(text: string): boolean {
+	let cursor = 0;
+	while (cursor < text.length) {
+		if (!KEY_CHAR.test(text[cursor]!)) {
+			cursor += 1;
+			continue;
+		}
+		const start = cursor;
+		while (cursor < text.length && KEY_CHAR.test(text[cursor]!)) cursor += 1;
+		if (isSensitiveKey(text.slice(start, cursor))) return true;
+	}
+	return false;
+}
+
+/** Whether an ambiguous unowned span contains a decoded sensitive key. */
+function encodedSpanNeedsRedaction(text: string, start: number, end: number): boolean {
+	const raw = text.slice(start, end);
+	if (!raw.includes("\\")) return false;
+	const decoded = decodeUnicodeLayers(raw);
+	if (decoded === null) return assignmentShaped(raw);
+	return containsSensitiveKey(decoded);
+}
+
+/**
+ * Inspect disjoint, unowned pieces of each logical line. Complete containers
+ * are owned by structural parsing and decoded-value recursion; edits and
+ * sensitive properties are owned as well. A decoded sensitive key or malformed
+ * assignment owns the rest of its logical line—markers and punctuation are not
+ * boundaries. Every cursor and ownership index advances monotonically.
+ */
+function encodedSpanRedactions(
+	text: string,
+	properties: readonly JsonProperty[],
+	ranges: readonly StructuredRange[],
+	structuredEdits: readonly RedactionEdit[],
+): RedactionEdit[] {
+	const owned = [
+		...ranges,
+		...structuredEdits,
+		...properties
+			.filter((item) => isSensitiveKey(item.key))
+			.map((item) => ({ start: item.start, end: item.end })),
+	]
+		.filter((item) => item.end > item.start)
+		.sort((a, b) => a.start - b.start || a.end - b.end);
+	const merged: StructuredRange[] = [];
+	for (const interval of owned) {
+		const previous = merged.at(-1);
+		if (previous && interval.start <= previous.end) previous.end = Math.max(previous.end, interval.end);
+		else merged.push({ ...interval });
+	}
+
+	const edits: RedactionEdit[] = [];
+	let lineStart = 0;
+	let ownedIndex = 0;
+	while (lineStart < text.length) {
+		const end = assignmentLineEnd(text, lineStart);
+		let cursor = lineStart;
+		let index = ownedIndex;
+		while (index < merged.length && merged[index]!.end <= lineStart) index += 1;
+		while (cursor < end) {
+			while (index < merged.length && merged[index]!.end <= cursor) index += 1;
+			const interval = merged[index];
+			if (interval && interval.start <= cursor) {
+				cursor = Math.min(interval.end, end);
+				continue;
+			}
+			const spanEnd = interval ? Math.min(interval.start, end) : end;
+			if (spanEnd <= cursor) break;
+			if (encodedSpanNeedsRedaction(text, cursor, spanEnd)) {
+				edits.push({ start: cursor, end, replacement: "[redacted]" });
+				break;
+			}
+			cursor = spanEnd;
+		}
+		ownedIndex = index;
+		lineStart = end >= text.length ? text.length : end + (text[end] === "\r" && text[end + 1] === "\n" ? 2 : 1);
+	}
+	return edits;
+}
+
 /**
  * Apply structured and free-text edits together.  If ambiguous nested edits
  * overlap, the earliest (and, at the same offset, widest) redaction wins and
@@ -692,7 +950,11 @@ function freeRedactions(
  */
 function redactAssignments(text: string): string {
 	const structured = structuredRedactions(text);
-	const edits = [...structured.edits, ...freeRedactions(text, structured.properties, structured.ranges)].sort(
+	const edits = [
+		...structured.edits,
+		...freeRedactions(text, structured.properties, structured.ranges, structured.edits),
+		...encodedSpanRedactions(text, structured.properties, structured.ranges, structured.edits),
+	].sort(
 		(a, b) => a.start - b.start || b.end - a.end,
 	);
 	const accepted: RedactionEdit[] = [];
@@ -725,7 +987,9 @@ export function redactSecrets(text: string): string {
 
 /** Remove odd-backslash shell newlines while retaining escaped backslash pairs. */
 function normalizeShellContinuations(text: string): string {
-	return text.replace(/\\+(?:\r\n|\n|\r)/gu, (match) => {
+	// Anchor each match to the start of its backslash run; otherwise a clean
+	// run without a newline is rescanned once per backslash.
+	return text.replace(/(?<!\\)\\+(?:\r\n|\n|\r)/gu, (match) => {
 		const newline = match.endsWith("\r\n") ? "\r\n" : match.slice(-1);
 		const slashes = match.length - newline.length;
 		return slashes % 2 === 1 ? "\\".repeat(slashes - 1) : match;
@@ -742,34 +1006,40 @@ function redactEncodedStrings(text: string, depth: number): string {
 	const edits: RedactionEdit[] = [];
 	let cursor = 0;
 	while (cursor < text.length) {
-		const char = text[cursor];
-		if (char !== '"' && char !== "'" && char !== "\\") {
-			cursor += 1;
-			continue;
-		}
-		const scan = scanQuoted(text, cursor);
-		if (!scan) {
+		// Only an ordinary double quote at a JSON container boundary can start a
+		// string which this pass can decode. In particular, an apostrophe or an
+		// escape run must not consume later, independently encoded JSON strings.
+		if (text[cursor] !== '"') {
 			cursor += 1;
 			continue;
 		}
 		let boundary = cursor - 1;
 		while (boundary >= 0 && /\s/u.test(text[boundary]!)) boundary -= 1;
 		const jsonContainerBoundary = boundary < 0 || ":,[{".includes(text[boundary]!);
-		if (scan.closed && scan.slashes === 0 && scan.quote === '"' && jsonContainerBoundary) {
-			try {
-				const decoded: unknown = JSON.parse(text.slice(scan.start, scan.end));
-				if (typeof decoded === "string") {
-					const redacted = depth >= 32 ? "[redacted]" : redactSecretsAtDepth(decoded, depth + 1);
-					if (redacted !== decoded) {
-						edits.push({ start: scan.start, end: scan.end, replacement: "\"[redacted]\"" });
-					}
-				}
-			} catch {
-				// Not a JSON string at this layer. The structural/free-text scanners
-				// below still handle it, or fail closed on an ambiguous assignment.
-			}
+		if (!jsonContainerBoundary) {
+			cursor += 1;
+			continue;
 		}
-		cursor = scan.closed ? Math.max(scan.end, cursor + 1) : cursor + 1;
+		const scan = scanQuoted(text, cursor);
+		if (!scan?.closed) {
+			// Do not hide the rest of the line behind an unmatched quote. Closed
+			// candidates below consume disjoint spans, so retrying here stays linear.
+			cursor += 1;
+			continue;
+		}
+		try {
+			const decoded: unknown = JSON.parse(text.slice(scan.start, scan.end));
+			if (typeof decoded === "string") {
+				const redacted = depth >= 32 ? "[redacted]" : redactSecretsAtDepth(decoded, depth + 1);
+				if (redacted !== decoded) {
+					edits.push({ start: scan.start, end: scan.end, replacement: "\"[redacted]\"" });
+				}
+			}
+		} catch {
+			// Not a JSON string at this layer. The structural/free-text scanners
+			// below still handle it, or fail closed on an ambiguous assignment.
+		}
+		cursor = Math.max(scan.end, cursor + 1);
 	}
 	let output = "";
 	let offset = 0;
@@ -794,6 +1064,7 @@ function redactSecretsAtDepth(text: string, depth: number): string {
 function redactSecretsNormalized(text: string, depth: number): string {
 	let out = redactEncodedStrings(text, depth);
 	for (const { pattern, replace } of REDACTIONS) out = out.replace(pattern, replace);
+	out = redactUrlUserinfo(out);
 	return redactAssignments(out);
 }
 
@@ -1244,6 +1515,16 @@ export function buildAdvisorDigest(input: AdvisorDigestInput): AdvisorDigest {
 
 const USAGE_FIELDS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "cost"] as const;
 type AdvisorUsageField = (typeof USAGE_FIELDS)[number];
+const NO_USAGE_WARNING = "advisor call returned no usage; accounting incomplete";
+
+function missingUsageWarning(field: AdvisorUsageField): string {
+	return `provider usage: missing or corrupt usage.${field}; accounting incomplete`;
+}
+
+/** Provider warning strings are untrusted; only our fixed messages are safe to retain. */
+function isInternalUsageWarning(value: unknown): value is string {
+	return value === NO_USAGE_WARNING || USAGE_FIELDS.some((field) => value === missingUsageWarning(field));
+}
 
 function nonNegative(value: unknown): number | null {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
@@ -1272,15 +1553,15 @@ function normalizeAdvisorUsage(raw: unknown): AdvisorUsage | null {
 		totalTokens: nonNegative(raw.totalTokens),
 		cost: nonNegative(rawCost),
 		incomplete: raw.incomplete === true,
-		warnings: Array.isArray(raw.warnings)
-			? raw.warnings.filter((warning): warning is string => typeof warning === "string").slice(0, 50)
-			: [],
+		// Do not persist arbitrary provider-controlled warning strings. Normalizing
+		// an existing advisor usage value retains only our own fixed warnings.
+		warnings: Array.isArray(raw.warnings) ? raw.warnings.filter(isInternalUsageWarning).slice(0, 50) : [],
 	};
 	const warnings = new Set(usage.warnings);
 	for (const field of USAGE_FIELDS) {
 		if (usage[field] !== null) continue;
 		usage.incomplete = true;
-		warnings.add(`provider usage: missing or corrupt usage.${field}; accounting incomplete`);
+		warnings.add(missingUsageWarning(field));
 	}
 	usage.warnings = [...warnings].slice(0, 50);
 	return deriveAdvisorUsage(usage);
@@ -1290,7 +1571,7 @@ function usageOf(raw: unknown): AdvisorUsage | null {
 	return normalizeAdvisorUsage(raw);
 }
 
-function unknownAdvisorUsage(reason: string): AdvisorUsage {
+function unknownAdvisorUsage(): AdvisorUsage {
 	return deriveAdvisorUsage({
 		input: null,
 		output: null,
@@ -1299,7 +1580,7 @@ function unknownAdvisorUsage(reason: string): AdvisorUsage {
 		totalTokens: null,
 		cost: null,
 		incomplete: true,
-		warnings: [reason],
+		warnings: [NO_USAGE_WARNING],
 	});
 }
 
@@ -1390,9 +1671,7 @@ function attemptResult(call: AdvisorCall, aborted = false): AdvisorAttempt {
 		call.called && !call.usage
 			? {
 					...call,
-					usage: unknownAdvisorUsage(
-						`advisor call to ${call.model.provider}/${call.model.model} returned no usage; accounting incomplete`,
-					),
+					usage: unknownAdvisorUsage(),
 				}
 			: call;
 	return { call: accounted, aborted };
@@ -1481,7 +1760,7 @@ async function callAdvisorModel(args: {
 		return attemptResult({
 			called: true,
 			status: "error",
-			reason: `the advisor call to ${provider}/${modelId} failed: ${error instanceof Error ? error.message : String(error)}`,
+			reason: redactSecrets(`the advisor call to ${provider}/${modelId} failed: ${error instanceof Error ? error.message : String(error)}`),
 			verdict: null,
 			usage: null,
 			latencyMs: elapsed(),
@@ -1522,7 +1801,7 @@ async function callAdvisorModel(args: {
 		return attemptResult({
 			called: true,
 			status: "error",
-			reason: `the advisor call to ${provider}/${modelId} failed: ${message.errorMessage ?? "the provider reported an error"}`,
+			reason: redactSecrets(`the advisor call to ${provider}/${modelId} failed: ${message.errorMessage ?? "the provider reported an error"}`),
 			verdict: null,
 			usage,
 			latencyMs: elapsed(),
@@ -1549,7 +1828,9 @@ async function callAdvisorModel(args: {
 		called: true,
 		status: "ok",
 		reason: `${provider}/${modelId} returned a verdict`,
-		verdict: text.slice(0, MAX_ADVISOR_VERDICT_CHARS),
+		// Redact the complete provider answer before cutting it: truncating first
+		// can leave a credential prefix which no longer matches a complete shape.
+		verdict: redactSecrets(text).slice(0, MAX_ADVISOR_VERDICT_CHARS),
 		usage,
 		latencyMs: elapsed(),
 		model: identity,

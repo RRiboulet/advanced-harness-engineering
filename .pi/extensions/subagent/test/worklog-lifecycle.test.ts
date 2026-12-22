@@ -461,6 +461,31 @@ test("review 1: the worklog producer redacts credentials from model messages and
 	}
 });
 
+test("review 3: worklog delivery and audit redact shell continuations before whitespace formatting", async () => {
+	const { host } = createGitHost({ sessionId: "parent-digest-redaction-review-3" });
+	await host.fire("session_start", {});
+	await host.callTool(WORKLOG_TOOL, { action: "start", runId: "run-digest-redaction-review-3" });
+	await postWorklogEntry(registryDir, {
+		runId: "run-digest-redaction-review-3",
+		actor: { sessionId: "worker-redaction", role: "coder", branch: "feat/linked", cwd: linkedWorktree },
+		kind: "blocker",
+		summary: "export SEC\\\nRET_KEY=SYNTHETIC_WORKLOG",
+		now: 1_700_000_000_001,
+	});
+
+	await host.fire("before_agent_start", {
+		messageType: "user",
+		prompt: "continue work",
+		systemPrompt: "IMMUTABLE SYSTEM PROMPT",
+		systemPromptOptions: { sections: {} },
+	});
+	const content = lastWorklogContent(host);
+	for (const persisted of [content, JSON.stringify(host.messages), JSON.stringify(host.appended)]) {
+		assert.doesNotMatch(persisted, /SYNTHETIC_WORKLOG/u);
+	}
+	assert.match(content, /export SECRET_KEY=\[redacted\]/u);
+});
+
 // --- Ticket 03: Tag-bound teardown, dual-gate, pre-deletion notice, TTL GC ---
 
 async function writeTodoFile(

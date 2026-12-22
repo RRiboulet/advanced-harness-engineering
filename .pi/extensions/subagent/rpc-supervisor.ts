@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ChildActivitySummary, ChildPassedCommandSummary } from "../orchestrator/events.ts";
 import { extractNonZeroSkippedTestCount, extractTextFromContent } from "../orchestrator/skipped-tests.ts";
-import { sumUsage as addRunUsage, usageFromProvider, type RunUsage } from "./usage.ts";
+import { createUsageAccumulator, sumUsage as addRunUsage, usageFromProvider, type RunUsage } from "./usage.ts";
 
 export type SubagentActivityPhase = "starting" | "active" | "waiting" | "done";
 export type SubagentActivityScope = "agent" | "provider" | "streaming" | "tool";
@@ -881,11 +881,13 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 	let phase: SubagentActivityPhase = "starting";
 	let activeToolName: string | undefined;
 	let activeScope: string | undefined;
-	let completedAssistantUsage: RunUsage | undefined;
-	let completedNestedUsage: RunUsage | undefined;
+	const assistantUsageContributions: Array<{ raw: unknown; label: string }> = [];
 	let completedUsage: RunUsage | undefined;
 	let latestUsage: RunUsage | undefined;
-	const nestedUsageContributions = new Map<string, { parentCallId: string; usage: RunUsage }>();
+	const nestedUsageContributions = new Map<
+		string,
+		{ parentCallId: string; raw: unknown; label: string; missingObservation: boolean }
+	>();
 	const nestedAggregateCallIds = new Set<string>();
 	let anonymousNestedUsageSeq = 0;
 	let sessionFile: string | undefined;
@@ -945,11 +947,20 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 	};
 
 	const recomputeCompletedUsage = (): void => {
-		completedNestedUsage = undefined;
-		for (const contribution of nestedUsageContributions.values()) {
-			completedNestedUsage = addRunUsage(completedNestedUsage, contribution.usage);
+		const accumulator = createUsageAccumulator();
+		for (const contribution of assistantUsageContributions) {
+			accumulator.add(contribution.raw, false, contribution.label);
 		}
-		completedUsage = addRunUsage(completedAssistantUsage, completedNestedUsage, turns);
+		for (const contribution of nestedUsageContributions.values()) {
+			accumulator.add(contribution.raw, false, contribution.label);
+			if (contribution.missingObservation && isRecord(contribution.raw)) {
+				// Keep a replayed missing observation as a diagnostic without
+				// replacing the known usage already associated with this identity.
+				accumulator.add(undefined, false, contribution.label);
+			}
+		}
+		completedUsage = accumulator.sawUsage || accumulator.hasWarnings ? accumulator.finish() : undefined;
+		if (completedUsage) completedUsage.turns = turns;
 		latestUsage = completedUsage ? { ...completedUsage } : undefined;
 	};
 
@@ -958,9 +969,10 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		key?: unknown,
 		parentToolCallId?: unknown,
 		aggregate = false,
+		label = "provider usage",
+		includeMissing = false,
 	): void => {
-		const parsed = parseRpcUsage(raw, 0);
-		if (!parsed) return;
+		if (!includeMissing && !isRecord(raw)) return;
 		const suppliedKey = typeof key === "string" && key.length > 0 ? key : undefined;
 		const suppliedParent = typeof parentToolCallId === "string" && parentToolCallId.length > 0
 			? parentToolCallId
@@ -977,7 +989,14 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 			}
 			nestedAggregateCallIds.add(suppliedKey);
 		}
-		nestedUsageContributions.set(contributionKey, { parentCallId, usage: parsed });
+		const previous = nestedUsageContributions.get(contributionKey);
+		const missingObservation = includeMissing && !isRecord(raw);
+		nestedUsageContributions.set(contributionKey, {
+			parentCallId,
+			raw: missingObservation && previous && isRecord(previous.raw) ? previous.raw : raw,
+			label,
+			missingObservation: Boolean(previous?.missingObservation || missingObservation),
+		});
 		recomputeCompletedUsage();
 		notifySnapshot();
 	};
@@ -1344,11 +1363,8 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 			const message = isRecord(record.message) ? record.message : undefined;
 			if (message && message.role === "assistant") {
 				lastAssistant = message;
-				const parsedUsage = parseRpcUsage(message.usage, turns);
-				if (parsedUsage) {
-					completedAssistantUsage = addUsage(completedAssistantUsage, parsedUsage, turns);
-					recomputeCompletedUsage();
-				}
+				assistantUsageContributions.push({ raw: message.usage, label: "assistant usage" });
+				recomputeCompletedUsage();
 			} else if (message?.role === "toolResult") {
 				recordNestedUsage(
 					message.usage,
@@ -1366,6 +1382,10 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 			recordNestedUsage(
 				record.usage,
 				typeof advisorId === "string" && advisorId ? `advisor:${advisorId}` : undefined,
+				undefined,
+				false,
+				"advisor usage",
+				true,
 			);
 			return;
 		}

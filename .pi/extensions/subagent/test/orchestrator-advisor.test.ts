@@ -161,6 +161,7 @@ function fakeRegistry(options: {
 	failModels?: string[];
 	/** Model ids whose completion returns an error message, which may still carry usage. */
 	errorModels?: string[];
+	errorMessage?: string;
 	/** Per-model usage, for a failed primary that reports what it spent. */
 	usageByModel?: Record<string, Record<string, unknown>>;
 	stopReason?: string;
@@ -186,7 +187,7 @@ function fakeRegistry(options: {
 					model: model.id,
 					usage: options.usageByModel?.[model.id] ?? options.usage ?? undefined,
 					stopReason: "error",
-					errorMessage: `provider ${model.provider} refused`,
+					errorMessage: options.errorMessage ?? `provider ${model.provider} refused`,
 					timestamp: Date.now(),
 				};
 			}
@@ -710,6 +711,30 @@ test("consultAdvisor bounds the verdict it keeps", async () => {
 	assert.equal(call.verdict?.length, MAX_ADVISOR_VERDICT_CHARS);
 });
 
+test("consultAdvisor redacts provider verdicts before truncation and redacts provider errors", async () => {
+	const token = "sk-proj-AbCdEf0123456789GhIjKlMnOpQrSt";
+	const digest = { text: "d", bytes: 1, truncated: false };
+	const crossing = fakeRegistry({
+		answer: `${"v".repeat(MAX_ADVISOR_VERDICT_CHARS - 16)} ${token} trailing`,
+	});
+	const verdict = await consultAdvisor({ registry: crossing.registry, config: config(), digest, env: {} });
+	assert.equal(verdict.status, "ok");
+	assert.equal(verdict.verdict?.length, MAX_ADVISOR_VERDICT_CHARS);
+	assert.doesNotMatch(verdict.verdict ?? "", /sk-proj-/u, "a cut through a key must not retain its prefix");
+	assert.match(verdict.verdict ?? "", /\[redacted\]/u);
+
+	const registries = [
+		fakeRegistry({ fail: new Error(`Authorization: Bearer ${token}`) }).registry,
+		fakeRegistry({ errorModels: [MODEL], errorMessage: `Authorization: Bearer ${token}` }).registry,
+	];
+	for (const registry of registries) {
+		const failed = await consultAdvisor({ registry, config: config(), digest, env: {} });
+		assert.equal(failed.status, "error");
+		assert.doesNotMatch(failed.reason, /sk-proj-/u);
+		assert.match(failed.reason, /\[redacted\]/u);
+	}
+});
+
 test("consultAdvisor reports an in-band provider error instead of an empty verdict", async () => {
 	// A thrown error is not the only failure shape: a provider can answer with
 	// `stopReason: "error"` and no text. Turning that into "empty"/"ok" would hide it.
@@ -999,6 +1024,69 @@ test("a configured trigger makes exactly one consultation and injects the verdic
 		assert.equal(host.usageEntries[0]?.model, MODEL);
 		assert.equal(host.usageEntries[0]?.note, "orchestrator advisor consultation");
 		assert.equal((host.usageEntries[0]?.usage as { totalTokens: number }).totalTokens, 160);
+	});
+});
+
+test("advisor records, progress delivery, and notices redact provider credentials end to end", async () => {
+	await withTempDir(async (cwd) => {
+		const token = "sk-proj-AbCdEf0123456789GhIjKlMnOpQrSt";
+		const arbitraryWarning = "SYNTHETIC_PROVIDER_WARNING";
+		const usage = {
+			input: 120,
+			output: 40,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 160,
+			cost: 0.002,
+			warnings: [`Authorization: Bearer ${token}`, arbitraryWarning],
+		};
+		const scenarios = [
+			{
+				name: "verdict",
+				registry: fakeRegistry({
+					answer: `${"v".repeat(MAX_ADVISOR_VERDICT_CHARS - 16)} ${token} trailing`,
+					usage,
+				}).registry,
+				status: "ok",
+			},
+			{
+				name: "thrown",
+				registry: fakeRegistry({ fail: new Error(`Authorization: Bearer ${token}`) }).registry,
+				status: "error",
+			},
+			{
+				name: "in-band",
+				registry: fakeRegistry({
+					errorModels: [MODEL],
+					errorMessage: `Authorization: Bearer ${token}`,
+					usage,
+				}).registry,
+				status: "error",
+			},
+		];
+		for (const scenario of scenarios) {
+			const dir = path.join(cwd, scenario.name);
+			await writeConfig(dir, { provider: PROVIDER, model: MODEL });
+			const host = startHost({ cwd: dir, branch: [loopBlock(1)], registry: scenario.registry });
+			await host.fire("session_start", {});
+			await host.fire("before_agent_start", promptEvent());
+
+			const record = advisorEntries(host)[0]?.data as AdvisorRecord;
+			assert.equal(record.status, scenario.status, scenario.name);
+			const persisted = JSON.stringify({ messages: host.messages, appended: host.appended });
+			assert.ok(!/sk-proj-/u.test(persisted), `${scenario.name} retained a credential prefix`);
+			assert.doesNotMatch(persisted, /SYNTHETIC_PROVIDER_WARNING/u, `${scenario.name} persisted an arbitrary provider warning`);
+			assert.match(persisted, /\[redacted\]/u, scenario.name);
+			if (scenario.name !== "thrown") {
+				assert.deepEqual(record.usage?.warnings, [], `${scenario.name} keeps only internally generated usage warnings`);
+			}
+			if (scenario.status === "ok") assert.equal(advisorDeliveries(host).length, 1, scenario.name);
+			else assert.match(
+				String(host.messages.find((entry) => entry.message.customType === "orchestrator-advisor-notice")?.message.content ?? ""),
+				/\[redacted\]/u,
+				scenario.name,
+			);
+		}
 	});
 });
 
