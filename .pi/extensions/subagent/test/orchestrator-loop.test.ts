@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
+import { ADVISOR_ENTRY_TYPE } from "../../orchestrator/advisor.ts";
 import { gateConfigPath } from "../../orchestrator/config.ts";
 import {
 	GATE_LOOP_ENTRY_TYPE,
@@ -301,7 +302,7 @@ test("an override lets the repeated call run, is consumed, and is recorded", asy
 		await runCall(host, "edit", { path: "src/a.ts", oldText: "a", newText: "b" });
 		await runCall(host, "edit", { path: "src/a.ts", oldText: "a", newText: "b" });
 
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "iterating on a flaky network failure" });
+		await host.fire("input", { text: "/gate override iterating on a flaky network failure", source: "interactive" });
 		assert.ok(host.appended.some((entry) => entry.customType === GATE_OVERRIDE_ENTRY_TYPE), "the grant is recorded");
 
 		const allowed = await runCall(host, "edit", { path: "src/a.ts", oldText: "a", newText: "b" });
@@ -428,6 +429,84 @@ test("custom loopAttemptCap is independent from attemptCap even when attemptCap 
 	});
 });
 
+test("multiline tool errors are redacted before loop evidence reaches the advisor request and audit", async () => {
+	await withTempProject(
+		{
+			version: 1,
+			block: { loops: true },
+			advisor: { provider: "example", model: "advisor-model" },
+		},
+		async (cwd) => {
+			const host = await startHost(cwd);
+			const input = { command: "npm test" };
+			const error = String.raw`{"pass\u0077ord":"SYNTHETIC_MULTILINE",` + '\n"safe":"keep"}';
+			assert.equal(await runCall(host, "bash", input, { isError: true, text: error }), undefined);
+			assert.equal(await runCall(host, "bash", input, { isError: true, text: error }), undefined);
+			assert.equal((await runCall(host, "bash", input, { isError: true, text: error }))?.block, true);
+			assert.equal(loopEntries(host).length, 1, "the real loop producer must record the repeated failure");
+
+			// Re-read the committed loop entry through the real advisor producer, as a
+			// resumed session would. The fake provider records the actual request.
+			const branch = host.appended.map((entry, index) => ({
+				type: "custom",
+				id: `entry-${index}`,
+				customType: entry.customType,
+				data: entry.data,
+			}));
+			const calls: { context: unknown }[] = [];
+			const modelRegistry = {
+				find: (provider: string, model: string) => ({ provider, id: model, name: model, api: "openai-completions" }),
+				getProviderAuthStatus: () => ({ configured: true }),
+				complete: async (_model: unknown, context: unknown) => {
+					calls.push({ context });
+					return {
+						role: "assistant",
+						content: [{ type: "text", text: "Root cause: the same command keeps failing." }],
+						api: "openai-completions",
+						provider: "example",
+						model: "advisor-model",
+						usage: {
+							input: 10,
+							output: 5,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 15,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "stop",
+						timestamp: Date.now(),
+					};
+				},
+			};
+			const resumed = createFakeHost({
+				sessionId: "orchestrator-loop-multiline-advisor",
+				cwd,
+				branch,
+				modelRegistry,
+			});
+			orchestratorExtension(resumed.pi, { role: "parent" });
+			await resumed.fire("session_start", {});
+			await resumed.fire("before_agent_start", {
+				messageType: "user",
+				prompt: "continue",
+				systemPrompt: "BASE PROMPT",
+				systemPromptOptions: { sections: {} },
+			});
+
+			assert.equal(calls.length, 1, "the loop entry must trigger the real advisor consultation");
+			assert.equal(resumed.appended.filter((entry) => entry.customType === ADVISOR_ENTRY_TYPE).length, 1);
+			const persisted = JSON.stringify({
+				loop: host.appended,
+				request: calls,
+				advisor: resumed.appended,
+				deliveries: resumed.messages,
+			});
+			assert.doesNotMatch(persisted, /SYNTHETIC_MULTILINE/u);
+			assert.match(persisted, /\[redacted\]/u);
+		},
+	);
+});
+
 test("a delegated child session never blocks a tool call", async () => {
 	await withTempProject({ version: 1, block: { loops: true } }, async (cwd) => {
 		const host = await startHost(cwd, "worker");
@@ -475,12 +554,12 @@ test("/gate shows a loop block, and --json returns it", async () => {
 		await runCall(host, "edit", { path: "src/a.ts", oldText: "a", newText: "b" });
 		await runCall(host, "edit", { path: "src/a.ts", oldText: "a", newText: "b" });
 
-		await host.runCommand("gate");
+		await host.fire("input", { text: "/gate", source: "interactive" });
 		const text = String(host.messages.at(-1)?.message.content ?? "");
 		assert.match(text, /LOOP BLOCKED/);
 		assert.match(text, /src\/a\.ts/);
 
-		await host.runCommand("gate", "--json");
+		await host.fire("input", { text: "/gate --json", source: "interactive" });
 		const parsed = JSON.parse(String(host.messages.at(-1)?.message.content ?? "")) as {
 			loop?: LoopVerdict;
 			verdict?: unknown;

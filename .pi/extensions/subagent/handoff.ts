@@ -35,15 +35,27 @@
 // mode: it copies every non-header entry from the source, so the child's leaf
 // becomes the source file's last line. If the parent's own tail is not its
 // live branch, the child silently resumes the wrong branch. Writing the live
-// branch ourselves - ancestors first, live leaf last - is what makes the
-// branch correct, and it is also a deterministic snapshot taken in the parent
-// process rather than asynchronously inside the child.
+// conversational branch ourselves - ancestors first, live leaf last - is what
+// makes the branch correct, and it is also a deterministic snapshot taken in
+// the parent process rather than asynchronously inside the child. Authority-
+// bearing entries are projected out, retained links are repaired, and entries
+// are secret-sanitized; the production caller records exact-scope user
+// justification and validates the complete worker brief before calling the writer.
 
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "@earendil-works/pi-coding-agent";
+import { sanitizeWorkerContext } from "./worker-brief.ts";
+
+export { buildWorkerBrief } from "./worker-brief.ts";
+export type {
+	InheritanceJustification,
+	WorkerBrief,
+	WorkerBriefInput,
+	WorkerLaunchScope,
+} from "./worker-brief.ts";
 
 /** Mirrors pi's `CURRENT_SESSION_VERSION`, which is exported from its entry point. */
 export const SESSION_VERSION = CURRENT_SESSION_VERSION;
@@ -75,7 +87,7 @@ export interface ChildRpcLaunchSpec {
 	extraExtensions?: readonly string[];
 	/** Optional explicit skills loaded via repeatable `--skill <path>` flags. */
 	skills?: readonly string[];
-	/** Optional explicit tool allowlist passed to the child via `--tools`. */
+	/** Resolved exact tool loadout; a present empty list emits `--no-tools`. */
 	tools?: string[];
 }
 
@@ -199,7 +211,11 @@ export function buildChildRpcPiArgs(spec: ChildRpcLaunchSpec): string[] {
 		spec.extensionPath,
 		...cleanedExtraExtensions.flatMap((ext) => ["--extension", ext]),
 		...cleanedSkills.flatMap((skill) => ["--skill", skill]),
-		...(cleanedTools.length > 0 ? ["--tools", cleanedTools.join(",")] : []),
+		...(spec.tools
+			? cleanedTools.length > 0
+				? ["--tools", cleanedTools.join(",")]
+				: ["--no-tools"]
+			: []),
 	];
 }
 
@@ -404,17 +420,62 @@ export interface ParentBranchEntry {
 
 export interface ForkResult {
 	sessionFile: string;
-	/** Entries inherited from the parent (excluding the new header). */
+	/** Conversational entries inherited from the parent (excluding the new header). */
 	inheritedEntries: number;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 /**
- * Write a new session file seeded with the parent's LIVE branch.
+ * Only conversation and compaction summaries cross the worker boundary. In
+ * particular, system messages restore tool declarations and custom entries
+ * reconstruct extension authority when Pi opens the forked session.
+ */
+function isWorkerConversationalEntry(entry: ParentBranchEntry): boolean {
+	if (entry.type === "compaction") return true;
+	if (entry.type !== "message" || !isRecord(entry.message)) return false;
+	return entry.message.role === "user" || entry.message.role === "assistant" || entry.message.role === "toolResult";
+}
+
+/** Project conversation onto a new, self-contained parent chain. */
+function projectWorkerConversation(branch: ParentBranchEntry[]): ParentBranchEntry[] {
+	const retained = branch.filter(isWorkerConversationalEntry);
+	const retainedIds = new Set(retained.map((entry) => entry.id));
+	return retained.map((entry, index) => {
+		const projected: ParentBranchEntry = {
+			...entry,
+			parentId: index === 0 ? null : retained[index - 1]!.id,
+		};
+		if (entry.type !== "compaction") return projected;
+
+		// A compaction's cached system message is another route for parent tool
+		// declarations and prompt sections to re-enter the worker.
+		delete projected.systemMessage;
+		const compactionIndex = branch.indexOf(entry);
+		const firstKeptIndex = branch.findIndex((candidate) => candidate.id === entry.firstKeptEntryId);
+		let firstKeptEntryId = entry.id; // Keep no pre-compaction entries if the target was removed.
+		if (firstKeptIndex >= 0) {
+			for (let candidateIndex = firstKeptIndex; candidateIndex < compactionIndex; candidateIndex += 1) {
+				const candidate = branch[candidateIndex]!;
+				if (!retainedIds.has(candidate.id)) continue;
+				firstKeptEntryId = candidate.id;
+				break;
+			}
+		}
+		projected.firstKeptEntryId = firstKeptEntryId;
+		return projected;
+	});
+}
+
+/**
+ * Write a new session file seeded with the parent's LIVE conversational branch.
  *
  * `branch` must be ordered ancestors-first with the live leaf LAST, because
- * the last non-header line is what pi adopts as the active leaf. The caller is
- * responsible for obtaining that ordering (pi's `SessionManager.getBranch()`
- * returns exactly this).
+ * the last retained non-header line is what pi adopts as the active leaf. The
+ * caller obtains that ordering from `SessionManager.getBranch()`. Authority-
+ * bearing entries are projected out and all retained links are repaired.
  */
 export async function forkLiveBranch(options: {
 	sessionFile: string;
@@ -425,10 +486,18 @@ export async function forkLiveBranch(options: {
 }): Promise<ForkResult> {
 	const id = options.id ?? randomUUID();
 	const header = buildSessionHeader({ id, cwd: options.cwd, parentSession: options.parentSession });
-	const body = options.branch.map((entry) => JSON.stringify(entry)).join("\n");
+	const sanitized = options.branch.map((entry) => {
+		const cleaned = sanitizeWorkerContext(entry);
+		if (!cleaned || typeof cleaned !== "object" || Array.isArray(cleaned)) {
+			throw new Error("Inherited transcript entry could not be sanitized");
+		}
+		return cleaned as ParentBranchEntry;
+	});
+	const branch = projectWorkerConversation(sanitized);
+	const body = branch.map((entry) => JSON.stringify(entry)).join("\n");
 	const content = body.length > 0 ? `${JSON.stringify(header)}\n${body}\n` : `${JSON.stringify(header)}\n`;
 	await writeFile(options.sessionFile, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
-	return { sessionFile: options.sessionFile, inheritedEntries: options.branch.length };
+	return { sessionFile: options.sessionFile, inheritedEntries: branch.length };
 }
 
 /**

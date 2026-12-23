@@ -21,6 +21,7 @@
  * transcript.
  */
 
+import { redactSecrets } from "./advisor.ts";
 import type { LiveRunStatus } from "./events.ts";
 import { sanitizeWorklogText } from "./worklog.ts";
 
@@ -87,7 +88,9 @@ export interface CompactSnapshot {
 }
 
 function collapse(value: string): string {
-	const one = sanitizeWorklogText(value);
+	// Redact while the complete encoded value is available; a per-item cut can
+	// otherwise destroy the structural boundary needed to recognize a credential.
+	const one = sanitizeWorklogText(redactSecrets(value));
 	return one.length > MAX_ITEM_CHARS ? `${one.slice(0, MAX_ITEM_CHARS - 1)}…` : one;
 }
 
@@ -187,6 +190,8 @@ export function buildCompactSnapshot(input: CompactSnapshotInput): CompactSnapsh
 
 	if (lines.length === 0) return { text: "", bytes: 0, truncated: false, empty: true };
 
-	const boundedText = boundLines(HEADER, lines, input.maxBytes ?? MAX_COMPACT_SNAPSHOT_BYTES);
+	// Fields without a per-item cap (notably live-run ids) still cross the
+	// redactor before the whole-snapshot bound is applied.
+	const boundedText = boundLines(HEADER, lines.map(redactSecrets), input.maxBytes ?? MAX_COMPACT_SNAPSHOT_BYTES);
 	return { ...boundedText, empty: false };
 }

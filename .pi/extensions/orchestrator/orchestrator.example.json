@@ -67,44 +67,63 @@
     ],
     "roles": {
       "explore": {
-        "provider": "example",
-        "model": "fast-model",
         "thinking": "medium",
-        "tools": ["read", "grep", "find", "ls", "bash"],
-        "description": "Fast/cheap read-only codebase search and discovery"
+        "tools": [
+          "read",
+          "grep",
+          "find",
+          "ls",
+          "bash"
+        ]
       },
       "research": {
-        "provider": "example",
-        "model": "fast-model",
         "thinking": "low",
-        "tools": ["read", "grep", "find", "ls", "bash"],
-        "description": "Fast/cheap read-only docs and reference lookup"
+        "tools": [
+          "read",
+          "grep",
+          "find",
+          "ls",
+          "bash"
+        ]
       },
       "oracle": {
         "thinking": "high",
-        "tools": ["read", "grep", "find", "ls", "bash"],
-        "enabled": true,
-        "description": "Cross-family frontier second opinion for high-risk/complex planning, architecture tradeoffs, spec stress-testing, and post-stall diagnosis (omit provider/model to preserve built-in auth fallback to parent model; set explicit provider/model to pin a model, or set enabled: false to disable)"
+        "tools": [
+          "read",
+          "grep",
+          "find",
+          "ls",
+          "bash"
+        ],
+        "enabled": true
       },
       "coder": {
-        "provider": "example",
-        "model": "coding-model",
-        "thinking": "high",
-        "description": "Mid-tier implementation, multi-file edits, and running tests/linters"
+        "thinking": "high"
       },
       "reviewer": {
-        "provider": "example-anthropic",
-        "model": "frontier-model",
         "thinking": "high",
-        "tools": ["read", "grep", "find", "ls", "bash"],
-        "description": "Cross-family frontier-model independent code review (setting model defaults inheritModel to false)"
+        "tools": [
+          "read",
+          "grep",
+          "find",
+          "ls",
+          "bash"
+        ]
       },
       "security-reviewer": {
-        "inheritModel": true,
-        "thinking": "high",
-        "tools": ["read", "grep", "find", "ls", "bash"],
-        "description": "Frontier-model security and vulnerability audit"
+        "thinking": "medium",
+        "tools": [
+          "read",
+          "grep",
+          "find",
+          "ls",
+          "bash"
+        ]
       }
     }
+  },
+  "compaction": {
+    "provider": "example",
+    "model": "fast-model"
   }
 }

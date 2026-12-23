@@ -78,6 +78,7 @@ import { DEFAULT_GATE_CONFIG, readGateConfig } from "../../orchestrator/config.t
 import { ORCHESTRATION_EVENTS } from "../../orchestrator/events.ts";
 import { GATE_OVERRIDE_TOOL } from "../../orchestrator/gate.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
+import { CONTEXT_DELTA_MESSAGE_TYPE, type ContextDelta } from "../../orchestrator/context-delta.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
 import { withEnv } from "./helpers.ts";
 
@@ -159,6 +160,16 @@ async function runPrompt(host: FakeHost, prompt: string, sections: Record<string
 	return { event, res, sections };
 }
 
+function lastModeDelivery(host: FakeHost) {
+	const delivery = host.messages.flatMap((entry) => {
+		if (entry.message.customType !== CONTEXT_DELTA_MESSAGE_TYPE) return [];
+		const delta = (entry.message.details as { delta?: ContextDelta } | undefined)?.delta;
+		return delta?.kind === "mode" ? [{ entry, delta }] : [];
+	}).at(-1);
+	assert.ok(delivery, "expected a mode context delta");
+	return { ...delivery, payload: delivery.delta.payload as { section: string | null; directive: string | null } };
+}
+
 /**
  * Model `ExtensionRunner.emitBoundary` composition across multiple
  * `agent_before_settle` handlers (`entries` compose, `continue` is last-defined).
@@ -182,6 +193,27 @@ async function fireBoundary(
 
 // --- 1. Config loading & precedence ----------------------------------------
 
+function assertDefaultRoleRouting(roles: DelegationConfig["roles"], source: string) {
+	const thinking = {
+		explore: "medium",
+		research: "low",
+		oracle: "high",
+		coder: "high",
+		reviewer: "high",
+		"security-reviewer": "medium",
+	};
+	assert.deepEqual(Object.keys(roles).sort(), Object.keys(thinking).sort(), source);
+	for (const [name, level] of Object.entries(thinking)) {
+		const role = roles[name];
+		const label = `${source}: ${name}`;
+		assert.equal(role.inheritModel, true, label);
+		assert.equal(role.provider, undefined, label);
+		assert.equal(role.model, undefined, label);
+		assert.equal(role.thinking, level, label);
+		assert.deepEqual(role.tools, name === "coder" ? undefined : ["read", "grep", "find", "ls", "bash"], label);
+	}
+}
+
 test("readDelegationConfig uses warn default and merges global, trusted project, and env layers", async () => {
 	await withTempDir(async (root) => {
 		const agentDir = path.join(root, "agent");
@@ -195,10 +227,10 @@ test("readDelegationConfig uses warn default and merges global, trusted project,
 		const baseline = readDelegationConfig(projectDir, { trusted: true, agentDir, env: {} });
 		assert.equal(baseline.config.mode, "warn");
 		assert.equal(baseline.warnings.length, 0);
-		assert.equal(baseline.config.roles.explore?.provider, "example");
-		assert.equal(baseline.config.roles.explore?.model, "fast-model");
-		assert.equal(baseline.config.roles.explore?.configuredByUser, false);
-		assert.equal(baseline.config.roles.reviewer?.inheritModel, true);
+		assertDefaultRoleRouting(baseline.config.roles, "built-in defaults");
+		for (const [name, role] of Object.entries(baseline.config.roles)) {
+			assert.equal(role.configuredByUser, false, name);
+		}
 
 		// Global config overrides mode + customizes coder role
 		await writeFile(
@@ -230,7 +262,7 @@ test("readDelegationConfig uses warn default and merges global, trusted project,
 					mode: "off",
 					maxEditLines: 99,
 					roles: {
-						explore: { inheritModel: true },
+						coder: { inheritModel: true },
 					},
 				},
 			}),
@@ -238,14 +270,16 @@ test("readDelegationConfig uses warn default and merges global, trusted project,
 		const untrusted = readDelegationConfig(projectDir, { trusted: false, agentDir, env: {} });
 		assert.equal(untrusted.config.mode, "warn");
 		assert.equal(untrusted.config.maxEditLines, 30);
-		assert.equal(untrusted.config.roles.explore?.inheritModel, false);
+		assert.equal(untrusted.config.roles.coder?.inheritModel, false);
 
 		// Project config applied when trusted
 		const trusted = readDelegationConfig(projectDir, { trusted: true, agentDir, env: {} });
 		assert.equal(trusted.config.mode, "off");
 		assert.equal(trusted.config.maxEditLines, 99);
-		assert.equal(trusted.config.roles.explore?.inheritModel, true);
-		assert.equal(trusted.config.roles.explore?.configuredByUser, true);
+		assert.equal(trusted.config.roles.coder?.inheritModel, true);
+		assert.equal(trusted.config.roles.coder?.configuredByUser, true);
+		assert.equal(trusted.config.roles.coder?.provider, undefined);
+		assert.equal(trusted.config.roles.coder?.model, undefined);
 
 		// Env override wins over project & global
 		const envOverridden = readDelegationConfig(projectDir, {
@@ -450,6 +484,35 @@ test("classifyTurn classifies all 6 modes, strips !direct, and detects model men
 	// "!directly" must NOT trigger bypass
 	const notDirect = classifyTurn("!directly implement feature", cfg);
 	assert.equal(notDirect.directBypass, false);
+});
+
+test("classifyTurn: unregistered terms do not trigger mention detection", () => {
+	const cfg = DEFAULT_DELEGATION_CONFIG;
+
+	// Retained terms still trigger detection.
+	const opus = classifyTurn("Use opus for this review", cfg);
+	assert.equal(opus.promptHasModelMention, true, "opus should still trigger");
+
+	const claude = classifyTurn("Ask claude to review this", cfg);
+	assert.equal(claude.promptHasModelMention, true, "claude should still trigger");
+
+	const gpt = classifyTurn("Use gpt-4 for this task", cfg);
+	assert.equal(gpt.promptHasModelMention, true, "gpt should still trigger");
+
+	// Unregistered terms must NOT trigger detection.
+	// Note: avoid using the words "model" or "provider" in test strings
+	// since those are retained patterns.
+	const example = classifyTurn("Use example for this task", cfg);
+	assert.equal(example.promptHasModelMention, false, "example should NOT trigger");
+
+	const alternate = classifyTurn("Route to alternate for this", cfg);
+	assert.equal(alternate.promptHasModelMention, false, "alternate should NOT trigger");
+
+	const coding = classifyTurn("Use coding for this task", cfg);
+	assert.equal(coding.promptHasModelMention, false, "coding should NOT trigger");
+
+	const namespace = classifyTurn("Select namespace variant for this", cfg);
+	assert.equal(namespace.promptHasModelMention, false, "namespace alone should NOT trigger");
 });
 
 // --- 3. Discovery budget enforcement ---------------------------------------
@@ -1369,7 +1432,8 @@ test("RB-7: classifyCommitOrPrCommand and delegation-runtime gate gh pr merge th
 	recordFileMutation(state, cfg, "src/a.ts", 80, 100);
 	assert.deepEqual(evaluateCompletionGate(state, cfg).pending, ["tests", "code-review"]);
 
-	// Runtime integration: gh pr merge blocked when tests/review pending, allowed once verified
+	// Runtime integration: gh pr merge is blocked while tests/review are pending;
+	// clearing those soft gates does not replace central authorization.
 	await withTempDir(async (cwd) => {
 		const host = await startOrchestrator(cwd);
 		await runPrompt(host, "Merge PR after verifying");
@@ -1421,18 +1485,21 @@ test("RB-7: classifyCommitOrPrCommand and delegation-runtime gate gh pr merge th
 		});
 
 		await withEnv({ PI_ALLOW_CAPABILITIES: "gh:write" }, async () => {
-			const allowedMerge = await host.fire("tool_call", {
+			const mergeAfterVerified = (await host.fire("tool_call", {
 				toolName: "bash",
 				input: { command: "gh pr merge 42 --merge" },
-			});
-			assert.equal(allowedMerge, undefined);
+			})) as { block?: boolean; reason?: string } | undefined;
+			assert.equal(mergeAfterVerified?.block, true, "legacy exact entries cannot authorize a headless merge");
+			assert.match(mergeAfterVerified?.reason ?? "", /gh:write/);
+			assert.match(mergeAfterVerified?.reason ?? "", /no ambient environment grant|approval-required/i);
+			assert.doesNotMatch(mergeAfterVerified?.reason ?? "", /tests|code-review/i);
 		});
 	});
 });
 
 // --- 6. Role->model routing via subagent tool_call -------------------------
 
-test("subagent tool_call resolves roles in-place, guards explicit overrides, handles fallback, and works when mode=off", async () => {
+test("subagent tool_call routes configured models in-place, guards explicit overrides, and works when mode=off", async () => {
 	await withTempDir(async (cwd) => {
 		await mkdir(path.join(cwd, ".pi"), { recursive: true });
 		await writeFile(
@@ -1441,7 +1508,9 @@ test("subagent tool_call resolves roles in-place, guards explicit overrides, han
 				version: 1,
 				delegation: {
 					roles: {
-						"custom-coder": { provider: "custom-prov", model: "custom-model", thinking: "low" },
+						explore: { provider: "example", model: "fast-model" },
+						research: { provider: "example", model: "fast-model" },
+						coder: { provider: "example", model: "coding-model" },
 					},
 				},
 			}),
@@ -1548,7 +1617,7 @@ test("subagent tool_call resolves roles in-place, guards explicit overrides, han
 	});
 });
 
-test("built-in default missing auth falls back to inherited model while user-configured role passes through", async () => {
+test("built-in roles inherit without auth warnings while user-configured models pass through", async () => {
 	await withTempDir(async (cwd) => {
 		await mkdir(path.join(cwd, ".pi"), { recursive: true });
 		await writeFile(
@@ -1570,19 +1639,14 @@ test("built-in default missing auth falls back to inherited model while user-con
 		});
 		await runPrompt(host, "Implement change");
 
-		// Built-in explore falls back cleanly without setting provider/model
+		// Built-in explore inherits without setting provider/model
 		const exploreInput: Record<string, unknown> = { role: "explore", task: "search" };
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: exploreInput }), undefined);
 		assert.equal("provider" in exploreInput, false);
 		assert.equal("model" in exploreInput, false);
 		assert.equal(exploreInput.thinking, "medium");
 		assert.deepEqual(exploreInput.tools, ["read", "grep", "find", "ls", "bash"]);
-		assert.equal(host.notifications.filter((n) => /falling back/i.test(n.message)).length, 1);
-
-		// Second explore call does not duplicate fallback notification
-		const exploreInput2: Record<string, unknown> = { role: "explore", task: "search again" };
-		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: exploreInput2 }), undefined);
-		assert.equal(host.notifications.filter((n) => /falling back/i.test(n.message)).length, 1);
+		assert.equal(host.notifications.filter((n) => /falling back/i.test(n.message)).length, 0);
 
 		// User-configured coder still passes its configured provider/model through
 		const coderInput: Record<string, unknown> = { role: "coder", task: "code" };
@@ -1759,7 +1823,7 @@ test("multi-file or large edit arms tests + review gates, requires fresh reviewe
 		);
 
 		// orchestrator_override clears the overridden gate state so this settle and a subsequent read-only settle pass
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "testing override" });
+		await host.fire("input", { text: "/gate override testing override", source: "interactive" });
 		const overriddenSettle = await fireBoundary(host);
 		assert.notEqual(overriddenSettle.continue, true);
 		const readOnlySettle = await fireBoundary(host);
@@ -1855,22 +1919,24 @@ test("delegated worker sessions are completely inert to parent delegation guardr
 
 // --- 9. before_agent_start section injection without systemPrompt ----------
 
-test("before_agent_start injects sections.delegation on user prompts without setting systemPrompt", async () => {
+test("before_agent_start appends delegation persona and directive without setting systemPrompt or rewriting sections", async () => {
 	await withTempDir(async (cwd) => {
 		const host = await startOrchestrator(cwd);
 		const { event, res, sections } = await runPrompt(host, "Implement a new module");
-		const returned = res as { systemPrompt?: unknown; message?: { customType?: string; content?: string; display?: boolean } } | undefined;
+		const returned = res as { systemPrompt?: unknown } | undefined;
 		assert.equal(returned?.systemPrompt, undefined);
-		assert.equal(returned?.message?.customType, "orchestrator-delegation-turn");
-		assert.equal(returned?.message?.display, false);
-		assert.match(returned?.message?.content ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
+		const delivery = lastModeDelivery(host);
+		assert.equal(delivery.entry.message.customType, CONTEXT_DELTA_MESSAGE_TYPE);
+		assert.equal(delivery.entry.message.display, false);
+		assert.match(delivery.payload.directive ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
 		assert.equal(event.systemPrompt, "base system prompt");
-		assert.equal(typeof sections[DELEGATION_SECTION], "string");
-		assert.match(sections[DELEGATION_SECTION]!, /explore/);
-		assert.match(sections[DELEGATION_SECTION]!, /coder/);
-		assert.match(sections[DELEGATION_SECTION]!, /reviewer/);
-		assert.match(sections[DELEGATION_SECTION]!, /Override:.*subagent/);
-		assert.ok(sections[DELEGATION_SECTION]!.length <= 2350, `delegation section must be <= 2350 chars, got ${sections[DELEGATION_SECTION]!.length}`);
+		assert.deepEqual(sections, {});
+		const section = delivery.payload.section ?? "";
+		assert.match(section, /explore/);
+		assert.match(section, /coder/);
+		assert.match(section, /reviewer/);
+		assert.match(section, /Override:.*subagent/);
+		assert.ok(section.length <= 4096, `delegation section must be <= 4096 chars, got ${section.length}`);
 	});
 });
 
@@ -2235,7 +2301,7 @@ test("Fix 5a: trusted project without .pi/orchestrator.json registers orchestrat
 		});
 
 		// Grant override -> allows blocked git commit and clears the overridden gate state
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "skip commit gate once" });
+		await host.fire("input", { text: "/gate override skip commit gate once", source: "interactive" });
 		assert.equal(
 			await host.fire("tool_call", { toolName: "bash", input: { command: "git commit -m 'wip'" } }),
 			undefined,
@@ -2263,7 +2329,7 @@ test("Fix 5a: trusted project without .pi/orchestrator.json registers orchestrat
 		assert.equal(reArmedCommit?.block, true);
 
 		// Grant override -> allows blocked agent_before_settle and clears the overridden gate state
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "skip settle gate once" });
+		await host.fire("input", { text: "/gate override skip settle gate once", source: "interactive" });
 		const settled = await fireBoundary(host);
 		assert.notEqual(settled.continue, true);
 		const nextSettled = await fireBoundary(host);
@@ -2304,7 +2370,7 @@ test("Fix 5b: consuming orchestrator_override on a loop-breaker block does not s
 		})) as { block?: boolean } | undefined;
 		assert.equal(loopBlocked?.block, true);
 
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "retry git status once" });
+		await host.fire("input", { text: "/gate override retry git status once", source: "interactive" });
 		const loopOverridden = await host.fire("tool_call", {
 			toolName: "bash",
 			toolCallId: "loop-4",
@@ -2701,8 +2767,8 @@ test("Ticket 02 (RB-2): warn and off modes preserve valid sibling patches in tas
 		assert.equal(unknownFirst.allowed, true);
 		assert.equal(unknownFirst.patches.length, 1);
 		assert.equal(unknownFirst.patches[0]?.role, "explore");
-		assert.equal(unknownFirst.patches[0]?.provider, "example");
-		assert.equal(unknownFirst.patches[0]?.model, "fast-model");
+		assert.equal(unknownFirst.patches[0]?.thinking, "medium");
+		assert.deepEqual(unknownFirst.patches[0]?.tools, ["read", "grep", "find", "ls", "bash"]);
 		if (mode === "warn") {
 			assert.equal(unknownFirst.kind, "unknown-role");
 			assert.match(unknownFirst.reason ?? "", /wizard/);
@@ -2747,8 +2813,8 @@ test("Ticket 02 (RB-2): warn and off modes preserve valid sibling patches in tas
 		};
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: warnInput }), undefined);
 		const warnTasks = warnInput.tasks as Record<string, unknown>[];
-		assert.equal(warnTasks[1]?.provider, "example");
-		assert.equal(warnTasks[1]?.model, "fast-model");
+		assert.equal(warnTasks[1]?.provider, undefined);
+		assert.equal(warnTasks[1]?.model, undefined);
 		assert.equal(warnTasks[1]?.thinking, "medium");
 		assert.deepEqual(warnTasks[1]?.tools, ["read", "grep", "find", "ls", "bash"]);
 		assert.ok(host.notifications.some((n) => n.type === "warning" && /wizard/.test(n.message)));
@@ -2763,8 +2829,9 @@ test("Ticket 02 (RB-2): warn and off modes preserve valid sibling patches in tas
 		};
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: offInput }), undefined);
 		const offTasks = offInput.tasks as Record<string, unknown>[];
-		assert.equal(offTasks[0]?.provider, "example");
-		assert.equal(offTasks[0]?.model, "fast-model");
+		assert.equal(offTasks[0]?.provider, undefined);
+		assert.equal(offTasks[0]?.model, undefined);
+		assert.equal(offTasks[0]?.thinking, "medium");
 	});
 });
 
@@ -2848,12 +2915,12 @@ test("Ticket 02 (RB-3): handoff: 'fork' is gated in enforce mode unless !direct 
 
 		const allowedLineage: Record<string, unknown> = { role: "explore", task: "search", handoff: "lineage" };
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: allowedLineage }), undefined);
-		assert.equal(allowedLineage.provider, "example");
+		assert.equal(allowedLineage.thinking, "medium");
 
 		await runPrompt(host, "!direct fork worker");
 		const allowedDirect: Record<string, unknown> = { role: "explore", task: "search", handoff: "fork" };
 		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: allowedDirect }), undefined);
-		assert.equal(allowedDirect.provider, "example");
+		assert.equal(allowedDirect.thinking, "medium");
 	});
 });
 
@@ -4587,25 +4654,23 @@ test("edge case #4: cancelled/failed worker whose arena cwd was deleted before s
 
 // --- Ticket 01: Built-in oracle role with strict read-only guardrails ---
 
-test("Ticket 01: DEFAULT_ROLES.oracle has expected cross-family defaults and read-only tools", () => {
+test("Ticket 01: DEFAULT_ROLES.oracle inherits the parent model and has read-only tools", () => {
 	const oracle = DEFAULT_ROLES.oracle;
 	assert.ok(oracle, "DEFAULT_ROLES.oracle must exist");
-	assert.equal(oracle.provider, "example-anthropic");
-	assert.equal(oracle.model, "frontier-model");
-	assert.equal(oracle.inheritModel, false);
+	assert.equal(oracle.provider, undefined);
+	assert.equal(oracle.model, undefined);
+	assert.equal(oracle.inheritModel, true);
 	assert.equal(oracle.thinking, "high");
 	assert.deepEqual(oracle.tools, ["read", "grep", "find", "ls", "bash"]);
 	assert.equal(oracle.configuredByUser, false);
 	assert.match(oracle.description, /high-risk|complex|tradeoff|spec|stall/i);
 });
 
-test("Ticket 01: unmodified built-in oracle warns and falls back to inherited parent model when example-anthropic/frontier-model is unavailable", async () => {
+test("built-in oracle inherits the parent model without a fallback warning", async () => {
 	await withTempDir(async (cwd) => {
 		const host = await startOrchestrator(cwd, {
 			modelRegistry: {
-				getProviderAuthStatus: (provider: string) => ({
-					configured: provider !== "example-anthropic",
-				}),
+				getProviderAuthStatus: () => ({ configured: false }),
 			},
 		});
 		await runPrompt(host, "Design a high-risk migration");
@@ -4619,16 +4684,13 @@ test("Ticket 01: unmodified built-in oracle warns and falls back to inherited pa
 		assert.equal("model" in oracleInput, false);
 		assert.equal(oracleInput.thinking, "high");
 		assert.deepEqual(oracleInput.tools, ["read", "grep", "find", "ls", "bash"]);
-		assert.equal(
-			host.notifications.filter((n) => /Role "oracle" default model example-anthropic\/frontier-model.*falling back/i.test(n.message)).length,
-			1,
-		);
+		assert.equal(host.notifications.some((n) => /falling back/i.test(n.message)), false);
 	});
 });
 
 test("Ticket 01: formatDelegationSection and subagent tool description include oracle with post-stall guidance", () => {
 	const section = formatDelegationSection(enforceConfig());
-	assert.match(section, /- oracle \(example-anthropic\/frontier-model, thinking=high, tools=\[read,grep,find,ls,bash\]\):/);
+	assert.match(section, /- oracle \(inherit parent model, thinking=high, tools=\[read,grep,find,ls,bash\]\):/);
 	assert.match(section, /\*\*Delegate by default \(`subagent`\):\*\*.*`oracle`/);
 	assert.match(section, /Steer at most 2 times.*`oracle`.*direct parent editing unlocks/s);
 
@@ -4968,12 +5030,12 @@ test("Ticket 03: /delegation disable and enable toggle built-in and custom roles
 		await host.runCommand("delegation", "bogus");
 		assert.equal(
 			String(host.messages.at(-1)?.message.content ?? ""),
-			"Usage: /delegation [enforce | warn | off | enable <role> | disable <role> | reset | --json]",
+			"Usage: /delegation [enforce | warn | off | direct | enable <role> | disable <role> | reset | --json]",
 		);
 		await host.runCommand("delegation", "autonomous-frontier");
 		assert.equal(
 			String(host.messages.at(-1)?.message.content ?? ""),
-			"Usage: /delegation [enforce | warn | off | enable <role> | disable <role> | reset | --json]",
+			"Usage: /delegation [enforce | warn | off | direct | enable <role> | disable <role> | reset | --json]",
 		);
 
 		// Disable built-in role
@@ -5044,7 +5106,7 @@ test("Ticket 03: /delegation enable/disable rejects unknown or missing role name
 	});
 });
 
-test("Ticket 03: /delegation role toggles immediately affect before_agent_start prompt section and subagent tool_call", async () => {
+test("Ticket 03: /delegation role toggles immediately affect the mode delta and subagent tool_call", async () => {
 	await withTempDir(async (cwd) => {
 		const host = await startOrchestrator(cwd);
 
@@ -5052,8 +5114,10 @@ test("Ticket 03: /delegation role toggles immediately affect before_agent_start 
 
 		const sectionsDisabled: Record<string, string> = {};
 		await runPrompt(host, "Design architecture", sectionsDisabled);
-		assert.doesNotMatch(sectionsDisabled.delegation ?? "", /^- oracle \(/m);
-		assert.match(sectionsDisabled.delegation ?? "", /^Disabled roles: oracle$/m);
+		const disabledSection = lastModeDelivery(host).payload.section ?? "";
+		assert.doesNotMatch(disabledSection, /^- oracle \(/m);
+		assert.match(disabledSection, /^Disabled roles: oracle$/m);
+		assert.deepEqual(sectionsDisabled, {});
 
 		const blocked = await host.fire("tool_call", {
 			toolName: "subagent",
@@ -5066,8 +5130,10 @@ test("Ticket 03: /delegation role toggles immediately affect before_agent_start 
 
 		const sectionsEnabled: Record<string, string> = {};
 		await runPrompt(host, "Design architecture", sectionsEnabled);
-		assert.match(sectionsEnabled.delegation ?? "", /^- oracle \(/m);
-		assert.doesNotMatch(sectionsEnabled.delegation ?? "", /^Disabled roles:/m);
+		const enabledSection = lastModeDelivery(host).payload.section ?? "";
+		assert.match(enabledSection, /^- oracle \(/m);
+		assert.doesNotMatch(enabledSection, /^Disabled roles:/m);
+		assert.deepEqual(sectionsEnabled, {});
 
 		const allowed = await host.fire("tool_call", {
 			toolName: "subagent",
@@ -5133,7 +5199,7 @@ test("PR #22 Ticket 01: mergeRoleOverride rejects reserved prototype keys and no
 		// Mixed-case "Oracle" merges into canonical "oracle"
 		assert.equal(Object.hasOwn(read.config.roles, "Oracle"), false);
 		assert.equal(read.config.roles.oracle?.thinking, "low");
-		assert.equal(read.config.roles.oracle?.provider, "example-anthropic");
+		assert.equal(read.config.roles.oracle?.inheritModel, true);
 
 		// Mixed-case custom role is normalized to lowercase
 		assert.equal(Object.hasOwn(read.config.roles, "CustomRole"), false);
@@ -5151,8 +5217,8 @@ test("PR #22 Ticket 01: evaluateSubagentCall normalizes mixed-case role names ac
 	});
 	assert.equal(evalOracle.allowed, true);
 	assert.equal(evalOracle.patches[0]?.role, "oracle");
-	assert.equal(evalOracle.patches[0]?.provider, "example-anthropic");
-	assert.equal(evalOracle.patches[0]?.model, "frontier-model");
+	assert.equal(evalOracle.patches[0]?.provider, undefined);
+	assert.equal(evalOracle.patches[0]?.model, undefined);
 	assert.deepEqual(evalOracle.patches[0]?.tools, ["read", "grep", "find", "ls", "bash"]);
 
 	const evalCoder = evaluateSubagentCall(state, cfg, {
@@ -5161,7 +5227,7 @@ test("PR #22 Ticket 01: evaluateSubagentCall normalizes mixed-case role names ac
 	});
 	assert.equal(evalCoder.allowed, true);
 	assert.equal(evalCoder.patches[0]?.role, "coder");
-	assert.equal(evalCoder.patches[0]?.provider, "example");
+	assert.equal(evalCoder.patches[0]?.thinking, "high");
 
 	const disabledCfg = {
 		...cfg,
@@ -6056,14 +6122,14 @@ test("PR #22 Ticket 05 (RB-9a): global enabled: true overridden by project enabl
 	});
 });
 
-test("PR #22 Ticket 05 (RB-9b): partial oracle config overrides preserve or flip configuredByUser and auth fallback", async () => {
+test("partial oracle config inherits unless a provider or model is explicitly set", async () => {
 	await withTempDir(async (dir) => {
 		const agentDir = path.join(dir, "agent");
 		const projectDir = path.join(dir, "project");
 		await mkdir(agentDir, { recursive: true });
 		await mkdir(path.join(projectDir, ".pi"), { recursive: true });
 
-		// 1) Non-model override keeps configuredByUser: false and falls back when canUseModel returns false
+		// 1) A thinking override alone leaves model inheritance intact.
 		await writeFile(
 			path.join(projectDir, ".pi", "orchestrator.json"),
 			JSON.stringify({
@@ -6080,16 +6146,16 @@ test("PR #22 Ticket 05 (RB-9b): partial oracle config overrides preserve or flip
 		assert.equal(nonModelCfg.roles.oracle?.thinking, "low");
 		const nonModelState = createDelegationState();
 		resetTurnState(nonModelState, classifyTurn("Consult oracle", nonModelCfg));
-		const fallbackRes = evaluateSubagentCall(
+		const inherited = evaluateSubagentCall(
 			nonModelState,
 			nonModelCfg,
 			{ role: "oracle", task: "Stress-test plan" },
 			{ canUseModel: () => false },
 		);
-		assert.equal(fallbackRes.allowed, true);
-		assert.ok(fallbackRes.fallbackWarnings.length > 0);
-		assert.equal(fallbackRes.patches[0]?.provider, undefined);
-		assert.equal(fallbackRes.patches[0]?.model, undefined);
+		assert.equal(inherited.allowed, true);
+		assert.deepEqual(inherited.fallbackWarnings, []);
+		assert.equal(inherited.patches[0]?.provider, undefined);
+		assert.equal(inherited.patches[0]?.model, undefined);
 
 		// 2) Single-field model override flips configuredByUser: true and skips silent fallback
 		await writeFile(
@@ -6116,6 +6182,7 @@ test("PR #22 Ticket 05 (RB-9b): partial oracle config overrides preserve or flip
 		assert.equal(modelOnlyRes.allowed, true);
 		assert.equal(modelOnlyRes.fallbackWarnings.length, 0);
 		assert.equal(modelOnlyRes.patches[0]?.model, "custom-oracle-model");
+		assert.equal(modelOnlyRes.patches[0]?.provider, undefined);
 
 		// 3) Single-field provider override flips configuredByUser: true and skips silent fallback
 		await writeFile(
@@ -6142,6 +6209,7 @@ test("PR #22 Ticket 05 (RB-9b): partial oracle config overrides preserve or flip
 		assert.equal(providerOnlyRes.allowed, true);
 		assert.equal(providerOnlyRes.fallbackWarnings.length, 0);
 		assert.equal(providerOnlyRes.patches[0]?.provider, "custom-provider");
+		assert.equal(providerOnlyRes.patches[0]?.model, undefined);
 	});
 });
 
@@ -6177,7 +6245,7 @@ test("PR #22 Ticket 05 (RB-9c): same-layer case-insensitive role key collision e
 
 test("PR #22 Ticket 05 (RB-9d & RB-10): disabled reviewer/security-reviewer prompt formatting and updated /delegation escape-hatch syntax", () => {
 	const escapeHatchPattern =
-		/\/delegation \[enforce\|warn\|off\|enable <role>\|disable <role>\|reset\|--json\]/;
+		/\/delegation \[enforce\|warn\|off\|direct\|enable <role>\|disable <role>\|reset\|--json\]/;
 
 	// Enabled coder section advertises full /delegation syntax
 	const defaultSection = formatDelegationSection(enforceConfig());
@@ -7218,7 +7286,7 @@ test("isChainedCommitWithNonReadOnlySegment flags chained commit+mutating comman
 	assert.equal(isChainedCommitWithNonReadOnlySegment("git status"), false);
 });
 
-test("Ticket 03: shipped example orchestrator configs load cleanly and preserve oracle auth fallback when credentials are absent", async () => {
+test("shipped example orchestrator configs load cleanly without pinning subagent models", async () => {
 	const repoRoot = path.resolve(import.meta.dirname, "../../../..");
 	const exampleFiles = [
 		{
@@ -7244,18 +7312,10 @@ test("Ticket 03: shipped example orchestrator configs load cleanly and preserve 
 
 			const loaded = readDelegationConfig(tmpDir);
 			assert.deepEqual(loaded.warnings, [], `expected no warnings loading ${filePath}`);
-			assert.equal(
-				loaded.config.roles.oracle?.configuredByUser,
-				false,
-				`${filePath} must not set configuredByUser: true on oracle`,
-			);
+			assertDefaultRoleRouting(loaded.config.roles, filePath);
 
 			const host = await startOrchestrator(tmpDir, {
-				modelRegistry: {
-					getProviderAuthStatus: (provider: string) => ({
-						configured: provider !== "example-anthropic",
-					}),
-				},
+				modelRegistry: { getProviderAuthStatus: () => ({ configured: true }) },
 			});
 			await runPrompt(host, "Design a high-risk migration");
 			const oracleInput: Record<string, unknown> = {
@@ -7263,12 +7323,9 @@ test("Ticket 03: shipped example orchestrator configs load cleanly and preserve 
 				task: "Check architecture tradeoffs",
 			};
 			assert.equal(await host.fire("tool_call", { toolName: "subagent", input: oracleInput }), undefined);
-			assert.equal("provider" in oracleInput, false, `${filePath} fallback should clear unavailable provider`);
-			assert.equal("model" in oracleInput, false, `${filePath} fallback should clear unavailable model`);
-			assert.ok(
-				host.notifications.some((n) => /Role "oracle" default model example-anthropic\/frontier-model.*falling back/i.test(n.message)),
-				`expected fallback warning for ${filePath}`,
-			);
+			assert.equal("provider" in oracleInput, false);
+			assert.equal("model" in oracleInput, false);
+			assert.equal(host.notifications.some((n) => /falling back/i.test(n.message)), false);
 		}
 	} finally {
 		if (prevGlobalCfg === undefined) {

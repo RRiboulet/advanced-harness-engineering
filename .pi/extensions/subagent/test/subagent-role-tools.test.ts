@@ -37,7 +37,7 @@ function flagValue(args: string[], flag: string): string | undefined {
 	return index === -1 ? undefined : args[index + 1];
 }
 
-test("buildChildRpcPiArgs emits --tools when tools is non-empty and omits it when empty or absent", () => {
+test("buildChildRpcPiArgs emits resolved --tools and represents an empty ceiling with --no-tools", () => {
 	const withTools = buildChildRpcPiArgs({ ...BASE_SPEC, tools: ["read", "grep", "find", "ls"] });
 	assert.equal(flagValue(withTools, "--tools"), "read,grep,find,ls");
 	assert.equal(flagValue(withTools, "--mode"), "rpc");
@@ -53,12 +53,15 @@ test("buildChildRpcPiArgs emits --tools when tools is non-empty and omits it whe
 
 	const omitted = buildChildRpcPiArgs({ ...BASE_SPEC });
 	assert.equal(omitted.includes("--tools"), false);
+	assert.equal(omitted.includes("--no-tools"), false);
 
 	const empty = buildChildRpcPiArgs({ ...BASE_SPEC, tools: [] });
 	assert.equal(empty.includes("--tools"), false);
+	assert.equal(empty.includes("--no-tools"), true);
 
 	const whitespaceOnly = buildChildRpcPiArgs({ ...BASE_SPEC, tools: [" ", ""] });
 	assert.equal(whitespaceOnly.includes("--tools"), false);
+	assert.equal(whitespaceOnly.includes("--no-tools"), true);
 });
 
 test("single subagent run preserves role/tools, passes --tools, and emits enriched lifecycle payloads", async () => {
@@ -132,6 +135,7 @@ test("single subagent run preserves role/tools, passes --tools, and emits enrich
 
 test("plan tasks[] preserve role and tools across launch and retries and emit enriched payloads", async () => {
 	await withHarness({}, async (h) => {
+		const expectedDefaultTools = (h.pi.getActiveTools as () => string[])();
 		const started = await h.call("subagent", {
 			tasks: [
 				{
@@ -161,7 +165,7 @@ test("plan tasks[] preserve role and tools across launch and retries and emit en
 		assert.equal(step1Spec?.role, "explore");
 		assert.deepEqual(step1Spec?.tools, ["read", "grep"]);
 		assert.equal(step2Spec?.role, "coder");
-		assert.equal(step2Spec?.tools, undefined);
+		assert.deepEqual(step2Spec?.tools, expectedDefaultTools, "an omitted list resolves to one explicit loadout");
 
 		const initialRun = (started.details.runs as (RunRecord & { role?: string; tools?: string[] })[])[0]!;
 		assert.equal(initialRun.role, "explore");
@@ -170,7 +174,7 @@ test("plan tasks[] preserve role and tools across launch and retries and emit en
 		assert.equal(flagValue(h.spawnedRpc.at(-1)?.options.args ?? [], "--tools"), "read,grep");
 
 		// Fail attempt 1 so retry launches attempt 2; retry must keep role/tools.
-		await h.failRun(initialRun, { error: "transient failure" });
+		await h.failRun(initialRun);
 		await waitFor(async () => {
 			const runs = await h.readRuns();
 			return runs.filter((r) => r.stepId === "explore-step").length === 2;
@@ -190,13 +194,16 @@ test("plan tasks[] preserve role and tools across launch and retries and emit en
 		retryChild.emitRecord({ type: "tool_execution_end", toolCallId: "t1", toolName: "bash", isError: false });
 		await h.completeRun(retryRun!, { output: "found it" });
 
-		// Wait for coder-step to launch and verify it does NOT emit --tools.
+		// Wait for coder-step to launch and verify its omitted request became the
+		// same explicit default loadout in the run, brief, and child argv.
 		await waitFor(async () => (await h.readRuns()).some((r) => r.stepId === "coder-step"));
 		const coderRun = (await h.readRuns()).find((r) => r.stepId === "coder-step");
 		assert.ok(coderRun);
 		await h.waitForChild(coderRun.id);
 		const coderArgs = h.spawnedRpc.at(-1)?.options.args ?? [];
-		assert.equal(coderArgs.includes("--tools"), false, "step without tools must not emit --tools");
+		assert.deepEqual(coderRun.tools, expectedDefaultTools);
+		assert.deepEqual(coderRun.workerBrief?.grantedTools, expectedDefaultTools);
+		assert.equal(flagValue(coderArgs, "--tools"), expectedDefaultTools.join(","));
 
 		const settledEvents = h.events.filter((e) => e.channel === ORCHESTRATION_EVENTS.runSettled);
 		const retrySettled = settledEvents.find((e) => (e.data as RunSettledPayload).runId === retryRun!.id);
@@ -287,29 +294,36 @@ test("child activity tracker aggregates edit, write, and bash/powershell and ign
 	assert.equal(capped.passedCommands.at(-1)!.command, "cmd-59");
 });
 
-test("single subagent run with modifier tools preserves modifier syntax and omits subagent_ask", async () => {
+test("single subagent run resolves modifier tools into the brief and child loadout", async () => {
 	await withHarness({}, async (h) => {
 		const started = await h.call("subagent", {
 			task: "inspect without write/edit",
 			tools: ["-write", "-edit"],
 		});
 		const run = started.details as unknown as RunRecord & { tools?: string[] };
-		assert.deepEqual(run.tools, ["-write", "-edit"]);
+		assert.ok(run.tools);
+		assert.equal(run.tools.some((tool) => tool.startsWith("+") || tool.startsWith("-")), false);
+		assert.equal(run.tools.includes("write"), false);
+		assert.equal(run.tools.includes("edit"), false);
+		assert.deepEqual(run.workerBrief?.grantedTools, run.tools);
 
 		const spawned = h.spawnedRpc.at(-1);
 		assert.ok(spawned, "child RPC process was spawned");
-		assert.equal(flagValue(spawned.options.args, "--tools"), "-write,-edit");
+		assert.equal(flagValue(spawned.options.args, "--tools"), run.tools.join(","));
 	});
 });
 
 test("single subagent run forwards minimal startup flags, persists trimmed skills, and preserves skills on resume", async () => {
-	await withHarness({}, async (h) => {
+	await withHarness({}, async (h, agentDir) => {
+		const absoluteSkill = path.join(agentDir, "abs", "skills", "review", "SKILL.md");
+		await mkdir(path.dirname(absoluteSkill), { recursive: true });
+		await writeFile(absoluteSkill, "---\nname: review\ndescription: fixture\n---\n", "utf8");
 		const started = await h.call("subagent", {
 			task: "run with skills",
-			skills: [" skills/tdd/SKILL.md ", "", "  ", "/abs/skills/review/SKILL.md", "skills/tdd/SKILL.md"],
+			skills: [" skills/tdd/SKILL.md ", "", "  ", absoluteSkill, "skills/tdd/SKILL.md"],
 		});
 		const run = started.details as unknown as RunRecord & { skills?: string[] };
-		assert.deepEqual(run.skills, ["skills/tdd/SKILL.md", "/abs/skills/review/SKILL.md"]);
+		assert.deepEqual(run.skills, ["skills/tdd/SKILL.md", absoluteSkill]);
 
 		const spawned = h.spawnedRpc.at(-1);
 		assert.ok(spawned, "child RPC process was spawned");
@@ -318,7 +332,7 @@ test("single subagent run forwards minimal startup flags, persists trimmed skill
 		}
 		assert.equal(flagValue(spawned.options.args, "--mode"), "rpc");
 		const skillFlags = spawned.options.args.flatMap((a, i, arr) => (a === "--skill" && arr[i + 1] ? [arr[i + 1]] : []));
-		assert.deepEqual(skillFlags, ["skills/tdd/SKILL.md", "/abs/skills/review/SKILL.md"]);
+		assert.deepEqual(skillFlags, ["skills/tdd/SKILL.md", absoluteSkill]);
 
 		// Finish run with an existing session file, then resume and verify skills persist onto resumed run and args.
 		const sessionFile = path.join(run.runDir, "session", "standalone.jsonl");
@@ -331,12 +345,12 @@ test("single subagent run forwards minimal startup flags, persists trimmed skill
 			message: "continue with same skills",
 		});
 		const resumedRun = resumed.details as unknown as RunRecord & { skills?: string[] };
-		assert.deepEqual(resumedRun.skills, ["skills/tdd/SKILL.md", "/abs/skills/review/SKILL.md"]);
+		assert.deepEqual(resumedRun.skills, ["skills/tdd/SKILL.md", absoluteSkill]);
 
 		const resumedSpawned = h.spawnedRpc.at(-1);
 		assert.ok(resumedSpawned, "resumed child RPC process was spawned");
 		const resumedSkills = resumedSpawned.options.args.flatMap((a, i, arr) => (a === "--skill" && arr[i + 1] ? [arr[i + 1]] : []));
-		assert.deepEqual(resumedSkills, ["skills/tdd/SKILL.md", "/abs/skills/review/SKILL.md"]);
+		assert.deepEqual(resumedSkills, ["skills/tdd/SKILL.md", absoluteSkill]);
 	});
 });
 
@@ -364,7 +378,7 @@ test("plan tasks[] preserve skills across launch and retries", async () => {
 		const skillFlagsOf = (args: string[]) => args.flatMap((a, i, arr) => (a === "--skill" && arr[i + 1] ? [arr[i + 1]] : []));
 		assert.deepEqual(skillFlagsOf(h.spawnedRpc.at(-1)?.options.args ?? []), ["skills/tdd/SKILL.md"]);
 
-		await h.failRun(initialRun, { error: "retry me" });
+		await h.failRun(initialRun);
 		await waitFor(async () => {
 			const runs = await h.readRuns();
 			return runs.filter((r) => r.stepId === "skill-step").length === 2;

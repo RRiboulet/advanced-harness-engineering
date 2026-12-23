@@ -1,11 +1,11 @@
-// The advisor: one bounded second opinion, delivered as a prompt section.
+// The advisor: one bounded second opinion, delivered as a context delta.
 //
 // Two halves, matching the module. The pure half pins the rules that decide
 // whether a consultation happens — the trigger, the cooldown, the budget, the
 // credential refusal — and the digest's bounds and exclusions. The factory half
 // drives the real wiring through `fake-pi.ts` and pins what the acceptance
 // criteria ask for and a unit test can see: exactly one call per trigger, the
-// verdict as an additive `sections.advisor`, an unchanged model and thinking
+// verdict as an additive context delta, an unchanged model and thinking
 // level, an unchanged `systemPrompt`, the refusal surfaced with the provider's
 // name, and the usage reaching the session's accounting.
 //
@@ -32,6 +32,7 @@ import {
 	loopTriggerKey,
 	readAdvisorState,
 	redactSecrets,
+	toPiUsage,
 	MAX_ADVISOR_DIGEST_BYTES,
 	MAX_ADVISOR_VERDICT_CHARS,
 	type AdvisorConfig,
@@ -54,6 +55,8 @@ import {
 	type GateVerdict,
 } from "../../orchestrator/gate.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
+import { invocationLabel } from "../../orchestrator/loop.ts";
+import { CONTEXT_DELTA_MESSAGE_TYPE, type ContextDelta } from "../../orchestrator/context-delta.ts";
 import type { OrchestratorRole } from "../../orchestrator/role.ts";
 import { createFakeHost } from "./fake-pi.ts";
 import { withEnv } from "./helpers.ts";
@@ -158,6 +161,7 @@ function fakeRegistry(options: {
 	failModels?: string[];
 	/** Model ids whose completion returns an error message, which may still carry usage. */
 	errorModels?: string[];
+	errorMessage?: string;
 	/** Per-model usage, for a failed primary that reports what it spent. */
 	usageByModel?: Record<string, Record<string, unknown>>;
 	stopReason?: string;
@@ -183,7 +187,7 @@ function fakeRegistry(options: {
 					model: model.id,
 					usage: options.usageByModel?.[model.id] ?? options.usage ?? undefined,
 					stopReason: "error",
-					errorMessage: `provider ${model.provider} refused`,
+					errorMessage: options.errorMessage ?? `provider ${model.provider} refused`,
 					timestamp: Date.now(),
 				};
 			}
@@ -264,6 +268,21 @@ function startHost(options: HostOptions = {}) {
 	// without mutating this process's environment after load.
 	orchestratorExtension(host.pi, { role: options.role });
 	return host;
+}
+
+function advisorDeliveries(host: ReturnType<typeof createFakeHost>) {
+	return host.messages.flatMap((entry) => {
+		if (entry.message.customType !== CONTEXT_DELTA_MESSAGE_TYPE) return [];
+		const delta = (entry.message.details as { delta?: ContextDelta } | undefined)?.delta;
+		if (delta?.kind !== "progress") return [];
+		const payload = delta.payload as { source?: unknown; text?: unknown };
+		if (payload.source !== "advisor") return [];
+		return [{ entry, delta, text: String(payload.text ?? "") }];
+	});
+}
+
+function advisorEntries(host: ReturnType<typeof createFakeHost>) {
+	return host.appended.filter((entry) => entry.customType === ADVISOR_ENTRY_TYPE);
 }
 
 // --- Configuration ----------------------------------------------------------
@@ -692,6 +711,30 @@ test("consultAdvisor bounds the verdict it keeps", async () => {
 	assert.equal(call.verdict?.length, MAX_ADVISOR_VERDICT_CHARS);
 });
 
+test("consultAdvisor redacts provider verdicts before truncation and redacts provider errors", async () => {
+	const token = "sk-proj-AbCdEf0123456789GhIjKlMnOpQrSt";
+	const digest = { text: "d", bytes: 1, truncated: false };
+	const crossing = fakeRegistry({
+		answer: `${"v".repeat(MAX_ADVISOR_VERDICT_CHARS - 16)} ${token} trailing`,
+	});
+	const verdict = await consultAdvisor({ registry: crossing.registry, config: config(), digest, env: {} });
+	assert.equal(verdict.status, "ok");
+	assert.equal(verdict.verdict?.length, MAX_ADVISOR_VERDICT_CHARS);
+	assert.doesNotMatch(verdict.verdict ?? "", /sk-proj-/u, "a cut through a key must not retain its prefix");
+	assert.match(verdict.verdict ?? "", /\[redacted\]/u);
+
+	const registries = [
+		fakeRegistry({ fail: new Error(`Authorization: Bearer ${token}`) }).registry,
+		fakeRegistry({ errorModels: [MODEL], errorMessage: `Authorization: Bearer ${token}` }).registry,
+	];
+	for (const registry of registries) {
+		const failed = await consultAdvisor({ registry, config: config(), digest, env: {} });
+		assert.equal(failed.status, "error");
+		assert.doesNotMatch(failed.reason, /sk-proj-/u);
+		assert.match(failed.reason, /\[redacted\]/u);
+	}
+});
+
 test("consultAdvisor reports an in-band provider error instead of an empty verdict", async () => {
 	// A thrown error is not the only failure shape: a provider can answer with
 	// `stopReason: "error"` and no text. Turning that into "empty"/"ok" would hide it.
@@ -725,11 +768,49 @@ test("consultAdvisor makes one completion, returns the verdict and its usage", a
 	assert.equal(calls.length, 1);
 	assert.equal(call.status, "ok");
 	assert.equal(call.verdict, "Root cause: wrong command.\nNext step: run the right one.");
-	assert.deepEqual(call.usage, { input: 120, output: 40, cacheRead: 0, cacheWrite: 0, totalTokens: 160, cost: 0.002 });
+	assert.deepEqual(call.usage, {
+		input: 120,
+		output: 40,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 160,
+		cost: 0.002,
+		promptTokens: 120,
+		cacheHitRate: 0,
+		incomplete: false,
+		warnings: [],
+	});
 	const sent = calls[0]!.context as { systemPrompt: string; messages: { content: { text: string }[] }[] };
 	assert.match(sent.systemPrompt, /second opinion/);
 	assert.equal(sent.messages[0]?.content[0]?.text, digest.text);
 	assert.equal(calls[0]?.options.timeoutMs, DEFAULT_ADVISOR_TIMEOUT_MS);
+});
+
+test("a called advisor with no provider usage records explicit unknowns instead of dropping accounting", async () => {
+	const { registry, calls } = fakeRegistry({ usage: null });
+	const digest = buildAdvisorDigest({
+		trigger: { kind: "loop-block", key: "k", summary: "a loop" },
+		gate: null,
+		loop: null,
+		goal: null,
+		openTodos: [],
+		edits: null,
+	});
+	const call = await consultAdvisor({ registry, config: config(), digest, env: {} });
+	assert.equal(calls.length, 1);
+	assert.equal(call.called, true);
+	assert.ok(call.usage, "a billed call with missing telemetry remains visible as incomplete");
+	assert.equal(call.usage.input, null);
+	assert.equal(call.usage.output, null);
+	assert.equal(call.usage.cacheRead, null);
+	assert.equal(call.usage.cacheWrite, null);
+	assert.equal(call.usage.totalTokens, null);
+	assert.equal(call.usage.cost, null);
+	assert.equal(call.usage.promptTokens, null);
+	assert.equal(call.usage.cacheHitRate, null);
+	assert.equal(call.usage.incomplete, true);
+	assert.match(call.usage.warnings?.join("\n") ?? "", /no usage|missing|incomplete/i);
+	assert.throws(() => toPiUsage(call.usage!), /incomplete|unknown/i);
 });
 
 test("with no credentials the provider is not called and the reason names it", async () => {
@@ -884,7 +965,7 @@ test("a fallback that also fails is one record, naming the fallback and keeping 
 
 // --- The factory ------------------------------------------------------------
 
-test("with no advisor configured, no consultation is made and no section is injected", async () => {
+test("with no advisor configured, no consultation is made and no advisor delta is injected", async () => {
 	await withTempDir(async (cwd) => {
 		const { registry, calls } = fakeRegistry();
 		const host = startHost({ cwd, branch: [loopBlock(1)], registry });
@@ -893,11 +974,12 @@ test("with no advisor configured, no consultation is made and no section is inje
 		await host.fire("before_agent_start", event);
 		assert.equal(calls.length, 0);
 		assert.equal(event.systemPromptOptions.sections[ADVISOR_SECTION], undefined);
-		assert.deepEqual(host.appended, []);
+		assert.equal(advisorEntries(host).length, 0);
+		assert.equal(advisorDeliveries(host).length, 0);
 	});
 });
 
-test("a configured trigger makes exactly one consultation and injects the verdict as an additive section", async () => {
+test("a configured trigger makes exactly one consultation and injects the verdict as an additive delta", async () => {
 	await withTempDir(async (cwd) => {
 		await writeConfig(cwd, { provider: PROVIDER, model: MODEL });
 		const { registry, calls } = fakeRegistry();
@@ -915,11 +997,14 @@ test("a configured trigger makes exactly one consultation and injects the verdic
 			"nothing replaces the system prompt",
 		);
 		assert.equal(event.systemPrompt, "BASE PROMPT", "the system prompt is untouched");
-		assert.deepEqual(event.systemPromptOptions.sections.base, "the base section", "every other section is identical");
-		assert.match(event.systemPromptOptions.sections[ADVISOR_SECTION] ?? "", /Root cause: it is retrying the wrong command\./);
-		assert.match(event.systemPromptOptions.sections[ADVISOR_SECTION] ?? "", new RegExp(`${PROVIDER}/${MODEL}`));
+		assert.deepEqual(event.systemPromptOptions.sections, { base: "the base section" }, "every prompt section is identical");
+		const deliveries = advisorDeliveries(host);
+		assert.equal(deliveries.length, 1);
+		assert.match(deliveries[0]!.text, /Root cause: it is retrying the wrong command\./);
+		assert.match(deliveries[0]!.text, new RegExp(`${PROVIDER}/${MODEL}`));
+		assert.equal(deliveries[0]!.entry.message.display, false);
 
-		const entry = host.appended.find((candidate) => candidate.customType === ADVISOR_ENTRY_TYPE);
+		const entry = advisorEntries(host)[0];
 		assert.ok(entry, "the consultation is auditable in the session");
 		const record = entry.data as AdvisorRecord;
 		assert.equal(record.trigger.key, gateTriggerKey({ blockedBy: ["todos"] } as GateVerdict));
@@ -942,6 +1027,69 @@ test("a configured trigger makes exactly one consultation and injects the verdic
 	});
 });
 
+test("advisor records, progress delivery, and notices redact provider credentials end to end", async () => {
+	await withTempDir(async (cwd) => {
+		const token = "sk-proj-AbCdEf0123456789GhIjKlMnOpQrSt";
+		const arbitraryWarning = "SYNTHETIC_PROVIDER_WARNING";
+		const usage = {
+			input: 120,
+			output: 40,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 160,
+			cost: 0.002,
+			warnings: [`Authorization: Bearer ${token}`, arbitraryWarning],
+		};
+		const scenarios = [
+			{
+				name: "verdict",
+				registry: fakeRegistry({
+					answer: `${"v".repeat(MAX_ADVISOR_VERDICT_CHARS - 16)} ${token} trailing`,
+					usage,
+				}).registry,
+				status: "ok",
+			},
+			{
+				name: "thrown",
+				registry: fakeRegistry({ fail: new Error(`Authorization: Bearer ${token}`) }).registry,
+				status: "error",
+			},
+			{
+				name: "in-band",
+				registry: fakeRegistry({
+					errorModels: [MODEL],
+					errorMessage: `Authorization: Bearer ${token}`,
+					usage,
+				}).registry,
+				status: "error",
+			},
+		];
+		for (const scenario of scenarios) {
+			const dir = path.join(cwd, scenario.name);
+			await writeConfig(dir, { provider: PROVIDER, model: MODEL });
+			const host = startHost({ cwd: dir, branch: [loopBlock(1)], registry: scenario.registry });
+			await host.fire("session_start", {});
+			await host.fire("before_agent_start", promptEvent());
+
+			const record = advisorEntries(host)[0]?.data as AdvisorRecord;
+			assert.equal(record.status, scenario.status, scenario.name);
+			const persisted = JSON.stringify({ messages: host.messages, appended: host.appended });
+			assert.ok(!/sk-proj-/u.test(persisted), `${scenario.name} retained a credential prefix`);
+			assert.doesNotMatch(persisted, /SYNTHETIC_PROVIDER_WARNING/u, `${scenario.name} persisted an arbitrary provider warning`);
+			assert.match(persisted, /\[redacted\]/u, scenario.name);
+			if (scenario.name !== "thrown") {
+				assert.deepEqual(record.usage?.warnings, [], `${scenario.name} keeps only internally generated usage warnings`);
+			}
+			if (scenario.status === "ok") assert.equal(advisorDeliveries(host).length, 1, scenario.name);
+			else assert.match(
+				String(host.messages.find((entry) => entry.message.customType === "orchestrator-advisor-notice")?.message.content ?? ""),
+				/\[redacted\]/u,
+				scenario.name,
+			);
+		}
+	});
+});
+
 test("advisor consultation skips pi.appendUsage gracefully when absent on minimal stub", async () => {
 	await withTempDir(async (cwd) => {
 		await writeConfig(cwd, { provider: PROVIDER, model: MODEL });
@@ -960,7 +1108,8 @@ test("advisor consultation skips pi.appendUsage gracefully when absent on minima
 		await host.fire("before_agent_start", event);
 
 		assert.equal(host.usageEntries.length, 0);
-		assert.ok(event.systemPromptOptions.sections[ADVISOR_SECTION], "consultation still completes without pi.appendUsage");
+		assert.equal(advisorDeliveries(host).length, 1, "consultation still completes without pi.appendUsage");
+		assert.match(advisorDeliveries(host)[0]!.text, /Root cause/);
 	});
 });
 
@@ -996,6 +1145,7 @@ test("the same trigger is not consulted twice: the answered key is reconstructed
 		await resumed.fire("before_agent_start", event);
 		assert.equal(calls.length, 0, "an answered trigger does not buy a second opinion");
 		assert.equal(event.systemPromptOptions.sections[ADVISOR_SECTION], undefined);
+		assert.equal(advisorDeliveries(resumed).length, 0, "historical verdicts are not replayed into a new context");
 	});
 });
 
@@ -1042,6 +1192,7 @@ test("a missing credential makes no call, and the reason is surfaced naming the 
 
 			assert.equal(calls.length, 0);
 			assert.equal(event.systemPromptOptions.sections[ADVISOR_SECTION], undefined, "no verdict to inject");
+			assert.equal(advisorDeliveries(host).length, 0);
 			const notice = host.messages.find((message) => message.message.customType === "orchestrator-advisor-notice");
 			assert.ok(notice, "a refusal is not a silent skip");
 			assert.match(String(notice.message.content), /no credentials for provider "nowhere"/);
@@ -1052,7 +1203,7 @@ test("a missing credential makes no call, and the reason is surfaced naming the 
 	});
 });
 
-test("an untrusted project ignores the advisor key: no call, no entry, no section", async () => {
+test("an untrusted project ignores the advisor key: no call, no entry, no delta", async () => {
 	await withTempDir(async (cwd) => {
 		await writeConfig(cwd, { provider: PROVIDER, model: MODEL });
 		const { registry, calls } = fakeRegistry();
@@ -1061,7 +1212,8 @@ test("an untrusted project ignores the advisor key: no call, no entry, no sectio
 		const event = promptEvent();
 		await host.fire("before_agent_start", event);
 		assert.equal(calls.length, 0, "a committed file cannot spend the user's tokens in an untrusted clone");
-		assert.deepEqual(host.appended, []);
+		assert.equal(advisorEntries(host).length, 0);
+		assert.equal(advisorDeliveries(host).length, 0);
 		assert.equal(event.systemPromptOptions.sections[ADVISOR_SECTION], undefined);
 	});
 });
@@ -1074,13 +1226,13 @@ test("a delegated child consults nothing, exactly like the gate", async () => {
 		await host.fire("session_start", {});
 		await host.fire("before_agent_start", promptEvent());
 		assert.equal(calls.length, 0);
-		assert.deepEqual(host.appended, []);
+		assert.equal(advisorEntries(host).length, 0);
+		assert.equal(advisorDeliveries(host).length, 0);
 	});
 });
 
-test("a host with no prompt sections records the verdict and says it was not attached", async () => {
-	// The only delivery channel is a section. A host that offers none must not swallow
-	// the verdict silently: it is recorded, and a notice says it was not attached.
+test("a host with no prompt sections still records and delivers the verdict as a delta", async () => {
+	// Context deltas do not depend on mutable system-prompt sections.
 	await withTempDir(async (dir) => {
 		await writeConfig(dir, { provider: PROVIDER, model: MODEL });
 		const { registry } = fakeRegistry({ answer: "try the other command" });
@@ -1092,8 +1244,9 @@ test("a host with no prompt sections records the verdict and says it was not att
 			systemPrompt: "BASE",
 		});
 		const notice = host.messages.find((entry) => entry.message.customType === "orchestrator-advisor-notice");
-		assert.ok(notice, "the verdict must not be dropped silently");
-		assert.match(String(notice?.message.content), /no prompt sections/);
+		assert.equal(notice, undefined, "delta delivery needs no legacy section warning");
+		assert.equal(advisorEntries(host).length, 1);
+		assert.match(advisorDeliveries(host)[0]?.text ?? "", /try the other command/);
 	});
 });
 
@@ -1163,7 +1316,75 @@ test("a credential in a kept digest field is redacted in the request and in the 
 		await verbatimHost.fire("session_start", {});
 		await verbatimHost.fire("before_agent_start", promptEvent());
 		const verbatimSent = verbatim.calls[0]!.context as { messages: { content: { text: string }[] }[] };
-		assert.match(verbatimSent.messages[0]!.content[0]!.text, new RegExp(token), "redact: false is honoured end to end");
+		assert.match(verbatimSent.messages[0]!.content[0]!.text, new RegExp(token), "redact: false is honoured for the advisor request");
+		assert.doesNotMatch(
+			JSON.stringify(verbatimHost.messages),
+			new RegExp(token),
+			"the context-delta last-mile redactor still keeps secrets out of model-facing deltas",
+		);
+	});
+});
+
+test("review 2: a shell-continued credential is absent from trigger metadata, progress, request, and audit", async () => {
+	await withTempDir(async (cwd) => {
+		await writeConfig(cwd, { provider: PROVIDER, model: MODEL });
+		const invocation = "export SECRET_KEY='a'\\\nSYNTHETIC_CONTINUED";
+		const { registry, calls } = fakeRegistry();
+		const host = startHost({ cwd, branch: [loopBlock(1, { invocation })], registry });
+		await host.fire("session_start", {});
+		await host.fire("before_agent_start", promptEvent());
+
+		assert.equal(calls.length, 1);
+		assert.equal(advisorDeliveries(host).length, 1);
+		const record = advisorEntries(host)[0]?.data as AdvisorRecord;
+		assert.match(record.trigger.key, /\[redacted\]/u);
+		assert.match(record.trigger.summary, /\[redacted\]/u);
+		for (const persisted of [JSON.stringify(calls), JSON.stringify(host.messages), JSON.stringify(host.appended)]) {
+			assert.doesNotMatch(persisted, /SYNTHETIC_CONTINUED/u);
+		}
+
+		// Older raw entries are sanitized when read, and their redacted consumed key
+		// still deduplicates the same credential-bearing loop after a resume.
+		const historical = readAdvisorState([
+			custom(ADVISOR_ENTRY_TYPE, {
+				...record,
+				trigger: { kind: "loop-block", key: `loop:bash|${invocation}|repeated-failure`, summary: invocation },
+			}),
+		]);
+		assert.doesNotMatch(JSON.stringify(historical), /SYNTHETIC_CONTINUED/u);
+		assert.equal(
+			detectAdvisorTrigger({ branch: [loopBlock(1, { invocation })], config: config(), consumedKeys: historical.consumedKeys }),
+			null,
+		);
+	});
+});
+
+test("review 3: encoded credentials stay redacted when invocation evidence is truncated", async () => {
+	await withTempDir(async (cwd) => {
+		await writeConfig(cwd, { provider: PROVIDER, model: MODEL });
+		const original = String.raw`curl --data "{\"pass\\u0077ord\":\"SYNTHETIC_UNICODE\",\"safe\":\"keep\"}"`;
+		const command = original.replace("keep", `keep${"x".repeat(180)}`);
+		const cases = [
+			["fresh loop label", invocationLabel("bash", { command })],
+			["historical raw invocation", command],
+		] as const;
+
+		for (const [label, invocation] of cases) {
+			const { registry, calls } = fakeRegistry();
+			const host = startHost({ cwd, branch: [loopBlock(1, { invocation })], registry });
+			await host.fire("session_start", {});
+			await host.fire("before_agent_start", promptEvent());
+
+			assert.equal(calls.length, 1, label);
+			assert.equal(advisorDeliveries(host).length, 1, label);
+			const record = advisorEntries(host)[0]?.data as AdvisorRecord;
+			assert.match(record.trigger.key, /\[redacted\]/u, label);
+			assert.match(record.trigger.summary, /\[redacted\]/u, label);
+			assert.match(record.digest.text, /\[redacted\]/u, label);
+			for (const persisted of [JSON.stringify(calls), JSON.stringify(host.messages), JSON.stringify(host.appended)]) {
+				assert.doesNotMatch(persisted, /SYNTHETIC_UNICODE/u, label);
+			}
+		}
 	});
 });
 
@@ -1194,17 +1415,20 @@ test("when the primary fails the fallback answers, the record names it, and one 
 		assert.deepEqual(record.model, { provider: "backup", model: "backup-model" }, "the record names the model that answered");
 		assert.deepEqual(record.fallbackFrom, { provider: PROVIDER, model: MODEL });
 		assert.match(record.verdict ?? "", /the fallback saw the wrong command/);
-		assert.match(event.systemPromptOptions.sections[ADVISOR_SECTION] ?? "", /backup\/backup-model/);
+		assert.match(advisorDeliveries(host)[0]?.text ?? "", /backup\/backup-model/);
+		assert.equal(event.systemPromptOptions.sections[ADVISOR_SECTION], undefined);
 
 		// One attempt: the branch that holds the record is out of a budget of one.
 		const state = readAdvisorState([custom(ADVISOR_ENTRY_TYPE, record)]);
 		assert.equal(state.attempts, 1);
 		assert.equal(advisorSkipReason({ state, config: config({ budget: 1 }), now: Date.now() }), "budget");
 
-		// And the answering model is the one billed.
-		assert.equal(host.usageEntries.length, 1);
-		assert.equal(host.usageEntries[0]?.provider, "backup");
-		assert.equal(host.usageEntries[0]?.model, "backup-model");
+		// The primary threw before reporting usage, so the summed accounting is
+		// explicitly incomplete. Pi's numeric-only appendUsage must not turn the
+		// missing primary buckets into real-looking zeroes.
+		assert.equal(record.usage?.incomplete, true);
+		assert.equal(record.usage?.input, null);
+		assert.equal(host.usageEntries.length, 0);
 	});
 });
 

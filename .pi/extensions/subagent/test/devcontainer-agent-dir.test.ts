@@ -66,6 +66,13 @@ test("the per-container agent dir is spelled out in devcontainer.json only", () 
 	);
 });
 
+test("the devcontainer service runs an init to reap orphaned processes", () => {
+	const compose = read(".devcontainer/docker-compose.yml");
+	const services = compose.split(/^services:$/mu)[1]?.split(/^\S/mu)[0] ?? "";
+	const devcontainer = services.split(/^  devcontainer:$/mu)[1]?.split(/^  \S/mu)[0] ?? "";
+	assert.match(devcontainer, /^    init: true$/mu, "sleep infinity cannot reap orphaned processes as PID 1");
+});
+
 test("the devcontainer keeps a private pi volume and installs no package", () => {
 	const compose = read(".devcontainer/docker-compose.yml");
 	assert.match(compose, /name: advanced-harness-engineering-pi-config/u);

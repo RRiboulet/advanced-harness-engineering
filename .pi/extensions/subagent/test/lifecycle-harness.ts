@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 
-import { createSubagentExtension, type RunRecord } from "../index.ts";
+import { createSubagentExtension, type RunRecord, type SubagentExtensionDeps } from "../index.ts";
 import type { PlanRecord } from "../plan.ts";
 import type { RpcChildProcess, SpawnRpcOptions } from "../rpc-supervisor.ts";
 import { waitFor, withEnv, withTempAgentDir } from "./helpers.ts";
@@ -144,6 +144,8 @@ export interface HarnessOptions {
 	sessionManager?: "liveBranch";
 	/** Optional custom spawnRpc hook; if it returns a child, that child is used. */
 	onSpawnRpc?: (options: SpawnRpcOptions, defaultChild: FakeRpcChild, runId?: string) => RpcChildProcess | void;
+	/** Optional production collaborators, such as a fixture skill registry. */
+	extensionDeps?: SubagentExtensionDeps;
 }
 
 function extractRunIdFromArgs(args: string[]): string | undefined {
@@ -424,7 +426,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 			PI_SUBAGENT_TOOL_STALL_SECONDS: options.toolStallSeconds,
 		},
 		async () => {
-			createSubagentExtension({ spawnRpc })(pi as never);
+			createSubagentExtension({ ...options.extensionDeps, spawnRpc })(pi as never);
 			await fire("session_start");
 		},
 	);

@@ -8,7 +8,7 @@ import { scanAgentDir, scanSession, skillsInToolCall } from "./skills.mjs";
 
 test("skillsInToolCall detects standard read/edit/write path", () => {
   assert.deepEqual(
-    skillsInToolCall({ name: "read", arguments: { path: "/home/dev/.pi/skills/tdd/SKILL.md" } }),
+    skillsInToolCall({ name: "read", arguments: { path: "/home/example/.pi/skills/tdd/SKILL.md" } }),
     ["tdd"],
   );
   assert.deepEqual(

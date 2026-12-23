@@ -257,7 +257,7 @@ test("a retried step stops at its cap and the attempts stay visible in plan stat
 		assert.equal(step(plan, "flaky").attempts, 1);
 		assert.equal(step(plan, "flaky").retries, 1);
 
-		await h.failRun(first, { error: "first failure" });
+		await h.failRun(first);
 		const retried = await waitForPlan(h, (candidate) => step(candidate, "flaky").runIds.length === 2, "the step was never retried");
 		const secondId = step(retried, "flaky").runIds[1];
 		assert.notEqual(secondId, first.id, "a retry is a new run, with its own report and usage");
@@ -266,7 +266,7 @@ test("a retried step stops at its cap and the attempts stay visible in plan stat
 
 		const second = (await readRunsOrEmpty(h)).find((run) => run.id === secondId);
 		assert.ok(second);
-		await h.failRun(second, { error: "second failure" });
+		await h.failRun(second);
 		const capped = await waitForPlan(h, (candidate) => candidate.status === "failed", "the retry cap never stopped the step");
 		const finalStep = step(capped, "flaky");
 		assert.equal(finalStep.status, "failed");

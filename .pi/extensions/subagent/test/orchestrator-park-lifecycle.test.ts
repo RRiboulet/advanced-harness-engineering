@@ -14,11 +14,12 @@ import * as path from "node:path";
 import { test } from "node:test";
 
 import { gateConfigPath } from "../../orchestrator/config.ts";
+import { ORCHESTRATION_EVENTS, type RunSettledPayload } from "../../orchestrator/events.ts";
 import { GATE_ENTRY_TYPE, type GateVerdict } from "../../orchestrator/gate.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
 import type { RunRecord } from "../index.ts";
-import { withEnv } from "./helpers.ts";
-import { withHarness } from "./lifecycle-harness.ts";
+import { waitFor, withEnv } from "./helpers.ts";
+import { waitForCompletionMessage, withHarness } from "./lifecycle-harness.ts";
 
 async function withGateProject<T>(block: Record<string, unknown>, fn: (cwd: string) => Promise<T>): Promise<T> {
 	const cwd = await mkdtemp(path.join(tmpdir(), "orchestrator-park-lifecycle-"));
@@ -274,6 +275,7 @@ test("parked parent + last live run completes normally while idle: single orches
 			assert.equal(h.messages.length, 0);
 
 			await h.completeRun(run, { output: "final parked answer" });
+			await waitForCompletionMessage(h);
 
 			const resumeMessages = h.messages.filter((m) => m.message.customType === "orchestrator-resume");
 			const resultMessages = h.messages.filter((m) => m.message.customType === "subagent-result");
@@ -305,6 +307,7 @@ test("unparked parent + run completes normally while idle: subagent-result still
 
 			// Parent never parked (no agent_before_settle).
 			await h.completeRun(run, { output: "unparked answer" });
+			await waitForCompletionMessage(h);
 
 			const resumeMessages = h.messages.filter((m) => m.message.customType === "orchestrator-resume");
 			const resultMessages = h.messages.filter((m) => m.message.customType === "subagent-result");
@@ -335,6 +338,10 @@ test("parked parent + two live runs: run 1 finishes while run 2 runs, then run 2
 			assert.equal(parked.liveRuns?.length, 2);
 
 			await h.completeRun(run1, { output: "first answer" });
+			// Check for a premature wake only after the orchestrator has seen run 1 settle.
+			await waitFor(() => h.events.some(
+				(ev) => ev.channel === ORCHESTRATION_EVENTS.runSettled && (ev.data as RunSettledPayload).runId === run1.id,
+			));
 			assert.equal(
 				h.messages.filter((m) => m.message.customType === "orchestrator-resume").length,
 				0,
@@ -342,6 +349,7 @@ test("parked parent + two live runs: run 1 finishes while run 2 runs, then run 2
 			);
 
 			await h.completeRun(run2, { output: "second answer" });
+			await waitForCompletionMessage(h);
 			const resumeMessages = h.messages.filter((m) => m.message.customType === "orchestrator-resume");
 			assert.equal(resumeMessages.length, 1, "orchestrator must wake once when run 2 finishes");
 			assert.match(String(resumeMessages[0]?.message.content), new RegExp(run1.id));

@@ -30,6 +30,7 @@ import {
 } from "../../orchestrator/events.ts";
 import { GATE_ENTRY_TYPE, GATE_OVERRIDE_TOOL, type GateVerdict } from "../../orchestrator/gate.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
+import { CONTEXT_DELTA_MESSAGE_TYPE, type ContextDelta } from "../../orchestrator/context-delta.ts";
 import reviewExtension from "../../review.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
 import { waitFor, withEnv } from "./helpers.ts";
@@ -111,6 +112,27 @@ type BeforeAgentStartReturn =
 			systemPrompt?: string;
 	  }
 	| undefined;
+
+interface ModeDeltaPayload {
+	section: string | null;
+	directive: string | null;
+	discovery?: { count: number; budget: number };
+}
+
+function modeDeliveries(host: FakeHost) {
+	return host.messages.flatMap((entry) => {
+		if (entry.message.customType !== CONTEXT_DELTA_MESSAGE_TYPE) return [];
+		const delta = (entry.message.details as { delta?: ContextDelta } | undefined)?.delta;
+		if (delta?.kind !== "mode") return [];
+		return [{ entry, delta, payload: delta.payload as ModeDeltaPayload }];
+	});
+}
+
+function lastModeDelivery(host: FakeHost) {
+	const delivery = modeDeliveries(host).at(-1);
+	assert.ok(delivery, "expected a mode context delta");
+	return delivery;
+}
 
 async function startPrompt(
 	host: FakeHost,
@@ -386,11 +408,11 @@ test("RB-7: nested codemode subagent enforces mandatory role/fork gating and app
 		assert.equal(forkBlocked?.block, true);
 		assert.match(forkBlocked?.reason ?? "", /fork/i);
 
-		// Nested subagent with role: "explore" patches provider/model/thinking/tools in-place
+		// Nested subagent with role: "explore" inherits the model and patches thinking/tools in-place
 		const exploreInput: Record<string, unknown> = { role: "explore", task: "search routes" };
 		assert.equal(await host.fire("tool_call", nestedCall("cm-s", 3, "subagent", exploreInput)), undefined);
-		assert.equal(exploreInput.provider, "example");
-		assert.equal(exploreInput.model, "fast-model");
+		assert.equal(exploreInput.provider, undefined);
+		assert.equal(exploreInput.model, undefined);
 		assert.equal(exploreInput.thinking, "medium");
 		assert.deepEqual(exploreInput.tools, ["read", "grep", "find", "ls", "bash"]);
 
@@ -403,11 +425,11 @@ test("RB-7: nested codemode subagent enforces mandatory role/fork gating and app
 		};
 		assert.equal(await host.fire("tool_call", nestedCall("cm-s", 4, "subagent", fanoutInput)), undefined);
 		const steps = fanoutInput.tasks as Record<string, unknown>[];
-		assert.equal(steps[0]?.provider, "example");
-		assert.equal(steps[0]?.model, "fast-model");
+		assert.equal(steps[0]?.provider, undefined);
+		assert.equal(steps[0]?.model, undefined);
 		assert.equal(steps[0]?.thinking, "low");
-		assert.equal(steps[1]?.provider, "example");
-		assert.equal(steps[1]?.model, "coding-model");
+		assert.equal(steps[1]?.provider, undefined);
+		assert.equal(steps[1]?.model, undefined);
 		assert.equal(steps[1]?.thinking, "high");
 	});
 });
@@ -434,7 +456,7 @@ test("RB-7: orchestrator_override stays registered with exposure='codemode' unde
 		);
 
 		// Calling orchestrator_override (as codemode script would) allows one nested git commit
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "override nested commit gate" });
+		await host.fire("input", { text: "/gate override override nested commit gate", source: "interactive" });
 		assert.equal(
 			await host.fire("tool_call", nestedCall("cm-o", 3, "bash", { command: "git commit -m 'wip'" })),
 			undefined,
@@ -611,7 +633,7 @@ test("RB-8: explicit waitForSubagents: false settlement with live workers blocks
 		assert.match(gateMsg.content ?? "", /subagent_wait|subagent_status/);
 
 		// Override skips the live-run block once
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "intentionally leave background worker running" });
+		await host.fire("input", { text: "/gate override intentionally leave background worker running", source: "interactive" });
 		const overridden = await fireBoundary(host);
 		assert.notEqual(overridden.continue, true);
 
@@ -921,7 +943,7 @@ test("Ticket #05: !direct and orchestrator_override suppress parking/wake when w
 			status: "running",
 			at: Date.now(),
 		});
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "intentionally settle without waiting" });
+		await host.fire("input", { text: "/gate override intentionally settle without waiting", source: "interactive" });
 
 		const overrideBoundary = await fireBoundary(host);
 		assert.notEqual(overrideBoundary.continue, true);
@@ -967,9 +989,7 @@ test("orchestrator_override is not double-consumed between openTodos settle gate
 					at: Date.now(),
 				});
 
-				await host.callTool(GATE_OVERRIDE_TOOL, {
-					reason: "intentionally settle despite open todo and live run",
-				});
+				await host.fire("input", { text: "/gate override intentionally settle despite open todo and live run", source: "interactive" });
 
 				const boundary = await fireBoundary(host);
 				assert.notEqual(
@@ -1016,28 +1036,34 @@ test("orchestrator_override is not double-consumed between openTodos settle gate
 
 // --- Ticket #06: Full persona, missing-sections warning, hide/restore write ---
 
-test("Ticket 06 (RB-4): before_agent_start injects full persona in cache-stable sections.delegation, returns per-turn directive message, and emits a one-time warning when sections is unavailable", async () => {
+test("Ticket 06 (RB-4): before_agent_start appends the full persona and per-turn directive as mode deltas without rewriting prompt sections", async () => {
 	await withIsolatedRuntimeEnv(async (cwd) => {
 		const host = await startRuntimeHost(cwd);
 
 		const sections: Record<string, string> = {};
 		const secRes = await startPrompt(host, "Audit auth flow for XSS vulnerabilities", sections);
-		assert.match(sections[DELEGATION_SECTION] ?? "", /Pragmatic Orchestrator/);
-		assert.doesNotMatch(sections[DELEGATION_SECTION] ?? "", /^Mode:/m);
-		assert.equal(secRes?.message?.customType, DELEGATION_TURN_MESSAGE_TYPE);
-		assert.equal(secRes?.message?.display, false);
-		assert.match(secRes?.message?.content ?? "", /Mode: security \(direct discovery budget: 4\)\./);
+		const security = lastModeDelivery(host);
+		assert.equal(secRes, undefined);
+		assert.deepEqual(sections, {}, "the original prompt prefix is not mutated");
+		assert.equal(security.entry.message.customType, CONTEXT_DELTA_MESSAGE_TYPE);
+		assert.equal(security.entry.message.display, false);
+		assert.match(security.payload.section ?? "", /Pragmatic Orchestrator/);
+		assert.match(security.payload.section ?? "", /Override: route edit\/build/);
+		assert.match(security.payload.section ?? "", /Escape: `!direct`/);
+		assert.doesNotMatch(security.payload.section ?? "", /^Mode:/m);
+		assert.match(security.payload.directive ?? "", /Mode: security \(direct discovery budget: 4\)\./);
 
-		// Mode flip + !direct bypass: sections.delegation stays byte-identical while returned message carries new mode + bypass note
+		// A mode flip and !direct bypass append one changed delta; the stable section
+		// remains byte-identical while the directive carries the new turn state.
 		const directSections: Record<string, string> = {};
-		const directRes = await startPrompt(host, "!direct Implement a new helper", directSections);
-		assert.equal(directSections[DELEGATION_SECTION], sections[DELEGATION_SECTION]);
-		assert.equal(directRes?.message?.customType, DELEGATION_TURN_MESSAGE_TYPE);
-		assert.equal(directRes?.message?.display, false);
-		assert.match(directRes?.message?.content ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
-		assert.match(directRes?.message?.content ?? "", /!direct active for this turn/);
+		await startPrompt(host, "!direct Implement a new helper", directSections);
+		const direct = lastModeDelivery(host);
+		assert.deepEqual(directSections, {});
+		assert.equal(direct.payload.section, security.payload.section);
+		assert.match(direct.payload.directive ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
+		assert.match(direct.payload.directive ?? "", /!direct active for this turn/);
 
-		// mode: "off" without sections must NOT warn or consume the one-time warning, and returns no turn message
+		// Delta delivery needs no mutable prompt sections, including in off mode.
 		await host.runCommand("delegation", "off");
 		const offRes = await host.fire("before_agent_start", {
 			type: "before_agent_start",
@@ -1045,20 +1071,15 @@ test("Ticket 06 (RB-4): before_agent_start injects full persona in cache-stable 
 			prompt: "Implement feature",
 		});
 		assert.equal(offRes, undefined);
+		assert.equal(lastModeDelivery(host).payload.section, null);
 		assert.equal(host.notifications.length, 0);
 
-		// Turn back to enforce: missing systemPromptOptions emits a single warning
 		await host.runCommand("delegation", "enforce");
 		await host.fire("before_agent_start", {
 			type: "before_agent_start",
 			messageType: "user",
 			prompt: "Implement feature",
 		});
-		const sectionWarnings = () =>
-			host.notifications.filter((n) => n.type === "warning" && /sections/i.test(n.message));
-		assert.equal(sectionWarnings().length, 1);
-
-		// Turn 2 & Turn 3 with non-record / null sections do NOT repeat warning
 		await host.fire("before_agent_start", {
 			type: "before_agent_start",
 			messageType: "user",
@@ -1071,25 +1092,24 @@ test("Ticket 06 (RB-4): before_agent_start injects full persona in cache-stable 
 			prompt: "Review the PR diff",
 			systemPromptOptions: { sections: ["not-a-record"] },
 		});
-		assert.equal(sectionWarnings().length, 1);
-
-		// session_start resets one-time warning flag
 		await host.fire("session_start", {});
 		await host.fire("before_agent_start", {
 			type: "before_agent_start",
 			messageType: "user",
 			prompt: "Implement feature",
 		});
-		assert.equal(sectionWarnings().length, 2);
-
-		// session_tree resets one-time warning flag
 		await host.fire("session_tree", {});
 		await host.fire("before_agent_start", {
 			type: "before_agent_start",
 			messageType: "user",
 			prompt: "Implement feature",
 		});
-		assert.equal(sectionWarnings().length, 3);
+		assert.equal(
+			host.notifications.filter((n) => n.type === "warning" && /sections/i.test(n.message)).length,
+			0,
+			"missing legacy sections no longer suppresses or warns about delta delivery",
+		);
+		assert.match(lastModeDelivery(host).payload.section ?? "", /Pragmatic Orchestrator/);
 	});
 });
 
@@ -1218,7 +1238,7 @@ test("Ticket 06 (RB-4 & RB-7): parent write hiding/restoration coordinates clean
 	});
 });
 
-test("Ticket 06 (RB-4): custom wake turns preserve sections.delegation without resetting turn state and setActiveTools is never called redundantly", async () => {
+test("Ticket 06 (RB-4): custom wake turns preserve the stable prefix and turn state while progress arrives by delta", async () => {
 	await withIsolatedRuntimeEnv(async (cwd) => {
 		await pinHardFirstOffense(cwd);
 		const setActiveCalls: string[][] = [];
@@ -1245,10 +1265,12 @@ test("Ticket 06 (RB-4): custom wake turns preserve sections.delegation without r
 		// Security turn consumes 1 of 4 discovery calls; repeated normal prompts make 0 redundant setActiveTools calls
 		const secSections: Record<string, string> = {};
 		await startPrompt(host, "Audit auth for security vulnerabilities", secSections);
+		const securitySection = lastModeDelivery(host).payload.section;
 		assert.equal(setActiveCalls.length, 0);
 		assert.equal(await host.fire("tool_call", { toolName: "read", input: { path: "src/a.ts" } }), undefined);
 
-		// Custom wake turn (messageType: "custom", no prompt) keeps security mode & discoveryCount=1 AND preserves identical sections.delegation without emitting a duplicate turn message
+		// Custom wake keeps security mode & discoveryCount=1. The changed progress
+		// arrives as a delta; neither prompt sections nor tool registration churn.
 		const customSections: Record<string, string> = {};
 		const customRes = await host.fire("before_agent_start", {
 			type: "before_agent_start",
@@ -1257,8 +1279,12 @@ test("Ticket 06 (RB-4): custom wake turns preserve sections.delegation without r
 			systemPrompt: "base system prompt",
 			systemPromptOptions: { sections: customSections },
 		});
-		assert.equal(customSections[DELEGATION_SECTION], secSections[DELEGATION_SECTION]);
+		assert.deepEqual(customSections, secSections);
 		assert.equal(customRes, undefined);
+		const wake = lastModeDelivery(host);
+		assert.equal(wake.payload.section, securitySection);
+		assert.match(wake.payload.directive ?? "", /Mode: security \(direct discovery budget: 4\)\./);
+		assert.deepEqual(wake.payload.discovery, { count: 1, budget: 4 });
 		assert.equal(setActiveCalls.length, 0);
 
 		// Remaining 3 discovery calls succeed (total 4/4), 5th is blocked (discoveryCount was NOT reset on custom wake turn)
@@ -1744,8 +1770,8 @@ test("Ticket 04 (R3): mid-turn reclassification (implement -> debug) refills the
 	await withIsolatedRuntimeEnv(async (cwd) => {
 		const host = await startRuntimeHost(cwd);
 		const initialSections: Record<string, string> = {};
-		const initialRes = await startPrompt(host, "Implement the retry logic in the API client", initialSections);
-		assert.match(initialRes?.message?.content ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
+		await startPrompt(host, "Implement the retry logic in the API client", initialSections);
+		assert.match(lastModeDelivery(host).payload.directive ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
 
 		// implement budget = 6: six discovery calls land without overflowing
 		const implementCalls: [string, Record<string, unknown>][] = [
@@ -1762,12 +1788,12 @@ test("Ticket 04 (R3): mid-turn reclassification (implement -> debug) refills the
 
 		// Mid-turn task-shape change: a custom wake/follow-up that reads as a debug task
 		const sections: Record<string, string> = {};
-		const refillRes = await fireCustomTurn(host, "Debug why the checkout test fails with a stack trace", sections);
-		assert.equal(sections[DELEGATION_SECTION], initialSections[DELEGATION_SECTION]);
-		assert.equal(refillRes?.message?.customType, DELEGATION_TURN_MESSAGE_TYPE);
-		assert.equal(refillRes?.message?.display, false);
+		await fireCustomTurn(host, "Debug why the checkout test fails with a stack trace", sections);
+		assert.deepEqual(sections, {}, "reclassification does not rewrite the prompt prefix");
+		const refill = lastModeDelivery(host);
+		assert.equal(refill.entry.message.display, false);
 		assert.match(
-			refillRes?.message?.content ?? "",
+			refill.payload.directive ?? "",
 			/Mode: debug \(direct discovery budget: 8\)\./,
 			"reclassification adopts the debug mode and budget",
 		);
@@ -1797,9 +1823,13 @@ test("Ticket 04 (R3): mid-turn reclassification (implement -> debug) refills the
 
 		// A second reclassification in the same turn does NOT refill
 		const sections2: Record<string, string> = {};
-		const secondRes = await fireCustomTurn(host, "Review the PR diff on this branch", sections2);
-		assert.equal(sections2[DELEGATION_SECTION], initialSections[DELEGATION_SECTION]);
-		assert.equal(secondRes, undefined, "non-reclassifying custom turn emits no new turn directive");
+		await fireCustomTurn(host, "Review the PR diff on this branch", sections2);
+		assert.deepEqual(sections2, {});
+		assert.match(
+			lastModeDelivery(host).payload.directive ?? "",
+			/Mode: debug \(direct discovery budget: 8\)\./,
+			"a second reclassification keeps the existing mode and does not refill",
+		);
 		const afterSecond = (await host.fire("tool_call", { toolName: "ls", input: { path: "." } })) as
 			| { block?: boolean; reason?: string }
 			| undefined;
@@ -1808,9 +1838,11 @@ test("Ticket 04 (R3): mid-turn reclassification (implement -> debug) refills the
 
 		// A shape-less custom message (plain wake prose) never reclassifies
 		const sections3: Record<string, string> = {};
+		const beforeWake = modeDeliveries(host).length;
 		const wakeRes = await fireCustomTurn(host, "wake", sections3);
-		assert.equal(sections3[DELEGATION_SECTION], initialSections[DELEGATION_SECTION]);
+		assert.deepEqual(sections3, {});
 		assert.equal(wakeRes, undefined);
+		assert.equal(modeDeliveries(host).length, beforeWake, "unchanged shape-less wake emits no delta");
 	});
 });
 
@@ -1823,8 +1855,8 @@ test("Ticket 04 (R3): discoveryReclassifyRefill: false restores the fixed per-tu
 		);
 		const host = await startRuntimeHost(cwd);
 		const initialSections: Record<string, string> = {};
-		const initialRes = await startPrompt(host, "Implement the retry logic in the API client", initialSections);
-		assert.match(initialRes?.message?.content ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
+		await startPrompt(host, "Implement the retry logic in the API client", initialSections);
+		assert.match(lastModeDelivery(host).payload.directive ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
 
 		for (let i = 0; i < 6; i += 1) {
 			assert.equal(await host.fire("tool_call", { toolName: "read", input: { path: `a-${i}.ts` } }), undefined);
@@ -1832,8 +1864,13 @@ test("Ticket 04 (R3): discoveryReclassifyRefill: false restores the fixed per-tu
 
 		const sections: Record<string, string> = {};
 		const customRes = await fireCustomTurn(host, "Debug why the checkout test fails with a stack trace", sections);
-		assert.equal(sections[DELEGATION_SECTION], initialSections[DELEGATION_SECTION]);
-		assert.equal(customRes, undefined, "with the toggle off the turn classification stays fixed");
+		assert.deepEqual(sections, {});
+		assert.equal(customRes, undefined);
+		assert.match(
+			lastModeDelivery(host).payload.directive ?? "",
+			/Mode: implement \(direct discovery budget: 6\)\./,
+			"with the toggle off the turn classification stays fixed",
+		);
 
 		// Fixed budget: first overflow warns (R1), second blocks with the explore routing
 		assert.equal(await host.fire("tool_call", { toolName: "grep", input: { pattern: "x" } }), undefined);
@@ -1862,16 +1899,16 @@ test("Ticket 04 (R3): the next user prompt resets the budget and re-arms the onc
 
 		// Consume the one refill of the first turn (implement -> debug, budget 8)
 		const refillSections: Record<string, string> = {};
-		const refillRes = await fireCustomTurn(host, "Debug why the checkout test fails", refillSections);
-		assert.equal(refillSections[DELEGATION_SECTION], initialSections[DELEGATION_SECTION]);
-		assert.match(refillRes?.message?.content ?? "", /Mode: debug \(direct discovery budget: 8\)\./);
+		await fireCustomTurn(host, "Debug why the checkout test fails", refillSections);
+		assert.deepEqual(refillSections, {});
+		assert.match(lastModeDelivery(host).payload.directive ?? "", /Mode: debug \(direct discovery budget: 8\)\./);
 		assert.equal(await host.fire("tool_call", { toolName: "read", input: { path: "b.ts" } }), undefined);
 
 		// Next user prompt: full reset back to implement/6 and the refill flag is re-armed
 		const nextSections: Record<string, string> = {};
-		const nextRes = await startPrompt(host, "Implement something else entirely", nextSections);
-		assert.equal(nextSections[DELEGATION_SECTION], initialSections[DELEGATION_SECTION]);
-		assert.match(nextRes?.message?.content ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
+		await startPrompt(host, "Implement something else entirely", nextSections);
+		assert.deepEqual(nextSections, {});
+		assert.match(lastModeDelivery(host).payload.directive ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
 		for (let i = 0; i < 6; i += 1) {
 			assert.equal(await host.fire("tool_call", { toolName: "read", input: { path: `c-${i}.ts` } }), undefined);
 		}
@@ -1883,9 +1920,9 @@ test("Ticket 04 (R3): the next user prompt resets the budget and re-arms the onc
 
 		// The refill is available again in the new turn
 		const refill2: Record<string, string> = {};
-		const refill2Res = await fireCustomTurn(host, "Debug the crash in the worker", refill2);
-		assert.equal(refill2[DELEGATION_SECTION], initialSections[DELEGATION_SECTION]);
-		assert.match(refill2Res?.message?.content ?? "", /Mode: debug \(direct discovery budget: 8\)\./);
+		await fireCustomTurn(host, "Debug the crash in the worker", refill2);
+		assert.deepEqual(refill2, {});
+		assert.match(lastModeDelivery(host).payload.directive ?? "", /Mode: debug \(direct discovery budget: 8\)\./);
 		for (let i = 0; i < 8; i += 1) {
 			assert.equal(await host.fire("tool_call", { toolName: "read", input: { path: `d-${i}.ts` } }), undefined);
 		}
@@ -2041,35 +2078,36 @@ test("liveMutatingRuns tracks active explore/research/oracle workers so concurre
 	}
 });
 
-test('mode: "warn" returns DELEGATION_TURN_MESSAGE_TYPE on prompt start', async () => {
+test('mode: "warn" appends its directive and persona in one mode delta on prompt start', async () => {
 	await withIsolatedRuntimeEnv(async (cwd) => {
 		await withEnv({ [DELEGATION_ENV]: "warn" }, async () => {
 			const host = await startRuntimeHost(cwd);
 			const sections: Record<string, string> = {};
-			const res = await startPrompt(host, "Implement a helper", sections);
-			assert.equal(res?.message?.customType, DELEGATION_TURN_MESSAGE_TYPE);
-			assert.equal(res?.message?.display, false);
-			assert.match(res?.message?.content ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
-			assert.match(sections[DELEGATION_SECTION] ?? "", /Pragmatic Orchestrator Delegation \(warn\)/);
+			await startPrompt(host, "Implement a helper", sections);
+			const delivery = lastModeDelivery(host);
+			assert.equal(delivery.entry.message.customType, CONTEXT_DELTA_MESSAGE_TYPE);
+			assert.equal(delivery.entry.message.display, false);
+			assert.match(delivery.payload.directive ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
+			assert.match(delivery.payload.section ?? "", /Pragmatic Orchestrator Delegation \(warn\)/);
+			assert.deepEqual(sections, {});
 		});
 	});
 });
 
-test("!direct turn followed by mid-turn reclassification preserves (!direct active for this turn.) in formatTurnDirective", async () => {
+test("!direct turn followed by mid-turn reclassification preserves (!direct active for this turn.) in the mode delta", async () => {
 	await withIsolatedRuntimeEnv(async (cwd) => {
 		const host = await startRuntimeHost(cwd);
-		const initialRes = await startPrompt(host, "!direct Implement the retry logic in the API client");
-		assert.equal(initialRes?.message?.customType, DELEGATION_TURN_MESSAGE_TYPE);
+		await startPrompt(host, "!direct Implement the retry logic in the API client");
 		assert.match(
-			initialRes?.message?.content ?? "",
+			lastModeDelivery(host).payload.directive ?? "",
 			/Mode: implement \(direct discovery budget: 6\)\..*\(!direct active for this turn\.\)/,
 		);
 
-		const reclassifiedRes = await fireCustomTurn(host, "Debug why the checkout test fails with a stack trace");
-		assert.equal(reclassifiedRes?.message?.customType, DELEGATION_TURN_MESSAGE_TYPE);
-		assert.equal(reclassifiedRes?.message?.display, false);
+		await fireCustomTurn(host, "Debug why the checkout test fails with a stack trace");
+		const reclassified = lastModeDelivery(host);
+		assert.equal(reclassified.entry.message.display, false);
 		assert.match(
-			reclassifiedRes?.message?.content ?? "",
+			reclassified.payload.directive ?? "",
 			/Mode: debug \(direct discovery budget: 8\)\..*\(!direct active for this turn\.\)/,
 		);
 	});
@@ -2078,8 +2116,9 @@ test("!direct turn followed by mid-turn reclassification preserves (!direct acti
 test("custom message with customType DELEGATION_TURN_MESSAGE_TYPE does not trigger mid-turn reclassification", async () => {
 	await withIsolatedRuntimeEnv(async (cwd) => {
 		const host = await startRuntimeHost(cwd);
-		const initialRes = await startPrompt(host, "Implement the retry logic in the API client");
-		assert.match(initialRes?.message?.content ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
+		await startPrompt(host, "Implement the retry logic in the API client");
+		assert.match(lastModeDelivery(host).payload.directive ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
+		const beforeCustom = modeDeliveries(host).length;
 
 		const res = (await host.fire("before_agent_start", {
 			type: "before_agent_start",
@@ -2094,6 +2133,7 @@ test("custom message with customType DELEGATION_TURN_MESSAGE_TYPE does not trigg
 		})) as BeforeAgentStartReturn;
 
 		assert.equal(res, undefined);
+		assert.equal(modeDeliveries(host).length, beforeCustom, "an unchanged legacy custom message has no duplicate delta effect");
 		assert.equal(
 			host.notifications.some((n) => /Turn reclassified/.test(n.message)),
 			false,
@@ -2894,7 +2934,7 @@ test("PR #22 Ticket 03: disabled-role enforcement across enforce, warn, off, !di
 			await host.fire("tool_call", nestedCall("cm-dis", 3, "subagent", nestedSubagentWarnInput)),
 			undefined,
 		);
-		assert.equal(nestedSubagentWarnInput.provider, "example-anthropic");
+		assert.equal(nestedSubagentWarnInput.thinking, "high");
 		assert.ok(host.notifications.some((n) => n.type === "warning" && /oracle/i.test(n.message)));
 
 		host.notifications.length = 0;
@@ -2912,7 +2952,7 @@ test("PR #22 Ticket 03: disabled-role enforcement across enforce, warn, off, !di
 			await host.fire("tool_call", nestedCall("cm-dis", 5, "subagent", nestedSubagentOffInput)),
 			undefined,
 		);
-		assert.equal(nestedSubagentOffInput.provider, "example-anthropic");
+		assert.equal(nestedSubagentOffInput.thinking, "high");
 		assert.equal(
 			await host.fire("tool_call", nestedCall("cm-dis", 6, "subagent_resume", { id: "run-oracle-1", task: "Continue" })),
 			undefined,
@@ -2928,7 +2968,7 @@ test("PR #22 Ticket 03: disabled-role enforcement across enforce, warn, off, !di
 			await host.fire("tool_call", nestedCall("cm-dis", 7, "subagent", directSubagentInput)),
 			undefined,
 		);
-		assert.equal(directSubagentInput.provider, "example-anthropic");
+		assert.equal(directSubagentInput.thinking, "high");
 		assert.equal(
 			await host.fire("tool_call", nestedCall("cm-dis", 8, "subagent_resume", { id: "run-oracle-1", task: "Continue" })),
 			undefined,
@@ -3590,7 +3630,8 @@ test("PR #22 Ticket 05 (RB-9e): session role-enabled override survives across co
 		// Turn 1: oracle is enabled initially
 		const turn1Sections: Record<string, string> = {};
 		await startPrompt(host, "Design architecture for turn 1", turn1Sections);
-		assert.doesNotMatch(turn1Sections.delegation ?? "", /Disabled roles:.*oracle/);
+		assert.doesNotMatch(lastModeDelivery(host).payload.section ?? "", /Disabled roles:.*oracle/);
+		assert.deepEqual(turn1Sections, {});
 
 		// Disable oracle for the session
 		await host.runCommand("delegation", "disable oracle");
@@ -3599,7 +3640,8 @@ test("PR #22 Ticket 05 (RB-9e): session role-enabled override survives across co
 		// Turn 2: normal turn preserves session role override in both before_agent_start and tool_call
 		const turn2Sections: Record<string, string> = {};
 		await startPrompt(host, "Implement feature in turn 2", turn2Sections);
-		assert.match(turn2Sections.delegation ?? "", /Disabled roles: oracle/);
+		assert.match(lastModeDelivery(host).payload.section ?? "", /Disabled roles: oracle/);
+		assert.deepEqual(turn2Sections, {});
 
 		const blockedTurn2 = (await host.fire("tool_call", {
 			toolName: "subagent",
@@ -3993,7 +4035,8 @@ test("Ticket 03 runtime: autonomous-frontier coerces to enforce in env & file co
 
 			const sections: Record<string, string> = {};
 			await startPrompt(host, "Implement a focused feature and test it", sections);
-			assert.match(sections[DELEGATION_SECTION] ?? "", /Pragmatic Orchestrator Delegation \(enforce\)/);
+			assert.match(lastModeDelivery(host).payload.section ?? "", /Pragmatic Orchestrator Delegation \(enforce\)/);
+			assert.deepEqual(sections, {});
 			await startPrompt(host, "Second turn in same session", sections);
 			await host.runCommand("delegation", "--json");
 			const jsonText = String(host.messages.at(-1)?.message.content ?? "");
@@ -4013,7 +4056,7 @@ test("Ticket 03 runtime: autonomous-frontier coerces to enforce in env & file co
 			await host.runCommand("delegation", "autonomous-frontier");
 			assert.equal(
 				String(host.messages.at(-1)?.message.content ?? ""),
-				"Usage: /delegation [enforce | warn | off | enable <role> | disable <role> | reset | --json]",
+				"Usage: /delegation [enforce | warn | off | direct | enable <role> | disable <role> | reset | --json]",
 			);
 
 			// Disabled coder in enforce still allows [tests] to be satisfied via parent bash
@@ -4278,7 +4321,8 @@ test("Experiment 2 runtime: appends conditional quality-gate runner hint with re
 			});
 			const sections: Record<string, string> = {};
 			await startPrompt(host, "Inspect code", sections);
-			assert.equal(sections.delegation?.includes("Quality gate: run"), false);
+			assert.equal((lastModeDelivery(host).payload.section ?? "").includes("Quality gate: run"), false);
+			assert.deepEqual(sections, {});
 		});
 	});
 
@@ -4296,8 +4340,10 @@ test("Experiment 2 runtime: appends conditional quality-gate runner hint with re
 			});
 			const sections: Record<string, string> = {};
 			await startPrompt(host, "Inspect code", sections);
-			assert.ok(sections.delegation?.includes(expectedHint), `expected quality-gate hint in:\n${sections.delegation}`);
-			assert.ok(sections.delegation?.includes(qgPath), `expected resolved absolute quality-gate.mjs path in:\n${sections.delegation}`);
+			const section = lastModeDelivery(host).payload.section ?? "";
+			assert.ok(section.includes(expectedHint), `expected quality-gate hint in:\n${section}`);
+			assert.ok(section.includes(qgPath), `expected resolved absolute quality-gate.mjs path in:\n${section}`);
+			assert.deepEqual(sections, {});
 		});
 	});
 });
@@ -4310,7 +4356,8 @@ test("runtime default without PI_ORCHESTRATOR_DELEGATION or config is warn", asy
 			});
 			const sections: Record<string, string> = {};
 			await startPrompt(host, "Implement feature", sections);
-			assert.match(sections[DELEGATION_SECTION] ?? "", /Pragmatic Orchestrator Delegation \(warn\)/);
+			assert.match(lastModeDelivery(host).payload.section ?? "", /Pragmatic Orchestrator Delegation \(warn\)/);
+			assert.deepEqual(sections, {});
 			await host.runCommand("delegation", "--json");
 			const jsonText = String(host.messages.at(-1)?.message.content ?? "");
 			const parsed = JSON.parse(jsonText.replace(/^```json\n|\n```$/g, "")) as { mode: string };
@@ -4557,13 +4604,18 @@ for (const mode of ["enforce"] as const) {
 					isError: false,
 					content: [],
 				});
+				// Clearing soft delegation gates does not clear central authorization.
+				// The legacy exact environment entry remains parseable during migration,
+				// but cannot authorize this headless push.
 				await withEnv({ PI_ALLOW_CAPABILITIES: "git:push" }, async () => {
-					const pushAfterCleanCommit = await host.fire("tool_call", {
+					const pushAfterCleanCommit = (await host.fire("tool_call", {
 						toolName: "bash",
 						toolCallId: "bash-push-clean",
 						input: { command: "git push origin main" },
-					});
-					assert.equal(pushAfterCleanCommit, undefined);
+					})) as { block?: boolean; reason?: string } | undefined;
+					assert.equal(pushAfterCleanCommit?.block, true);
+					assert.match(pushAfterCleanCommit?.reason ?? "", /git:push/);
+					assert.match(pushAfterCleanCommit?.reason ?? "", /no ambient environment grant|approval-required/i);
 				});
 			},
 			{ delegationEnv: mode },
@@ -4955,7 +5007,7 @@ test("Ticket 01: blocking review finding -> settle override clears gate state so
 			"expected orchestrator-delegation-gate entry before override",
 		);
 
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "accept risk and settle" });
+		await host.fire("input", { text: "/gate override accept risk and settle", source: "interactive" });
 		const overridden = await fireBoundary(host);
 		assert.equal(overridden.continue, false, "settle override must allow settlement");
 		assert.equal(
@@ -5025,7 +5077,7 @@ test("Ticket 01: commit/PR gate override clears overridden gate state so next re
 		})) as { block?: boolean; reason?: string } | undefined;
 		assert.equal(blockedCommit?.block, true, "commit must be blocked while completion gate is pending");
 
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "allow wip commit" });
+		await host.fire("input", { text: "/gate override allow wip commit", source: "interactive" });
 		const allowedCommit = (await host.fire("tool_call", {
 			toolName: "bash",
 			toolCallId: "tc-commit-allowed",
@@ -5070,7 +5122,7 @@ test("Ticket 01: live-runs settle override does NOT clear dirty test/review stat
 			at: now + 20,
 		});
 
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "settle while background explore runs" });
+		await host.fire("input", { text: "/gate override settle while background explore runs", source: "interactive" });
 		const liveOverridden = await fireBoundary(host);
 		assert.equal(liveOverridden.continue, false, "live-runs settle override must allow current settle");
 

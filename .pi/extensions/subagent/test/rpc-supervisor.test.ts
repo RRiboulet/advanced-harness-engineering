@@ -643,13 +643,19 @@ test("handle.cancel() terminates grandchild subprocesses on POSIX", async (t) =>
 		await worker.cancel();
 		await waitFor(() => !worker.alive, 5_000);
 
+		await waitFor(() => {
+			try {
+				process.kill(grandchildPid!, 0);
+				return false;
+			} catch (err) {
+				return (err as NodeJS.ErrnoException).code === "ESRCH";
+			}
+		}, 3_000);
 		let grandchildAlive = true;
 		try {
 			process.kill(grandchildPid, 0);
 		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code === "ESRCH") {
-				grandchildAlive = false;
-			}
+			if ((err as NodeJS.ErrnoException).code === "ESRCH") grandchildAlive = false;
 		}
 		if (grandchildAlive) {
 			try {
@@ -809,8 +815,14 @@ test("unexpected child exit cleans up detached grandchildren via SIGTERM and SIG
 
 test("custom options.spawnRpc never signals -child.pid process group, only child.kill()", async (t) => {
 	await withTempAgentDir(async (dir) => {
-		const { spawnRpc, spawned } = createFakeRpcSpawner();
-		const killSpy = t.mock.method(process, "kill");
+		// Earlier detached workers can still probe their groups from grace timers.
+		// Leave those calls alone, but never send a real signal for this fake PID.
+		const fakePid = 2_147_483_647;
+		const { spawnRpc, spawned } = createFakeRpcSpawner((child) => {
+			child.pid = fakePid;
+		});
+		const kill = process.kill;
+		const killSpy = t.mock.method(process, "kill", (pid, signal) => Math.abs(pid) === fakePid || kill(pid, signal));
 		const worker = startRpcWorker({
 			runId: "run-custom-spawner-signal",
 			runDir: dir,
@@ -826,13 +838,12 @@ test("custom options.spawnRpc never signals -child.pid process group, only child
 		const child = spawned[0]!.child;
 
 		await worker.cancel();
-		// Wait past terminateGraceMs so SIGKILL also fires on child.kill
-		await new Promise((r) => setTimeout(r, 100));
+		await waitFor(() => child.killSignals.includes("SIGKILL"));
 
 		assert.ok(child.killSignals.includes("SIGTERM"), "expected child.kill('SIGTERM') to be called");
 		assert.ok(child.killSignals.includes("SIGKILL"), "expected child.kill('SIGKILL') to be called");
-		const negativePidCalls = killSpy.mock.calls.filter((c) => typeof c.arguments[0] === "number" && c.arguments[0] < 0);
-		assert.equal(negativePidCalls.length, 0, "custom spawnRpc must never call process.kill(-pid, ...)");
+		const workerCalls = killSpy.mock.calls.filter((c) => Math.abs(c.arguments[0]) === fakePid);
+		assert.equal(workerCalls.length, 0, "custom spawnRpc must never call process.kill for the child or its group");
 
 		child.emit("close", 0, null);
 		await waitFor(() => !worker.alive);

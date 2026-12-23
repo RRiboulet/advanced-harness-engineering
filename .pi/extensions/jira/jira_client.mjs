@@ -1,8 +1,10 @@
 import { readFile } from "node:fs/promises";
 
-export const DEFAULT_BASE_URL = "";
 export const DEFAULT_TOKEN_FILE = "/run/secrets/jira_token";
 export const DEFAULT_TIMEOUT_MS = 30_000;
+
+const INVALID_BASE_URL_MESSAGE =
+	"Invalid Jira base URL. Set JIRA_BASE_URL or pass baseUrl as a valid HTTP(S) URL without userinfo, query strings, or fragments.";
 
 const DEFAULT_SEARCH_FIELDS = [
 	"summary",
@@ -67,17 +69,41 @@ function formatDate(iso) {
 export function getConfig(env = process.env) {
 	const rawBaseUrl = typeof env?.JIRA_BASE_URL === "string" ? env.JIRA_BASE_URL.trim() : "";
 	const rawTokenFile = typeof env?.JIRA_TOKEN_FILE === "string" ? env.JIRA_TOKEN_FILE.trim() : "";
-	const baseUrl = rawBaseUrl.replace(/\/+$/, "");
+	const hasControl = /[\x00-\x1f]/.test(rawBaseUrl);
+	const baseUrl = hasControl ? rawBaseUrl : rawBaseUrl.replace(/\/+$/, "");
 	const tokenFile = rawTokenFile || DEFAULT_TOKEN_FILE;
 	return { baseUrl, tokenFile };
 }
 
 function requireBaseUrl(value) {
-	const baseUrl = String(value ?? "").trim().replace(/\/+$/, "");
+	const rawValue = String(value ?? "");
+	const rawBaseUrl = rawValue.trim();
+	const baseUrl = rawBaseUrl.replace(/\/+$/, "");
 	if (!baseUrl) {
 		throw new Error(
 			'Jira base URL is required. Set JIRA_BASE_URL (for example, "https://jira.example.com") or pass baseUrl to the Jira client.',
 		);
+	}
+	// Validate the trimmed value: ignore surrounding whitespace, but reject remaining controls and literal delimiters.
+	if (/[\x00-\x1f]/.test(rawBaseUrl) || rawBaseUrl.includes("?") || rawBaseUrl.includes("#")) {
+		throw new Error(INVALID_BASE_URL_MESSAGE);
+	}
+	// Parse and validate BEFORE any credential access. Reject authority-confusing
+	// URLs (userinfo @), query strings, fragments, and non-http(s) schemes.
+	let parsed;
+	try {
+		parsed = new URL(baseUrl);
+	} catch {
+		throw new Error(INVALID_BASE_URL_MESSAGE);
+	}
+	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+		throw new Error(INVALID_BASE_URL_MESSAGE);
+	}
+	if (parsed.username || parsed.password) {
+		throw new Error(INVALID_BASE_URL_MESSAGE);
+	}
+	if (parsed.search || parsed.hash) {
+		throw new Error(INVALID_BASE_URL_MESSAGE);
 	}
 	return baseUrl;
 }
@@ -164,9 +190,13 @@ export async function jiraRequest(
 	const baseUrl = requireBaseUrl(overrideBaseUrl ? String(overrideBaseUrl) : config.baseUrl);
 	const tokenFile = overrideTokenFile ? String(overrideTokenFile).trim() : config.tokenFile;
 
-	const token = await readToken(tokenFile);
 	const normalizedPath = endpointPath.startsWith("/") ? endpointPath : `/${endpointPath}`;
-	const url = new URL(`${baseUrl}/rest/api/2${normalizedPath}`);
+	let url;
+	try {
+		url = new URL(`${baseUrl}/rest/api/2${normalizedPath}`);
+	} catch {
+		throw new Error(INVALID_BASE_URL_MESSAGE);
+	}
 
 	if (query && typeof query === "object") {
 		for (const [k, v] of Object.entries(query)) {
@@ -176,6 +206,7 @@ export async function jiraRequest(
 		}
 	}
 
+	const token = await readToken(tokenFile);
 	const headers = {
 		Authorization: `Bearer ${token}`,
 		Accept: "application/json",

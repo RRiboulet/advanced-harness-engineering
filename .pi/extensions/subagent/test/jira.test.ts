@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -12,6 +13,7 @@ import jiraExtension, {
 	JIRA_NAMESPACE,
 	resolveJiraToolExposure,
 } from "../../jira/index.ts";
+import { DEFAULT_TOKEN_FILE, createJiraClient, getConfig, jiraRequest } from "../../jira/jira_client.mjs";
 import { createFakeHost } from "./fake-pi.ts";
 
 const EXPECTED_TOOLS = [
@@ -40,6 +42,27 @@ async function writeTokenFile(dir: string, content: string, name = "token"): Pro
 	const filePath = path.join(dir, name);
 	await fs.writeFile(filePath, content, "utf8");
 	return filePath;
+}
+
+async function withCountedReads<T>(filePath: string, fn: () => Promise<T>): Promise<{ result: T; reads: number }> {
+	const originalReadFile = fs.readFile;
+	let reads = 0;
+	fs.readFile = new Proxy(originalReadFile, {
+		apply(target, thisArg, args) {
+			if (String(args[0]) === filePath) {
+				reads += 1;
+			}
+			return Reflect.apply(target, thisArg, args);
+		},
+	});
+	syncBuiltinESMExports();
+	try {
+		const result = await fn();
+		return { result, reads };
+	} finally {
+		fs.readFile = originalReadFile;
+		syncBuiltinESMExports();
+	}
 }
 
 function makeResponse({
@@ -601,6 +624,431 @@ describe("pi jira extension: error handling and token redaction", () => {
 			};
 			assert.equal(missingRes.isError, true);
 			assert.match(missingRes.content[0].text, /Jira token file not accessible/);
+		});
+	});
+});
+
+const SAFE_INVALID_BASE_URL_MESSAGE =
+	"Invalid Jira base URL. Set JIRA_BASE_URL or pass baseUrl as a valid HTTP(S) URL without userinfo, query strings, or fragments.";
+const MALFORMED_BASE_URL = "https://dummy-user:dummy-password@jira.example.com:bad-port/dummy-secret";
+const MALFORMED_BASE_URL_SENTINELS = ["dummy-user", "dummy-password", "bad-port", "dummy-secret"];
+const TRAILING_ESC_BASE_URL = "https://dummy-private.jira.example.com:8443\u001b";
+const TRAILING_ESC_SENTINELS = ["dummy-private", "8443"];
+
+function assertNoBaseUrlSecrets(serialized: string, rawBaseUrl: string, sentinels: string[] = []) {
+	const escapedRawBaseUrl = JSON.stringify(rawBaseUrl).slice(1, -1);
+	for (const sentinel of new Set([rawBaseUrl, escapedRawBaseUrl, ...sentinels])) {
+		assert.equal(serialized.includes(sentinel), false, `base URL error leaked sentinel: ${sentinel}`);
+	}
+}
+
+function assertSafeInvalidBaseUrlMessage(message: string, rawBaseUrl: string, sentinels: string[] = []) {
+	assert.equal(message, SAFE_INVALID_BASE_URL_MESSAGE);
+	assert.match(message, /JIRA_BASE_URL/);
+	assert.match(message, /baseUrl/);
+	assert.match(message, /HTTP\(S\)/);
+	assert.match(message, /userinfo/);
+	assert.match(message, /query strings/);
+	assert.match(message, /fragments/);
+	assertNoBaseUrlSecrets(message, rawBaseUrl, sentinels);
+}
+
+function serializeFullError(error: unknown): string {
+	if (error === null || (typeof error !== "object" && typeof error !== "function")) {
+		return String(error);
+	}
+	return JSON.stringify(error, Object.getOwnPropertyNames(error)) ?? String(error);
+}
+
+function assertSafeInvalidBaseUrlError(error: unknown, rawBaseUrl: string, sentinels: string[] = []) {
+	const serialized = serializeFullError(error);
+	assertNoBaseUrlSecrets(serialized, rawBaseUrl, sentinels);
+	assertSafeInvalidBaseUrlMessage(error instanceof Error ? error.message : String(error), rawBaseUrl, sentinels);
+}
+
+async function getRejectionError(promise: Promise<unknown>): Promise<unknown> {
+	try {
+		await promise;
+	} catch (error) {
+		return error;
+	}
+	assert.fail("Expected the Jira request to reject");
+}
+
+async function getRejectionMessage(promise: Promise<unknown>): Promise<string> {
+	const error = await getRejectionError(promise);
+	return error instanceof Error ? error.message : String(error);
+}
+
+describe("pi jira extension: base URL validation hardening", () => {
+	it("getConfig trims JIRA_BASE_URL before stripping trailing slashes without changing tokenFile handling", () => {
+		const JIRA_BASE_URL = " \r\nhttps://jira.example.com/context/ \t\n";
+		assert.deepEqual(
+			getConfig({ JIRA_BASE_URL, JIRA_TOKEN_FILE: " /tmp/jira-token \r\n" }),
+			{ baseUrl: "https://jira.example.com/context", tokenFile: "/tmp/jira-token" },
+		);
+		assert.deepEqual(getConfig({ JIRA_BASE_URL }), {
+			baseUrl: "https://jira.example.com/context",
+			tokenFile: DEFAULT_TOKEN_FILE,
+		});
+	});
+
+	it("R1: malformed URL errors never echo credentials or secrets at direct and tool seams", async (t) => {
+		await withTempDir(async (dir) => {
+			const missingTokenFile = path.join(dir, "missing-token");
+
+			await t.test("createJiraClient throws a fixed actionable error", () => {
+				const client = createJiraClient({ baseUrl: MALFORMED_BASE_URL, tokenFile: missingTokenFile });
+				assert.throws(
+					() => client.getBaseUrl(),
+					(error: unknown) => {
+						assertSafeInvalidBaseUrlError(error, MALFORMED_BASE_URL, MALFORMED_BASE_URL_SENTINELS);
+						return true;
+					},
+				);
+			});
+
+			await t.test("jiraRequest rejects safely before token access or fetch", async () => {
+				let fetchCalls = 0;
+				const fetchImpl = (async () => {
+					fetchCalls += 1;
+					throw new Error("unexpected fetch");
+				}) as typeof fetch;
+				const error = await getRejectionError(
+					jiraRequest("/project", {
+						baseUrl: MALFORMED_BASE_URL,
+						tokenFile: missingTokenFile,
+						fetchImpl,
+					}),
+				);
+				assertSafeInvalidBaseUrlError(error, MALFORMED_BASE_URL, MALFORMED_BASE_URL_SENTINELS);
+				assert.doesNotMatch(error instanceof Error ? error.message : String(error), /token file/i);
+				assert.equal(fetchCalls, 0);
+			});
+
+			await t.test("tool content and complete details are safe and actionable", async () => {
+				let fetchCalls = 0;
+				const fetchImpl = (async () => {
+					fetchCalls += 1;
+					throw new Error("unexpected fetch");
+				}) as typeof fetch;
+				const host = createFakeHost();
+				jiraExtension(host.pi, {
+					baseUrl: MALFORMED_BASE_URL,
+					tokenFile: missingTokenFile,
+					fetchImpl,
+				});
+				const result = (await host.callTool("jira_get_project", { projectKey: "PROJ" })) as {
+					content: Array<{ type: string; text: string }>;
+					details: { error?: string };
+					isError?: boolean;
+				};
+				assert.equal(result.isError, true);
+				assertSafeInvalidBaseUrlMessage(
+					result.content[0].text,
+					MALFORMED_BASE_URL,
+					MALFORMED_BASE_URL_SENTINELS,
+				);
+				assert.equal(result.details.error, result.content[0].text);
+				assertNoBaseUrlSecrets(
+					JSON.stringify(result.details),
+					MALFORMED_BASE_URL,
+					MALFORMED_BASE_URL_SENTINELS,
+				);
+				assertNoBaseUrlSecrets(JSON.stringify(result), MALFORMED_BASE_URL, MALFORMED_BASE_URL_SENTINELS);
+				assert.doesNotMatch(JSON.stringify(result), /token file/i);
+				assert.equal(fetchCalls, 0);
+			});
+		});
+	});
+
+	it("R1 follow-up: trailing ESC fails before token access without leaking error.input", async (t) => {
+		await withTempDir(async (dir) => {
+			const tokenFile = await writeTokenFile(dir, "pat-valid-token\n");
+			const missingTokenFile = path.join(dir, "missing-token");
+			assert.equal(TRAILING_ESC_BASE_URL.charCodeAt(TRAILING_ESC_BASE_URL.length - 1), 0x1b);
+
+			for (const source of ["env", "explicit baseUrl"] as const) {
+				await t.test(source, async () => {
+					let fetchCalls = 0;
+					const fetchImpl = (async () => {
+						fetchCalls += 1;
+						throw new Error("unexpected fetch");
+					}) as typeof fetch;
+					const options = {
+						tokenFile,
+						fetchImpl,
+						...(source === "env"
+							? { env: { JIRA_BASE_URL: TRAILING_ESC_BASE_URL } }
+							: { baseUrl: TRAILING_ESC_BASE_URL }),
+					};
+
+					// A valid token reproduces the reviewed deferred-construction leak: the base
+					// parse strips ESC, then the endpoint parse throws with the raw URL in .input.
+					const error = await getRejectionError(jiraRequest("/project", options));
+					assertSafeInvalidBaseUrlError(error, TRAILING_ESC_BASE_URL, TRAILING_ESC_SENTINELS);
+					assert.equal(fetchCalls, 0);
+
+					// A nonexistent token path proves the fixed error precedes credential I/O.
+					const beforeTokenError = await getRejectionError(
+						jiraRequest("/project", { ...options, tokenFile: missingTokenFile }),
+					);
+					assertSafeInvalidBaseUrlError(beforeTokenError, TRAILING_ESC_BASE_URL, TRAILING_ESC_SENTINELS);
+					assert.doesNotMatch(
+						beforeTokenError instanceof Error ? beforeTokenError.message : String(beforeTokenError),
+						/token file/i,
+					);
+					assert.equal(fetchCalls, 0);
+				});
+			}
+		});
+	});
+
+	it("R1/R2 follow-up: controls before trailing slashes are rejected identically at both base URL seams", async (t) => {
+		await withTempDir(async (dir) => {
+			const tokenFile = await writeTokenFile(dir, "pat-valid-token\n");
+			const cases = [
+				{ name: "tab", rawBaseUrl: "https://jira.example.com/context\t/" },
+				{ name: "newline", rawBaseUrl: "https://jira.example.com/context\n//" },
+				{ name: "ESC", rawBaseUrl: "https://jira.example.com/context\u001b///" },
+			];
+			const sentinels = ["jira.example.com", "context"];
+
+			for (const source of ["env", "explicit baseUrl"] as const) {
+				for (const { name, rawBaseUrl } of cases) {
+					await t.test(`${source}: ${name} before trailing slash(es)`, async () => {
+						const label = `${source}: ${name}`;
+						let fetchCalls = 0;
+						const fetchImpl = (async () => {
+							fetchCalls += 1;
+							return makeResponse({ body: { key: "PROJ-1", name: "Project One" } });
+						}) as typeof fetch;
+						const options = {
+							tokenFile,
+							fetchImpl,
+							...(source === "env"
+								? { env: { JIRA_BASE_URL: rawBaseUrl } }
+								: { baseUrl: rawBaseUrl }),
+						};
+
+						const direct = await withCountedReads(tokenFile, async () => {
+							try {
+								await jiraRequest("/project", options);
+								return null;
+							} catch (error) {
+								return error;
+							}
+						});
+						assert.equal(direct.reads, 0, `${label}: direct request read the token`);
+						assert.equal(fetchCalls, 0, `${label}: direct request fetched`);
+						assertSafeInvalidBaseUrlError(direct.result, rawBaseUrl, sentinels);
+
+						const host = createFakeHost();
+						jiraExtension(host.pi, options);
+						const tool = await withCountedReads(tokenFile, () =>
+							host.callTool("jira_get_project", { projectKey: "PROJ" }),
+						);
+						assert.equal(tool.reads, 0, `${label}: tool read the token`);
+						assert.equal(fetchCalls, 0, `${label}: tool fetched`);
+						const result = tool.result as {
+							content: Array<{ type: string; text: string }>;
+							details: { error?: string };
+							isError?: boolean;
+						};
+						assert.equal(result.isError, true, label);
+						assertSafeInvalidBaseUrlMessage(result.content[0].text, rawBaseUrl, sentinels);
+						assert.equal(result.details.error, result.content[0].text, label);
+						assertNoBaseUrlSecrets(JSON.stringify(result.details), rawBaseUrl, sentinels);
+						assertNoBaseUrlSecrets(JSON.stringify(result), rawBaseUrl, sentinels);
+					});
+				}
+			}
+		});
+	});
+
+	it("R1/R2 follow-up: surrounding whitespace behaves exactly like the trimmed base URL", async (t) => {
+		await withTempDir(async (dir) => {
+			const tokenFile = await writeTokenFile(dir, "pat-valid-token\n");
+			const validBaseUrl = "https://jira.example.com/context";
+			const whitespaceCases = [
+				{ name: "leading/trailing CRLF", leading: " \r\n", trailing: " \r\n" },
+				{ name: "leading/trailing LF", leading: " \n", trailing: " \n" },
+				{ name: "leading/trailing tab", leading: " \t", trailing: " \t" },
+				{ name: "mixed surrounding whitespace with trailing slash", leading: " \r\n", trailing: "/ \t\n" },
+			];
+
+			for (const source of ["env", "explicit baseUrl"] as const) {
+				for (const { name, leading, trailing } of whitespaceCases) {
+					await t.test(`${source}: ${name}`, async () => {
+						const rawBaseUrl = `${leading}${validBaseUrl}${trailing}`;
+						const requests: string[] = [];
+						let fetchCalls = 0;
+						const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+							fetchCalls += 1;
+							requests.push(String(url));
+							const headers = (init?.headers ?? {}) as Record<string, string>;
+							assert.equal(headers.Authorization, "Bearer pat-valid-token");
+							return makeResponse({ body: { key: "PROJ-1", name: "Project One" } });
+						}) as typeof fetch;
+						const options = {
+							tokenFile,
+							fetchImpl,
+							...(source === "env"
+								? { env: { JIRA_BASE_URL: rawBaseUrl } }
+								: { baseUrl: rawBaseUrl }),
+						};
+
+						const { result, reads } = await withCountedReads(tokenFile, () =>
+							jiraRequest("/project", options),
+						);
+						assert.deepEqual(result, { key: "PROJ-1", name: "Project One" });
+						assert.equal(reads, 1, "the token file must be read exactly once");
+						assert.equal(fetchCalls, 1, "the request must fetch exactly once");
+						assert.deepEqual(requests, [`${validBaseUrl}/rest/api/2/project`]);
+					});
+				}
+			}
+		});
+	});
+
+	it("R1 follow-up: every non-trimmable C0 control remains rejected before token access or fetch", async () => {
+		await withTempDir(async (dir) => {
+			const missingTokenFile = path.join(dir, "missing-token");
+			const controls = Array.from({ length: 0x20 }, (_, code) => String.fromCharCode(code)).filter(
+				(character) => character.trim() !== "",
+			);
+			assert.ok(controls.includes("\u001b"));
+
+			for (const source of ["env", "explicit baseUrl"] as const) {
+				for (const control of controls) {
+					for (const placement of ["trailing", "embedded"] as const) {
+						const rawBaseUrl =
+							placement === "trailing"
+								? `https://dummy-private.jira.example.com/${control}`
+								: `https://dummy-private.jira.example.com/${control}context`;
+						let fetchCalls = 0;
+						const fetchImpl = (async () => {
+							fetchCalls += 1;
+							throw new Error("unexpected fetch");
+						}) as typeof fetch;
+						const options = {
+							tokenFile: missingTokenFile,
+							fetchImpl,
+							...(source === "env"
+								? { env: { JIRA_BASE_URL: rawBaseUrl } }
+								: { baseUrl: rawBaseUrl }),
+						};
+						const error = await getRejectionError(jiraRequest("/project", options));
+						const label = `${source} ${placement} U+${control.charCodeAt(0).toString(16).padStart(4, "0")}`;
+						assert.equal(
+							error instanceof Error ? error.message : String(error),
+							SAFE_INVALID_BASE_URL_MESSAGE,
+							label,
+						);
+						assertSafeInvalidBaseUrlError(error, rawBaseUrl, ["dummy-private"]);
+						assert.doesNotMatch(error instanceof Error ? error.message : String(error), /token file/i);
+						assert.equal(fetchCalls, 0, label);
+					}
+				}
+			}
+		});
+	});
+
+	it("R2: empty trailing query and fragment delimiters fail safely before token access or fetch", async (t) => {
+		await withTempDir(async (dir) => {
+			const missingTokenFile = path.join(dir, "missing-token");
+			for (const rawBaseUrl of [
+				"https://jira.example.com/dummy-secret?",
+				"https://jira.example.com/dummy-secret#",
+			]) {
+				await t.test(rawBaseUrl.endsWith("?") ? "trailing ?" : "trailing #", async () => {
+					let fetchCalls = 0;
+					const fetchImpl = (async () => {
+						fetchCalls += 1;
+						throw new Error("unexpected fetch");
+					}) as typeof fetch;
+					const message = await getRejectionMessage(
+						jiraRequest("/project", { baseUrl: rawBaseUrl, tokenFile: missingTokenFile, fetchImpl }),
+					);
+					assertSafeInvalidBaseUrlMessage(message, rawBaseUrl, ["dummy-secret"]);
+					assert.doesNotMatch(message, /token file/i);
+					assert.equal(fetchCalls, 0);
+
+					const host = createFakeHost();
+					jiraExtension(host.pi, { baseUrl: rawBaseUrl, tokenFile: missingTokenFile, fetchImpl });
+					const result = (await host.callTool("jira_get_project", { projectKey: "PROJ" })) as {
+						content: Array<{ type: string; text: string }>;
+						details: { error?: string };
+						isError?: boolean;
+					};
+					assert.equal(result.isError, true);
+					assertSafeInvalidBaseUrlMessage(result.content[0].text, rawBaseUrl, ["dummy-secret"]);
+					assertNoBaseUrlSecrets(JSON.stringify(result.details), rawBaseUrl, ["dummy-secret"]);
+					assertNoBaseUrlSecrets(JSON.stringify(result), rawBaseUrl, ["dummy-secret"]);
+					assert.equal(fetchCalls, 0);
+				});
+			}
+		});
+	});
+
+	it("R2 positive control: nonempty literal delimiters were already rejected before I/O without echo", async (t) => {
+		await withTempDir(async (dir) => {
+			const missingTokenFile = path.join(dir, "missing-token");
+			const cases = [
+				{
+					name: "nonempty query",
+					rawBaseUrl: "https://jira.example.com/dummy-secret?dummy-query=secret",
+					sentinels: ["dummy-secret", "dummy-query"],
+				},
+				{
+					name: "nonempty fragment",
+					rawBaseUrl: "https://jira.example.com/dummy-secret#dummy-fragment",
+					sentinels: ["dummy-secret", "dummy-fragment"],
+				},
+			];
+			for (const { name, rawBaseUrl, sentinels } of cases) {
+				await t.test(name, async () => {
+					let fetchCalls = 0;
+					const fetchImpl = (async () => {
+						fetchCalls += 1;
+						throw new Error("unexpected fetch");
+					}) as typeof fetch;
+					const message = await getRejectionMessage(
+						jiraRequest("/project", { baseUrl: rawBaseUrl, tokenFile: missingTokenFile, fetchImpl }),
+					);
+					assert.match(message, /Invalid Jira base URL/i);
+					assertNoBaseUrlSecrets(message, rawBaseUrl, sentinels);
+					assert.doesNotMatch(message, /token file/i);
+					assert.equal(fetchCalls, 0);
+				});
+			}
+		});
+	});
+
+	it("positive control: HTTP(S) context paths preserve encoded data, endpoint suffixes, and request queries", async () => {
+		await withTempDir(async (dir) => {
+			const tokenFile = await writeTokenFile(dir, "pat-valid-token\n");
+			const requests: string[] = [];
+			const fetchImpl = (async (url: string | URL) => {
+				requests.push(String(url));
+				return makeResponse({ body: { key: "PROJ-1", fields: {} } });
+			}) as typeof fetch;
+			const httpClient = createJiraClient({
+				baseUrl: "http://jira.example.com/context/%3F/%23/",
+				tokenFile,
+				fetchImpl,
+			});
+			await httpClient.getIssue("PROJ-1", { fields: ["summary"], expand: "changelog" });
+			await jiraRequest("search", {
+				baseUrl: "https://jira.example.com/root/%3F/%23",
+				tokenFile,
+				fetchImpl,
+				query: { jql: "project = PROJ", startAt: 0 },
+			});
+			assert.deepEqual(requests, [
+				"http://jira.example.com/context/%3F/%23/rest/api/2/issue/PROJ-1?fields=summary&expand=changelog",
+				"https://jira.example.com/root/%3F/%23/rest/api/2/search?jql=project+%3D+PROJ&startAt=0",
+			]);
 		});
 	});
 });

@@ -37,7 +37,11 @@ export const ORCHESTRATION_EVENTS = {
 	gateDecided: "orchestrator:gate-decided",
 	subagentDispatch: "orchestrator:subagent-dispatch",
 	checkRoleEnabled: "orchestrator:check-role-enabled",
+	parentTakeoverCompleted: "orchestrator:parent-takeover-completed",
 } as const;
+
+/** Custom message type sent by subagent when a user approves parent takeover. */
+export const PARENT_TAKEOVER_MESSAGE_TYPE = "subagent-parent-takeover";
 
 export type OrchestrationChannel = (typeof ORCHESTRATION_EVENTS)[keyof typeof ORCHESTRATION_EVENTS];
 
@@ -206,6 +210,13 @@ export interface RoleEnabledCheckPayload {
 	result?: RoleEnabledCheckResult;
 }
 
+export interface ParentTakeoverCompletionPayload {
+	parentSessionId: string;
+	idempotencyKey: string;
+	executed: boolean;
+	error?: string;
+}
+
 export interface OrchestrationEventMap {
 	"orchestrator:run-started": RunStartedPayload;
 	"orchestrator:runs-snapshot": RunsSnapshotPayload;
@@ -215,6 +226,7 @@ export interface OrchestrationEventMap {
 	"orchestrator:gate-decided": GateDecidedPayload;
 	"orchestrator:subagent-dispatch": SubagentDispatchPayload;
 	"orchestrator:check-role-enabled": RoleEnabledCheckPayload;
+	"orchestrator:parent-takeover-completed": ParentTakeoverCompletionPayload;
 }
 
 export interface PublishResult {
@@ -298,6 +310,17 @@ export function resolveSubagentWaitRef(raw: string, kind: "run" | "plan"): strin
 
 /** Cross-extension imports from `orchestrator` go through `events.ts`. */
 export {
+	createUsageAccumulator,
+	normalizeRunUsage,
+	readSessionUsage,
+	reconcileUsageSnapshots,
+	sumUsage,
+	sumUsageAttributions,
+	usageFromProvider,
+	type RunUsage,
+	type UsageAccumulator,
+} from "../subagent/usage.ts";
+export {
 	READ_ONLY_WORKER_BASH_ROLES,
 	READ_ONLY_WORKER_TOOLS,
 	READ_ONLY_WORKER_TOOL_ROLES,
@@ -309,26 +332,217 @@ export {
 	isReadOnlyWorkerToolAllowed,
 	isReadOnlyWorkerToolRole,
 } from "./delegation.ts";
+export * from "./worker-authorization.ts";
 export {
 	ALLOW_CAPABILITIES_ENV,
 	ALL_CAPABILITIES,
 	DEFAULT_USER_ONLY_SKILLS,
+	LEGACY_WORKER_CAPABILITIES_ENV,
 	POLICY_SKILL_UNLOCK_ENTRY_TYPE,
 	buildCapabilityPromptTitle,
+	buildLegacyMigrationReport,
 	createPolicySession,
 	detectHostIntegrityViolation,
 	detectLockedSkillAccess,
 	detectRequiredCapabilities,
 	discoverUserOnlySkills,
+	formatLegacyMigrationReport,
+	inspectLegacyAuthorityEnv,
 	parseAllowedCapabilitiesEnv,
 	parseUserSkillSlashCommand,
 	reconstructUnlockedSkills,
 	type Capability,
+	type HistoricalOverrideEvidence,
+	type HistoricalSkillUnlockEvidence,
 	type HostIntegrityViolation,
+	type LegacyAuthorityEntry,
+	type LegacyAuthorityEntryKind,
+	type LegacyAuthorityEntrySource,
+	type LegacyMigrationReport,
 	type PolicySession,
 	type PolicySessionOptions,
 	type PolicyToolCallResult,
 } from "./policy.ts";
+export { ADVISOR_ENTRY_TYPE, redactSecrets, sanitizeStructuredValue } from "./advisor.ts";
+export { CapabilityRegistry, createCapabilityRegistry, isCanonicalExactId } from "./capability-registry.ts";
+export {
+	POLICY_FILE_BASENAME,
+	POLICY_FILE_VERSION,
+	createPolicyFileLoader,
+	defaultGlobalPolicyFile,
+	resolveRepoPolicyContext,
+	sessionPolicyFile,
+	type PolicyFileDocument,
+	type PolicyFileLoader,
+	type PolicyFileLoaderOptions,
+	type PolicyFileRule,
+	type PolicyFileScope,
+	type PolicySnapshot,
+	type RepoPolicyContext,
+} from "./policy-files.ts";
+export { createSkillRegistry } from "./skill-registry.ts";
+export {
+	LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE,
+	POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
+	SKILL_WORKFLOW_CONTRACT_VERSION,
+	SkillWorkflowStore,
+	isExplicitSkillUserSource,
+	parseSkillWorkflowCommand,
+	reconstructSkillWorkflows,
+	type SkillActivation,
+	type SkillWorkflowAction,
+	type SkillWorkflowCommand,
+	type SkillWorkflowCommit,
+	type SkillWorkflowRecord,
+	type SkillWorkflowRejection,
+	type SkillWorkflowState,
+	type SkillWorkflowStoreOptions,
+	type SkillWorkflowTransition,
+} from "./skill-workflow.ts";
+export type {
+	SkillDescriptor,
+	SkillEligibility,
+	SkillReferenceRejection,
+	SkillRegistry,
+	SkillSelectionContext,
+	SkillSelectionOptions,
+	SkillSelectionResult,
+	SkillTrigger,
+} from "./skill-registry.ts";
+export {
+	AUTHORIZATION_CONTRACT_VERSION,
+	createAuthorizationEngine,
+	type AuthorizationApproval,
+	type AuthorizationCeiling,
+	type AuthorizationCeilingDetails,
+	type AuthorizationContext,
+	type AuthorizationDecision,
+	type AuthorizationEngine,
+	type AuthorizationEngineOptions,
+	type AuthorizeOptions,
+	type CapabilityCatalogSnapshot,
+	type CapabilityDescriptor,
+	type DispatchRequest,
+	type DispatchResult,
+	type ExactId,
+	type IntegrationDescriptor,
+	type OperationClass,
+	type OperationClassification,
+	type PermissionRule,
+	type PolicyFileFailure,
+	type RepoDescriptor,
+	type StructuredRejection,
+	type ToolDescriptor,
+	type WorkerGrant,
+} from "./authorization.ts";
+export {
+	DEFAULT_EXECUTION_MODE,
+	DEFAULT_PLAN_ARTIFACT_ROOT,
+	EXECUTION_MODES,
+	EXECUTION_MODE_CONTRACT_VERSION,
+	EXECUTION_MODE_ENTRY_TYPE,
+	EXECUTION_MODE_REQUEST_CHANNEL,
+	defaultExecutionModeInfo,
+	evaluateExplicitModeCeiling,
+	formatExecutionModeExplain,
+	formatExecutionModeStatus,
+	isExecutionMode,
+	modeInfoFromState,
+	normalizeExecutionModeRecord,
+	normalizePlanArtifactRoot,
+	parseModeCommand,
+	registerExecutionModeProvider,
+	requestExecutionMode,
+	resolvePlanArtifactRequest,
+	type ExecutionMode,
+	type ExecutionModeInfo,
+	type ExecutionModeProvider,
+	type ExecutionModeState,
+	type ParsedModeCommand,
+	type ResolvedPlanArtifact,
+} from "./execution-mode.ts";
+export {
+	CONTEXT_DELTA_KINDS,
+	MAX_OPERATIONAL_DEGRADATIONS,
+	registerContextDeltaRuntime,
+	type ContextDeltaEmitter,
+	type ContextDeltaInput,
+	type OperationalDegradation,
+	type OperationalDegradationSource,
+} from "./context-delta.ts";
+export {
+	STRUCTURAL_CATALOG_CONTRACT_VERSION,
+	STRUCTURAL_CATALOG_REBUILD_REASON,
+	STRUCTURAL_READ_ONLY_TOOLS,
+	canonicalStructuralJson,
+	createStructuralCatalog,
+	formatStructuralCatalogPermissions,
+	publishTemporaryCatalogRestriction,
+	recordStructuralCatalogRebuild,
+	refreshStructuralCatalog,
+	resolveStructuralRequest,
+	structuralCatalogSnapshot,
+	type RoleOperationCeiling,
+	type StructuralCatalog,
+	type StructuralCatalogEntry,
+	type StructuralCatalogHiddenEntry,
+	type StructuralCatalogInput,
+	type StructuralCatalogRefresh,
+	type StructuralCatalogRefreshPatch,
+	type StructuralDecision,
+	type StructuralHiddenReason,
+	type StructuralPermissionsFormatOptions,
+	type StructuralRejection,
+	type StructuralRequest,
+	type TemporaryCatalogRestrictionInput,
+	type TemporaryCatalogRestrictionResult,
+} from "./structural-catalog.ts";
+export {
+	REJECTION_LOG_ENTRY_TYPE,
+	REJECTION_PRESENTATION_VERSION,
+	createRejectionSuppressor,
+	normalizeStructuredRejection,
+	type RejectionPresentation,
+	type RejectionRecord,
+	type RejectionSuppressor,
+	type RejectionSuppressorOptions,
+} from "./rejection-suppression.ts";
+export {
+	WORKER_POLICY_SYNC_CONTRACT_VERSION,
+	WORKER_POLICY_SYNC_INVALID_REMEDY,
+	WORKER_POLICY_SYNC_OPTIONS,
+	WORKER_POLICY_SYNC_PREFIX,
+	WORKER_POLICY_SYNC_REQUEST_CHANNEL,
+	WORKER_POLICY_SYNC_STALE_REMEDY,
+	WORKER_POLICY_SYNC_UPDATE_REMEDY,
+	buildInvalidWorkerPolicyRejection,
+	buildStaleWorkerPolicyRejection,
+	buildUnavailableWorkerPolicyRejection,
+	buildWorkerPolicySyncRequest,
+	fingerprintWorkerPolicyUpdate,
+	getWorkerPolicySyncHandler,
+	parseWorkerPolicySyncRequest,
+	parseWorkerPolicySyncResponse,
+	parseWorkerPolicySyncTitle,
+	registerWorkerPolicySyncHandler,
+	requestWorkerPolicySync,
+	serializeWorkerPolicySyncRequest,
+	serializeWorkerPolicySyncResponse,
+	validateWorkerPolicySyncRequest,
+	validateWorkerPolicyUpdate,
+	workerPolicyRejection,
+	type ParsedWorkerPolicySyncRequest,
+	type ParsedWorkerPolicySyncResponse,
+	type WorkerPolicyDecision,
+	type WorkerPolicySkillState,
+	type WorkerPolicySyncDecision,
+	type WorkerPolicySyncHandler,
+	type WorkerPolicySyncInfo,
+	type WorkerPolicySyncRequest,
+	type WorkerPolicySyncResponse,
+	type WorkerPolicyUpdate,
+	type WorkerPolicyUpdateValidation,
+} from "./worker-policy-sync.ts";
 export {
 	LOOP_BLOCKS_PER_TURN,
 	createLoopState,

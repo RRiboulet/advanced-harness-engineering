@@ -10,6 +10,13 @@ import {
 	type RunRecord,
 } from "../index.ts";
 import {
+	WORKER_AUTHORIZATION_PREFIX,
+	WORKER_LAUNCH_ENV,
+	createExactWorkerGrant,
+	resolveRepoPolicyContext,
+	type WorkerLaunchRecord,
+} from "../../orchestrator/events.ts";
+import {
 	createTurnBudgetGuard,
 	MAX_TURNS_ENV,
 	parseChildMaxTurnsEnv,
@@ -164,18 +171,49 @@ test("subagent propagates capabilities & role-default maxTurns, and scrubs PI_SU
 	);
 });
 
-test("child worker enforces host-integrity invariants, locked skills, and bounded capabilities[]", async () => {
+test("child worker enforces host-integrity invariants, locked skills, and central approval for legacy capabilities[]", async () => {
+	const repo = resolveRepoPolicyContext(process.cwd());
+	const launch: WorkerLaunchRecord = {
+		parentSessionId: "session:parent-guardrails",
+		workerId: "worker:guardrails",
+		runId: "run:guardrails",
+		taskId: "task:guardrails",
+		repoId: repo.id,
+		repoPolicyFile: repo.filePath,
+		role: "coder",
+		mode: "implement",
+		tools: ["bash"],
+		integrations: ["git", "local"],
+		capabilityCeiling: ["env:deploy", "git:push"],
+		policyVersion: 1,
+	};
 	await withEnv(
 		{
 			PI_TMUX_SUBAGENT_CHILD: "1",
 			PI_SUBAGENT_RPC: "1",
 			PI_SUBAGENT_ROLE: "coder",
 			PI_SUBAGENT_CAPABILITIES: "env:deploy",
+			[WORKER_LAUNCH_ENV]: JSON.stringify(launch),
 		},
 		async () => {
 			const host = createTestHost({
 				hasUI: true,
-				selectHandler: async () => "Allow once",
+				selectHandler: async (title) => {
+					if (title.startsWith(WORKER_AUTHORIZATION_PREFIX)) {
+						const request = JSON.parse(title.slice(WORKER_AUTHORIZATION_PREFIX.length)) as {
+							capabilities: string[];
+						} & Parameters<typeof createExactWorkerGrant>[0];
+						if (request.capabilities.includes("git:push")) {
+							return JSON.stringify({ allowed: false, reason: "explicitly denied by user" });
+						}
+						return JSON.stringify({
+							allowed: true,
+							duration: "once",
+							grant: createExactWorkerGrant(request, launch, request.capabilities, "once"),
+						});
+					}
+					return "Deny";
+				},
 			});
 			await host.fire("session_start");
 
@@ -196,36 +234,42 @@ test("child worker enforces host-integrity invariants, locked skills, and bounde
 			assert.equal(skillBlock?.block, true);
 			assert.match(skillBlock?.reason ?? "", /to-spec/);
 
-			// 3. Undelegated capability (git:push) blocks immediately without prompting UI
+			// 3. A capability absent from legacy capabilities[] still requires central
+			// authorization; explicit user denial blocks before execution.
 			const pushBlock = (await host.fire("tool_call", {
 				toolName: "bash",
 				input: { command: "git push origin main" },
 			})) as { block?: boolean; reason?: string } | undefined;
 			assert.equal(pushBlock?.block, true);
 			assert.match(pushBlock?.reason ?? "", /git:push/);
-			assert.equal(host.selectCalls.length, 0, "must not prompt UI for undelegated capability");
+			assert.match(pushBlock?.reason ?? "", /approval-denied/);
+			assert.equal(host.selectCalls.length, 1, "worker capability requests must not suppress central approval");
+			assert.match(host.selectCalls[0]!.title, /git:push/);
 
-			// 4. Delegated capability (env:deploy) prompts UI with 4-item pre-flight checklist
+			// 4. Legacy delegated capabilities are requests, not grants. Env:deploy
+			// proceeds only after the explicit central UI approval and shows its checklist.
 			const deployRes = await host.fire("tool_call", {
 				toolName: "bash",
 				input: { command: "terraform apply -auto-approve" },
 			});
-			assert.equal(deployRes, undefined, "allowed when user selects Allow once");
-			assert.equal(host.selectCalls.length, 1);
-			assert.match(host.selectCalls[0]!.title, /env:deploy/);
-			assert.match(host.selectCalls[0]!.title, /Pre-flight readiness checklist/i);
-			assert.deepEqual(host.selectCalls[0]!.options, ["Allow once", "Allow for session", "Deny"]);
+			assert.equal(deployRes, undefined, "allowed only when user selects Allow once");
+			assert.equal(host.selectCalls.length, 2);
+			assert.match(host.selectCalls[1]!.title, /env:deploy/);
+			assert.match(host.selectCalls[1]!.title, /WORKER_AUTHORIZATION|shell:env:deploy/);
+			assert.deepEqual(host.selectCalls[1]!.options, ["Allow once", "Allow for session", "Deny"]);
 		},
 	);
 
-	// Headless child (!ctx.hasUI) fails closed unless PI_ALLOW_CAPABILITIES permits it
+	// Headless child fails closed; legacy worker requests and wildcard parent
+	// environment entries cannot authorize a push.
+
 	await withEnv(
 		{
 			PI_TMUX_SUBAGENT_CHILD: "1",
 			PI_SUBAGENT_RPC: "1",
 			PI_SUBAGENT_ROLE: "coder",
 			PI_SUBAGENT_CAPABILITIES: "git:push",
-			PI_ALLOW_CAPABILITIES: "",
+			PI_ALLOW_CAPABILITIES: "*",
 		},
 		async () => {
 			const headless = createTestHost({ hasUI: false });
@@ -235,7 +279,7 @@ test("child worker enforces host-integrity invariants, locked skills, and bounde
 				input: { command: "git push" },
 			})) as { block?: boolean; reason?: string } | undefined;
 			assert.equal(blocked?.block, true);
-			assert.match(blocked?.reason ?? "", /non-interactive|PI_ALLOW_CAPABILITIES/i);
+			assert.match(blocked?.reason ?? "", /trusted launch identity is missing|non-interactive|PI_ALLOW_CAPABILITIES/i);
 		},
 	);
 });
@@ -314,7 +358,7 @@ test("subagent auto-mounts cache-stable role baseline skills and rejects disable
 		await mkdir(path.dirname(customSkill), { recursive: true });
 		await writeFile(customSkill, "---\nname: custom-skill\ndescription: test\n---\n", "utf8");
 
-		// Coder mounts tdd, commit, prove-it-works FIRST, deduplicating explicit skills
+		// Coder mounts baseline skills, auto-selects the eligible implementation skill, and deduplicates explicit skills
 		const res = await host.call("subagent", {
 			task: "build feature",
 			role: "coder",
@@ -322,7 +366,7 @@ test("subagent auto-mounts cache-stable role baseline skills and rejects disable
 		});
 		const run = res.details as RunRecord & { skills?: string[] };
 		const skillNames = (run.skills ?? []).map((s) => path.basename(path.dirname(s)));
-		assert.deepEqual(skillNames, ["tdd", "commit", "prove-it-works", "custom-skill"]);
+		assert.deepEqual(skillNames, ["tdd", "commit", "prove-it-works", "diagnosing-bugs", "custom-skill"]);
 
 		// Reviewer mounts review-change; security-reviewer mounts interrogate only (excludes review-change)
 		const rev = (await host.call("subagent", { task: "rev", role: "reviewer" })).details as RunRecord;
@@ -797,7 +841,7 @@ test("subagent_resume propagates PI_SUBAGENT_MAX_TURNS in the resumed child env"
 		).details as unknown as RunRecord;
 
 		assert.equal(resumed.maxTurns, 6);
-		assert.equal(harness.spawnedRpc.length, 2);
+		await waitFor(() => harness.spawnedRpc.length === 2, 3_000);
 		assert.equal(harness.spawnedRpc[1]!.options.env[MAX_TURNS_ENV], "6");
 	});
 });

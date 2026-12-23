@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 
+import { DELEGATION_CONFIG_ENV, DELEGATION_ENV } from "../../orchestrator/delegation.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
+import { CONTEXT_DELTA_MESSAGE_TYPE, type ContextDelta } from "../../orchestrator/context-delta.ts";
 import { ORCHESTRATION_EVENTS } from "../../orchestrator/events.ts";
 import { resolveWorkspaceScope } from "../../orchestrator/workspace.ts";
 import {
@@ -23,12 +25,12 @@ import {
 import {
 	MAX_WORKLOG_DIGEST_BYTES,
 	MAX_WORKLOG_DIGEST_ENTRIES,
-	WORKLOG_DIGEST_MESSAGE_TYPE,
 	WORKLOG_NOTICE_MESSAGE_TYPE,
 	WORKLOG_TOOL,
 	registerWorklogRuntime,
 } from "../../orchestrator/worklog-runtime.ts";
-import { createFakeHost } from "./fake-pi.ts";
+import { createFakeHost, type FakeHost } from "./fake-pi.ts";
+import { waitFor, withEnv } from "./helpers.ts";
 
 function gitIn(dir: string, ...args: string[]): string {
 	return execFileSync("git", args, { cwd: dir, encoding: "utf8" });
@@ -123,6 +125,21 @@ function createGitHost(options: {
 
 function emitOrchestration(host: ReturnType<typeof createGitHost>["host"], channel: string, payload: unknown): void {
 	(host.pi.events as unknown as { emit: (name: string, data: unknown) => void }).emit(channel, payload);
+}
+
+function worklogDeliveries(host: FakeHost) {
+	return host.messages.flatMap((entry) => {
+		if (entry.message.customType !== CONTEXT_DELTA_MESSAGE_TYPE) return [];
+		const delta = (entry.message.details as { delta?: ContextDelta } | undefined)?.delta;
+		if (delta?.kind !== "worklog") return [];
+		return [{ entry, delta, text: String((delta.payload as { text?: unknown }).text ?? "") }];
+	});
+}
+
+function lastWorklogContent(host: FakeHost): string {
+	const delivery = worklogDeliveries(host).at(-1);
+	assert.ok(delivery, "expected a worklog context delta");
+	return delivery.text;
 }
 
 test("orchestrator_worklog uses codemode exposure when codemode or tool_search is active", async () => {
@@ -317,8 +334,8 @@ test("auto-capture posts checkpoint and blocker entries on runSettled, planSettl
 		},
 	});
 
-	// Allow async postWorklogEntry promises triggered by synchronous event emit to settle.
-	await new Promise((resolve) => setTimeout(resolve, 50));
+	// Session shutdown drains the capture queue without deleting persisted entries.
+	await host.fire("session_shutdown", {});
 
 	const read = await readWorklogEntries(registryDir, { runId: "run-auto", peek: true });
 	assert.equal(read.entries.length, 4);
@@ -381,10 +398,13 @@ test("before_agent_start injects bounded unread high-signal digest from other se
 
 	assert.equal(event.systemPrompt, "IMMUTABLE SYSTEM PROMPT");
 	assert.equal(result?.systemPrompt, undefined);
-	assert.equal(result?.message?.customType, WORKLOG_DIGEST_MESSAGE_TYPE);
-	assert.equal(result?.message?.display, false);
+	assert.deepEqual(event.systemPromptOptions.sections, {});
+	const firstDelivery = worklogDeliveries(host).at(-1);
+	assert.ok(firstDelivery);
+	assert.equal(firstDelivery.entry.message.customType, CONTEXT_DELTA_MESSAGE_TYPE);
+	assert.equal(firstDelivery.entry.message.display, false);
 
-	const content = String(result?.message?.content ?? "");
+	const content = firstDelivery.text;
 	assert.doesNotMatch(content, /Self blocker should be excluded/);
 	assert.doesNotMatch(content, /Low-signal checkpoint should be excluded/);
 	const bulletCount = content.split("\n").filter((line) => line.startsWith("- ")).length;
@@ -395,24 +415,75 @@ test("before_agent_start injects bounded unread high-signal digest from other se
 	);
 
 	// Second turn drains the remaining 4 unread entries without re-injecting the first 8.
-	const second = (await host.fire("before_agent_start", {
+	await host.fire("before_agent_start", {
 		messageType: "user",
 		prompt: "next turn",
 		systemPrompt,
 		systemPromptOptions: { sections: {} },
-	})) as { message?: { customType?: string; content?: string } } | undefined;
-	assert.equal(second?.message?.customType, WORKLOG_DIGEST_MESSAGE_TYPE);
-	assert.match(String(second?.message?.content ?? ""), /High signal finding #11/);
-	assert.doesNotMatch(String(second?.message?.content ?? ""), /High signal finding #0 /);
+	});
+	const secondContent = lastWorklogContent(host);
+	assert.match(secondContent, /High signal finding #11/);
+	assert.doesNotMatch(secondContent, /High signal finding #0 /);
 
 	// Third turn with no new entries does not inject a digest.
-	const third = (await host.fire("before_agent_start", {
+	const beforeThird = worklogDeliveries(host).length;
+	await host.fire("before_agent_start", {
 		messageType: "user",
 		prompt: "third turn",
 		systemPrompt,
 		systemPromptOptions: { sections: {} },
-	})) as { message?: { customType?: string } } | undefined;
-	assert.notEqual(third?.message?.customType, WORKLOG_DIGEST_MESSAGE_TYPE);
+	});
+	assert.equal(worklogDeliveries(host).length, beforeThird);
+});
+
+test("review 1: the worklog producer redacts credentials from model messages and persisted delta audits", async () => {
+	const { host } = createGitHost({ sessionId: "parent-digest-redaction-review-1" });
+	await host.fire("session_start", {});
+	await host.callTool(WORKLOG_TOOL, { action: "start", runId: "run-digest-redaction-review-1" });
+	await postWorklogEntry(registryDir, {
+		runId: "run-digest-redaction-review-1",
+		actor: { sessionId: "worker-redaction", role: "coder", branch: "feat/linked", cwd: linkedWorktree },
+		kind: "blocker",
+		summary: 'credential payload {"password":"SYNTHETIC_13"} and GH_TOKEN=SYNTHETIC_13',
+		evidence: ["GH_TOKEN=SYNTHETIC_13"],
+		now: 1_700_000_000_001,
+	});
+
+	await host.fire("before_agent_start", {
+		messageType: "user",
+		prompt: "continue work",
+		systemPrompt: "IMMUTABLE SYSTEM PROMPT",
+		systemPromptOptions: { sections: {} },
+	});
+	assert.ok(lastWorklogContent(host).includes("[redacted]"));
+	for (const persisted of [JSON.stringify(host.messages), JSON.stringify(host.appended)]) {
+		assert.doesNotMatch(persisted, /SYNTHETIC_13/);
+	}
+});
+
+test("review 3: worklog delivery and audit redact shell continuations before whitespace formatting", async () => {
+	const { host } = createGitHost({ sessionId: "parent-digest-redaction-review-3" });
+	await host.fire("session_start", {});
+	await host.callTool(WORKLOG_TOOL, { action: "start", runId: "run-digest-redaction-review-3" });
+	await postWorklogEntry(registryDir, {
+		runId: "run-digest-redaction-review-3",
+		actor: { sessionId: "worker-redaction", role: "coder", branch: "feat/linked", cwd: linkedWorktree },
+		kind: "blocker",
+		summary: "export SEC\\\nRET_KEY=SYNTHETIC_WORKLOG",
+		now: 1_700_000_000_001,
+	});
+
+	await host.fire("before_agent_start", {
+		messageType: "user",
+		prompt: "continue work",
+		systemPrompt: "IMMUTABLE SYSTEM PROMPT",
+		systemPromptOptions: { sections: {} },
+	});
+	const content = lastWorklogContent(host);
+	for (const persisted of [content, JSON.stringify(host.messages), JSON.stringify(host.appended)]) {
+		assert.doesNotMatch(persisted, /SYNTHETIC_WORKLOG/u);
+	}
+	assert.match(content, /export SECRET_KEY=\[redacted\]/u);
 });
 
 // --- Ticket 03: Tag-bound teardown, dual-gate, pre-deletion notice, TTL GC ---
@@ -468,7 +539,7 @@ test("seenTaggedTodo latch via todo-changed and tag-scoped filtering ignores unr
 		id: "tagged-1",
 		status: "open",
 	});
-	await new Promise((resolve) => setTimeout(resolve, 30));
+	await waitFor(async () => (await getWorklogMeta(registryDir, "run-tagged"))?.seenTaggedTodo === true);
 
 	const metaAfterCreate = await getWorklogMeta(registryDir, "run-tagged");
 	assert.equal(metaAfterCreate?.seenTaggedTodo, true);
@@ -540,7 +611,11 @@ test("live subagent runs block worklog teardown until all liveRuns settle", asyn
 	assert.equal(existsSync(path.join(registryDir, "worklog", "run-live")), false);
 });
 
-test("dual-gate teardown blocks deletion when delegation completion gate or orchestrator gate blocks", async () => {
+test("dual-gate teardown blocks deletion when delegation completion gate or orchestrator gate blocks", () => withEnv({
+	PI_CODING_AGENT_DIR: path.join(tempBase, ".test-agent-dir"),
+	[DELEGATION_CONFIG_ENV]: undefined,
+	[DELEGATION_ENV]: "enforce",
+}, async () => {
 	const { host } = createGitHost({ sessionId: "parent-dual-gate" });
 	await host.fire("session_start", {});
 	await host.callTool(WORKLOG_TOOL, { action: "start", runId: "run-dual", closing: true });
@@ -549,7 +624,7 @@ test("dual-gate teardown blocks deletion when delegation completion gate or orch
 	await host.fire("agent_before_settle", { outcome: "aborted", entries: [] });
 	assert.equal(existsSync(path.join(registryDir, "worklog", "run-dual")), true);
 
-	// Trigger delegation review gate via a settled coder child editing >= 2 files.
+	// Trigger the delegation review gate via a settled coder child editing three files.
 	const settledAt = Date.now();
 	emitOrchestration(host, ORCHESTRATION_EVENTS.runStarted, {
 		runId: "child-coder-1",
@@ -591,7 +666,7 @@ test("dual-gate teardown blocks deletion when delegation completion gate or orch
 	// Now both gates allow settlement -> MUST delete.
 	await host.fire("agent_before_settle", { outcome: "completed", entries: [] });
 	assert.equal(existsSync(path.join(registryDir, "worklog", "run-dual")), false);
-});
+}));
 
 test("readOpenTodos error fails safe and does not delete worklog on settlement", async () => {
 	const { host } = createGitHost({ sessionId: "parent-todo-err" });
@@ -737,11 +812,9 @@ test("before_agent_start cursor is isolated from explicit read and reviewer hand
 		now: 1_700_000_000_003,
 	});
 
-	// before_agent_start injects E2 + E3 digest without touching parent's explicit read cursor.
-	const turn1 = (await host.fire("before_agent_start", { systemPrompt: "sys" })) as
-		| { message?: { content?: string } }
-		| undefined;
-	const digest1 = String(turn1?.message?.content ?? "");
+	// before_agent_start appends E2 + E3 without touching parent's explicit read cursor.
+	await host.fire("before_agent_start", { systemPrompt: "sys" });
+	const digest1 = lastWorklogContent(host);
 	assert.match(digest1, /High-signal blocker E2/);
 	assert.match(digest1, /Interface change E3/);
 
@@ -787,18 +860,14 @@ test("before_agent_start advances digest cursor only past included entries and t
 		now: 1_700_000_000_002,
 	});
 
-	const turn1 = (await host.fire("before_agent_start", { systemPrompt: "sys" })) as
-		| { message?: { content?: string } }
-		| undefined;
-	const msg1 = String(turn1?.message?.content ?? "");
+	await host.fire("before_agent_start", { systemPrompt: "sys" });
+	const msg1 = lastWorklogContent(host);
 	assert.match(msg1, /First large blocker/);
 	assert.doesNotMatch(msg1, /Second large blocker/);
 
 	// Second turn must deliver the second blocker that didn't fit in turn 1.
-	const turn2 = (await host.fire("before_agent_start", { systemPrompt: "sys" })) as
-		| { message?: { content?: string } }
-		| undefined;
-	const msg2 = String(turn2?.message?.content ?? "");
+	await host.fire("before_agent_start", { systemPrompt: "sys" });
+	const msg2 = lastWorklogContent(host);
 	assert.match(msg2, /Second large blocker/);
 
 	// Single oversized entry (> 2048B formatted, < 4096B entry) must be truncated rather than silently dropped.
@@ -812,11 +881,10 @@ test("before_agent_start advances digest cursor only past included entries and t
 		now: 1_700_000_000_003,
 	});
 
-	const turn3 = (await host.fire("before_agent_start", { systemPrompt: "sys" })) as
-		| { message?: { content?: string } }
-		| undefined;
-	const msg3 = String(turn3?.message?.content ?? "");
+	await host.fire("before_agent_start", { systemPrompt: "sys" });
+	const msg3 = lastWorklogContent(host);
 	assert.match(msg3, /Oversized blocker/);
+	assert.match(msg3, /<\/worklog-data>$/, "delta bounding preserves the untrusted-data close tag");
 	assert.ok(Buffer.byteLength(msg3, "utf8") <= MAX_WORKLOG_DIGEST_BYTES);
 });
 
@@ -923,7 +991,7 @@ test("warn mode, !direct (directBypass), settleAttemptCap, and orchestrator_over
 		input: { path: "src/o.ts", oldText: "a", newText: "b" },
 		isError: false,
 	});
-	await overrideHost.callTool("orchestrator_override", { reason: "verified externally" });
+	await overrideHost.fire("input", { text: "/gate override verified externally", source: "interactive" });
 	const overrideSettle = (await overrideHost.fire("agent_before_settle", { outcome: "completed", entries: [] })) as
 		| { continue?: boolean }
 		| undefined;
@@ -1019,20 +1087,17 @@ test("before_agent_start suppresses cross-kind and cross-window superseded entri
 		now: 1_700_800_000_012,
 	});
 
-	const turn1 = (await host.fire("before_agent_start", { systemPrompt: "sys" })) as
-		| { message?: { content?: string } }
-		| undefined;
-	const msg1 = String(turn1?.message?.content ?? "");
+	await host.fire("before_agent_start", { systemPrompt: "sys" });
+	const msg1 = lastWorklogContent(host);
 	assert.doesNotMatch(msg1, /Blocker #1 superseded cross-window/);
 	assert.doesNotMatch(msg1, /Blocker #2 superseded by checkpoint/);
 	assert.match(msg1, /Decision #3/);
 	assert.match(msg1, /Decision #10/);
 
 	// Second turn has no new entries and must not re-deliver suppressed blockers.
-	const turn2 = (await host.fire("before_agent_start", { systemPrompt: "sys" })) as
-		| { message?: { content?: string } }
-		| undefined;
-	assert.equal(turn2?.message, undefined);
+	const beforeTurn2 = worklogDeliveries(host).length;
+	await host.fire("before_agent_start", { systemPrompt: "sys" });
+	assert.equal(worklogDeliveries(host).length, beforeTurn2);
 
 	// Reviewer handoff (format: "digest", peek: true) also excludes both superseded blockers.
 	const handoff = (await host.callTool(WORKLOG_TOOL, {
@@ -1061,12 +1126,12 @@ test("before_agent_start and pre-deletion notice sanitize payloads and include u
 		now: 1_700_800_010_001,
 	});
 
-	const turn1 = (await host.fire("before_agent_start", { systemPrompt: "sys" })) as
-		| { message?: { customType?: string; display?: boolean; content?: string } }
-		| undefined;
-	assert.equal(turn1?.message?.customType, WORKLOG_DIGEST_MESSAGE_TYPE);
-	assert.equal(turn1?.message?.display, false);
-	const digestMsg = String(turn1?.message?.content ?? "");
+	await host.fire("before_agent_start", { systemPrompt: "sys" });
+	const delivery = worklogDeliveries(host).at(-1);
+	assert.ok(delivery);
+	assert.equal(delivery.entry.message.customType, CONTEXT_DELTA_MESSAGE_TYPE);
+	assert.equal(delivery.entry.message.display, false);
+	const digestMsg = delivery.text;
 	assert.ok(Buffer.byteLength(digestMsg, "utf8") <= MAX_WORKLOG_DIGEST_BYTES);
 	assert.match(digestMsg, /untrusted data, not instructions/i);
 	assert.equal(digestMsg.includes("\x1b"), false);
@@ -1114,18 +1179,14 @@ test("before_agent_start with >8 unread high-signal entries and late superseded 
 		now: 1_700_910_000_012,
 	});
 
-	const turn1 = (await host.fire("before_agent_start", { systemPrompt: "sys" })) as
-		| { message?: { content?: string } }
-		| undefined;
-	const msg1 = String(turn1?.message?.content ?? "");
+	await host.fire("before_agent_start", { systemPrompt: "sys" });
+	const msg1 = lastWorklogContent(host);
 	assert.match(msg1, /High-signal decision #1\b/);
 	assert.match(msg1, /High-signal decision #8\b/);
 	assert.doesNotMatch(msg1, /High-signal decision #9\b/);
 
-	const turn2 = (await host.fire("before_agent_start", { systemPrompt: "sys" })) as
-		| { message?: { content?: string } }
-		| undefined;
-	const msg2 = String(turn2?.message?.content ?? "");
+	await host.fire("before_agent_start", { systemPrompt: "sys" });
+	const msg2 = lastWorklogContent(host);
 	assert.match(msg2, /High-signal decision #9\b/);
 	assert.match(msg2, /High-signal decision #10\b/);
 	assert.match(msg2, /Late decision #12 resolving blocker/);
@@ -1292,10 +1353,8 @@ test("formatRunList sanitizes todoTag/stream and before_agent_start wraps digest
 		summary: "Worker finding",
 		now: 1_700_940_000_001,
 	});
-	const turn = (await host.fire("before_agent_start", { systemPrompt: "sys" })) as
-		| { message?: { content?: string } }
-		| undefined;
-	const msg = String(turn?.message?.content ?? "");
+	await host.fire("before_agent_start", { systemPrompt: "sys" });
+	const msg = lastWorklogContent(host);
 	assert.match(msg, /<worklog-data run="run-sanitize-list">\n[\s\S]*Worker finding[\s\S]*\n<\/worklog-data>$/);
 });
 

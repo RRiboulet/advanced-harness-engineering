@@ -643,7 +643,12 @@ export function createInspectorComponent(options: {
 			const startMs = run?.startedAt ?? run?.createdAt ?? now;
 			const endMs = run?.finishedAt ?? now;
 			const elapsed = formatDurationMs(endMs - startMs);
-			const costText = run?.usage?.cost ? ` · $${run.usage.cost.toFixed(4)}` : "";
+			const cost = run?.usage?.cost;
+			const costText = run?.usage
+				? cost === null || cost === undefined
+					? " · cost unknown"
+					: ` · $${cost.toFixed(4)}`
+				: "";
 			const phaseText = run?.activity?.toolName
 				? ` · ${sanitizeAnsiForTui(run.activity.phase ?? "tool")}(${sanitizeAnsiForTui(run.activity.toolName)})`
 				: run?.activity?.phase

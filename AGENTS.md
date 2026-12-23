@@ -13,7 +13,7 @@ Feature/release workflows, `GH_TOKEN` auth (`docs/harness/github-auth.md`), and 
 ## Layout, extensions, and settings
 
 - `skills/` — **31 canonical Agent Skills** (15 user-invoked, 16 model-invoked), listed in `package.json`'s `pi.skills` (routing snippet in `instructions/AGENTS.md`).
-- `.pi/extensions/` — **8 `pi` extensions** (`git-checkpoint`, `jira`, `mcp-servers`, `orchestrator`, `review`, `session-cost`, `todos`, `subagent`), listed in `package.json`'s `pi.extensions` (`package-manifest.test.ts`). Cross-extension imports use `.pi/extensions/orchestrator/events.ts`.
+- `.pi/extensions/` — **9 `pi` extensions** (`git-checkpoint`, `jira`, `mcp-servers`, `orchestrator`, `review`, `session-cost`, `todos`, `subagent`, `web-search`), listed in `package.json`'s `pi.extensions` (`package-manifest.test.ts`). Cross-extension imports use `.pi/extensions/orchestrator/events.ts`.
 
 `.pi/settings.json` sets `defaultTools: ["+codemode"]` and `codemode.mode: "on"`; prefer `codemode` for parallel/filtered calls and direct tools (`read`, `edit`, `write`, `bash`) for single-step work. On a host running `pi` from this checkout, install by local path (`pi install /path/to/advanced-harness-engineering`), never `git:` (`README.md`). Linked worktrees live under `.worktrees/` (`worktree`). Consult pi's API docs at `/usr/lib/node_modules/@earendil-works/pi-coding-agent/docs/`; do not modify pi itself. Orchestrator settlement gate, locks, event bus, and delegation (`warn` by default): `docs/harness/extensions.md`.
 
@@ -31,7 +31,7 @@ For a `pi` child rooted in `.worktrees/<slug>`, inherit the per-checkout agent d
 cd .worktrees/<slug> && PI_CODING_AGENT_DIR="$(bin/pi-agent-dir --print)" pi -p "<task>"
 ```
 
-Management tools (`subagent_wait`, `subagent_status`, `subagent_cancel`, `subagent_interrupt`, `subagent_resume`, `subagent_clean`) are accessed via `tools.subagent_*` in `codemode`. Pass `role` (`explore`, `research`, `oracle`, `coder`, `reviewer`, `security-reviewer`) and optional `tools` on `subagent`; use `/delegation [enforce|warn|off|enable <role>|disable <role>|reset|--json]` to inspect or toggle mode/roles (`docs/harness/subagents.md`).
+Management tools (`subagent_wait`, `subagent_status`, `subagent_cancel`, `subagent_interrupt`, `subagent_resume`, `subagent_clean`) are accessed via `tools.subagent_*` in `codemode`. Pass `role` (`explore`, `research`, `oracle`, `coder`, `reviewer`, `security-reviewer`) and optional `tools` on `subagent`; use `/delegation [enforce|warn|off|direct|enable <role>|disable <role>|reset|--json]` to inspect or toggle mode/roles; in Pi interactive use `/delegation direct` for a one-turn direct bypass instead of leading `!direct` (Pi runs leading `!` as bash first) (`docs/harness/subagents.md`).
 
 ## Reviews
 

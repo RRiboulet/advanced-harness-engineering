@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { type RunRecord } from "../index.ts";
+import { ORCHESTRATION_EVENTS, type RunSettledPayload } from "../../orchestrator/events.ts";
 import { waitFor, withTempAgentDir } from "./helpers.ts";
 import { createHarness, withHarness } from "./lifecycle-harness.ts";
 
@@ -101,22 +102,31 @@ test("the ticker keeps the widget alive", async () => {
 	});
 });
 
-test("uncollected settled current-session runs stay visible while the ticker stops, and clear once collected", async () => {
+test("uncollected settled current-session runs stay visible while the ticker stops, and clear once collected", async (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
 	await withHarness(undefined, async (h) => {
 		await h.fire("agent_start");
 		const run = (await h.call("subagent", { task: "finish and stay visible" })).details as unknown as RunRecord;
 		await waitFor(() => (h.renderWidget() ?? []).length === 1);
-		h.renderWidget();
+		const beforeTick = h.renderRequests();
+		t.mock.timers.tick(1_500);
+		assert.ok(h.renderRequests() > beforeTick, "the ticker requests renders while the run is live");
 
 		await h.completeRun(run, { output: "ok" });
-		await waitFor(() => (h.renderWidget() ?? [])[0]?.includes("completed"));
+		// completeRun only waits for runs.json. With delivery deferred by agent_start,
+		// the final refresh follows runSettled in the same event-loop turn.
+		await waitFor(() =>
+			h.events.some(
+				(event) => event.channel === ORCHESTRATION_EVENTS.runSettled && (event.data as RunSettledPayload).runId === run.id,
+			),
+		);
 		const rows = h.renderWidget() as string[];
 		assert.equal(rows.length, 1, "uncollected settled current-session run remains in the widget");
 		assert.match(rows[0]!, /✓ .*completed\s+\d+s.*finish and stay visible/);
 
 		// Ticker must stop as soon as no run is live so no timer leaks on idle.
 		const afterSettled = h.renderRequests();
-		await new Promise((resolve) => setTimeout(resolve, 1_500));
+		t.mock.timers.tick(1_500);
 		assert.equal(h.renderRequests(), afterSettled, "ticker stops once liveRuns().length === 0");
 
 		await h.call("subagent_status", { id: run.id });
@@ -164,6 +174,7 @@ test("agent_end flush removes notified settled runs from the widget", async () =
 		assert.equal((h.renderWidget() ?? []).length, 1, "still visible while deferred mid-turn");
 
 		await h.fire("agent_end");
+		await waitFor(() => h.renderWidget() === undefined, 1_000);
 		assert.equal(h.renderWidget(), undefined, "agent_end notification delivery marks run consumed and clears widget");
 	});
 });

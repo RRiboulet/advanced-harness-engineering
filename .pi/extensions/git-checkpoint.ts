@@ -123,7 +123,10 @@ export async function captureShadowSnapshot(options: {
 
 	try {
 		if (existsSync(indexPath)) {
+			const indexStat = await fs.stat(indexPath);
 			await fs.copyFile(indexPath, tmpIndexPath);
+			// A fresh copy mtime can hide same-size edits from Git's racy-index check.
+			await fs.utimes(tmpIndexPath, indexStat.atime, indexStat.mtime);
 		}
 
 		const shadowEnv = { GIT_INDEX_FILE: tmpIndexPath };

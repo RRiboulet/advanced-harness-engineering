@@ -14,6 +14,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, rm, unlink, utimes } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { redactSecrets } from "./advisor.ts";
 import {
 	WORKSPACE_DIRNAME,
 	isSafeId,
@@ -809,6 +810,17 @@ export async function postWorklogEntry(
 
 	const now = input.now ?? Date.now();
 	const id = input.id !== undefined ? assertSafeId(input.id, "id") : nextEntryId(now, sessionId);
+	const rawFields = [
+		input.actor.role ?? "",
+		input.actor.branch,
+		input.actor.cwd,
+		input.summary,
+		input.why ?? "",
+		...scope,
+		...evidence,
+	];
+	const secrets = collectWorklogSecrets(rawFields);
+	const clean = (text: string): string => sanitizeWorklogText(scrubWorklogSecrets(text, secrets));
 
 	const entry: WorklogEntry = {
 		version: WORKLOG_VERSION,
@@ -818,15 +830,15 @@ export async function postWorklogEntry(
 		actor: {
 			sessionId,
 			...(input.actor.runId !== undefined ? { runId: input.actor.runId } : {}),
-			...(input.actor.role !== undefined ? { role: input.actor.role } : {}),
-			branch: input.actor.branch,
-			cwd: input.actor.cwd,
+			...(input.actor.role !== undefined ? { role: clean(input.actor.role) } : {}),
+			branch: clean(input.actor.branch),
+			cwd: clean(input.actor.cwd),
 		},
 		kind: input.kind,
-		scope,
-		summary: input.summary,
-		...(input.why !== undefined ? { why: input.why } : {}),
-		evidence,
+		scope: scope.map(clean),
+		summary: clean(input.summary),
+		...(input.why !== undefined ? { why: clean(input.why) } : {}),
+		evidence: evidence.map(clean),
 		...(input.supersedes !== undefined ? { supersedes: input.supersedes } : {}),
 	};
 
@@ -1382,15 +1394,41 @@ export function collectAuthorizedSupersededIds(entries: readonly WorklogEntry[])
 	return supersededIds;
 }
 
+function collectWorklogSecrets(values: readonly string[]): readonly string[] {
+	const assignment = /(?:^|[^A-Za-z0-9_-])([A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key|secret(?:[_-]?(?:access[_-]?key|key))?|token|password|passwd|authorization|cookie)[A-Za-z0-9_-]*)\s*[:=]\s*["']?([^\s"',;&]+)/giu;
+	const bearer = /\bBearer\s+([A-Za-z0-9._~+/=-]{8,})/giu;
+	const tokenShapes = /\b(?:sk-[A-Za-z0-9-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/gu;
+	const secrets = new Set<string>();
+	const add = (candidate: string | undefined): void => {
+		const cleaned = (candidate ?? "").trim().replace(/^["']+|["']+$/gu, "");
+		if (cleaned.length >= 4 && !cleaned.includes("[redacted]")) secrets.add(cleaned);
+	};
+	for (const value of values) {
+		for (const match of value.matchAll(assignment)) add(match[2]);
+		for (const match of value.matchAll(bearer)) add(match[1]);
+		for (const match of value.matchAll(tokenShapes)) add(match[0]);
+	}
+	return [...secrets].sort((left, right) => right.length - left.length || left.localeCompare(right));
+}
+
+function scrubWorklogSecrets(text: string, secrets: readonly string[]): string {
+	let output = text;
+	for (const secret of secrets) output = output.split(secret).join("[redacted]");
+	return output;
+}
+
 export function sanitizeWorklogText(text: string): string {
-	return text
+	const cleaned = text
 		.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
 		.replace(/\x9b[0-9;?]*[ -/]*[@-~]/g, "")
 		.replace(/\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)/g, "")
 		.replace(/\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)/g, "")
 		.replace(/\x1b[ -/]*[@-~]/g, "")
 		.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f]/g, "")
-		.replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
+		.replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "");
+	// Redact while shell continuations and structured boundaries are intact;
+	// whitespace normalization can otherwise make a credential unrecognizable.
+	return redactSecrets(cleaned)
 		.replace(/\s+/gu, " ")
 		.trim();
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
@@ -145,6 +145,35 @@ test("captures tracked + untracked non-ignored files without modifying stash, HE
 	assert.ok(filesInSnapshot.includes("tracked.txt"));
 	assert.ok(filesInSnapshot.includes("untracked.txt"));
 	assert.ok(!filesInSnapshot.includes("ignored.log"));
+});
+
+test("captureShadowSnapshot rehashes same-size edits when the copied index has a newer mtime", async (t) => {
+	const repo = createTempGitRepo(t);
+	const trackedPath = path.join(repo, "tracked.txt");
+	const indexPath = path.join(repo, ".git", "index");
+	const indexTime = new Date("2000-01-01T00:00:00Z");
+	const fileTime = new Date("2000-01-01T00:00:01Z");
+	git(repo, "config", "core.trustctime", "false");
+
+	// Give the cached entry and edited file identical stat data, while keeping
+	// the real index older so Git would normally detect the racy entry.
+	utimesSync(trackedPath, fileTime, fileTime);
+	utimesSync(indexPath, indexTime, indexTime);
+	git(repo, "add", "tracked.txt");
+	utimesSync(indexPath, indexTime, indexTime);
+	writeFileSync(trackedPath, "state-1\n");
+	utimesSync(trackedPath, fileTime, fileTime);
+	writeFileSync(path.join(repo, "untracked.txt"), "u-state-1\n");
+	const indexHashBefore = sha256File(indexPath);
+
+	const result = await __test__.captureShadowSnapshot({
+		cwd: repo,
+		label: "racy-index",
+		nextId: () => "cp-1",
+	});
+	assert.ok(result.status === "created");
+	assert.equal(git(repo, "show", `${result.checkpoint.sha}:tracked.txt`), "state-1");
+	assert.equal(sha256File(indexPath), indexHashBefore);
 });
 
 test("/checkpoint manual save and /undo restore tracked + untracked files with UI confirmation", async (t) => {

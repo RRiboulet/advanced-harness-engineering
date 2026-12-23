@@ -2,8 +2,8 @@
 // why: none of them is visible from the dry run. `cfg_hash` runs *after* the
 // dry run has returned, the config stamp is written where only a real run
 // reaches it, and the rebuild lock is only observable while a rebuild is in
-// flight. So these tests run the real script with `docker`, `devcontainer` and
-// `tmux` stubbed on PATH, against a throwaway project — the artefacts they
+// flight. So these tests run the real script with `docker`, `devcontainer`,
+// `df` and `tmux` stubbed on PATH, against a throwaway project — the artefacts they
 // assert on (exit status, the stamp file, what the CLI was actually called with)
 // are the ones that were wrong.
 //
@@ -62,6 +62,15 @@ ps)
 	;;
 esac
 exit 0
+`;
+
+// `doctor` counts low disk space alongside project problems. Give `df -Pk /`
+// a 100 GiB filesystem so the host's free space cannot change those counts.
+const DF_STUB = `#!/usr/bin/env bash
+free=\${DEVC_TEST_FREE_GB:-20}
+used=$((100 - free))
+echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+echo "sandbox 104857600 $((used * 1024 * 1024)) $((free * 1024 * 1024)) $used% /"
 `;
 
 // Is the lock devc uses for this workspace held right now? Keyed the same way
@@ -195,6 +204,7 @@ function sandbox(): Sandbox {
 	for (const [name, body] of [
 		["docker", DOCKER_STUB],
 		["devcontainer", DEVCONTAINER_STUB],
+		["df", DF_STUB],
 		["tmux", TMUX_STUB],
 		["devc-lockprobe", LOCKPROBE_STUB],
 	] as const) {
@@ -729,6 +739,21 @@ test("devc: a container running as a different uid is refused, and nothing attac
 		"nothing may attach to a container with the wrong uid",
 	);
 	assert.deepEqual(sb.sessionLockCalls(), [], "no session may be spawned");
+});
+
+test("devc doctor counts low disk space only below 15G free", () => {
+	const sb = sandbox();
+	const low = devc(sb, ["doctor", "proj"], { DEVC_TEST_FREE_GB: "14" });
+	assert.equal(low.status, 0, low.stderr);
+	assert.match(low.stdout, /14G free on \//);
+	assert.match(low.stdout, /under 15G free/);
+	assert.match(low.stdout, /1 item\(s\) need attention/);
+
+	const enough = devc(sb, ["doctor", "proj"], { DEVC_TEST_FREE_GB: "15" });
+	assert.equal(enough.status, 0, enough.stderr);
+	assert.match(enough.stdout, /15G free on \//);
+	assert.doesNotMatch(enough.stdout, /under 15G free/);
+	assert.match(enough.stdout, /nothing blocking/);
 });
 
 test("devc doctor reports a stale container, and only once the config moved", () => {

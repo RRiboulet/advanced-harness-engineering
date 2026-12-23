@@ -238,6 +238,56 @@ test("normalizeGateConfig validates verification.successPattern and leaves it of
 	assert.match(long.warnings.join(" "), /verification\.successPattern/);
 });
 
+const invalidCompactionCases: Array<[string, unknown]> = [
+	["string", "explore"],
+	["number", 42],
+	["boolean", false],
+	["array", []],
+	["empty object", {}],
+	["missing model", { provider: "example" }],
+	["missing provider", { model: "fast-model" }],
+	["wrong-type provider", { provider: 42, model: "fast-model" }],
+	["wrong-type model", { provider: "example", model: 42 }],
+	["blank provider", { provider: " \t", model: "fast-model" }],
+	["blank model", { provider: "example", model: " \n" }],
+	["blank pair", { provider: "", model: "  " }],
+];
+
+for (const [name, compaction] of invalidCompactionCases) {
+	test(`R3 invalid compaction (${name}) omits the custom target and warns about the Pi built-in fallback`, () => {
+		const { config, warnings } = normalizeGateConfig({ version: 1, compaction });
+		assert.equal("compaction" in config, false);
+		assert.equal(warnings.length, 1);
+		const warning = warnings[0]!;
+		assert.doesNotMatch(warning, /explore/i);
+		assert.match(warning, /Pi built-in compaction will be used/);
+	});
+}
+
+test("R3 omitted and undefined compaction stay silent without a custom target", () => {
+	for (const raw of [{ version: 1 }, { version: 1, compaction: undefined }]) {
+		const { config, warnings } = normalizeGateConfig(raw);
+		assert.equal("compaction" in config, false);
+		assert.deepEqual(warnings, []);
+	}
+});
+
+test("R3 explicit null compaction retains the reviewed no-override behavior", () => {
+	const { config, warnings } = normalizeGateConfig({ version: 1, compaction: null });
+	assert.equal("compaction" in config, false);
+	assert.deepEqual(warnings, []);
+});
+
+test("R3 a valid explicit compaction pair is trimmed, warning-free and unchanged in value", () => {
+	const { config, warnings } = normalizeGateConfig({
+		version: 1,
+		compaction: { provider: " example ", model: " fast-model " },
+		delegation: { roles: { explore: { provider: "explore-provider", model: "explore-model" } } },
+	});
+	assert.deepEqual(config.compaction, { provider: "example", model: "fast-model" });
+	assert.deepEqual(warnings, []);
+});
+
 test("the example config stays a valid, complete reference", async () => {
 	const examplePath = path.join(import.meta.dirname, "..", "..", "orchestrator", "orchestrator.example.json");
 	const example = JSON.parse(await readFile(examplePath, "utf8"));
@@ -1372,7 +1422,7 @@ test("a configured open-todo check blocks until overridden, carrying drafts forw
 					cwd,
 				});
 				await withOverride.fire("session_start", {});
-				await withOverride.callTool(GATE_OVERRIDE_TOOL, { reason: "ship anyway" });
+				await withOverride.fire("input", { text: "/gate override ship anyway", source: "interactive" });
 				const settled = (await withOverride.fire("agent_before_settle", boundaryEvent())) as BoundaryProposal;
 				const verdict = gateVerdictOf(settled);
 				assert.equal(settled.continue, undefined);
@@ -1394,7 +1444,7 @@ test("an override lets a blocked settlement settle, and is recorded in the sessi
 
 				const host = await startHost({ branch: [], cwd });
 				await host.fire("session_start", {});
-				await host.callTool(GATE_OVERRIDE_TOOL, { reason: "the todo is a scratch note" });
+				await host.fire("input", { text: "/gate override the todo is a scratch note", source: "interactive" });
 				assert.ok(host.appended.some((entry) => entry.customType === GATE_OVERRIDE_ENTRY_TYPE));
 
 				const result = (await host.fire("agent_before_settle", boundaryEvent())) as BoundaryProposal;
@@ -1893,12 +1943,12 @@ test("/gate shows the last verdict, and --json returns the verdict, the last loo
 		const result = (await host.fire("agent_before_settle", boundaryEvent())) as BoundaryProposal;
 		const verdict = gateVerdictOf(result);
 
-		await host.runCommand("gate");
+		await host.fire("input", { text: "/gate", source: "interactive" });
 		const text = String(host.messages.at(-1)?.message.content ?? "");
 		assert.match(text, /Orchestration gate: CLEAR \(report-only\)/);
 		assert.match(text, new RegExp(`Attempt ${verdict.attempts} of 3 gate blocks`));
 
-		await host.runCommand("gate", "--json");
+		await host.fire("input", { text: "/gate --json", source: "interactive" });
 		const json = String(host.messages.at(-1)?.message.content ?? "");
 		assert.deepEqual(JSON.parse(json), { verdict, loop: null, advisor: null });
 	});
@@ -2389,12 +2439,13 @@ test("R4 default + !direct: a live run only notifies, never parks or wakes", asy
 			"!direct notifies about the live run instead of parking",
 		);
 
+		const messagesBeforeSettle = host.messages.length;
 		emitOrchestration(host, ORCHESTRATION_EVENTS.runSettled, {
 			runId: "run-direct-1",
 			status: "completed",
 			finishedAt: 2,
 		});
-		assert.equal(host.messages.length, 0, "no wake: !direct never parked");
+		assert.equal(host.messages.length, messagesBeforeSettle, "no wake: !direct never parked; earlier mode deltas are unrelated");
 	});
 });
 

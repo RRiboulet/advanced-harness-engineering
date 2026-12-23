@@ -12,6 +12,8 @@ services:
       # directory, so renaming or moving the repo would silently point pi at an
       # empty volume and appear to lose every past session.
       - pi-config:/home/vscode/.pi
+    # Run an init as PID 1 to reap orphaned processes; sleep cannot do that.
+    init: true
     command: sleep infinity
     extra_hosts:
       - "host.docker.internal:host-gateway"

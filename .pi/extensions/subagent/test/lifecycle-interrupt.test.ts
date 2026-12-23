@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { ORCHESTRATION_EVENTS, subscribeOrchestrationEvent } from "../../orchestrator/events.ts";
 import { type RunRecord } from "../index.ts";
 import { waitFor } from "./helpers.ts";
-import { withHarness } from "./lifecycle-harness.ts";
+import { waitForRunStatus, withHarness } from "./lifecycle-harness.ts";
 
 test("subagent_interrupt sends RPC abort and records interruptRequestedAt when unconfirmed", async () => {
 	await withHarness({ interruptConfirmMs: "200" }, async (h) => {
@@ -48,7 +48,7 @@ test("subagent_interrupt confirms once the RPC child emits agent_settled(aborted
 		assert.match(interrupted.text, new RegExp(`Subagent ${run.id} interrupted\\.`));
 		assert.match(interrupted.text, /subagent_cancel/);
 
-		const stored = (await h.readRuns())[0];
+		const stored = await waitForRunStatus(h, "interrupted");
 		assert.equal(stored.status, "interrupted");
 		assert.equal(stored.interrupts, 1);
 		assert.ok(stored.interruptedAt);
@@ -229,9 +229,47 @@ test("resuming an interrupted run keeps status interrupted on prompt failure and
 		assert.equal((await h.readRuns())[0]?.status, "running");
 
 		await h.completeRun(run, { output: "final output" });
+		await waitFor(() => settledEvents.length === 2);
 		assert.deepEqual(settledEvents, [
 			{ runId: run.id, status: "interrupted" },
 			{ runId: run.id, status: "completed" },
 		]);
 	});
+});
+
+test("PR8 R11 usage capture failure does not block interrupt settlement", async () => {
+	let failCapture = false;
+	await withHarness(
+		{
+			extensionDeps: {
+				captureRunUsage: async () => {
+					if (failCapture) throw new Error("injected usage capture failure");
+				},
+			} as never,
+		},
+		async (h) => {
+			const settledEvents: Array<{ runId: string; status: string }> = [];
+			subscribeOrchestrationEvent(h.pi as never, ORCHESTRATION_EVENTS.runSettled, (payload) => {
+				settledEvents.push({ runId: payload.runId, status: payload.status });
+			});
+			const run = (await h.call("subagent", { task: "interrupt with failed usage capture" })).details as unknown as RunRecord;
+			const child = await h.waitForChild(run.id);
+			child.on("command", (cmd: Record<string, unknown>) => {
+				if (cmd.type === "abort") child.emitRecord({ type: "agent_settled", aborted: true });
+			});
+			failCapture = true;
+			await h.call("subagent_interrupt", { id: run.id });
+			await waitFor(async () => (await h.readRuns())[0]?.status === "interrupted");
+			assert.deepEqual(settledEvents, [{ runId: run.id, status: "interrupted" }]);
+			failCapture = false;
+			await h.call("subagent_resume", { id: run.id, mode: "steer", message: "resume after capture failure" });
+			assert.equal((await h.readRuns())[0]?.status, "running");
+			await h.completeRun(run, { output: "completed after fault" });
+			await waitFor(() => settledEvents.length === 2);
+			assert.deepEqual(settledEvents, [
+				{ runId: run.id, status: "interrupted" },
+				{ runId: run.id, status: "completed" },
+			]);
+		},
+	);
 });

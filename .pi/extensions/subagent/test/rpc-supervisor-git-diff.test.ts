@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 
 import {
 	createDelegationState,
+	DELEGATION_ENV,
 	evaluateCompletionGate,
 	readDelegationConfig,
 	recordChildSettled,
@@ -125,7 +126,7 @@ test("startRpcWorker captures bash-modified, created, renamed, and deleted files
 
 		// Verify parent orchestrator gate accounting consumes these bash-modified files
 		const state = createDelegationState();
-		const { config: cfg } = readDelegationConfig(repoDir);
+		const { config: cfg } = readDelegationConfig(repoDir, { agentDir: runDir, env: { [DELEGATION_ENV]: "enforce" } });
 		recordChildSettled(
 			state,
 			cfg,
@@ -490,7 +491,7 @@ test("startRpcWorker captures accidental bash mutation in explore/research/oracl
 		await waitFor(() => settledPayload !== undefined);
 
 		const state = createDelegationState();
-		const { config: cfg } = readDelegationConfig(repoDir);
+		const { config: cfg } = readDelegationConfig(repoDir, { agentDir: runDir, env: { [DELEGATION_ENV]: "enforce" } });
 		recordChildSettled(
 			state,
 			cfg,

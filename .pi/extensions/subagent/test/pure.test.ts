@@ -108,11 +108,13 @@ test("isSameOrDescendant allows the base and its children only", () => {
 	assert.equal(isSameOrDescendant("/a/b", "/x/y"), false);
 });
 
-test("resolveModel inherits the parent provider and model", () => {
-	const ctx = { model: { provider: "example-anthropic", id: "sonnet-model" } } as never;
-	assert.deepEqual(resolveModel(ctx, undefined, undefined), {
-		provider: "example-anthropic",
-		model: "sonnet-model",
+test("resolveModel follows parent model changes without parsing inherited IDs", async () => {
+	await withEnv({ PI_SUBAGENT_PROVIDER: undefined, PI_SUBAGENT_MODEL: undefined }, async () => {
+		const ctx = { model: { provider: "first", id: "initial" } };
+		assert.deepEqual(resolveModel(ctx as never, undefined, undefined), { provider: "first", model: "initial" });
+
+		ctx.model = { provider: "second", id: "example/nested-id" };
+		assert.deepEqual(resolveModel(ctx as never, undefined, undefined), { provider: "second", model: "example/nested-id" });
 	});
 });
 
@@ -166,13 +168,14 @@ test("resolveModel preserves exact registered model IDs before parsing provider 
 	});
 });
 
-test("resolveModel honours environment overrides", async () => {
+test("resolveModel prefers call overrides over environment overrides over the parent", async () => {
 	const ctx = { model: { provider: "example-anthropic", id: "sonnet-model" } } as never;
 	await withEnv({ PI_SUBAGENT_PROVIDER: "example", PI_SUBAGENT_MODEL: "coding-model" }, () => {
 		assert.deepEqual(resolveModel(ctx, undefined, undefined), {
 			provider: "example",
 			model: "coding-model",
 		});
+		assert.deepEqual(resolveModel(ctx, "explicit", "custom"), { provider: "explicit", model: "custom" });
 	});
 	await withEnv({ PI_SUBAGENT_PROVIDER: "  ", PI_SUBAGENT_MODEL: "  " }, () => {
 		assert.deepEqual(resolveModel(ctx, undefined, undefined), {
