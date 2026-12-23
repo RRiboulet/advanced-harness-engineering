@@ -107,6 +107,7 @@ import {
 	type ContextDeltaRuntimeOptions,
 } from "./context-delta.ts";
 import { createPolicySession } from "./policy.ts";
+import { registerWorkerAuthorizationHandler } from "./worker-authorization.ts";
 import { isWorkerRole, ORCHESTRATOR_ROLE, type OrchestratorRole } from "./role.ts";
 import { registerWorkspace, resolveWorkspaceToolExposure } from "./workspace-runtime.ts";
 import { registerDelegationRuntime } from "./delegation-runtime.ts";
@@ -245,13 +246,27 @@ export default function orchestratorExtension(
 		actor: "parent",
 		emitDelta,
 	});
+	if (!worker) {
+		const unregisterWorkerAuthorization = registerWorkerAuthorizationHandler(
+			(info, ctx) => policy.authorizeWorkerGrant(info, ctx),
+			pi,
+		);
+		pi.on("session_shutdown", () => {
+			unregisterWorkerAuthorization();
+		});
+	}
 
 	// Registered first on purpose: pi stops at the first `tool_call` handler
 	// that blocks, so a reserved path or capability/skill policy must refuse the
 	// call before delegation-runtime or the loop breaker acts on it.
 	registerWorkspace(pi);
 	if (!worker) {
-		pi.on("input", async (event) => {
+		pi.on("input", async (event, ctx) => {
+			// `/permissions` is dispatched here, not as a registered extension
+			// command: Pi executes registered commands before input hooks, so a
+			// command handler would not see the trusted user input source.
+			const permissionsResult = await policy.handlePermissionsInput(event, ctx, pi);
+			if (permissionsResult) return permissionsResult;
 			return policy.handleInput(event, pi);
 		});
 		// R6 skill locks and central R7 hard denies run FIRST so they always block

@@ -7,6 +7,13 @@ import {
 	type ContextDelta,
 } from "../../orchestrator/context-delta.ts";
 import { createSubagentExtension } from "../index.ts";
+import {
+	WORKER_AUTHORIZATION_PREFIX,
+	WORKER_LAUNCH_ENV,
+	createExactWorkerGrant,
+	resolveRepoPolicyContext,
+	type WorkerLaunchRecord,
+} from "../../orchestrator/events.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
 import { withEnv } from "./helpers.ts";
 
@@ -23,6 +30,40 @@ const WORKER_ENV = {
 
 function bootWorker(host: FakeHost): void {
 	createSubagentExtension()(host.pi);
+}
+
+function bootstrapLaunch(): WorkerLaunchRecord {
+	const repo = resolveRepoPolicyContext(process.cwd());
+	return {
+		parentSessionId: "session:parent-bootstrap",
+		workerId: "worker:bootstrap",
+		runId: "run:bootstrap",
+		taskId: "task:bootstrap",
+		repoId: repo.id,
+		repoPolicyFile: repo.filePath,
+		role: "coder",
+		mode: "implement",
+		tools: ["bash"],
+		integrations: ["git", "local"],
+		capabilityCeiling: ["git:push"],
+		policyVersion: 1,
+	};
+}
+
+function allowWorkerSession(launch: WorkerLaunchRecord) {
+	return async (title: string): Promise<string> => {
+		if (title.startsWith(WORKER_AUTHORIZATION_PREFIX)) {
+			const request = JSON.parse(title.slice(WORKER_AUTHORIZATION_PREFIX.length)) as {
+				capabilities: string[];
+			} & Parameters<typeof createExactWorkerGrant>[0];
+			return JSON.stringify({
+				allowed: true,
+				duration: "session",
+				grant: createExactWorkerGrant(request, launch, request.capabilities, "session"),
+			});
+		}
+		return "Allow for session";
+	};
 }
 
 function prompt(systemPrompt = "WORKER SYSTEM PREFIX") {
@@ -45,9 +86,10 @@ function deliveredDeltas(host: FakeHost): ContextDelta[] {
 }
 
 test("actual RPC worker bootstrap builds context and delivers a session-permission delta", async () => {
-	await withEnv(WORKER_ENV, async () => {
+	const launch = bootstrapLaunch();
+	await withEnv({ ...WORKER_ENV, [WORKER_LAUNCH_ENV]: JSON.stringify(launch) }, async () => {
 		const host = createFakeHost({ sessionId: "worker-context-bootstrap", hasUI: true, mode: "rpc" });
-		host.ctx.ui.select = async () => "Allow for session";
+		host.ctx.ui.select = allowWorkerSession(launch) as typeof host.ctx.ui.select;
 		bootWorker(host);
 
 		assert.ok(host.handlers.has("before_agent_start"), "the child factory registers the shared context-build seam");
@@ -85,9 +127,10 @@ test("actual RPC worker bootstrap builds context and delivers a session-permissi
 });
 
 test("actual RPC worker compaction records a rebuild and restores current permission and progress state", async () => {
-	await withEnv({ ...WORKER_ENV, PI_SUBAGENT_MAX_TURNS: "6" }, async () => {
+	const launch = bootstrapLaunch();
+	await withEnv({ ...WORKER_ENV, PI_SUBAGENT_MAX_TURNS: "6", [WORKER_LAUNCH_ENV]: JSON.stringify(launch) }, async () => {
 		const host = createFakeHost({ sessionId: "worker-compaction-bootstrap", hasUI: true, mode: "rpc" });
-		host.ctx.ui.select = async () => "Allow for session";
+		host.ctx.ui.select = allowWorkerSession(launch) as typeof host.ctx.ui.select;
 		bootWorker(host);
 		await host.fire("session_start", { reason: "startup" });
 		await host.fire("before_agent_start", prompt());

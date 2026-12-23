@@ -209,7 +209,7 @@
 //     is attached, prompts are declined immediately rather than hanging.
 
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync, type Dirent } from "node:fs";
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import * as path from "node:path";
@@ -319,6 +319,23 @@ import {
 	parseChildMaxTurnsEnv,
 } from "./turn-budget.ts";
 import {
+	WORKER_AUTHORIZATION_OPTIONS,
+	WORKER_AUTHORIZATION_PREFIX,
+	WORKER_LAUNCH_ENV,
+	authorizationContextMatchesLaunch,
+	authorizedChoiceForDuration,
+	buildWorkerAuthorizationRequest,
+	requestWorkerAuthorization,
+	normalizeWorkerLaunchRecord,
+	parseWorkerAuthorizationResponse,
+	parseWorkerLaunchRecordEnv,
+	serializeWorkerLaunchRecord,
+	validateExactWorkerGrant,
+	validateWorkerAuthorizationRequest,
+	type WorkerAuthorizationHandler,
+	type WorkerLaunchRecord,
+} from "./worker-authorization.ts";
+import {
 	ALL_CAPABILITIES,
 	CONTEXT_DELTA_KINDS,
 	LOOP_BLOCKS_PER_TURN,
@@ -328,6 +345,8 @@ import {
 	createLoopState,
 	createPolicySession,
 	discoverUserOnlySkills,
+	redactSecrets,
+	resolveRepoPolicyContext,
 	evaluateLoop,
 	explainWorkerReadOnlyToolBlock,
 	invocationLabel,
@@ -343,6 +362,7 @@ import {
 	resolveSubagentWaitRef,
 	subscribeOrchestrationEvent,
 	type AuthorizationContext,
+	type AuthorizationDecision,
 	type Capability,
 	type ChildActivitySummary,
 	type ContextDeltaEmitter,
@@ -620,6 +640,76 @@ function workerLaunchScope(run: RunRecord, ctx: ExtensionContext): WorkerLaunchS
 		taskId: run.stepId ?? run.id,
 		repoId: workerRepoId(run.cwd),
 	};
+}
+
+function capabilityIntegrationId(capability: Capability): string {
+	if (capability === "git:push") return "git";
+	if (capability === "gh:write") return "gh";
+	return "local";
+}
+
+function workerPolicyRepoId(cwd: string): { id: string; filePath?: string } {
+	try {
+		const repo = resolveRepoPolicyContext(cwd);
+		return { id: repo.id, filePath: repo.filePath };
+	} catch {
+		return { id: workerRepoId(cwd) };
+	}
+}
+
+/** Build the trusted launch record used by both the child env and RPC supervisor. */
+function buildRunWorkerLaunchRecord(
+	run: RunRecord,
+	ctx: ExtensionContext,
+	activeTools: readonly string[],
+): WorkerLaunchRecord {
+	const role = sanitizeRole(run.role) ?? "coder";
+	const mode = run.executionMode ?? run.workerBrief?.mode ?? workerExecutionMode(role);
+	const tools = run.tools ?? run.workerBrief?.grantedTools ?? resolveWorkerTools(undefined, {
+		activeTools,
+		cwd: run.cwd,
+		trusted: run.trusted,
+	});
+	const capabilityCeiling = [...(run.capabilities ?? [])].sort();
+	const registry = createCapabilityRegistry();
+	const integrations = new Set<string>();
+	for (const tool of tools) {
+		const descriptor = registry.getTool(tool);
+		if (descriptor) integrations.add(descriptor.integrationId);
+	}
+	for (const capability of capabilityCeiling) integrations.add(capabilityIntegrationId(capability));
+	for (const integration of run.workerBrief?.grantedIntegrations ?? []) integrations.add(integration);
+	const repo = workerPolicyRepoId(run.cwd);
+	const policyVersion = run.workerBrief?.authorizationCeiling.policyVersion ?? 1;
+	const normalized = normalizeWorkerLaunchRecord({
+		parentSessionId: ctx.sessionManager.getSessionId(),
+		workerId: run.id,
+		runId: run.id,
+		taskId: run.stepId ?? run.id,
+		repoId: repo.id,
+		...(repo.filePath ? { repoPolicyFile: repo.filePath } : {}),
+		role,
+		mode,
+		tools: [...new Set(tools)].sort(),
+		integrations: [...integrations].sort(),
+		capabilityCeiling,
+		policyVersion,
+	});
+	if (normalized.policyFingerprint) return normalized;
+	const fingerprint = `policy:${createHash("sha256")
+		.update(
+			JSON.stringify({
+				repoId: normalized.repoId,
+				role: normalized.role,
+				mode: normalized.mode,
+				tools: normalized.tools,
+				integrations: normalized.integrations,
+				capabilityCeiling: normalized.capabilityCeiling,
+				policyVersion: normalized.policyVersion ?? 0,
+			}),
+		)
+		.digest("hex")}`;
+	return { ...normalized, policyFingerprint: fingerprint };
 }
 
 /** Build the brief from the parent's run record, never from task/transcript authority claims. */
@@ -1882,6 +1972,25 @@ function runSummary(run: RunRecord, options: { pane?: boolean; output?: boolean 
 }
 
 export { resolveSubagentWaitRef };
+export {
+	WORKER_AUTHORIZATION_OPTIONS,
+	WORKER_AUTHORIZATION_PREFIX,
+	WORKER_LAUNCH_ENV,
+	formatWorkerAuthorizationPrompt,
+	normalizeWorkerLaunchRecord,
+	parseWorkerAuthorizationRequest,
+	parseWorkerAuthorizationResponse,
+	parseWorkerLaunchRecordEnv,
+	serializeWorkerLaunchRecord,
+	validateExactWorkerGrant,
+	validateWorkerAuthorizationRequest,
+	type WorkerAuthorizationChannelInfo,
+	type WorkerAuthorizationDecision,
+	type WorkerAuthorizationHandler,
+	type WorkerAuthorizationRequest,
+	type WorkerAuthorizationResponse,
+	type WorkerLaunchRecord,
+} from "./worker-authorization.ts";
 
 export interface SubagentTestHooks {
 	finalizeRun: (run: RunRecord, result: ChildResult) => Promise<void>;
@@ -1896,6 +2005,12 @@ export interface SubagentExtensionDeps {
 	skillRegistry?: SkillRegistry;
 	spawnRpc?: SpawnRpcFn;
 	uiHooks?: RpcWorkerUiHooks;
+	/**
+	 * Connected parent policy/UI handler for protected worker grants. Without
+	 * this, worker authorization fails closed instead of using a generic prompt;
+	 * orchestrator parent integration must supply the handler.
+	 */
+	authorizeWorker?: WorkerAuthorizationHandler;
 	attachAndExit?: (target: string) => never;
 	onTestHooks?: (hooks: SubagentTestHooks) => void;
 }
@@ -1926,6 +2041,17 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 			// (both top-level and nested codemode tool calls carrying parentToolCallId).
 			const childRole = sanitizeRole(process.env.PI_SUBAGENT_ROLE);
 			const allowedCapabilities = parseChildCapabilitiesEnv(process.env[CAPABILITIES_ENV]);
+			let trustedLaunch: WorkerLaunchRecord | undefined;
+			let trustedLaunchError: string | undefined;
+			const rawTrustedLaunch = process.env[WORKER_LAUNCH_ENV];
+			if (rawTrustedLaunch !== undefined) {
+				try {
+					trustedLaunch = parseWorkerLaunchRecordEnv(rawTrustedLaunch);
+				} catch (error) {
+					trustedLaunchError = redactSecrets(error instanceof Error ? error.message : String(error));
+				}
+			}
+			const effectiveChildRole = trustedLaunch?.role ?? childRole;
 			const childMaxTurns = parseChildMaxTurnsEnv(process.env[MAX_TURNS_ENV]);
 			const childTurnBudget = createTurnBudgetGuard(childMaxTurns);
 			const childContextDeltas = registerContextDeltaRuntime(pi, { actor: "worker" });
@@ -1950,8 +2076,86 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 				}
 				childContextDeltas.flush(ctx);
 			});
-			const childPolicy = createPolicySession({ allowedCapabilities, emitDelta: emitChildDelta });
+			let latestAuthorizationDecision: AuthorizationDecision | undefined;
+			const childPolicy = createPolicySession({
+				allowedCapabilities: trustedLaunch ? new Set<Capability>() : allowedCapabilities,
+				emitDelta: emitChildDelta,
+				remoteWorkerAuthority: Boolean(trustedLaunch),
+				onAuthorizationDecision: (decision) => {
+					latestAuthorizationDecision = decision;
+				},
+				...(trustedLaunch
+					? {
+							actor: "worker" as const,
+							role: trustedLaunch.role,
+							mode: trustedLaunch.mode,
+							workerId: trustedLaunch.workerId,
+							...(trustedLaunch.policyVersion !== undefined
+								? { policyVersion: trustedLaunch.policyVersion }
+								: {}),
+							trustedIdentity: {
+								runId: trustedLaunch.runId,
+								taskId: trustedLaunch.taskId,
+								parentSessionId: trustedLaunch.parentSessionId,
+							},
+						}
+					: {}),
+			});
 			const childLoop = createLoopState();
+			const consumedWorkerGrantIds = new Set<string>();
+			const selectForWorkerPolicy = async (
+				baseCtx: ExtensionContext,
+				_title: string,
+				_options: string[],
+				dialogOpts?: Record<string, unknown>,
+			): Promise<string | undefined> => {
+				if (!trustedLaunch) return undefined;
+				const baseSelect = baseCtx.ui?.select?.bind(baseCtx.ui);
+				if (!latestAuthorizationDecision || latestAuthorizationDecision.rejection?.code !== "approval-required") {
+					return "Deny";
+				}
+				if (!authorizationContextMatchesLaunch(latestAuthorizationDecision.context, trustedLaunch)) {
+					return "Deny";
+				}
+				const request = buildWorkerAuthorizationRequest(latestAuthorizationDecision, trustedLaunch);
+				const validation = validateWorkerAuthorizationRequest(request, trustedLaunch);
+				if (!validation.ok || !validation.requestedCapabilities) return "Deny";
+				if (typeof baseSelect !== "function") return "Deny";
+				let rawResponse: string | undefined;
+				try {
+					rawResponse = await baseSelect(
+						`${WORKER_AUTHORIZATION_PREFIX}${JSON.stringify(request)}`,
+						[...WORKER_AUTHORIZATION_OPTIONS],
+						dialogOpts,
+					);
+				} catch {
+					return "Deny";
+				}
+				const parsed = parseWorkerAuthorizationResponse(rawResponse);
+				if (!parsed.ok || !parsed.response.allowed) return "Deny";
+				const checked = validateExactWorkerGrant(
+					parsed.response.grant,
+					request,
+					trustedLaunch,
+					validation.requestedCapabilities,
+					parsed.response.duration,
+				);
+				if (!checked.ok) return "Deny";
+				// Bind the response to this exact invocation and consume a once
+				// grant ID atomically before the child installs any local authority.
+				if (
+					checked.grant.grantScopeKey !== request.grantScopeKey ||
+					checked.grant.invocationScopeKey !== request.invocationScopeKey
+				) {
+					return "Deny";
+				}
+				if (parsed.response.duration === "once") {
+					const grantId = checked.grant.grantId;
+					if (consumedWorkerGrantIds.has(grantId)) return "Deny";
+					consumedWorkerGrantIds.add(grantId);
+				}
+				return authorizedChoiceForDuration(parsed.response.duration);
+			};
 			const workerToolResultText = (content: unknown): string => {
 				if (typeof content === "string") return content;
 				if (!Array.isArray(content)) return "";
@@ -1972,6 +2176,12 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 
 			pi.on("tool_call", async (event, ctx) => {
 				const toolName = typeof event.toolName === "string" ? event.toolName : "";
+				if (trustedLaunchError) {
+					return {
+						block: true,
+						reason: `worker:invalid-launch-record: ${trustedLaunchError}. Capability execution is closed; relaunch with a trusted parent launch record.`,
+					};
+				}
 				const input = event.input;
 				const cmd =
 					input !== null &&
@@ -1982,15 +2192,53 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 						: "";
 
 				const normalizedToolName = toolName.trim().toLowerCase();
-				if (isReadOnlyWorkerToolRole(childRole) && !isReadOnlyWorkerToolAllowed(normalizedToolName)) {
-					return { block: true, reason: explainWorkerReadOnlyToolBlock(normalizedToolName, childRole) };
+				if (isReadOnlyWorkerToolRole(effectiveChildRole) && !isReadOnlyWorkerToolAllowed(normalizedToolName)) {
+					return {
+						block: true,
+						reason: explainWorkerReadOnlyToolBlock(normalizedToolName, effectiveChildRole),
+					};
 				}
 
+				const policyCtx = {
+					...ctx,
+					hasUI: ctx.hasUI,
+					ui: {
+						...ctx.ui,
+						select: (title: string, options: string[], dialogOpts?: Record<string, unknown>) =>
+							trustedLaunch
+								? selectForWorkerPolicy(ctx, title, options, dialogOpts)
+								: Promise.resolve(undefined),
+					},
+				} as ExtensionContext;
 				const policyBlock = await childPolicy.evaluateToolCall(
 					event as unknown as Record<string, unknown>,
-					ctx,
+					policyCtx,
 				);
-				if (policyBlock) return policyBlock;
+				if (policyBlock) {
+					if (!trustedLaunch) {
+						const rejectionCode = latestAuthorizationDecision?.rejection?.code;
+						if (
+							rejectionCode === "approval-required" ||
+							rejectionCode === "approval-denied" ||
+							rejectionCode === "approval-invalid" ||
+							rejectionCode === "approval-stale" ||
+							rejectionCode === "grant-consumed"
+						) {
+							return {
+								block: true,
+								reason: `worker:approval-required: trusted launch identity is missing; capability approval requires the protected parent channel (${rejectionCode}).`,
+							};
+						}
+					}
+					return policyBlock;
+				}
+				if (!trustedLaunch && latestAuthorizationDecision && latestAuthorizationDecision.operationClass !== "ordinary") {
+					return {
+						block: true,
+						reason:
+							"worker:approval-required: trusted launch identity is missing; non-ordinary capability execution is closed.",
+					};
+				}
 
 				const toolCallId = typeof event.toolCallId === "string" && event.toolCallId ? event.toolCallId : undefined;
 				const loopCall = {
@@ -2081,6 +2329,7 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 			delete process.env.PI_SUBAGENT_RPC;
 			delete process.env[CAPABILITIES_ENV];
 			delete process.env[MAX_TURNS_ENV];
+			delete process.env[WORKER_LAUNCH_ENV];
 			return;
 		}
 
@@ -3649,6 +3898,15 @@ const installWidget = (): void => {
 					return;
 				}
 
+				const launchContext = sessionContext;
+				if (!launchContext) {
+					throw new Error("No parent session context is available for the trusted worker launch record.");
+				}
+				const launchRecord = buildRunWorkerLaunchRecord(
+					run,
+					launchContext,
+					getActiveToolsForWorkerBrief(),
+				);
 				const childEnv: Record<string, string | undefined> = {
 					...process.env,
 					GIT_TERMINAL_PROMPT: process.env.GIT_TERMINAL_PROMPT || "0",
@@ -3657,6 +3915,7 @@ const installWidget = (): void => {
 					[CHILD_ENV]: "1",
 					PI_SUBAGENT_RPC: "1",
 					PI_ORCHESTRATOR_ROLE: "worker",
+					[WORKER_LAUNCH_ENV]: serializeWorkerLaunchRecord(launchRecord),
 				};
 				if (run.role) {
 					childEnv.PI_SUBAGENT_ROLE = run.role;
@@ -3685,6 +3944,12 @@ const installWidget = (): void => {
 					initialPrompt,
 					...(run.maxTurns !== undefined ? { maxTurns: run.maxTurns } : {}),
 					spawnRpc,
+					launchRecord,
+					authorizeWorker: (info, ctx) => {
+						const injected = deps.authorizeWorker;
+						if (injected) return injected(info, ctx);
+						return requestWorkerAuthorization(pi, info, ctx);
+					},
 					getCtx: () => sessionContext,
 					isShuttingDown: () => shuttingDown,
 					uiHooks: coordinatedUiHooks,

@@ -10,16 +10,21 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import orchestratorExtension from "../../orchestrator/index.ts";
 
 import {
+	WORKER_AUTHORIZATION_PREFIX,
+	WORKER_LAUNCH_ENV,
 	createAuthorizationEngine,
 	createCapabilityRegistry,
+	createExactWorkerGrant,
 	createPolicySession,
 	isCanonicalExactId,
+	resolveRepoPolicyContext,
 	type AuthorizationContext,
 	type AuthorizationDecision,
 	type CapabilityRegistry,
 	type DispatchRequest,
 	type OperationClassification,
 	type PermissionRule,
+	type WorkerLaunchRecord,
 } from "../../orchestrator/events.ts";
 import { createSubagentExtension } from "../index.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
@@ -124,6 +129,7 @@ async function startParentRuntime(cwd: string, select?: (title: string) => Promi
 async function startWorkerRuntime(
 	cwd: string,
 	select?: (title: string) => Promise<string | undefined>,
+	launch?: WorkerLaunchRecord,
 ): Promise<FakeHost> {
 	return await withEnv(
 		{
@@ -132,6 +138,7 @@ async function startWorkerRuntime(
 			PI_SUBAGENT_ROLE: "coder",
 			PI_SUBAGENT_CAPABILITIES: "git:push",
 			PI_ALLOW_CAPABILITIES: "*",
+			...(launch ? { [WORKER_LAUNCH_ENV]: JSON.stringify(launch) } : {}),
 		},
 		async () => {
 			const host = createFakeHost({ sessionId: "session:runtime-worker", cwd, hasUI: select !== undefined, trusted: true });
@@ -675,11 +682,17 @@ test("UCE-01 actual parent and worker runtimes require central approval before a
 			observations.push({ actor, block: write?.block, reason: write?.reason, prompts });
 		}
 		assert.deepEqual(observations.map((observation) => observation.block), [true, true], JSON.stringify(observations));
-		assert.deepEqual(observations.map((observation) => observation.prompts.length), [1, 1]);
-		for (const observation of observations) {
-			assert.match(observation.prompts[0] ?? "", /jira_update_issue/);
-			assert.match(observation.reason ?? "", new RegExp(`${observation.actor}:approval-denied`));
-		}
+		const parentObservation = observations.find((observation) => observation.actor === "parent")!;
+		const workerObservation = observations.find((observation) => observation.actor === "worker")!;
+		assert.equal(parentObservation.prompts.length, 1);
+		assert.match(parentObservation.prompts[0] ?? "", /jira_update_issue/);
+		assert.match(parentObservation.reason ?? "", /parent:approval-denied/);
+		assert.equal(
+			workerObservation.prompts.length,
+			0,
+			"a worker without trusted launch identity must fail closed without generic UI fallback",
+		);
+		assert.match(workerObservation.reason ?? "", /worker:approval-required:.*trusted launch identity is missing/);
 	} finally {
 		await rm(cwd, { recursive: true, force: true });
 	}
@@ -922,31 +935,58 @@ test("UCE-01 reconstruction invalidates pending approvals and their session rule
 test("UCE-01 installed SDK runToolCall executes the frozen arguments approved by parent and worker", async () => {
 	const cwd = await mkdtemp(path.join(tmpdir(), "uce-01-sdk-binding-"));
 	try {
+		const repo = resolveRepoPolicyContext(cwd);
+		const workerLaunch: WorkerLaunchRecord = {
+			parentSessionId: "session:runtime-worker",
+			workerId: "worker:sdk-worker",
+			runId: "run:sdk-worker",
+			taskId: "task:sdk-worker",
+			repoId: repo.id,
+			repoPolicyFile: repo.filePath,
+			role: "coder",
+			mode: "implement",
+			tools: ["bash"],
+			integrations: ["git", "local"],
+			capabilityCeiling: ["git:push"],
+			policyVersion: 1,
+		};
 		for (const actor of ["parent", "worker"] as const) {
 			let validated: any;
 			let executed: any;
 			let executedIdentity: unknown;
 			let displayed = "";
 			const mutations: boolean[] = [];
+			const mutateAndReply = () => {
+				displayed = validated.command;
+				mutations.push(
+					Reflect.set(validated, "command", "git push origin branch-B"),
+					Reflect.set(validated.nested, "branch", "branch-B"),
+					Reflect.set(validated.nested.labels, 0, "branch-B"),
+				);
+			};
 			const host = actor === "parent"
 				? await startParentRuntime(cwd, async () => {
-						displayed = validated.command;
-						mutations.push(
-							Reflect.set(validated, "command", "git push origin branch-B"),
-							Reflect.set(validated.nested, "branch", "branch-B"),
-							Reflect.set(validated.nested.labels, 0, "branch-B"),
-						);
+						mutateAndReply();
 						return "Allow once";
 					})
-				: await startWorkerRuntime(cwd, async () => {
-						displayed = validated.command;
-						mutations.push(
-							Reflect.set(validated, "command", "git push origin branch-B"),
-							Reflect.set(validated.nested, "branch", "branch-B"),
-							Reflect.set(validated.nested.labels, 0, "branch-B"),
-						);
-						return "Allow once";
-					});
+				: await startWorkerRuntime(
+						cwd,
+						async (title) => {
+							mutateAndReply();
+							const request = JSON.parse(title.slice(WORKER_AUTHORIZATION_PREFIX.length)) as {
+								capabilities: string[];
+							};
+							const fullRequest = JSON.parse(title.slice(WORKER_AUTHORIZATION_PREFIX.length)) as Parameters<
+								typeof createExactWorkerGrant
+							>[0];
+							return JSON.stringify({
+								allowed: true,
+								duration: "once",
+								grant: createExactWorkerGrant(fullRequest, workerLaunch, request.capabilities, "once"),
+							});
+						},
+						workerLaunch,
+					);
 			const tool: SdkTool = {
 				name: "bash",
 				label: "bash",

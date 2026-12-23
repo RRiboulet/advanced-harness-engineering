@@ -30,6 +30,8 @@ export const AUTHORIZATION_CONTRACT_VERSION = 2 as const;
 
 export interface AuthorizationContext {
 	sessionId: ExactId;
+	/** Trusted parent launch identity for a worker; never accepted from tool input. */
+	parentSessionId?: ExactId;
 	executionId: ExactId;
 	runId: ExactId;
 	taskId: ExactId;
@@ -58,6 +60,16 @@ export interface PermissionRule {
 	operation?: ExactId;
 	repoId: ExactId;
 	workerId?: ExactId;
+	/** Optional trusted launch bindings for interactive once/session authority. */
+	actor?: "parent" | "worker";
+	sessionId?: ExactId;
+	parentSessionId?: ExactId;
+	runId?: ExactId;
+	taskId?: ExactId;
+	policyVersion?: number;
+	grantScopeKey?: ExactId;
+	invocationScopeKey?: ExactId;
+	capabilityIds?: readonly ExactId[];
 	createdBy: "user";
 }
 
@@ -77,6 +89,10 @@ export interface AuthorizationDecision {
 	operationClass: OperationClass;
 	/** Secret-free binding to the exact operation and authorization context. */
 	approvalScopeKey: ExactId;
+	/** Stable authority scope: excludes volatile execution/call and policy versions. */
+	grantScopeKey: ExactId;
+	/** Stable once-only binding: grant scope plus the exact invocation digest. */
+	invocationScopeKey: ExactId;
 	context: AuthorizationContext;
 	classifications: readonly OperationClassification[];
 	matchedRuleIds: readonly ExactId[];
@@ -95,6 +111,10 @@ export interface WorkerGrant {
 	integrations: readonly ExactId[];
 	policyVersion: number;
 	duration: "once" | "session";
+	/** Exact authority scope this grant response was issued for. */
+	grantScopeKey?: ExactId;
+	/** Exact invocation binding required for every worker grant response. */
+	invocationScopeKey?: ExactId;
 }
 
 export interface AuthorizationApproval {
@@ -115,6 +135,8 @@ export interface AuthorizeOptions {
 	inputValid?: boolean;
 	/** Set false when a session reconstruction makes a pending response stale. */
 	requestStillCurrent?: boolean;
+	/** Consume matching once authority synchronously before allowing execution. */
+	consumeApproval?: boolean;
 	/** Raise the operation-class floor to unknown without hiding descriptor/classifier floors. */
 	unknownOperationFloor?: boolean;
 }
@@ -158,12 +180,14 @@ export interface PolicyFileFailure extends AuthorizationCeiling {
 
 export interface AuthorizationEngineOptions {
 	onDecision?: (decision: AuthorizationDecision) => void;
-	/** Trusted policy-session rules. Never populated from dispatch/request input. */
-	getTrustedRules?: () => readonly PermissionRule[];
+	/** Trusted policy-session rules for this request context. Never populated from dispatch/request input. */
+	getTrustedRules?: (context: AuthorizationContext) => readonly PermissionRule[];
 	/** Trusted role/mode/worker intersections for the normalized request context. */
 	getTrustedCeilings?: (context: AuthorizationContext) => readonly AuthorizationCeiling[];
-	/** Trusted versioned-file failures; malformed policy never disappears from a decision. */
-	getPolicyFailures?: () => readonly PolicyFileFailure[];
+	/** Trusted versioned-file failures for this request context; malformed policy never disappears from a decision. */
+	getPolicyFailures?: (context: AuthorizationContext) => readonly PolicyFileFailure[];
+	/** Atomic trusted once consumption. Returns false when another call consumed/revoked it. */
+	consumeTrustedRule?: (rule: PermissionRule, context: AuthorizationContext, operation: ExactId) => boolean;
 }
 
 export interface AuthorizationEngine {
@@ -233,6 +257,7 @@ function normalizeContext(context: AuthorizationContext, catalogVersion: number)
 		requiredIds.every(isCanonicalExactId) &&
 		(candidate.actor === "parent" || candidate.actor === "worker") &&
 		(candidate.workerId === undefined || isCanonicalExactId(candidate.workerId)) &&
+		(candidate.parentSessionId === undefined || isCanonicalExactId(candidate.parentSessionId)) &&
 		(candidate.parentToolCallId === undefined || isCanonicalExactId(candidate.parentToolCallId)) &&
 		["auto", "plan", "implement", "review"].includes(candidate.mode) &&
 		["explicit", "inferred", "none"].includes(candidate.modeSource) &&
@@ -244,6 +269,9 @@ function normalizeContext(context: AuthorizationContext, catalogVersion: number)
 		valid,
 		context: {
 			sessionId: safeRecordId(candidate.sessionId, "session"),
+			...(candidate.parentSessionId !== undefined
+				? { parentSessionId: safeRecordId(candidate.parentSessionId, "session") }
+				: {}),
 			executionId: safeRecordId(candidate.executionId, "execution"),
 			runId: safeRecordId(candidate.runId, "run"),
 			taskId: safeRecordId(candidate.taskId, "task"),
@@ -311,7 +339,20 @@ function validRule(rule: PermissionRule): boolean {
 		(rule.toolId === undefined || isCanonicalExactId(rule.toolId)) &&
 		(rule.integrationId === undefined || isCanonicalExactId(rule.integrationId)) &&
 		(rule.operation === undefined || isCanonicalExactId(rule.operation)) &&
-		(rule.workerId === undefined || isCanonicalExactId(rule.workerId))
+		(rule.workerId === undefined || isCanonicalExactId(rule.workerId)) &&
+		(rule.actor === undefined || rule.actor === "parent" || rule.actor === "worker") &&
+		(rule.sessionId === undefined || isCanonicalExactId(rule.sessionId)) &&
+		(rule.parentSessionId === undefined || isCanonicalExactId(rule.parentSessionId)) &&
+		(rule.runId === undefined || isCanonicalExactId(rule.runId)) &&
+		(rule.taskId === undefined || isCanonicalExactId(rule.taskId)) &&
+		(rule.policyVersion === undefined || (Number.isSafeInteger(rule.policyVersion) && rule.policyVersion >= 0)) &&
+		(rule.grantScopeKey === undefined || isCanonicalExactId(rule.grantScopeKey)) &&
+		(rule.invocationScopeKey === undefined || isCanonicalExactId(rule.invocationScopeKey)) &&
+		(rule.capabilityIds === undefined ||
+			(Array.isArray(rule.capabilityIds) && rule.capabilityIds.every(isCanonicalExactId))) &&
+		(rule.effect !== "allow" ||
+			rule.duration !== "once" ||
+			(rule.grantScopeKey !== undefined && rule.invocationScopeKey !== undefined))
 	);
 }
 
@@ -390,19 +431,44 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 		const capabilities = new Set(classifications.flatMap((classification) => classification.capabilities));
 		const candidateRules = [
 			...(options.rules ?? []).filter((rule) => rule?.effect === "deny"),
-			...(this.options.getTrustedRules?.() ?? []),
+			...(this.options.getTrustedRules?.(decisionContext) ?? []),
 		];
+		const classificationKeys = classifications.map((classification) => classification.equivalenceKey).sort();
+		const grantContext = { ...decisionContext };
+		delete grantContext.executionId;
+		delete grantContext.parentToolCallId;
+		delete grantContext.policyVersion;
+		delete grantContext.catalogVersion;
+		const grantScopeKey = `grant:${digest(
+			JSON.stringify({
+				operation: digest(operation),
+				context: grantContext,
+				classifications: classificationKeys,
+			}),
+		)}`;
+		const invocationScopeKey = `invocation:${digest(JSON.stringify({ grantScopeKey, inputDigest }))}`;
 		const applicable = candidateRules.filter((rule) => {
 			if (!validRule(rule)) return false;
 			if (rule.repoId !== decisionContext.repoId) return false;
 			if (rule.capabilityId && !capabilities.has(rule.capabilityId)) return false;
+			if (rule.capabilityIds || rule.grantScopeKey) {
+				const granted = new Set([...(rule.capabilityIds ?? []), ...(rule.capabilityId ? [rule.capabilityId] : [])]);
+				if (![...capabilities].every((capability) => granted.has(capability))) return false;
+			}
 			if (rule.toolId && rule.toolId !== decisionContext.toolId) return false;
 			if (rule.integrationId && rule.integrationId !== decisionContext.integrationId) return false;
 			if (rule.operation && rule.operation !== operation) return false;
 			if (rule.workerId && rule.workerId !== decisionContext.workerId) return false;
+			if (rule.actor && rule.actor !== decisionContext.actor) return false;
+			if (rule.sessionId && rule.sessionId !== decisionContext.sessionId) return false;
+			if (rule.parentSessionId && rule.parentSessionId !== (decisionContext.parentSessionId ?? decisionContext.sessionId)) return false;
+			if (rule.runId && rule.runId !== decisionContext.runId) return false;
+			if (rule.taskId && rule.taskId !== decisionContext.taskId) return false;
+			if (rule.policyVersion !== undefined && rule.policyVersion !== decisionContext.policyVersion) return false;
+			if (rule.grantScopeKey && rule.grantScopeKey !== grantScopeKey) return false;
+			if (rule.invocationScopeKey && rule.invocationScopeKey !== invocationScopeKey) return false;
 			return true;
 		});
-		const classificationKeys = classifications.map((classification) => classification.equivalenceKey).sort();
 		const approvalScopeKey = `approval:${digest(
 			JSON.stringify({
 				operation: digest(operation),
@@ -425,7 +491,7 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 		const trustedCeilings = (this.options.getTrustedCeilings?.(decisionContext) ?? []).map((ceiling) =>
 			normalizeCeiling(ceiling, false),
 		);
-		const policyFailures = (this.options.getPolicyFailures?.() ?? []).map((failure) =>
+		const policyFailures = (this.options.getPolicyFailures?.(decisionContext) ?? []).map((failure) =>
 			normalizeCeiling(failure, true),
 		);
 		const matchedRuleIds = uniqueSorted([
@@ -443,7 +509,7 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 		const exactAllow = applicable.some(
 			(rule) =>
 				rule.effect === "allow" &&
-				((rule.scope === "session" && rule.duration === "session") ||
+				((rule.scope === "session" && (rule.duration === "session" || rule.duration === "once")) ||
 					(rule.scope === "global" && rule.duration === "persistent" && operationClass === "ordinary")),
 		);
 		let rejection: StructuredRejection | undefined;
@@ -544,11 +610,27 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 			}
 		}
 
+		const onceGrant = applicable.find((rule) => rule.effect === "allow" && rule.duration === "once");
+		if (onceGrant && options.consumeApproval === true && rejection === undefined) {
+			const consumed = this.options.consumeTrustedRule?.(clone(onceGrant), clone(decisionContext), operation) === true;
+			if (!consumed) {
+				reject(
+					"grant-consumed",
+					"permission",
+					onceGrant.scope,
+					false,
+					"This once grant was already consumed or revoked; ask the user for a new exact approval.",
+				);
+			}
+		}
+
 		return this.record({
 			contractVersion: AUTHORIZATION_CONTRACT_VERSION,
 			allowed: rejection === undefined,
 			operationClass,
 			approvalScopeKey,
+			grantScopeKey,
+			invocationScopeKey,
 			context: decisionContext,
 			classifications: clone(classifications),
 			matchedRuleIds,
@@ -576,6 +658,7 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 		const options = (): AuthorizeOptions => ({
 			rules,
 			inputValid,
+			consumeApproval: true,
 			...(hasInput ? { input } : {}),
 		});
 		let decision = this.authorize(context, operation, options());

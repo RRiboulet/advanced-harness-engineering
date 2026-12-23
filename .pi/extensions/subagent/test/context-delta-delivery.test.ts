@@ -19,6 +19,13 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 
 import { CONTEXT_DELTA_MESSAGE_TYPE, type ContextDelta } from "../../orchestrator/context-delta.ts";
 import * as orchestrationEvents from "../../orchestrator/events.ts";
+import {
+	WORKER_AUTHORIZATION_PREFIX,
+	WORKER_LAUNCH_ENV,
+	createExactWorkerGrant,
+	resolveRepoPolicyContext,
+	type WorkerLaunchRecord,
+} from "../../orchestrator/events.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
 import { createSubagentExtension } from "../index.ts";
 import { withEnv } from "./helpers.ts";
@@ -50,9 +57,21 @@ function assertNoDuplicateDeltaInRequest(text: string): void {
 	assert.equal(new Set(ids).size, ids.length, `one request must not contain a delta twice:\n${text}`);
 }
 
-function uiAllowingSessionGrant(): ExtensionUIContext {
+function uiAllowingSessionGrant(workerLaunch?: WorkerLaunchRecord): ExtensionUIContext {
 	const base = {
-		select: async () => "Allow for session",
+		select: async (title: string) => {
+			if (workerLaunch && title.startsWith(WORKER_AUTHORIZATION_PREFIX)) {
+				const request = JSON.parse(title.slice(WORKER_AUTHORIZATION_PREFIX.length)) as {
+					capabilities: string[];
+				} & Parameters<typeof createExactWorkerGrant>[0];
+				return JSON.stringify({
+					allowed: true,
+					duration: "session",
+					grant: createExactWorkerGrant(request, workerLaunch, request.capabilities, "session"),
+				});
+			}
+			return "Allow for session";
+		},
 		confirm: async () => true,
 		input: async () => undefined,
 		editor: async () => undefined,
@@ -73,6 +92,7 @@ async function startOfflineSession(options: {
 	responses: Parameters<ReturnType<typeof fauxProvider>["setResponses"]>[0];
 	compaction?: { enabled: boolean; reserveTokens: number; keepRecentTokens: number };
 	contextWindow?: number;
+	uiContext?: ExtensionUIContext;
 }): Promise<OfflineSession> {
 	const agentDir = path.join(options.cwd, "agent");
 	const settings = SettingsManager.inMemory({
@@ -124,7 +144,7 @@ async function startOfflineSession(options: {
 	assert.deepEqual(extensionsResult.errors, [], "the actual SDK loads the production extension");
 	const errors: unknown[] = [];
 	await session.bindExtensions({
-		uiContext: uiAllowingSessionGrant(),
+		uiContext: options.uiContext ?? uiAllowingSessionGrant(),
 		mode: "rpc",
 		onError: (error) => errors.push(error),
 	});
@@ -161,7 +181,22 @@ const WORKER_ENV = {
 
 test("review 2: one actual SDK worker prompt delivers permission and budget deltas on the immediately following requests", async () => {
 	await withTempDir(async (cwd) => {
-		await withEnv(WORKER_ENV, async () => {
+		const repo = resolveRepoPolicyContext(cwd);
+		const launch: WorkerLaunchRecord = {
+			parentSessionId: "session:parent-offline",
+			workerId: "worker:offline",
+			runId: "run:offline",
+			taskId: "task:offline",
+			repoId: repo.id,
+			repoPolicyFile: repo.filePath,
+			role: "coder",
+			mode: "implement",
+			tools: ["bash"],
+			integrations: ["git", "local"],
+			capabilityCeiling: ["git:push"],
+			policyVersion: 1,
+		};
+		await withEnv({ ...WORKER_ENV, [WORKER_LAUNCH_ENV]: JSON.stringify(launch) }, async () => {
 			const requests: string[] = [];
 			const record = (context: TranscriptContext): void => {
 				requests.push(requestText(context));
@@ -180,6 +215,7 @@ test("review 2: one actual SDK worker prompt delivers permission and budget delt
 			const offline = await startOfflineSession({
 				cwd,
 				extensions: [createSubagentExtension()],
+				uiContext: uiAllowingSessionGrant(launch),
 				responses: [
 					...Array.from({ length: 6 }, (_, index) => toolResponse(index + 1)),
 					(context) => {

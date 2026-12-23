@@ -320,6 +320,7 @@ export {
 	isReadOnlyWorkerToolAllowed,
 	isReadOnlyWorkerToolRole,
 } from "./delegation.ts";
+export * from "./worker-authorization.ts";
 export {
 	ALLOW_CAPABILITIES_ENV,
 	ALL_CAPABILITIES,

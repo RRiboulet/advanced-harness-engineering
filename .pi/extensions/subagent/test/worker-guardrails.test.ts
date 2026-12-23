@@ -10,6 +10,13 @@ import {
 	type RunRecord,
 } from "../index.ts";
 import {
+	WORKER_AUTHORIZATION_PREFIX,
+	WORKER_LAUNCH_ENV,
+	createExactWorkerGrant,
+	resolveRepoPolicyContext,
+	type WorkerLaunchRecord,
+} from "../../orchestrator/events.ts";
+import {
 	createTurnBudgetGuard,
 	MAX_TURNS_ENV,
 	parseChildMaxTurnsEnv,
@@ -165,17 +172,48 @@ test("subagent propagates capabilities & role-default maxTurns, and scrubs PI_SU
 });
 
 test("child worker enforces host-integrity invariants, locked skills, and central approval for legacy capabilities[]", async () => {
+	const repo = resolveRepoPolicyContext(process.cwd());
+	const launch: WorkerLaunchRecord = {
+		parentSessionId: "session:parent-guardrails",
+		workerId: "worker:guardrails",
+		runId: "run:guardrails",
+		taskId: "task:guardrails",
+		repoId: repo.id,
+		repoPolicyFile: repo.filePath,
+		role: "coder",
+		mode: "implement",
+		tools: ["bash"],
+		integrations: ["git", "local"],
+		capabilityCeiling: ["env:deploy", "git:push"],
+		policyVersion: 1,
+	};
 	await withEnv(
 		{
 			PI_TMUX_SUBAGENT_CHILD: "1",
 			PI_SUBAGENT_RPC: "1",
 			PI_SUBAGENT_ROLE: "coder",
 			PI_SUBAGENT_CAPABILITIES: "env:deploy",
+			[WORKER_LAUNCH_ENV]: JSON.stringify(launch),
 		},
 		async () => {
 			const host = createTestHost({
 				hasUI: true,
-				selectHandler: async (title) => (title.includes("git:push") ? "Deny" : "Allow once"),
+				selectHandler: async (title) => {
+					if (title.startsWith(WORKER_AUTHORIZATION_PREFIX)) {
+						const request = JSON.parse(title.slice(WORKER_AUTHORIZATION_PREFIX.length)) as {
+							capabilities: string[];
+						} & Parameters<typeof createExactWorkerGrant>[0];
+						if (request.capabilities.includes("git:push")) {
+							return JSON.stringify({ allowed: false, reason: "explicitly denied by user" });
+						}
+						return JSON.stringify({
+							allowed: true,
+							duration: "once",
+							grant: createExactWorkerGrant(request, launch, request.capabilities, "once"),
+						});
+					}
+					return "Deny";
+				},
 			});
 			await host.fire("session_start");
 
@@ -217,7 +255,7 @@ test("child worker enforces host-integrity invariants, locked skills, and centra
 			assert.equal(deployRes, undefined, "allowed only when user selects Allow once");
 			assert.equal(host.selectCalls.length, 2);
 			assert.match(host.selectCalls[1]!.title, /env:deploy/);
-			assert.match(host.selectCalls[1]!.title, /Pre-flight readiness checklist/i);
+			assert.match(host.selectCalls[1]!.title, /WORKER_AUTHORIZATION|shell:env:deploy/);
 			assert.deepEqual(host.selectCalls[1]!.options, ["Allow once", "Allow for session", "Deny"]);
 		},
 	);
@@ -241,7 +279,7 @@ test("child worker enforces host-integrity invariants, locked skills, and centra
 				input: { command: "git push" },
 			})) as { block?: boolean; reason?: string } | undefined;
 			assert.equal(blocked?.block, true);
-			assert.match(blocked?.reason ?? "", /non-interactive|PI_ALLOW_CAPABILITIES/i);
+			assert.match(blocked?.reason ?? "", /trusted launch identity is missing|non-interactive|PI_ALLOW_CAPABILITIES/i);
 		},
 	);
 });

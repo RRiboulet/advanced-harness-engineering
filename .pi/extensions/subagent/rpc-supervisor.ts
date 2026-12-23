@@ -7,9 +7,26 @@ import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { redactSecrets, isCanonicalExactId } from "../orchestrator/events.ts";
 import type { ChildActivitySummary, ChildPassedCommandSummary } from "../orchestrator/events.ts";
 import { extractNonZeroSkippedTestCount, extractTextFromContent } from "../orchestrator/skipped-tests.ts";
 import { createUsageAccumulator, sumUsage as addRunUsage, usageFromProvider, type RunUsage } from "./usage.ts";
+import {
+	WORKER_AUTHORIZATION_OPTIONS,
+	WORKER_AUTHORIZATION_PREFIX,
+	bindRequestToLaunch,
+	createExactWorkerGrant,
+	formatWorkerAuthorizationPrompt,
+	normalizeWorkerLaunchRecord,
+	parseWorkerAuthorizationTitle,
+	serializeWorkerAuthorizationResponse,
+	validateExactWorkerGrant,
+	validateWorkerAuthorizationRequest,
+	type WorkerAuthorizationDecision,
+	type WorkerAuthorizationHandler,
+	type WorkerAuthorizationResponse,
+	type WorkerLaunchRecord,
+} from "./worker-authorization.ts";
 
 export type SubagentActivityPhase = "starting" | "active" | "waiting" | "done";
 export type SubagentActivityScope = "agent" | "provider" | "streaming" | "tool";
@@ -106,6 +123,14 @@ export interface RpcSupervisorOptions {
 	initialPrompt: string;
 	maxTurns?: number;
 	spawnRpc?: SpawnRpcFn;
+	/** Trusted parent launch identity for this worker; never derived from worker input. */
+	launchRecord?: WorkerLaunchRecord;
+	/**
+	 * Connected parent policy/UI authorization channel for worker grants.
+	 * Absence fails protected worker authorization closed without forwarding a
+	 * generic prompt (see worker-authorization.ts for parent integration notes).
+	 */
+	authorizeWorker?: WorkerAuthorizationHandler;
 	getCtx?: () => ExtensionContext | undefined;
 	isShuttingDown?: () => boolean;
 	uiHooks?: RpcWorkerUiHooks;
@@ -858,6 +883,16 @@ export function clampUiPromptText(
 
 export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 	const spawnFn = options.spawnRpc ?? defaultSpawnRpc;
+	let trustedLaunch: WorkerLaunchRecord | undefined;
+	let launchRecordFailure: string | undefined;
+	const forwardedOnceGrantIds = new Set<string>();
+	if (options.launchRecord !== undefined) {
+		try {
+			trustedLaunch = normalizeWorkerLaunchRecord(options.launchRecord);
+		} catch (error) {
+			launchRecordFailure = error instanceof Error ? error.message : String(error);
+		}
+	}
 	const spawnedDetached = process.platform !== "win32" && spawnFn === defaultSpawnRpc;
 	const streamPath = path.join(options.runDir, STREAM_FILE_NAME);
 	const child = spawnFn({
@@ -1181,10 +1216,149 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		armKillGraceTimer();
 	};
 
+	const writeWorkerAuthorizationResponse = (id: string, response: WorkerAuthorizationResponse): void => {
+		if (!id) return;
+		writeStdin({ type: "extension_ui_response", id, value: serializeWorkerAuthorizationResponse(response) });
+	};
+
+	const denyWorkerAuthorization = (id: string, reason: string): void => {
+		writeWorkerAuthorizationResponse(id, {
+			allowed: false,
+			reason: redactSecrets(reason).slice(0, 512),
+		});
+	};
+
+	const handleProtectedWorkerAuthorization = async (
+		id: string,
+		method: string,
+		rawTitle: string,
+	): Promise<void> => {
+		if (method !== "select") {
+			denyWorkerAuthorization(id, "Worker authorization channel rejected an unsupported request method.");
+			return;
+		}
+		if (cancelled || (options.isShuttingDown?.() ?? false)) {
+			denyWorkerAuthorization(id, "Worker authorization channel unavailable: connection closed.");
+			return;
+		}
+		if (!trustedLaunch) {
+			denyWorkerAuthorization(
+				id,
+				launchRecordFailure
+					? "Worker authorization channel unavailable: trusted launch record is invalid."
+					: "Worker authorization channel unavailable: no trusted launch record is connected.",
+			);
+			return;
+		}
+		if (typeof options.authorizeWorker !== "function") {
+			denyWorkerAuthorization(
+				id,
+				"Worker authorization channel unavailable: no parent authorization channel is connected.",
+			);
+			return;
+		}
+		const parsed = parseWorkerAuthorizationTitle(rawTitle);
+		if (!parsed.ok) {
+			denyWorkerAuthorization(id, `Worker authorization request rejected: ${parsed.reason}`);
+			return;
+		}
+		const validation = validateWorkerAuthorizationRequest(parsed.request, trustedLaunch);
+		if (!validation.ok || !validation.request || !validation.requestedCapabilities) {
+			denyWorkerAuthorization(id, `Worker grant denied: ${validation.reason ?? "scope validation failed"}.`);
+			return;
+		}
+		const request = bindRequestToLaunch(validation.request, trustedLaunch);
+		const requestedCapabilities = validation.requestedCapabilities;
+		const prompt = formatWorkerAuthorizationPrompt(request, trustedLaunch, requestedCapabilities);
+		let decision: WorkerAuthorizationDecision;
+		try {
+			decision = await options.authorizeWorker(
+				{
+					request,
+					launch: trustedLaunch,
+					requestedCapabilities,
+					prompt,
+					options: [...WORKER_AUTHORIZATION_OPTIONS],
+				},
+				options.getCtx?.(),
+			);
+		} catch {
+			denyWorkerAuthorization(id, "Worker grant denied: parent authorization channel failed closed.");
+			return;
+		}
+		if (!decision || typeof decision !== "object" || decision.allowed !== true) {
+			const reason =
+				decision && typeof decision === "object" && typeof decision.reason === "string"
+					? decision.reason
+					: "Worker grant denied by parent authorization channel.";
+			denyWorkerAuthorization(id, reason);
+			return;
+		}
+		const duration = decision.duration;
+		if (duration !== "once" && duration !== "session") {
+			denyWorkerAuthorization(id, "Worker grant denied: missing exact approval duration.");
+			return;
+		}
+		let ruleId: string | undefined;
+		if (decision.ruleId !== undefined) {
+			if (!isCanonicalExactId(decision.ruleId)) {
+				denyWorkerAuthorization(id, "Worker grant denied: approval rule ID is not canonical.");
+				return;
+			}
+			ruleId = decision.ruleId;
+		}
+		let grant;
+		if (decision.grant !== undefined) {
+			const checked = validateExactWorkerGrant(
+				decision.grant,
+				request,
+				trustedLaunch,
+				requestedCapabilities,
+				duration,
+			);
+			if (!checked.ok) {
+				denyWorkerAuthorization(id, `Worker grant denied: ${checked.reason}`);
+				return;
+			}
+			grant = checked.grant;
+		} else {
+			if (decision.grantId !== undefined && !isCanonicalExactId(decision.grantId)) {
+				denyWorkerAuthorization(id, "Worker grant denied: grant ID is not canonical.");
+				return;
+			}
+			grant = createExactWorkerGrant(
+				request,
+				trustedLaunch,
+				requestedCapabilities,
+				duration,
+				decision.grantId,
+			);
+		}
+		if (grant.duration === "once") {
+			if (forwardedOnceGrantIds.has(grant.grantId)) {
+				denyWorkerAuthorization(id, "Worker grant denied: this once grant was already issued and consumed.");
+				return;
+			}
+			forwardedOnceGrantIds.add(grant.grantId);
+		}
+		writeWorkerAuthorizationResponse(id, {
+			allowed: true,
+			duration,
+			grant,
+			...(ruleId ? { ruleId } : {}),
+		});
+	};
+
 	const handleUiRequest = async (record: Record<string, unknown>): Promise<void> => {
 		const id = typeof record.id === "string" ? record.id : "";
 		const method = typeof record.method === "string" ? record.method : "";
 		if (!method) return;
+		const rawTitle = typeof record.title === "string" ? record.title : "";
+		if (rawTitle.startsWith(WORKER_AUTHORIZATION_PREFIX)) {
+			if (!id) return;
+			await handleProtectedWorkerAuthorization(id, method, rawTitle);
+			return;
+		}
 
 		const ctx = options.getCtx?.();
 		const hasUI = Boolean(ctx?.hasUI && ctx.ui) && !cancelled && !(options.isShuttingDown?.() ?? false);
