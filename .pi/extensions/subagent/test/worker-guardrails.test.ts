@@ -841,7 +841,7 @@ test("subagent_resume propagates PI_SUBAGENT_MAX_TURNS in the resumed child env"
 		).details as unknown as RunRecord;
 
 		assert.equal(resumed.maxTurns, 6);
-		assert.equal(harness.spawnedRpc.length, 2);
+		await waitFor(() => harness.spawnedRpc.length === 2, 3_000);
 		assert.equal(harness.spawnedRpc[1]!.options.env[MAX_TURNS_ENV], "6");
 	});
 });
