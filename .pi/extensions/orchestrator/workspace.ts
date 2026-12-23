@@ -614,6 +614,10 @@ export async function withWorkspaceLock<T>(
 
 async function breakStaleLock(dir: string, now: () => number, staleMs: number): Promise<void> {
 	try {
+		const owner = await readLockOwner(dir);
+		// A slow live holder may miss a refresh tick under event-loop load; never
+		// break its lock solely on mtime while its recorded process is alive.
+		if (owner && pidLooksAlive(owner.pid)) return;
 		const info = await stat(dir);
 		if (now() - info.mtimeMs <= staleMs) return;
 	} catch {
