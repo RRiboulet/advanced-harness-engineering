@@ -1424,58 +1424,64 @@ function extractGitSubcommand(tokens: string[]): string | null {
 	return null;
 }
 
-const GH_MUTATING_NOUNS = new Set(["pr", "release", "issue", "repo", "workflow", "run", "gist", "label"]);
-const GH_MUTATING_VERBS = new Set([
-	"create",
-	"merge",
-	"close",
-	"reopen",
-	"edit",
-	"delete",
-	"ready",
-	"review",
-	"comment",
-	"lock",
-	"unlock",
-	"rerun",
-	"cancel",
-	"enable",
-	"disable",
-	"upload",
-]);
+const GH_READ_ONLY_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>>> = {
+	auth: new Set(["status"]),
+	pr: new Set(["view", "list", "checks", "diff", "status"]),
+	run: new Set(["list", "view"]),
+	issue: new Set(["list", "view"]),
+	release: new Set(["list", "view"]),
+	repo: new Set(["view", "list"]),
+	workflow: new Set(["list", "view"]),
+	secret: new Set(["list"]),
+	variable: new Set(["list"]),
+	cache: new Set(["list"]),
+	label: new Set(["list"]),
+	gist: new Set(["list", "view"]),
+	search: new Set(["repos", "issues", "prs", "commits", "code", "users", "wikis"]),
+};
+
+function ghPositionals(tokens: readonly string[], start: number): string[] {
+	const positionals: string[] = [];
+	for (let index = start; index < tokens.length; index += 1) {
+		const tok = tokens[index]!;
+		if (tok === "--") {
+			for (const rest of tokens.slice(index + 1)) positionals.push(rest);
+			break;
+		}
+		if (
+			tok === "-R" ||
+			tok === "--repo" ||
+			tok === "--hostname"
+		) {
+			index += 1;
+			continue;
+		}
+		if (tok.startsWith("--repo=") || tok.startsWith("--hostname=") || (/^-R./u.test(tok))) continue;
+		if (tok.startsWith("-")) continue;
+		positionals.push(tok);
+	}
+	return positionals;
+}
 
 function isGhWrite(tokens: string[]): boolean {
 	if (tokens[0] !== "gh" || tokens.length < 2) return false;
-	const positionals: string[] = [];
-	let i = 1;
-	while (i < tokens.length) {
-		const tok = tokens[i];
-		if (tok === "-R" || tok === "--repo" || tok === "--hostname") {
-			i += 2;
-			continue;
-		}
-		if (tok.startsWith("-")) {
-			i += 1;
-			continue;
-		}
-		positionals.push(tok);
-		break;
-	}
+	const positionals = ghPositionals(tokens, 1);
 	const sub = positionals[0];
 	if (!sub) return false;
 
 	if (sub === "api") {
+		const apiIndex = tokens.indexOf("api", 1);
 		let explicitMethod: string | null = null;
 		let hasMutatingFieldOrInput = false;
-		for (let j = i + 1; j < tokens.length; j += 1) {
-			const tok = tokens[j];
-			const inlineMethod = tok.match(/^(?:-X|--method=)([A-Za-z]+)$/);
+		for (let j = apiIndex + 1; j < tokens.length; j += 1) {
+			const tok = tokens[j]!;
+			const inlineMethod = tok.match(/^(?:-X|--method=)([A-Za-z]+)$/u);
 			if (inlineMethod) {
-				explicitMethod = inlineMethod[1].toUpperCase();
+				explicitMethod = inlineMethod[1]!.toUpperCase();
 				continue;
 			}
 			if ((tok === "-X" || tok === "--method") && j + 1 < tokens.length) {
-				explicitMethod = tokens[j + 1].toUpperCase();
+				explicitMethod = tokens[j + 1]!.toUpperCase();
 				j += 1;
 				continue;
 			}
@@ -1488,35 +1494,24 @@ function isGhWrite(tokens: string[]): boolean {
 				tok.startsWith("--raw-field=") ||
 				tok.startsWith("--field=") ||
 				tok.startsWith("--input=") ||
-				(/^-f.+/.test(tok)) ||
-				(/^-F.+/.test(tok))
+				(/^-f.+/u.test(tok)) ||
+				(/^-F.+/u.test(tok))
 			) {
 				hasMutatingFieldOrInput = true;
 			}
 		}
 		if (explicitMethod) {
-			return /^(?:POST|PUT|PATCH|DELETE)$/.test(explicitMethod);
+			return /^(?:POST|PUT|PATCH|DELETE)$/u.test(explicitMethod);
 		}
 		return hasMutatingFieldOrInput;
 	}
 
-	// Collect remaining positionals (noun, verb) skipping global flags like -R / --repo / --hostname
-	const restPositionals: string[] = [sub];
-	for (let j = i + 1; j < tokens.length; j += 1) {
-		const tok = tokens[j];
-		if (tok === "-R" || tok === "--repo" || tok === "--hostname") {
-			j += 1;
-			continue;
-		}
-		if (tok.startsWith("-")) continue;
-		restPositionals.push(tok);
-		if (restPositionals.length >= 2) break;
-	}
-
-	if (GH_MUTATING_NOUNS.has(restPositionals[0]) && restPositionals.length >= 2) {
-		return GH_MUTATING_VERBS.has(restPositionals[1]);
-	}
-	return false;
+	if (sub === "status") return false;
+	const readOnly = GH_READ_ONLY_SUBCOMMANDS[sub];
+	if (!readOnly) return true;
+	const verb = positionals[1];
+	if (!verb) return true;
+	return !readOnly.has(verb);
 }
 
 const DEPLOY_ARG_FLAGS = new Set([
@@ -2137,6 +2132,280 @@ function hasUnquotedShellRedirectOrSubstitution(command: string): boolean {
 }
 
 /** Read-only role shell ceiling: allow only simple read-only inspection commands. */
+const READ_ONLY_BRANCH_SHORT_CHARS = new Set(["a", "r", "v", "l", "i"]);
+const READ_ONLY_BRANCH_BOOL_LONG_FLAGS = new Set([
+	"--all",
+	"--remotes",
+	"--verbose",
+	"--list",
+	"--show-current",
+	"--no-abbrev",
+	"--no-color",
+	"--no-column",
+	"--no-merged",
+	"--merged",
+	"--contains",
+	"--no-contains",
+	"--ignore-case",
+	"--omit-empty",
+]);
+const READ_ONLY_BRANCH_OPTIONAL_VALUE_LONG_FLAGS = new Set([
+	"--contains",
+	"--no-contains",
+	"--merged",
+	"--no-merged",
+]);
+const READ_ONLY_BRANCH_EQ_ONLY_LONG_FLAGS = new Set(["--abbrev", "--color", "--column"]);
+const READ_ONLY_BRANCH_REQUIRED_VALUE_LONG_FLAGS = new Set(["--points-at", "--sort", "--format"]);
+const READ_ONLY_TAG_BOOL_LONG_FLAGS = new Set([
+	"--list",
+	"--ignore-case",
+	"--no-column",
+	"--no-color",
+	"--omit-empty",
+]);
+const READ_ONLY_TAG_OPTIONAL_VALUE_LONG_FLAGS = new Set([
+	"--contains",
+	"--no-contains",
+	"--merged",
+	"--no-merged",
+]);
+const READ_ONLY_TAG_EQ_ONLY_LONG_FLAGS = new Set(["--color", "--column"]);
+const READ_ONLY_TAG_REQUIRED_VALUE_LONG_FLAGS = new Set(["--points-at", "--sort", "--format"]);
+const READ_ONLY_WORKTREE_BOOL_LONG_FLAGS = new Set(["--porcelain", "--verbose"]);
+const READ_ONLY_WORKTREE_SHORT_CHARS = new Set(["v", "z"]);
+
+function isSafeReadOnlyDateArgs(args: readonly string[]): boolean {
+	for (let i = 0; i < args.length; i += 1) {
+		const arg = args[i]!;
+		if (arg.startsWith("+")) continue;
+		if (
+			arg === "--utc" ||
+			arg === "--universal" ||
+			arg === "--iso-8601" ||
+			arg.startsWith("--iso-8601=") ||
+			arg === "--rfc-email" ||
+			arg === "--rfc-2822" ||
+			arg.startsWith("--rfc-3339=") ||
+			arg.startsWith("--date=")
+		) {
+			continue;
+		}
+		if (arg === "--rfc-3339" || arg === "--date") {
+			if (i + 1 >= args.length) return false;
+			i += 1;
+			continue;
+		}
+		if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
+			const flags = arg.slice(1);
+			let ok = true;
+			for (let j = 0; j < flags.length; j += 1) {
+				const ch = flags[j]!;
+				if (ch === "d") {
+					if (j + 1 >= flags.length) {
+						if (i + 1 >= args.length) return false;
+						i += 1;
+					}
+					break;
+				}
+				if (ch === "I") break;
+				if (ch === "u" || ch === "R") continue;
+				ok = false;
+				break;
+			}
+			if (!ok) return false;
+			continue;
+		}
+		return false;
+	}
+	return true;
+}
+
+function isSafeReadOnlyGitBranchArgs(args: readonly string[]): boolean {
+	let hasListFlag = false;
+	let endOfOptions = false;
+	for (let i = 0; i < args.length; i += 1) {
+		const arg = args[i]!;
+		if (endOfOptions) {
+			if (!hasListFlag) return false;
+			continue;
+		}
+		if (arg === "--") {
+			endOfOptions = true;
+			continue;
+		}
+		if (arg === "--list" || arg === "-l") {
+			hasListFlag = true;
+			continue;
+		}
+		if (arg.startsWith("--")) {
+			const eqIdx = arg.indexOf("=");
+			const flagName = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+			const hasEq = eqIdx !== -1;
+			if (READ_ONLY_BRANCH_REQUIRED_VALUE_LONG_FLAGS.has(flagName)) {
+				if (!hasEq) {
+					if (i + 1 >= args.length) return false;
+					i += 1;
+				}
+				continue;
+			}
+			if (READ_ONLY_BRANCH_OPTIONAL_VALUE_LONG_FLAGS.has(flagName)) {
+				if (!hasEq && i + 1 < args.length && !args[i + 1]!.startsWith("-")) i += 1;
+				continue;
+			}
+			if (READ_ONLY_BRANCH_EQ_ONLY_LONG_FLAGS.has(flagName)) continue;
+			if (READ_ONLY_BRANCH_BOOL_LONG_FLAGS.has(flagName)) {
+				if (hasEq) return false;
+				continue;
+			}
+			return false;
+		}
+		if (arg.startsWith("-")) {
+			if (arg.length === 1) return false;
+			for (const ch of arg.slice(1)) {
+				if (!READ_ONLY_BRANCH_SHORT_CHARS.has(ch)) return false;
+				if (ch === "l") hasListFlag = true;
+			}
+			continue;
+		}
+		if (!hasListFlag) return false;
+	}
+	return true;
+}
+
+function isSafeReadOnlyGitTagArgs(args: readonly string[]): boolean {
+	let hasListFlag = false;
+	let endOfOptions = false;
+	for (let i = 0; i < args.length; i += 1) {
+		const arg = args[i]!;
+		if (endOfOptions) {
+			if (!hasListFlag) return false;
+			continue;
+		}
+		if (arg === "--") {
+			endOfOptions = true;
+			continue;
+		}
+		if (arg === "--list" || arg === "-l") {
+			hasListFlag = true;
+			continue;
+		}
+		if (arg.startsWith("--")) {
+			const eqIdx = arg.indexOf("=");
+			const flagName = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+			const hasEq = eqIdx !== -1;
+			if (READ_ONLY_TAG_REQUIRED_VALUE_LONG_FLAGS.has(flagName)) {
+				if (!hasEq) {
+					if (i + 1 >= args.length) return false;
+					i += 1;
+				}
+				continue;
+			}
+			if (READ_ONLY_TAG_OPTIONAL_VALUE_LONG_FLAGS.has(flagName)) {
+				if (!hasEq && i + 1 < args.length) i += 1;
+				continue;
+			}
+			if (READ_ONLY_TAG_EQ_ONLY_LONG_FLAGS.has(flagName)) continue;
+			if (READ_ONLY_TAG_BOOL_LONG_FLAGS.has(flagName)) {
+				if (hasEq) return false;
+				continue;
+			}
+			return false;
+		}
+		if (arg.startsWith("-")) {
+			if (arg.length === 1) return false;
+			for (let j = 1; j < arg.length; j += 1) {
+				const ch = arg[j]!;
+				if (ch === "l") {
+					hasListFlag = true;
+					continue;
+				}
+				if (ch === "i") continue;
+				if (ch === "n") {
+					const rest = arg.slice(j + 1);
+					if (rest.length > 0 && !/^\d+$/u.test(rest)) return false;
+					break;
+				}
+				return false;
+			}
+			continue;
+		}
+		if (!hasListFlag) return false;
+	}
+	return true;
+}
+
+function isSafeReadOnlyGitWorktreeArgs(args: readonly string[]): boolean {
+	if (args.length === 0 || args[0] !== "list") return false;
+	for (let i = 1; i < args.length; i += 1) {
+		const arg = args[i]!;
+		if (arg === "--") return false;
+		if (arg.startsWith("--")) {
+			if (arg.includes("=")) return false;
+			if (!READ_ONLY_WORKTREE_BOOL_LONG_FLAGS.has(arg)) return false;
+			continue;
+		}
+		if (arg.startsWith("-")) {
+			if (arg.length === 1) return false;
+			for (const ch of arg.slice(1)) {
+				if (!READ_ONLY_WORKTREE_SHORT_CHARS.has(ch)) return false;
+			}
+			continue;
+		}
+		return false;
+	}
+	return true;
+}
+
+function parseReadOnlyGitInvocation(tokens: readonly string[]): { subcommand: string; args: string[] } | null {
+	let i = 1;
+	while (i < tokens.length) {
+		const tok = tokens[i]!;
+		if (tok === "--") {
+			i += 1;
+			break;
+		}
+		if (tok === "-C") {
+			if (i + 1 >= tokens.length) return null;
+			i += 2;
+			continue;
+		}
+		if (/^-C./u.test(tok)) {
+			i += 1;
+			continue;
+		}
+		if (tok === "--git-dir" || tok === "--work-tree" || tok === "--namespace") {
+			if (i + 1 >= tokens.length) return null;
+			i += 2;
+			continue;
+		}
+		if (/^--(?:git-dir|work-tree|namespace)=/u.test(tok)) {
+			i += 1;
+			continue;
+		}
+		if (
+			[
+				"--no-pager",
+				"--no-optional-locks",
+				"--literal-pathspecs",
+				"--glob-pathspecs",
+				"--noglob-pathspecs",
+				"--icase-pathspecs",
+				"--no-replace-objects",
+			].includes(tok)
+		) {
+			i += 1;
+			continue;
+		}
+		if (tok.startsWith("-")) return null;
+		break;
+	}
+	const subcommand = tokens[i];
+	if (!subcommand) return null;
+	return { subcommand, args: tokens.slice(i + 1) };
+}
+
+/** Read-only role shell ceiling: allow only simple read-only inspection commands. */
 function isReadOnlyRoleShellCommandAllowed(command: string, toolId: string): boolean {
 	if (typeof command !== "string" || !command.trim()) return false;
 	if (hasUnquotedShellRedirectOrSubstitution(command)) return false;
@@ -2147,10 +2416,12 @@ function isReadOnlyRoleShellCommandAllowed(command: string, toolId: string): boo
 	for (const segment of splitCommandSegments(command)) {
 		const rawTokens = tokenizeShellSegment(segment);
 		if (rawTokens.length === 0) continue;
-		const { tokens, hasSudo } = stripCommandWrappers(rawTokens);
-		if (hasSudo || tokens.length === 0) return false;
+		const rawBase = path.posix.basename(rawTokens[0]!.replace(/\\/g, "/"));
+		if (!READ_ONLY_ROLE_SHELL_COMMANDS.has(rawBase)) return false;
+		const { tokens, hasSudo, env } = stripCommandWrappers(rawTokens);
+		if (hasSudo || tokens.length === 0 || Object.keys(env).length > 0) return false;
 		const base = path.posix.basename(tokens[0]!.replace(/\\/g, "/"));
-		if (!READ_ONLY_ROLE_SHELL_COMMANDS.has(base)) return false;
+		if (base !== rawBase || !READ_ONLY_ROLE_SHELL_COMMANDS.has(base)) return false;
 		const args = tokens.slice(1);
 		if (base === "find") {
 			if (
@@ -2158,6 +2429,20 @@ function isReadOnlyRoleShellCommandAllowed(command: string, toolId: string): boo
 					["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"].some(
 						(flag) => arg === flag || arg.startsWith(`${flag}=`),
 					),
+				)
+			) {
+				return false;
+			}
+		}
+		if (base === "fd") {
+			if (
+				args.some(
+					(arg) =>
+						arg === "--exec" ||
+						arg.startsWith("--exec=") ||
+						arg === "--exec-batch" ||
+						arg.startsWith("--exec-batch=") ||
+						(arg.startsWith("-") && !arg.startsWith("--") && /[xX]/u.test(arg)),
 				)
 			) {
 				return false;
@@ -2176,70 +2461,94 @@ function isReadOnlyRoleShellCommandAllowed(command: string, toolId: string): boo
 			}
 		}
 		if (base === "tree") {
-			if (args.some((arg) => arg === "-o" || arg.startsWith("-o") || arg === "--output" || arg.startsWith("--output="))) return false;
+			if (
+				args.some(
+					(arg) =>
+						arg === "--output" ||
+						arg.startsWith("--output=") ||
+						(arg.startsWith("-") && !arg.startsWith("--") && arg.includes("o")),
+				)
+			) {
+				return false;
+			}
 		}
 		if (base === "file") {
-			if (args.some((arg) => arg === "-C" || arg === "--compile" || arg.startsWith("--compile="))) return false;
+			if (
+				args.some(
+					(arg) =>
+						arg === "--compile" ||
+						arg.startsWith("--compile=") ||
+						(arg.startsWith("-") && !arg.startsWith("--") && arg.includes("C")),
+				)
+			) {
+				return false;
+			}
 		}
 		if (base === "sort") {
-			if (args.some((arg) => arg === "-o" || arg.startsWith("-o") || arg.startsWith("--output") || arg === "-T" || arg.startsWith("--compress-program"))) return false;
+			if (
+				args.some(
+					(arg) =>
+						arg.startsWith("--output") ||
+						arg.startsWith("--temporary-directory") ||
+						arg.startsWith("--compress-program") ||
+						(arg.startsWith("-") && !arg.startsWith("--") && /[oT]/u.test(arg)),
+				)
+			) {
+				return false;
+			}
 		}
 		if (base === "date") {
-			if (args.some((arg) => arg === "-s" || arg.startsWith("-s") || arg.startsWith("--set") || /^\+?\d{8,}$/u.test(arg))) return false;
+			if (!isSafeReadOnlyDateArgs(args)) return false;
 		}
 		if (base === "uniq") {
 			if (args.filter((arg) => !arg.startsWith("-")).length > 1) return false;
 		}
 		if (base === "git") {
-			const subcommand = extractGitSubcommand(tokens);
-			if (!subcommand || !READ_ONLY_ROLE_GIT_READ_SUBCOMMANDS.has(subcommand)) return false;
-			const subIndex = tokens.indexOf(subcommand, 1);
-			const globalOptions = subIndex >= 0 ? tokens.slice(1, subIndex) : [];
-			if (
-				globalOptions.some(
-					(arg) =>
-						arg === "-c" ||
-						arg.startsWith("-c") ||
-						arg === "--config-env" ||
-						arg.startsWith("--config-env=") ||
-						arg === "--exec-path" ||
-						arg.startsWith("--exec-path="),
-				)
-			) {
-				return false;
-			}
-			const rest = subIndex >= 0 ? tokens.slice(subIndex + 1) : args;
-			if (subcommand === "branch" || subcommand === "tag") {
-				for (const arg of rest) {
-					if (arg.startsWith("-")) {
-						if (["-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy", "--create"].some((flag) => arg === flag || arg.startsWith(`${flag}=`) || (flag.startsWith("-") && !flag.startsWith("--") && arg.startsWith(flag) && arg.length > 2))) return false;
-					}
-					if (!arg.startsWith("-")) return false;
+			const invocation = parseReadOnlyGitInvocation(tokens);
+			if (!invocation || !READ_ONLY_ROLE_GIT_READ_SUBCOMMANDS.has(invocation.subcommand)) return false;
+			const { subcommand, args: rest } = invocation;
+			if (subcommand === "branch" && !isSafeReadOnlyGitBranchArgs(rest)) return false;
+			if (subcommand === "tag" && !isSafeReadOnlyGitTagArgs(rest)) return false;
+			if (subcommand === "worktree" && !isSafeReadOnlyGitWorktreeArgs(rest)) return false;
+			if (subcommand === "remote") {
+				const positionals = rest.filter((arg) => !arg.startsWith("-"));
+				if (
+					positionals.length > 2 ||
+					(positionals.length > 0 && positionals[0] !== "show" && positionals[0] !== "get-url")
+				) {
+					return false;
 				}
 			}
-			if (subcommand === "remote") {
-				if (rest.some((arg) => !arg.startsWith("-") && arg !== "show" && arg !== "get-url")) return false;
-			}
 			if (subcommand === "config") {
-				if (!rest.some((arg) => ["--get", "--get-all", "--list", "-l", "--show-origin"].includes(arg))) return false;
-			}
-			if (subcommand === "worktree") {
-				if (rest[0] !== undefined && rest[0] !== "list" && !rest[0].startsWith("-")) return false;
+				const reads = rest.some((arg) =>
+					["--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin"].includes(arg),
+				);
+				const writes = rest.some((arg) =>
+					[
+						"-e",
+						"--edit",
+						"--add",
+						"--replace-all",
+						"--unset",
+						"--unset-all",
+						"--rename-section",
+						"--remove-section",
+					].includes(arg),
+				);
+				if (!reads || writes) return false;
 			}
 			// Nominal read subcommands can still write output or launch helper
 			// programs. Reject those option forms instead of trusting the subcommand.
 			const unsafeGitOption = rest.some(
 				(arg) =>
 					/^--output(?:=|$)/u.test(arg) ||
-					arg === "--ext-diff" ||
-					arg === "--textconv" ||
-					arg === "--filters" ||
-					arg === "--paginate" ||
-					arg === "--exec" ||
-					arg.startsWith("--exec=") ||
-					arg === "--open-files-in-pager" ||
-					arg.startsWith("--open-files-in-pager=") ||
-					/^-O(?:=|$)/u.test(arg),
+					/^--ext-diff(?:=|$)/u.test(arg) ||
+					/^--textconv(?:=|$)/u.test(arg) ||
+					/^--filters(?:=|$)/u.test(arg) ||
+					/^--paginate(?:=|$)/u.test(arg) ||
+					/^--exec(?:=|$)/u.test(arg) ||
+					/^--open-files-in-pager(?:=|$)/u.test(arg) ||
+					/^-O/u.test(arg),
 			);
 			if (unsafeGitOption) return false;
 		}

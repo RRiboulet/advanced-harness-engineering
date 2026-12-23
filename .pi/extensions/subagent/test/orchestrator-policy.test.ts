@@ -148,6 +148,20 @@ test("policy: detectRequiredCapabilities classifies git:push, gh:write, env:depl
 	assert.deepEqual(detectRequiredCapabilities("gh pr view 42"), []);
 	assert.deepEqual(detectRequiredCapabilities("gh pr list"), []);
 	assert.deepEqual(detectRequiredCapabilities("gh api repos/o/r/pulls"), []);
+	assert.deepEqual(detectRequiredCapabilities("gh auth status"), []);
+	assert.deepEqual(detectRequiredCapabilities("gh api repos/o/r -XGET"), []);
+	for (const command of [
+		"gh secret set FOO --body bar",
+		"gh variable set FOO --body bar",
+		"gh cache delete --all",
+		"gh pr checkout 5",
+		"gh release download v1.0.0",
+		"gh workflow run ci.yml",
+		"gh repo clone owner/repo /tmp/repo",
+		"gh api repos/o/r -XPOST",
+	]) {
+		assert.deepEqual(detectRequiredCapabilities(command), ["gh:write"], command);
+	}
 
 	assert.deepEqual(detectRequiredCapabilities("terraform apply -auto-approve"), ["env:deploy"]);
 	assert.deepEqual(detectRequiredCapabilities("cdk deploy --all"), ["env:deploy"]);

@@ -477,6 +477,25 @@ test("explicit implement mode does not weaken a read-only worker role shell ceil
 				"rg --pre /tmp/rg-hook hi README.md",
 				"tree -o /tmp/tree.out .",
 				"file -C -m /tmp/magic",
+				"fd -x touch /tmp/fd-exec",
+				"fd --exec touch /tmp/fd-exec",
+				"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor git status",
+				"env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor git status",
+				"command git status",
+				"git branch --unset-upstream",
+				"git branch --edit-description",
+				"git --paginate log -1",
+				"git grep -Ofoo needle README.md",
+				"file -bC -m /tmp/magic",
+				"tree -aofile .",
+				"sort --temporary-directory=/tmp/sort-tmp README.md",
+				"date 010100002025.00",
+				"gh secret set FOO --body bar",
+				"gh variable set FOO --body bar",
+				"gh cache delete --all",
+				"gh pr checkout 5",
+				"gh release download v1.0.0",
+				"gh api repos/o/r -XPOST",
 			]) {
 				const denied = await fireToolHook(worker, {
 					toolName: "bash",
@@ -486,15 +505,29 @@ test("explicit implement mode does not weaken a read-only worker role shell ceil
 				assert.ok(blocked(denied), `read-only role must reject executable or write option: ${command}`);
 				assert.match(denied.reason ?? "", /role-denied/);
 			}
-			assert.equal(
-				await fireToolHook(worker, {
-					toolName: "bash",
-					toolCallId: "call:implement-role-git-stat",
-					input: { command: "git diff --stat" },
-				}),
-				undefined,
-				"read-only Git inspection remains allowed",
-			);
+			for (const command of [
+				"git diff --stat",
+				"git branch --show-current",
+				"git tag -l",
+				"git worktree list",
+				"git --no-pager log -1",
+				"fd README.md",
+				"tree -L 1 .",
+				"file README.md",
+				"gh pr view 1",
+				"gh api repos/o/r/pulls",
+				"date -I",
+			]) {
+				assert.equal(
+					await fireToolHook(worker, {
+						toolName: "bash",
+						toolCallId: `call:implement-role-allowed-${command}`,
+						input: { command },
+					}),
+					undefined,
+					`read-only inspection remains allowed: ${command}`,
+				);
+			}
 			const writeDenied = await fireToolHook(worker, {
 				toolName: "write",
 				toolCallId: "call:implement-role-write",
