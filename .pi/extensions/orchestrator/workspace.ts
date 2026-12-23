@@ -562,6 +562,21 @@ async function releaseLock(dir: string, token: string): Promise<void> {
 	await rm(aside, { recursive: true, force: true }).catch(() => undefined);
 }
 
+async function prepareLockOwner(registryDir: string, token: string): Promise<string> {
+	const tmp = join(registryDir, `.lock-owner.${process.pid}.${tmpCounter++}.tmp`);
+	const handle = await open(tmp, "w", 0o600);
+	try {
+		await handle.writeFile(`${JSON.stringify({ token, pid: process.pid, at: Date.now() })}\n`, "utf8");
+		await handle.sync();
+	} catch (error) {
+		await handle.close().catch(() => undefined);
+		await unlink(tmp).catch(() => undefined);
+		throw error;
+	}
+	await handle.close();
+	return tmp;
+}
+
 export async function withWorkspaceLock<T>(
 	registryDir: string,
 	fn: () => Promise<T>,
@@ -575,26 +590,35 @@ export async function withWorkspaceLock<T>(
 	const deadline = now() + timeoutMs;
 	const token = `${process.pid}-${randomUUID()}`;
 	await mkdir(registryDir, { recursive: true, mode: 0o700 });
-	for (;;) {
-		try {
-			await mkdir(dir, { recursive: false, mode: 0o700 });
-			break;
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException).code;
-			if (code !== "EEXIST") throw error;
-			await breakStaleLock(dir, now, staleMs);
-			if (now() >= deadline) throw new WorkspaceLockError(dir);
-			await sleep(LOCK_RETRY_MS);
-		}
-	}
-	// The owner file makes release ownership-checked. It is written immediately
-	// after mkdir, before the critical section, so a contender that sees EEXIST
-	// in that window waits on a fresh mtime rather than breaking a live lock.
+	// Prepare the ownership record (including its fsync) before taking the lock,
+	// so the only work between atomic mkdir and a visible owner.json is a rename.
+	let preparedOwner = await prepareLockOwner(registryDir, token);
+	let ownerInstalled = false;
 	try {
-		await writeJsonAtomic(ownerPath(dir), { token, pid: process.pid, at: Date.now() });
-	} catch (error) {
-		await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-		throw error;
+		for (;;) {
+			try {
+				await mkdir(dir, { recursive: false, mode: 0o700 });
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				if (code !== "EEXIST") throw error;
+				await breakStaleLock(dir, now, staleMs);
+				if (now() >= deadline) throw new WorkspaceLockError(dir);
+				await sleep(LOCK_RETRY_MS);
+				continue;
+			}
+			try {
+				await rename(preparedOwner, ownerPath(dir));
+				ownerInstalled = true;
+				break;
+			} catch (error) {
+				// The lock directory vanished before ownership was installed; start over.
+				if (now() >= deadline) throw error;
+				await unlink(preparedOwner).catch(() => undefined);
+				preparedOwner = await prepareLockOwner(registryDir, token);
+			}
+		}
+	} finally {
+		if (!ownerInstalled) await unlink(preparedOwner).catch(() => undefined);
 	}
 	// Refresh the mtime while the section runs: "stale" then means the holder
 	// stopped refreshing (crashed or wedged), not "the section took a while".
@@ -619,7 +643,12 @@ async function breakStaleLock(dir: string, now: () => number, staleMs: number): 
 		// break its lock solely on mtime while its recorded process is alive.
 		if (owner && pidLooksAlive(owner.pid)) return;
 		const info = await stat(dir);
-		if (now() - info.mtimeMs <= staleMs) return;
+		// A directory without owner.json may be in the very short window between
+		// mkdir and the owner rename (or a pre-existing crashed holder that never
+		// wrote one). Give that window a floor so a busy event loop cannot make a
+		// fresh lock look stale.
+		const threshold = owner ? staleMs : Math.max(staleMs, 1_000);
+		if (now() - info.mtimeMs <= threshold) return;
 	} catch {
 		return; // it went away; the next mkdir attempt is the race and it is safe
 	}
