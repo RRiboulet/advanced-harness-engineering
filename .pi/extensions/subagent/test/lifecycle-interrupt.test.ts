@@ -229,6 +229,7 @@ test("resuming an interrupted run keeps status interrupted on prompt failure and
 		assert.equal((await h.readRuns())[0]?.status, "running");
 
 		await h.completeRun(run, { output: "final output" });
+		await waitFor(() => settledEvents.length === 2);
 		assert.deepEqual(settledEvents, [
 			{ runId: run.id, status: "interrupted" },
 			{ runId: run.id, status: "completed" },
@@ -264,6 +265,7 @@ test("PR8 R11 usage capture failure does not block interrupt settlement", async 
 			await h.call("subagent_resume", { id: run.id, mode: "steer", message: "resume after capture failure" });
 			assert.equal((await h.readRuns())[0]?.status, "running");
 			await h.completeRun(run, { output: "completed after fault" });
+			await waitFor(() => settledEvents.length === 2);
 			assert.deepEqual(settledEvents, [
 				{ runId: run.id, status: "interrupted" },
 				{ runId: run.id, status: "completed" },
