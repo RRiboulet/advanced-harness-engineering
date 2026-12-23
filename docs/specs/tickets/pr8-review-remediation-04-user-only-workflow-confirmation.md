@@ -1,6 +1,6 @@
 ---
 id: "pr8-04"
-status: ready
+status: done
 blocked-by: []
 ---
 
@@ -10,7 +10,7 @@ blocked-by: []
 **Requirements:** R9
 **Phase:** 1
 **Blocked by:** None
-**Status:** ready
+**Status:** done
 
 ## What to build
 Stop relying on handler order or Pi’s original `source` alone for user-only workflow activation. When a user-only workflow command is detected from user input, require an explicit `ctx.ui.confirm` naming the skill/workflow before activation. Headless/no-UI contexts must fail closed with an instruction to invoke the workflow explicitly. The same provenance rule applies to user-only command predicates, not only skills.
@@ -24,10 +24,10 @@ Stop relying on handler order or Pi’s original `source` alone for user-only wo
 Do not add a new workflow command, do not change `/skill:<name>` expansion, do not modify Pi, and do not use extension/handler load order as the security boundary.
 
 ## Acceptance criteria
-- [ ] A real-runner transform from ordinary text into `/skill:<user-only>` leaves the workflow locked unless the user explicitly confirms the named skill.
-- [ ] Accepting confirmation activates only the named workflow; declining or lacking UI leaves it locked and reports a safe remedy.
-- [ ] An actual untransformed user invocation follows the same confirmation rule and never activates a different skill or becomes session-wide authority.
-- [ ] Completion/abandonment/restart behavior remains correct, and no confirmation or rejection leaks secrets or changed authority.
+- [x] A real-runner transform from ordinary text into `/skill:<user-only>` leaves the workflow locked unless the user explicitly confirms the named skill.
+- [x] Accepting confirmation activates only the named workflow; declining or lacking UI leaves it locked and reports a safe remedy.
+- [x] An actual untransformed user invocation follows the same confirmation rule and never activates a different skill or becomes session-wide authority.
+- [x] Completion/abandonment/restart behavior remains correct, and no confirmation or rejection leaks secrets or changed authority.
 
 ## Validation
 Run from the repository root:

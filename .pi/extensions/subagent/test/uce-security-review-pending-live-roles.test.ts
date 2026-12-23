@@ -470,6 +470,22 @@ test("explicit implement mode does not weaken a read-only worker role shell ceil
 			});
 			assert.ok(blocked(outputDenied), "read-only role must reject write-capable Git options");
 			assert.match(outputDenied.reason ?? "", /role-denied/);
+			for (const command of [
+				"git -c core.fsmonitor=/tmp/hook.sh status",
+				"git --config-env core.pager=sh log",
+				"find . -fprint0 /tmp/out",
+				"rg --pre /tmp/rg-hook hi README.md",
+				"tree -o /tmp/tree.out .",
+				"file -C -m /tmp/magic",
+			]) {
+				const denied = await fireToolHook(worker, {
+					toolName: "bash",
+					toolCallId: `call:implement-role-${command}`,
+					input: { command },
+				});
+				assert.ok(blocked(denied), `read-only role must reject executable or write option: ${command}`);
+				assert.match(denied.reason ?? "", /role-denied/);
+			}
 			assert.equal(
 				await fireToolHook(worker, {
 					toolName: "bash",

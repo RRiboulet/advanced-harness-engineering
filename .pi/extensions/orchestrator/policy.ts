@@ -2155,13 +2155,31 @@ function isReadOnlyRoleShellCommandAllowed(command: string, toolId: string): boo
 		if (base === "find") {
 			if (
 				args.some((arg) =>
-					["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"].some(
+					["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"].some(
 						(flag) => arg === flag || arg.startsWith(`${flag}=`),
 					),
 				)
 			) {
 				return false;
 			}
+		}
+		if (base === "rg") {
+			if (
+				args.some((arg) =>
+					arg === "--pre" ||
+					arg.startsWith("--pre=") ||
+					arg === "--pre-glob" ||
+					arg.startsWith("--pre-glob="),
+				)
+			) {
+				return false;
+			}
+		}
+		if (base === "tree") {
+			if (args.some((arg) => arg === "-o" || arg.startsWith("-o") || arg === "--output" || arg.startsWith("--output="))) return false;
+		}
+		if (base === "file") {
+			if (args.some((arg) => arg === "-C" || arg === "--compile" || arg.startsWith("--compile="))) return false;
 		}
 		if (base === "sort") {
 			if (args.some((arg) => arg === "-o" || arg.startsWith("-o") || arg.startsWith("--output") || arg === "-T" || arg.startsWith("--compress-program"))) return false;
@@ -2176,6 +2194,20 @@ function isReadOnlyRoleShellCommandAllowed(command: string, toolId: string): boo
 			const subcommand = extractGitSubcommand(tokens);
 			if (!subcommand || !READ_ONLY_ROLE_GIT_READ_SUBCOMMANDS.has(subcommand)) return false;
 			const subIndex = tokens.indexOf(subcommand, 1);
+			const globalOptions = subIndex >= 0 ? tokens.slice(1, subIndex) : [];
+			if (
+				globalOptions.some(
+					(arg) =>
+						arg === "-c" ||
+						arg.startsWith("-c") ||
+						arg === "--config-env" ||
+						arg.startsWith("--config-env=") ||
+						arg === "--exec-path" ||
+						arg.startsWith("--exec-path="),
+				)
+			) {
+				return false;
+			}
 			const rest = subIndex >= 0 ? tokens.slice(subIndex + 1) : args;
 			if (subcommand === "branch" || subcommand === "tag") {
 				for (const arg of rest) {

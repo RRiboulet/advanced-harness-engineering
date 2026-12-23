@@ -2173,6 +2173,8 @@ export interface SubagentExtensionDeps {
 	authorizeWorker?: WorkerAuthorizationHandler;
 	/** Optional injected parent live policy channel handler; production uses the shared event bus. */
 	syncWorkerPolicy?: WorkerPolicySyncHandler;
+	/** Deterministic fault-injection seam for usage capture failures. */
+	captureRunUsage?: (run: RunRecord) => Promise<void>;
 	/**
 	 * Trusted parent takeover executor, invoked exactly once only after explicit
 	 * user consent when bounded launch/unavailability recovery is exhausted.
@@ -3504,6 +3506,10 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 	 * a future caller already set.
 	 */
 	const captureRunUsage = async (run: RunRecord): Promise<void> => {
+		if (deps.captureRunUsage) {
+			await deps.captureRunUsage(run);
+			return;
+		}
 		const sessionFile = await findChildSessionFile(run);
 		const transcriptUsage = await readSessionUsage(sessionFile, { fromLine: run.usageFromLine ?? 0 });
 		run.usage = reconcileUsageSnapshots(run.usage, transcriptUsage);

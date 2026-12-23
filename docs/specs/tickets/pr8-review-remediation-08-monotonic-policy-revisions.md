@@ -1,6 +1,6 @@
 ---
 id: "pr8-08"
-status: blocked
+status: done
 blocked-by: ["pr8-07"]
 ---
 
@@ -10,7 +10,7 @@ blocked-by: ["pr8-07"]
 **Requirements:** R5
 **Phase:** 2
 **Blocked by:** pr8-07 (Phase 1 checkpoint)
-**Status:** blocked
+**Status:** done
 
 ## What to build
 Preserve a monotonic policy revision across same-session policy loader reconstruction/reload so existing workers do not see a version roll backward. A stale worker must continue failing closed and recover through the next valid policy update or explicit reconnect epoch.
@@ -25,9 +25,9 @@ Preserve a monotonic policy revision across same-session policy loader reconstru
 Do not relax `worker-policy-stale` or let workers use stale authority. Do not add a new policy store or version authority.
 
 ## Acceptance criteria
-- [ ] Advance policy from 1 to 2, reconstruct the parent session, and synchronize an existing worker; the parent revision stays greater than 2 and no stale authority is used.
-- [ ] A worker behind current policy fails closed with `worker-policy-stale` and unblocks after a valid update or explicit reconnect without unrelated state changes.
-- [ ] Repeated reconstruction/sync retries do not regress versions or create duplicate deltas.
+- [x] Advance policy from 1 to 2, reconstruct the parent session, and synchronize an existing worker; the parent revision stays greater than 2 and no stale authority is used.
+- [x] A worker behind current policy fails closed with `worker-policy-stale` and unblocks after a valid update or explicit reconnect without unrelated state changes.
+- [x] Repeated reconstruction/sync retries do not regress versions or create duplicate deltas.
 
 ## Validation
 Run from the repository root after pr8-07:

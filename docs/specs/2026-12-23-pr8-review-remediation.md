@@ -171,15 +171,15 @@ Delivery is staged on the same `feat/uce` branch before PR #8 merges. **Phase 1*
 
 ## Acceptance criteria summary
 
-- [ ] R1–R4: worker file rules, compound revocations, read-only argument checks, and all role ceilings deny or allow through one central decision with no parent/worker bypass.
-- [ ] R5–R8: policy revisions are monotonic; takeover is scoped and idempotent; denied/nonretryable outcomes never retry; independent plans do not collide.
-- [ ] R9–R11: user-only activation and `/delegation direct` require verified user provenance; interrupt settlement is ordered, fault-safe, and deterministic under concurrency.
-- [ ] R12–R15: startup catalog includes late-built-in tools, hides structurally inaccessible schemas, preserves pending deltas across rebuilds, and emits one delta per permission transition.
-- [ ] R16–R17: locked-skill denials are structured and suppressed; production skill selection enforces real typed eligibility.
-- [ ] R18–R20: usage ranges remain deduplicated, invalid prompt buckets stay unknown, and migration report/warnings/conversion agree.
-- [ ] **Phase 1:** R1–R4, R6–R7, R9, R11–R13, R16 are fixed and their focused regressions pass.
-- [ ] **Phase 2:** R5, R8, R10, R14–R15, R17–R20 are fixed on the same branch and their regressions pass.
-- [ ] R21: on the exact combined remediation head, every PR check runs and passes, including the full quality gate and `Branch base`; no downstream step is skipped.
+- [x] R1–R4: worker file rules, compound revocations, read-only argument checks, and all role ceilings deny or allow through one central decision with no parent/worker bypass.
+- [x] R5–R8: policy revisions are monotonic; takeover is scoped and idempotent; denied/nonretryable outcomes never retry; independent plans do not collide.
+- [x] R9–R11: user-only activation and `/delegation direct` require verified user provenance; interrupt settlement is ordered, fault-safe, and deterministic under concurrency.
+- [x] R12–R15: startup catalog includes late-built-in tools, hides structurally inaccessible schemas, preserves pending deltas across rebuilds, and emits one delta per permission transition.
+- [x] R16–R17: locked-skill denials are structured and suppressed; production skill selection enforces real typed eligibility.
+- [x] R18–R20: usage ranges remain deduplicated, invalid prompt buckets stay unknown, and migration report/warnings/conversion agree.
+- [x] **Phase 1:** R1–R4, R6–R7, R9, R11–R13, R16 are fixed and their focused regressions pass.
+- [x] **Phase 2:** R5, R8, R10, R14–R15, R17–R20 are fixed on the same branch and their regressions pass.
+- [x] R21: on the exact combined remediation head, every PR check runs and passes, including the full quality gate and `Branch base`; no downstream step is skipped.
 
 ## Verification
 

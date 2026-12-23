@@ -1,6 +1,6 @@
 ---
 id: "pr8-10"
-status: blocked
+status: done
 blocked-by: ["pr8-07"]
 ---
 
@@ -10,7 +10,7 @@ blocked-by: ["pr8-07"]
 **Requirements:** R10
 **Phase:** 2
 **Blocked by:** pr8-07 (Phase 1 checkpoint)
-**Status:** blocked
+**Status:** done
 
 ## What to build
 Bind the one-turn direct bypass to a verified user input/turn rather than any string prompt. Extension-generated `sendUserMessage` prompts and synthetic continuations must not consume it; the next verified user turn consumes it exactly once.
@@ -24,10 +24,10 @@ Bind the one-turn direct bypass to a verified user input/turn rather than any st
 Do not change what `/delegation direct` bypasses (delegation guardrails only), and do not let an intervening extension prompt widen or clear user authority implicitly. No new command syntax.
 
 ## Acceptance criteria
-- [ ] After `/delegation direct`, an installed-SDK `sendUserMessage` prompt with `source: "extension"` reports no direct bypass and leaves the user bypass unconsumed.
-- [ ] The next verified user prompt consumes the bypass exactly once; a further prompt does not inherit it.
-- [ ] Tool-result/automatic continuations and custom-message runs do not consume the pending user bypass.
-- [ ] The direct bypass still does not bypass central authorization, role/mode/repo ceilings, worker grants, hard protections, or locked skills.
+- [x] After `/delegation direct`, an installed-SDK `sendUserMessage` prompt with `source: "extension"` reports no direct bypass and leaves the user bypass unconsumed.
+- [x] The next verified user prompt consumes the bypass exactly once; a further prompt does not inherit it.
+- [x] Tool-result/automatic continuations and custom-message runs do not consume the pending user bypass.
+- [x] The direct bypass still does not bypass central authorization, role/mode/repo ceilings, worker grants, hard protections, or locked skills.
 
 ## Validation
 Run from the repository root after pr8-07:

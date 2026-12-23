@@ -1,6 +1,6 @@
 ---
 id: "pr8-09"
-status: blocked
+status: done
 blocked-by: ["pr8-07"]
 ---
 
@@ -10,7 +10,7 @@ blocked-by: ["pr8-07"]
 **Requirements:** R8
 **Phase:** 2
 **Blocked by:** pr8-07 (Phase 1 checkpoint)
-**Status:** blocked
+**Status:** done
 
 ## What to build
 Include the durable plan identity in takeover operation identity and idempotency keys for plan steps, alongside the stable step identity and failure equivalence class. Preserve the key across retries/restarts of one operation without colliding across independent plans.
@@ -24,9 +24,9 @@ Include the durable plan identity in takeover operation identity and idempotency
 No change to restart-safe grants, replay scope, approval UI, or unrelated recovery classification. Do not use a volatile run ID as the only stable identity.
 
 ## Acceptance criteria
-- [ ] Two independent plans with the same local `step-1` and same failure classification produce different takeover idempotency keys.
-- [ ] Two retries or a reload of one plan step produce the same key and at most one execution.
-- [ ] Existing takeover-deny/allow and once-grant replay behavior remains unchanged.
+- [x] Two independent plans with the same local `step-1` and same failure classification produce different takeover idempotency keys.
+- [x] Two retries or a reload of one plan step produce the same key and at most one execution.
+- [x] Existing takeover-deny/allow and once-grant replay behavior remains unchanged.
 
 ## Validation
 Run from the repository root after pr8-07:

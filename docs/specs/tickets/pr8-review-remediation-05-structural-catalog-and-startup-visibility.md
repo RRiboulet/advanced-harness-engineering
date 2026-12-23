@@ -1,6 +1,6 @@
 ---
 id: "pr8-05"
-status: ready
+status: done
 blocked-by: []
 ---
 
@@ -10,7 +10,7 @@ blocked-by: []
 **Requirements:** R12, R13
 **Phase:** 1
 **Blocked by:** None
-**Status:** ready
+**Status:** done
 
 ## What to build
 Finalize the parent structural inventory after manifest-loaded extensions complete `session_start` registration (or refresh when tools register), so bundled web tools are present in normal manifest order. Apply structural filtering to the actual model-facing tool catalog: withhold structurally unavailable tools in their owning extensions across direct, `codemode`, and `deferred` exposure, and filter direct/model-only declarations through `before_agent_start.systemPromptOptions.selectedTools`. Keep `/permissions` hidden reasons and activation remedies.
@@ -26,10 +26,10 @@ Finalize the parent structural inventory after manifest-loaded extensions comple
 Do not re-register foreign tools as `hidden`, do not add a central registration wrapper, do not change temporary permission restrictions into structural rebuilds, and do not modify Pi.
 
 ## Acceptance criteria
-- [ ] Loading the real orchestrator and web-search extensions in manifest order makes `web_search` and `web_fetch` structurally available and dispatchable after `session_start`; an actually unavailable integration remains unavailable with a user activation remedy.
-- [ ] A registered tool from a structurally disabled integration is absent from the actual host active/selected model catalog and from codemode/tool-search surfaces; runtime dispatch still denies before side effects, and `/permissions list/explain` shows the reason/activation path.
-- [ ] Temporary deny/grant preserves schema bytes/order and structure version; only a genuine availability change increments the version.
-- [ ] Direct/model-only filtering uses `before_agent_start.selectedTools` (or equivalent documented host filtering), and no foreign tool is re-registered as `hidden`.
+- [x] Loading the real orchestrator and web-search extensions in manifest order makes `web_search` and `web_fetch` structurally available and dispatchable after `session_start`; an actually unavailable integration remains unavailable with a user activation remedy.
+- [x] A registered tool from a structurally disabled integration is absent from the actual host active/selected model catalog and from codemode/tool-search surfaces; runtime dispatch still denies before side effects, and `/permissions list/explain` shows the reason/activation path.
+- [x] Temporary deny/grant preserves schema bytes/order and structure version; only a genuine availability change increments the version.
+- [x] Direct/model-only filtering uses `before_agent_start.selectedTools` (or equivalent documented host filtering), and no foreign tool is re-registered as `hidden`.
 
 ## Validation
 Run from the repository root:

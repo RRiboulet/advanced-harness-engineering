@@ -1,6 +1,6 @@
 ---
 id: "pr8-12"
-status: blocked
+status: done
 blocked-by: ["pr8-07"]
 ---
 
@@ -10,7 +10,7 @@ blocked-by: ["pr8-07"]
 **Requirements:** R17
 **Phase:** 2
 **Blocked by:** pr8-07 (Phase 1 checkpoint)
-**Status:** blocked
+**Status:** done
 
 ## What to build
 Replace production `triggers: []` / `eligibility: {}` descriptors with a reviewed static mapping keyed by exact canonical in-repo skill ID. Production worker selection must enforce execution mode, role, repo, and user-only restrictions without an injected test registry. Unmapped skills remain explicit/role-default only and are never automatically selected.
@@ -24,10 +24,10 @@ Replace production `triggers: []` / `eligibility: {}` descriptors with a reviewe
 Do not add a repository/user metadata DSL, do not infer grants from descriptions, do not change tool authorization, and do not make user-only skills auto-loadable.
 
 ## Acceptance criteria
-- [ ] Production registry descriptors carry real typed triggers/eligibility from the reviewed canonical mapping, and automatic selection works without injecting `extensionDeps.skillRegistry`.
-- [ ] Eligible implementation/review/research triggers select only matching agent-loadable skills; mode, role, repo, or user-only ineligibility rejects or excludes them.
-- [ ] Explicit agent references and role-default mounting preserve existing eligibility and user-only locking; no skill load changes an authorization decision.
-- [ ] Unmapped skills receive no automatic trigger and remain explicit/role-default only.
+- [x] Production registry descriptors carry real typed triggers/eligibility from the reviewed canonical mapping, and automatic selection works without injecting `extensionDeps.skillRegistry`.
+- [x] Eligible implementation/review/research triggers select only matching agent-loadable skills; mode, role, repo, or user-only ineligibility rejects or excludes them.
+- [x] Explicit agent references and role-default mounting preserve existing eligibility and user-only locking; no skill load changes an authorization decision.
+- [x] Unmapped skills receive no automatic trigger and remain explicit/role-default only.
 
 ## Validation
 Run from the repository root after pr8-07:

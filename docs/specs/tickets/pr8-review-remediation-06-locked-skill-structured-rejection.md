@@ -1,6 +1,6 @@
 ---
 id: "pr8-06"
-status: ready
+status: done
 blocked-by: []
 ---
 
@@ -10,7 +10,7 @@ blocked-by: []
 **Requirements:** R16
 **Phase:** 1
 **Blocked by:** None
-**Status:** ready
+**Status:** done
 
 ## What to build
 The locked user-only skill branch in `evaluateInvariants` currently returns a plain block. Route it through the existing structured decision/rejection-presentation path so it carries `source`, `decidedBy`, `retryable: false`, a safe `remedy`, and a stable secret-free `equivalenceKey`, logs a rejection record, and suppresses equivalent repeated attempts with a count.
@@ -24,10 +24,10 @@ The locked user-only skill branch in `evaluateInvariants` currently returns a pl
 Do not change user-only skill discovery, workflow state transitions, lock semantics, or unrelated invariants. Do not reroute a locked-skill attempt to another skill or tool.
 
 ## Acceptance criteria
-- [ ] A locked-skill denial returns structured `source` (workflow or correct decision source), `decidedBy`, `retryable: false`, `remedy`, and a stable secret-free `equivalenceKey`.
-- [ ] The denial produces a rejection log entry and equivalent repeated attempts in the same workflow/repo/operation scope produce one visible rejection plus a recorded suppression count, with no side effect or reroute.
-- [ ] Changing workflow, skill, or operation scope is evaluated independently; direct and codemode paths use the same contract.
-- [ ] Existing workflow activation tests and rejection-suppression tests remain green.
+- [x] A locked-skill denial returns structured `source` (workflow or correct decision source), `decidedBy`, `retryable: false`, `remedy`, and a stable secret-free `equivalenceKey`.
+- [x] The denial produces a rejection log entry and equivalent repeated attempts in the same workflow/repo/operation scope produce one visible rejection plus a recorded suppression count, with no side effect or reroute.
+- [x] Changing workflow, skill, or operation scope is evaluated independently; direct and codemode paths use the same contract.
+- [x] Existing workflow activation tests and rejection-suppression tests remain green.
 
 ## Validation
 Run from the repository root:

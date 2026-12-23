@@ -1,6 +1,6 @@
 ---
 id: "pr8-13"
-status: blocked
+status: done
 blocked-by: ["pr8-07"]
 ---
 
@@ -10,7 +10,7 @@ blocked-by: ["pr8-07"]
 **Requirements:** R18, R19
 **Phase:** 2
 **Blocked by:** pr8-07 (Phase 1 checkpoint)
-**Status:** blocked
+**Status:** done
 
 ## What to build
 Retain authoritative transcript `fromLine`/`toLine` ranges through every usage reconciliation branch, including numerical dominance returns, so shared ranges are charged once. Keep known baselines separate from metric completeness; if any contributing input/cache-read/cache-write bucket is invalid, derived `promptTokens` and `cacheHitRate` must be `null`/unknown, while known independent metrics remain visible.
@@ -24,10 +24,10 @@ Retain authoritative transcript `fromLine`/`toLine` ranges through every usage r
 Do not fabricate zero for missing fields, drop known independent metrics, create a new usage store, or change provider pricing/model selection. Do not weaken Q28's unknown-state contract.
 
 ## Acceptance criteria
-- [ ] Reconciling a complete snapshot that dominates a cost-less transcript retains transcript range; a second observation of the same file/range charges cost and turns once.
-- [ ] Resumed/inherited ranges remain deduplicated and existing valid usage totals still reconcile.
-- [ ] A valid first turn plus a second turn with invalid `cacheRead` reports `promptTokens: null` and `cacheHitRate: null`, retains known independent metrics, and emits an incomplete-accounting warning.
-- [ ] Fully valid buckets still compute the ratio and missing values never become numeric zero.
+- [x] Reconciling a complete snapshot that dominates a cost-less transcript retains transcript range; a second observation of the same file/range charges cost and turns once.
+- [x] Resumed/inherited ranges remain deduplicated and existing valid usage totals still reconcile.
+- [x] A valid first turn plus a second turn with invalid `cacheRead` reports `promptTokens: null` and `cacheHitRate: null`, retains known independent metrics, and emits an incomplete-accounting warning.
+- [x] Fully valid buckets still compute the ratio and missing values never become numeric zero.
 
 ## Validation
 Run from the repository root after pr8-07:
