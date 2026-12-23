@@ -312,6 +312,18 @@ import {
 	type PlanStepSpec,
 	type PlanStepState,
 } from "./plan.ts";
+import {
+	buildParentTakeoverRequest,
+	classifyWorkerFailure,
+	workerRecoveryIdempotencyKey,
+	type ParentTakeoverHandler,
+	type ParentTakeoverRequest,
+	type ParentTakeoverResult,
+	type ParentTakeoverState,
+	type RunFailureMetadata,
+	type RunRecoveryState,
+	type WorkerFailureClassification,
+} from "./recovery.ts";
 import { shellQuote } from "./shell.ts";
 import {
 	createTurnBudgetGuard,
@@ -319,6 +331,8 @@ import {
 	parseChildMaxTurnsEnv,
 } from "./turn-budget.ts";
 import {
+	WORKER_GRANT_CONSUMED_CONTRACT_VERSION,
+	WORKER_GRANT_CONSUMED_ENTRY_TYPE,
 	WORKER_AUTHORIZATION_OPTIONS,
 	WORKER_AUTHORIZATION_PREFIX,
 	WORKER_LAUNCH_ENV,
@@ -339,14 +353,25 @@ import {
 	ALL_CAPABILITIES,
 	CONTEXT_DELTA_KINDS,
 	LOOP_BLOCKS_PER_TURN,
+	READ_ONLY_WORKER_TOOLS,
+	REJECTION_LOG_ENTRY_TYPE,
+	WORKER_POLICY_SYNC_OPTIONS,
+	WORKER_POLICY_SYNC_PREFIX,
+	buildInvalidWorkerPolicyRejection,
+	buildUnavailableWorkerPolicyRejection,
+	buildWorkerPolicySyncRequest,
 	createCapabilityRegistry,
 	createSkillRegistry,
 	ORCHESTRATION_EVENTS,
 	createLoopState,
 	createPolicySession,
+	createStructuralCatalog,
+	defaultExecutionModeInfo,
 	discoverUserOnlySkills,
+	isCanonicalExactId,
 	redactSecrets,
 	resolveRepoPolicyContext,
+	sessionPolicyFile,
 	evaluateLoop,
 	explainWorkerReadOnlyToolBlock,
 	invocationLabel,
@@ -354,27 +379,38 @@ import {
 	isReadOnlyWorkerToolAllowed,
 	isReadOnlyWorkerToolRole,
 	loopSignature,
+	parseWorkerPolicySyncResponse,
 	publishOrchestrationEvent,
 	recordCall,
 	recordResult,
+	recordStructuralCatalogRebuild,
+	refreshStructuralCatalog,
 	registerContextDeltaRuntime,
+	requestExecutionMode,
+	requestWorkerPolicySync,
 	resetLoopTurn,
 	resolveSubagentWaitRef,
 	subscribeOrchestrationEvent,
 	type AuthorizationContext,
 	type AuthorizationDecision,
 	type Capability,
+	type CapabilityRegistry,
 	type ChildActivitySummary,
 	type ContextDeltaEmitter,
 	type ContextDeltaInput,
+	type ExecutionModeInfo,
+	type PermissionRule,
 	type RoleEnabledCheckPayload,
 	type RoleEnabledCheckResult,
 	type SkillDescriptor,
 	type SkillRegistry,
 	type SkillSelectionContext,
 	type SkillSelectionResult,
+	type StructuralCatalog,
+	type StructuralCatalogInput,
 	type SubagentDispatchPayload,
 	type WorkerGrant,
+	type WorkerPolicySyncHandler,
 } from "../orchestrator/events.ts";
 
 const ATTACH_FLAG = "attach-subagent";
@@ -446,6 +482,8 @@ const HANDOFF_MODES = ["standalone", "lineage", "fork"] as const;
 const EXTENSION_PATH = fileURLToPath(import.meta.url);
 const RESULT_MESSAGE_TYPE = "subagent-result";
 const REVIEW_RESULT_ENTRY_TYPE = "subagent-review-result";
+const PARENT_TAKEOVER_MESSAGE_TYPE = "subagent-parent-takeover";
+const PARENT_TAKEOVER_OPTIONS = ["Allow parent takeover", "Deny"] as const;
 
 type RunStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
 export type DeliveryState = "unconsumed" | "wait_claimed" | "consumed";
@@ -479,6 +517,8 @@ export interface ChildResult {
 	finishedAt: number;
 	report?: ChildReportValidation;
 	activitySummary?: ChildActivitySummary;
+	/** Trusted supervisor failure evidence used by UCE-08 recovery classification. */
+	failure?: RunFailureMetadata;
 }
 
 interface RunRecord {
@@ -553,6 +593,8 @@ interface RunRecord {
 	eligibleSkills?: string[];
 	/** Execution-mode ceiling recorded in the standalone brief. */
 	executionMode?: AuthorizationContext["mode"];
+	/** Trusted provenance of the selected execution mode. */
+	executionModeSource?: AuthorizationContext["modeSource"];
 	/** Complete sanitized brief delivered in the worker's initial prompt. */
 	workerBrief?: WorkerBrief;
 	/** User-recorded approval for lineage/fork transcript inheritance. */
@@ -567,6 +609,10 @@ interface RunRecord {
 	activitySummary?: ChildActivitySummary;
 	/** Set on session_shutdown when an active RPC child was killed without killOnShutdown. */
 	rpcTerminatedOnShutdown?: boolean;
+	/** Trusted failure evidence persisted for recovery and reload reconciliation. */
+	failure?: RunFailureMetadata;
+	/** UCE-08 recovery operation identity, attempt bound, classification, and takeover consent. */
+	recovery?: RunRecoveryState;
 }
 
 function workerExecutionMode(role: string | undefined): AuthorizationContext["mode"] {
@@ -574,6 +620,20 @@ function workerExecutionMode(role: string | undefined): AuthorizationContext["mo
 	return normalized === "reviewer" || normalized === "security-reviewer" || normalized === "explore" || normalized === "research" || normalized === "oracle"
 		? "review"
 		: "implement";
+}
+
+function workerModeSelection(
+	role: string | undefined,
+	parentMode: ExecutionModeInfo | undefined,
+): { mode: AuthorizationContext["mode"]; modeSource: AuthorizationContext["modeSource"] } {
+	if (parentMode?.modeSource === "explicit") {
+		return { mode: parentMode.mode, modeSource: "explicit" };
+	}
+	const mode = workerExecutionMode(role);
+	return {
+		mode,
+		modeSource: mode === "review" || mode === "plan" ? "explicit" : "none",
+	};
 }
 
 const FALLBACK_CHILD_DEFAULT_TOOLS = ["read", "bash", "edit", "write"] as const;
@@ -632,12 +692,39 @@ function workerRepoId(cwd: string): string {
 	return `repo:${Buffer.from(path.resolve(cwd), "utf8").toString("hex")}`;
 }
 
+function capWorkerToolsForRole(
+	tools: readonly string[],
+	role: string | undefined,
+): string[] {
+	if (!isReadOnlyWorkerToolRole(role)) return [...tools];
+	const allowed = new Set(READ_ONLY_WORKER_TOOLS);
+	return tools.filter((tool) => allowed.has(tool.trim().toLowerCase()));
+}
+
+function workerToolIntegrationId(registry: CapabilityRegistry, tool: string): string | undefined {
+	const descriptor = registry.getTool(tool);
+	if (descriptor) return descriptor.integrationId;
+	if (tool.startsWith("mcp__")) {
+		const server = tool.split("__")[1];
+		if (server) return `mcp:${server === "chrome_devtools" ? "chrome-devtools" : server}`;
+	}
+	return undefined;
+}
+
+function runTaskId(run: RunRecord): string {
+	return run.recovery?.taskId ?? run.stepId ?? run.id;
+}
+
+function runOperationId(run: RunRecord): string {
+	return run.recovery?.operationId ?? run.stepId ?? run.id;
+}
+
 function workerLaunchScope(run: RunRecord, ctx: ExtensionContext): WorkerLaunchScope {
 	return {
 		parentSessionId: ctx.sessionManager.getSessionId(),
 		workerId: run.id,
 		runId: run.id,
-		taskId: run.stepId ?? run.id,
+		taskId: runTaskId(run),
 		repoId: workerRepoId(run.cwd),
 	};
 }
@@ -662,38 +749,55 @@ function buildRunWorkerLaunchRecord(
 	run: RunRecord,
 	ctx: ExtensionContext,
 	activeTools: readonly string[],
+	capabilityRegistry?: CapabilityRegistry,
 ): WorkerLaunchRecord {
 	const role = sanitizeRole(run.role) ?? "coder";
 	const mode = run.executionMode ?? run.workerBrief?.mode ?? workerExecutionMode(role);
-	const tools = run.tools ?? run.workerBrief?.grantedTools ?? resolveWorkerTools(undefined, {
-		activeTools,
-		cwd: run.cwd,
-		trusted: run.trusted,
-	});
+	const resolvedTools =
+		run.tools ??
+		run.workerBrief?.grantedTools ??
+		resolveWorkerTools(undefined, {
+			activeTools,
+			cwd: run.cwd,
+			trusted: run.trusted,
+		});
+	const tools = capWorkerToolsForRole(resolvedTools, role);
 	const capabilityCeiling = [...(run.capabilities ?? [])].sort();
-	const registry = createCapabilityRegistry();
+	const registry = capabilityRegistry ?? createCapabilityRegistry();
 	const integrations = new Set<string>();
 	for (const tool of tools) {
-		const descriptor = registry.getTool(tool);
-		if (descriptor) integrations.add(descriptor.integrationId);
+		const integrationId = workerToolIntegrationId(registry, tool);
+		if (integrationId) integrations.add(integrationId);
 	}
 	for (const capability of capabilityCeiling) integrations.add(capabilityIntegrationId(capability));
 	for (const integration of run.workerBrief?.grantedIntegrations ?? []) integrations.add(integration);
 	const repo = workerPolicyRepoId(run.cwd);
 	const policyVersion = run.workerBrief?.authorizationCeiling.policyVersion ?? 1;
+	let parentSessionPolicyFile: string | undefined;
+	try {
+		const parentSessionFile = ctx.sessionManager.getSessionFile?.();
+		if (parentSessionFile) parentSessionPolicyFile = sessionPolicyFile(parentSessionFile);
+	} catch {
+		parentSessionPolicyFile = undefined;
+	}
 	const normalized = normalizeWorkerLaunchRecord({
 		parentSessionId: ctx.sessionManager.getSessionId(),
 		workerId: run.id,
 		runId: run.id,
-		taskId: run.stepId ?? run.id,
+		taskId: runTaskId(run),
 		repoId: repo.id,
 		...(repo.filePath ? { repoPolicyFile: repo.filePath } : {}),
+		...(parentSessionPolicyFile ? { parentSessionPolicyFile } : {}),
 		role,
 		mode,
+		modeSource:
+			run.executionModeSource ??
+			(mode === "review" || mode === "plan" ? "explicit" : "none"),
 		tools: [...new Set(tools)].sort(),
 		integrations: [...integrations].sort(),
 		capabilityCeiling,
 		policyVersion,
+		livePolicyChannel: true,
 	});
 	if (normalized.policyFingerprint) return normalized;
 	const fingerprint = `policy:${createHash("sha256")
@@ -721,7 +825,10 @@ function buildRunWorkerBrief(
 	const registry = createCapabilityRegistry();
 	const repoId = workerRepoId(run.cwd);
 	registry.registerRepo({ id: repoId, activation: "Select this exact repository in /permissions." });
-	const tools = resolveWorkerTools(run.tools, { activeTools, cwd: run.cwd, trusted: run.trusted });
+	const tools = capWorkerToolsForRole(
+		resolveWorkerTools(run.tools, { activeTools, cwd: run.cwd, trusted: run.trusted }),
+		run.role,
+	);
 	for (const tool of tools) {
 		if (registry.getTool(tool)) continue;
 		registry.registerTool({
@@ -986,6 +1093,11 @@ async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> 
 
 const MAX_PASSED_COMMANDS = 50;
 const MAX_COMMAND_LENGTH = 512;
+
+function sanitizeRunText(value: string): string {
+	const sanitized = sanitizeWorkerContext(value);
+	return typeof sanitized === "string" ? sanitized : redactSecrets(value);
+}
 
 function sanitizeRole(role: string | undefined): string | undefined {
 	if (typeof role !== "string") return undefined;
@@ -1992,6 +2104,22 @@ export {
 	type WorkerLaunchRecord,
 } from "./worker-authorization.ts";
 
+export {
+	WORKER_RECOVERY_CONTRACT_VERSION,
+	buildParentTakeoverRequest,
+	classifyWorkerFailure,
+	workerRecoveryIdempotencyKey,
+	type ParentTakeoverHandler,
+	type ParentTakeoverRequest,
+	type ParentTakeoverResult,
+	type ParentTakeoverState,
+	type RecoveryRecord,
+	type RunFailureMetadata,
+	type RunRecoveryState,
+	type WorkerFailureClassification,
+	type WorkerFailureKind,
+} from "./recovery.ts";
+
 export interface SubagentTestHooks {
 	finalizeRun: (run: RunRecord, result: ChildResult) => Promise<void>;
 	notifyCompletion: (run: RunRecord, options?: { wakeClaimed?: boolean }) => Promise<void>;
@@ -2003,6 +2131,8 @@ export interface SubagentTestHooks {
 export interface SubagentExtensionDeps {
 	/** Authoritative typed skill catalog; production defaults to discovered exact files. */
 	skillRegistry?: SkillRegistry;
+	/** Shared typed capability registry; extensions may supply distributed fixture descriptors/classifiers. */
+	capabilityRegistry?: CapabilityRegistry;
 	spawnRpc?: SpawnRpcFn;
 	uiHooks?: RpcWorkerUiHooks;
 	/**
@@ -2011,6 +2141,15 @@ export interface SubagentExtensionDeps {
 	 * orchestrator parent integration must supply the handler.
 	 */
 	authorizeWorker?: WorkerAuthorizationHandler;
+	/** Optional injected parent live policy channel handler; production uses the shared event bus. */
+	syncWorkerPolicy?: WorkerPolicySyncHandler;
+	/**
+	 * Trusted parent takeover executor, invoked exactly once only after explicit
+	 * user consent when bounded launch/unavailability recovery is exhausted.
+	 */
+	parentTakeover?: ParentTakeoverHandler;
+	/** Standalone-run automatic recovery retry bound (default 0; plans use retries/retryLimit). */
+	workerRecoveryRetryLimit?: number;
 	attachAndExit?: (target: string) => never;
 	onTestHooks?: (hooks: SubagentTestHooks) => void;
 }
@@ -2076,11 +2215,22 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 				}
 				childContextDeltas.flush(ctx);
 			});
+			const workerRegistry = deps.capabilityRegistry ?? createCapabilityRegistry();
+			let childStructuralCatalog: StructuralCatalog | undefined;
 			let latestAuthorizationDecision: AuthorizationDecision | undefined;
 			const childPolicy = createPolicySession({
 				allowedCapabilities: trustedLaunch ? new Set<Capability>() : allowedCapabilities,
 				emitDelta: emitChildDelta,
+				registry: workerRegistry,
+				getStructuralCatalog: () => childStructuralCatalog,
 				remoteWorkerAuthority: Boolean(trustedLaunch),
+				onRejectionRecord: (record) => {
+					try {
+						pi.appendEntry?.(REJECTION_LOG_ENTRY_TYPE, record);
+					} catch {
+						// Persistence is diagnostic and never changes an authorization decision.
+					}
+				},
 				onAuthorizationDecision: (decision) => {
 					latestAuthorizationDecision = decision;
 				},
@@ -2089,7 +2239,13 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 							actor: "worker" as const,
 							role: trustedLaunch.role,
 							mode: trustedLaunch.mode,
+							modeSource:
+								trustedLaunch.modeSource ??
+								(trustedLaunch.mode === "review" || trustedLaunch.mode === "plan"
+									? ("explicit" as const)
+									: ("none" as const)),
 							workerId: trustedLaunch.workerId,
+							trustedLaunch,
 							...(trustedLaunch.policyVersion !== undefined
 								? { policyVersion: trustedLaunch.policyVersion }
 								: {}),
@@ -2103,6 +2259,139 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 			});
 			const childLoop = createLoopState();
 			const consumedWorkerGrantIds = new Set<string>();
+			const restoreConsumedWorkerGrantIds = (ctx: ExtensionContext): void => {
+				let branch: readonly unknown[] = [];
+				try {
+					branch = ctx.sessionManager?.getBranch?.() ?? [];
+				} catch {
+					branch = [];
+				}
+				for (const entry of branch) {
+					if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+					const record = entry as Record<string, unknown>;
+					if (record.type !== "custom" || record.customType !== WORKER_GRANT_CONSUMED_ENTRY_TYPE) continue;
+					const data = record.data;
+					if (!data || typeof data !== "object" || Array.isArray(data)) continue;
+					const consumed = data as Record<string, unknown>;
+					if (consumed.contractVersion !== WORKER_GRANT_CONSUMED_CONTRACT_VERSION) continue;
+					if (!isCanonicalExactId(consumed.grantId)) continue;
+					if (
+						trustedLaunch &&
+						(consumed.parentSessionId !== trustedLaunch.parentSessionId ||
+							consumed.workerId !== trustedLaunch.workerId ||
+							consumed.runId !== trustedLaunch.runId ||
+							consumed.taskId !== trustedLaunch.taskId)
+					) {
+						continue;
+					}
+					consumedWorkerGrantIds.add(consumed.grantId);
+				}
+			};
+			const summarizeWorkerRestrictions = (
+				restrictions: readonly PermissionRule[],
+			): { signature: string; entries: Record<string, unknown>[] } => {
+				const entries = [...restrictions]
+					.map((rule) => ({
+						ruleId: rule.id,
+						scope: rule.scope,
+						state: "denied" as const,
+						repoId: rule.repoId,
+						...(rule.capabilityId ? { capabilityId: rule.capabilityId } : {}),
+						...(rule.toolId ? { toolId: rule.toolId } : {}),
+						...(rule.integrationId ? { integrationId: rule.integrationId } : {}),
+						...(rule.operation ? { operation: rule.operation } : {}),
+						...(rule.workerId ? { workerId: rule.workerId } : {}),
+						...(rule.actor ? { actor: rule.actor } : {}),
+						...(rule.sessionId ? { sessionId: rule.sessionId } : {}),
+						...(rule.parentSessionId ? { parentSessionId: rule.parentSessionId } : {}),
+						...(rule.runId ? { runId: rule.runId } : {}),
+						...(rule.taskId ? { taskId: rule.taskId } : {}),
+					}))
+					.sort((left, right) => left.ruleId.localeCompare(right.ruleId));
+				return { signature: JSON.stringify(entries), entries };
+			};
+			const syncChildPolicyFromParent = async (baseCtx: ExtensionContext): Promise<void> => {
+				if (!trustedLaunch?.livePolicyChannel) return;
+				const state = childPolicy.getWorkerPolicyState();
+				const request = buildWorkerPolicySyncRequest(trustedLaunch, state);
+				const title = `${WORKER_POLICY_SYNC_PREFIX}${JSON.stringify(request)}`;
+				let raw: string | undefined;
+				try {
+					const select = baseCtx.ui?.select;
+					if (typeof select !== "function") {
+						childPolicy.setWorkerPolicyPause(buildUnavailableWorkerPolicyRejection());
+						return;
+					}
+					raw = await select.call(baseCtx.ui, title, [...WORKER_POLICY_SYNC_OPTIONS]);
+				} catch {
+					childPolicy.setWorkerPolicyPause(buildUnavailableWorkerPolicyRejection());
+					return;
+				}
+				if (typeof raw !== "string") {
+					childPolicy.setWorkerPolicyPause(buildUnavailableWorkerPolicyRejection());
+					return;
+				}
+				const parsed = parseWorkerPolicySyncResponse(raw);
+				if (!parsed.ok) {
+					childPolicy.setWorkerPolicyPause(buildInvalidWorkerPolicyRejection());
+					return;
+				}
+				if (!parsed.response.ok) {
+					childPolicy.setWorkerPolicyPause(parsed.response.rejection);
+					return;
+				}
+				const update = parsed.response.update;
+				const previousRestrictions = summarizeWorkerRestrictions(
+					childPolicy.getWorkerPolicyStatus().restrictions,
+				);
+				const previousMode = trustedLaunch.mode;
+				const previousModeSource =
+					trustedLaunch.modeSource ??
+					(trustedLaunch.mode === "review" || trustedLaunch.mode === "plan" ? "explicit" : "none");
+				const applied = childPolicy.applyWorkerPolicyUpdate(update, trustedLaunch);
+				if (!applied.ok) return;
+				const nextRestrictions = summarizeWorkerRestrictions(applied.update.restrictions);
+				if (nextRestrictions.signature !== previousRestrictions.signature) {
+					const previousIds = new Set(previousRestrictions.entries.map((entry) => String(entry.ruleId)));
+					const nextIds = new Set(nextRestrictions.entries.map((entry) => String(entry.ruleId)));
+					const addedRuleIds = [...nextIds].filter((id) => !previousIds.has(id)).sort();
+					const removedRuleIds = [...previousIds].filter((id) => !nextIds.has(id)).sort();
+					emitChildDelta({
+						kind: "permission",
+						deltaId: `permission:worker-policy:${applied.update.policyVersion}:${applied.update.policyFingerprint}`,
+						payload: {
+							policyVersion: applied.update.policyVersion,
+							state: addedRuleIds.length > 0 ? "denied" : "reset",
+							restrictions: nextRestrictions.entries,
+							...(addedRuleIds.length > 0 ? { addedRuleIds } : {}),
+							...(removedRuleIds.length > 0 ? { removedRuleIds } : {}),
+						},
+					});
+				}
+				const nextMode = applied.update.mode ?? trustedLaunch.mode;
+				const nextModeSource =
+					applied.update.modeSource ??
+					(nextMode === "review" || nextMode === "plan" ? "explicit" : previousModeSource);
+				if (nextMode !== previousMode || nextModeSource !== previousModeSource || applied.update.mode !== undefined) {
+					trustedLaunch = {
+						...trustedLaunch,
+						mode: nextMode,
+						modeSource: nextModeSource,
+					};
+					if (nextMode !== previousMode || nextModeSource !== previousModeSource) {
+						emitChildDelta({
+							kind: "mode",
+							deltaId: `execution-mode:worker:${applied.update.policyVersion}:${nextMode}`,
+							payload: {
+								scope: "execution",
+								mode: nextMode,
+								modeSource: nextModeSource,
+								policyVersion: applied.update.policyVersion,
+							},
+						});
+					}
+				}
+			};
 			const selectForWorkerPolicy = async (
 				baseCtx: ExtensionContext,
 				_title: string,
@@ -2111,7 +2400,15 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 			): Promise<string | undefined> => {
 				if (!trustedLaunch) return undefined;
 				const baseSelect = baseCtx.ui?.select?.bind(baseCtx.ui);
-				if (!latestAuthorizationDecision || latestAuthorizationDecision.rejection?.code !== "approval-required") {
+				const forwardableCodes = new Set([
+					"approval-required",
+					"role-denied",
+					"mode-denied",
+				]);
+				if (
+					!latestAuthorizationDecision ||
+					!forwardableCodes.has(latestAuthorizationDecision.rejection?.code ?? "")
+				) {
 					return "Deny";
 				}
 				if (!authorizationContextMatchesLaunch(latestAuthorizationDecision.context, trustedLaunch)) {
@@ -2153,6 +2450,19 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 					const grantId = checked.grant.grantId;
 					if (consumedWorkerGrantIds.has(grantId)) return "Deny";
 					consumedWorkerGrantIds.add(grantId);
+					try {
+						pi.appendEntry?.(WORKER_GRANT_CONSUMED_ENTRY_TYPE, {
+							contractVersion: WORKER_GRANT_CONSUMED_CONTRACT_VERSION,
+							grantId,
+							parentSessionId: trustedLaunch.parentSessionId,
+							workerId: trustedLaunch.workerId,
+							runId: trustedLaunch.runId,
+							taskId: trustedLaunch.taskId,
+						});
+					} catch {
+						consumedWorkerGrantIds.delete(grantId);
+						return "Deny";
+					}
 				}
 				return authorizedChoiceForDuration(parsed.response.duration);
 			};
@@ -2165,8 +2475,42 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 					.join("\n");
 			};
 
+			const initializeChildStructuralCatalog = (): void => {
+				if (!trustedLaunch) return;
+				const role = effectiveChildRole ?? "worker";
+				const roleOperationCeiling = isReadOnlyWorkerToolRole(role)
+					? ("read-only" as const)
+					: role === "coder"
+						? ("sensitive" as const)
+						: ("ordinary" as const);
+				const input: StructuralCatalogInput = {
+					actor: "worker",
+					role,
+					roleOperationCeiling,
+					catalog: workerRegistry.snapshot(),
+					availableIntegrations: trustedLaunch.integrations,
+					availableTools: trustedLaunch.tools,
+					observedTools: trustedLaunch.tools,
+				};
+				const runtimeVersion = childContextDeltas.getState().structureVersion;
+				if (!childStructuralCatalog) {
+					childStructuralCatalog = createStructuralCatalog({ ...input, structureVersion: runtimeVersion });
+					return;
+				}
+				const refresh = refreshStructuralCatalog(childStructuralCatalog, input);
+				childStructuralCatalog = refresh.catalog;
+				if (refresh.changed) {
+					recordStructuralCatalogRebuild(
+						childContextDeltas,
+						refresh,
+						"worker launch catalog availability changed",
+					);
+				}
+			};
 			pi.on("session_start", (_event, ctx) => {
 				childPolicy.reconstruct(ctx);
+				restoreConsumedWorkerGrantIds(ctx);
+				initializeChildStructuralCatalog();
 				delete process.env.PI_ORCHESTRATOR_ROLE;
 				delete process.env.PI_SUBAGENT_ROLE;
 			});
@@ -2198,6 +2542,8 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 						reason: explainWorkerReadOnlyToolBlock(normalizedToolName, effectiveChildRole),
 					};
 				}
+
+				await syncChildPolicyFromParent(ctx);
 
 				const policyCtx = {
 					...ctx,
@@ -2349,6 +2695,7 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 	const toolStallAfterMs = readIntEnv("PI_SUBAGENT_TOOL_STALL_SECONDS", DEFAULT_TOOL_STALL_SECONDS) * 1000;
 
 	const runs = new Map<string, RunRecord>();
+	const planExecutionModeSources = new Map<string, AuthorizationContext["modeSource"]>();
 	const rpcHandles = new Map<string, RpcWorkerHandle>();
 	const streamSubscribers = new Map<string, Set<(event: RpcStreamEvent) => void>>();
 	const subscribeRunStream = (runId: string, listener: (event: RpcStreamEvent) => void): (() => void) => {
@@ -2969,6 +3316,25 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 	 * entry point calls before doing anything else.
 	 */
 	let sessionContext: ExtensionContext | undefined;
+	const operationalWarningKeys = new Set<string>();
+	const notifyOperationalWarning = (message: string): void => {
+		const safe = sanitizeRunText(message).replace(/\s+/g, " ").trim().slice(0, 240);
+		if (!safe || operationalWarningKeys.has(safe) || operationalWarningKeys.size >= 16) return;
+		operationalWarningKeys.add(safe);
+		try {
+			sessionContext?.ui?.notify?.(safe, "warning");
+		} catch {
+			// A soft warning must never stop otherwise authorized work.
+		}
+	};
+	let parentExecutionMode: ExecutionModeInfo = defaultExecutionModeInfo();
+	const refreshParentExecutionMode = async (
+		ctx: ExtensionContext | undefined = sessionContext,
+	): Promise<ExecutionModeInfo> => {
+		const info = await requestExecutionMode(pi, ctx);
+		parentExecutionMode = info ?? defaultExecutionModeInfo();
+		return parentExecutionMode;
+	};
 	let persistChain: Promise<void> = Promise.resolve();
 
 	const persist = (): Promise<void> => {
@@ -3270,8 +3636,11 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 				},
 				note: run.role ? `${run.role} (${run.id})` : run.id,
 			});
-		} catch {
-			// Usage accounting must never block run settlement.
+		} catch (error) {
+			// Usage accounting must never block run settlement, but degradation stays visible.
+			notifyOperationalWarning(
+				`Subagent usage accounting degraded: ${error instanceof Error ? error.message : String(error)}`,
+			);
 		}
 	};
 
@@ -3284,6 +3653,404 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 		const wakeClaimed = publishRunSettled(run);
 		await notifyCompletion(run, { wakeClaimed });
 		refreshStatusWidget();
+	};
+
+	const takeoverClaims = new Map<string, Promise<ParentTakeoverState>>();
+	const standaloneRetryClaims = new Map<string, Promise<void>>();
+
+	const applyFailureClassification = (
+		run: RunRecord,
+		failure?: RunFailureMetadata,
+	): WorkerFailureClassification => {
+		if (failure) run.failure = failure;
+		const metadata = failure ?? run.failure ?? { phase: "settled" };
+		const classification = classifyWorkerFailure({
+			status: run.status,
+			...(run.error ? { error: run.error } : {}),
+			...(run.output ? { output: run.output } : {}),
+			...(metadata.stopReason ? { stopReason: metadata.stopReason } : {}),
+			failure: metadata,
+			...(metadata.rejection ? { rejection: metadata.rejection } : {}),
+		});
+		const previous = run.recovery;
+		const operationId = previous?.operationId ?? runOperationId(run);
+		const taskId = previous?.taskId ?? runTaskId(run);
+		run.recovery = {
+			...(previous ?? {}),
+			operationId,
+			taskId,
+			attempt: previous?.attempt ?? 1,
+			retryLimit: previous?.retryLimit ?? 0,
+			classification,
+		};
+		return classification;
+	};
+
+	const setTakeoverState = (
+		target: {
+			run: RunRecord;
+			plan?: PlanRecord;
+			step?: PlanStepState;
+		},
+		state: ParentTakeoverState,
+	): void => {
+		const previous = target.run.recovery;
+		target.run.recovery = {
+			...(previous ?? {
+				operationId: runOperationId(target.run),
+				taskId: runTaskId(target.run),
+				attempt: 1,
+				retryLimit: 0,
+			}),
+			takeover: state,
+		};
+		if (target.step) {
+			target.step.recovery = {
+				...(target.step.recovery ?? {}),
+				takeover: state,
+			};
+		}
+	};
+
+	const buildTakeoverRequest = (target: {
+		run: RunRecord;
+		plan?: PlanRecord;
+		step?: PlanStepState;
+		classification: WorkerFailureClassification;
+		operationId: string;
+		attempts: number;
+		maxAttempts: number;
+	}): ParentTakeoverRequest => {
+		const run = target.run;
+		const parentSessionId = sessionContext?.sessionManager.getSessionId() ?? sessionId ?? run.id;
+		const repoId = workerPolicyRepoId(run.cwd).id;
+		const mode =
+			run.executionMode ??
+			run.workerBrief?.mode ??
+			workerExecutionMode(run.role);
+		const modeSource: AuthorizationContext["modeSource"] =
+			run.executionModeSource ??
+			(mode === "review" || mode === "plan" ? "explicit" : "none");
+		const idempotencyKey = workerRecoveryIdempotencyKey({
+			parentSessionId,
+			operationId: target.operationId,
+			equivalenceKey: target.classification.equivalenceKey,
+		});
+		const tools = [...(run.tools ?? run.workerBrief?.grantedTools ?? [])];
+		return buildParentTakeoverRequest({
+			contractVersion: 1,
+			idempotencyKey,
+			parentSessionId,
+			...(target.plan ? { planId: target.plan.id } : {}),
+			...(run.stepId ? { stepId: run.stepId } : {}),
+			runId: run.id,
+			workerId: run.id,
+			operationId: target.operationId,
+			taskId: runTaskId(run),
+			repoId,
+			...(run.role ? { role: run.role } : {}),
+			mode,
+			modeSource,
+			task: run.task,
+			cwd: run.cwd,
+			provider: run.provider,
+			model: run.model,
+			thinking: run.thinking,
+			handoff: run.mode ?? "standalone",
+			trusted: run.trusted,
+			tools,
+			...(run.skills ? { skills: [...run.skills] } : {}),
+			...(run.eligibleSkills ? { eligibleSkills: [...run.eligibleSkills] } : {}),
+			capabilities: [...(run.capabilities ?? [])],
+			...(run.maxTurns !== undefined ? { maxTurns: run.maxTurns } : {}),
+			...(run.source ? { source: run.source } : {}),
+			failure: {
+				kind: target.classification.kind,
+				equivalenceKey: target.classification.equivalenceKey,
+				attempts: target.attempts,
+				maxAttempts: target.maxAttempts,
+				reason: target.classification.reason,
+				remedy: target.classification.remedy,
+			},
+		});
+	};
+
+	const takeoverPromptTitle = (request: ParentTakeoverRequest): string =>
+		redactSecrets(
+			[
+				`Subagent worker recovery exhausted after ${request.failure.attempts}/${request.failure.maxAttempts} attempt(s).`,
+				`Operation: ${request.operationId}`,
+				`Repository: ${request.repoId}`,
+				`Role: ${request.role ?? "worker"} - Mode: ${request.mode}`,
+				`Scope tools: ${request.tools.join(", ") || "(none)"}`,
+				`Scope capabilities: ${request.capabilities.join(", ") || "(none)"}`,
+				`Failure: ${request.failure.kind} (${request.failure.equivalenceKey})`,
+				`Reason: ${request.failure.reason}`,
+				`Remedy: ${request.failure.remedy}`,
+				`Options: ${PARENT_TAKEOVER_OPTIONS.join(" / ")}`,
+			].join("\n"),
+		).slice(0, 4000);
+
+	const defaultParentTakeover = async (request: ParentTakeoverRequest): Promise<ParentTakeoverResult> => {
+		if (!sessionContext) {
+			return { executed: false, error: "No parent session context is available for takeover." };
+		}
+		if (typeof pi.sendMessage !== "function") {
+			return { executed: false, error: "Parent messaging is unavailable; takeover was not executed." };
+		}
+		const content = redactSecrets(
+			[
+				"User approved parent takeover for a failed worker operation.",
+				"Execute only the original operation scope below under current parent authorization ceilings and once-grant protection.",
+				`Idempotency key: ${request.idempotencyKey}`,
+				`Operation: ${request.operationId} - Task: ${request.taskId} - Repo: ${request.repoId}`,
+				`Role: ${request.role ?? "worker"} - Mode: ${request.mode}`,
+				`Tools: ${request.tools.join(", ") || "(none)"}`,
+				`Capabilities: ${request.capabilities.join(", ") || "(none)"}`,
+				`Original task:\n${request.task}`,
+			].join("\n"),
+		);
+		try {
+			await pi.sendMessage(
+				{
+					customType: PARENT_TAKEOVER_MESSAGE_TYPE,
+					content,
+					display: true,
+					details: { takeover: request },
+				},
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
+			return {
+				executed: true,
+				output: "Parent takeover delivered with the original operation scope.",
+			};
+		} catch (error) {
+			return {
+				executed: false,
+				error: sanitizeRunText(error instanceof Error ? error.message : String(error)),
+			};
+		}
+	};
+
+	const offerParentTakeover = async (target: {
+		run: RunRecord;
+		plan?: PlanRecord;
+		step?: PlanStepState;
+		classification: WorkerFailureClassification;
+		operationId: string;
+		attempts: number;
+		maxAttempts: number;
+	}): Promise<ParentTakeoverState> => {
+		const key = `takeover:${target.plan?.id ?? "run"}:${target.operationId}:${target.classification.equivalenceKey}`;
+		const inFlight = takeoverClaims.get(key);
+		if (inFlight) return inFlight;
+		const existing = target.run.recovery?.takeover ?? target.step?.recovery?.takeover;
+		if (existing) return existing;
+		const request = buildTakeoverRequest(target);
+		const promise = (async (): Promise<ParentTakeoverState> => {
+			const offered: ParentTakeoverState = {
+				status: "offered",
+				idempotencyKey: request.idempotencyKey,
+				at: Date.now(),
+			};
+			setTakeoverState(target, offered);
+			await persist();
+			const ctx = sessionContext;
+			let choice: string | undefined;
+			if (ctx?.hasUI && typeof ctx.ui?.select === "function") {
+				try {
+					choice = await ctx.ui.select(takeoverPromptTitle(request), [...PARENT_TAKEOVER_OPTIONS], {
+						blockedKind: "permission",
+					});
+				} catch {
+					choice = undefined;
+				}
+			}
+			if (choice !== PARENT_TAKEOVER_OPTIONS[0]) {
+				const denied: ParentTakeoverState = {
+					status: "denied",
+					idempotencyKey: request.idempotencyKey,
+					at: Date.now(),
+					reason:
+						choice === undefined
+							? "Parent takeover consent was unavailable or denied; no parent execution occurred."
+							: "Parent takeover denied by explicit user choice; no parent execution occurred.",
+				};
+				setTakeoverState(target, denied);
+				await persist();
+				refreshStatusWidget();
+				return denied;
+			}
+			if (shuttingDown || target.run.status === "cancelled") {
+				const denied: ParentTakeoverState = {
+					status: "denied",
+					idempotencyKey: request.idempotencyKey,
+					at: Date.now(),
+					reason: "Parent takeover cancelled because the session or operation is no longer active.",
+				};
+				setTakeoverState(target, denied);
+				await persist();
+				return denied;
+			}
+			const approved: ParentTakeoverState = {
+				status: "approved",
+				idempotencyKey: request.idempotencyKey,
+				at: Date.now(),
+			};
+			// Persist the exact approved request before execution so a crash or
+			// duplicate settlement never silently replays the operation.
+			setTakeoverState(target, approved);
+			await persist();
+			let result: ParentTakeoverResult;
+			try {
+				const handler = deps.parentTakeover ?? defaultParentTakeover;
+				result = await handler(structuredClone(request));
+			} catch (error) {
+				result = {
+					executed: false,
+					error: sanitizeRunText(error instanceof Error ? error.message : String(error)),
+				};
+			}
+			const finalState: ParentTakeoverState =
+				result && result.executed === true
+					? {
+							status: "executed",
+							idempotencyKey: request.idempotencyKey,
+							at: Date.now(),
+							...(result.output ? { output: sanitizeRunText(result.output).slice(0, 1024) } : {}),
+						}
+					: {
+							status: "failed",
+							idempotencyKey: request.idempotencyKey,
+							at: Date.now(),
+							reason: sanitizeRunText(result?.error ?? "Parent takeover did not execute."),
+						};
+			setTakeoverState(target, finalState);
+			await persist();
+			refreshStatusWidget();
+			return finalState;
+		})().finally(() => {
+			takeoverClaims.delete(key);
+		});
+		takeoverClaims.set(key, promise);
+		return promise;
+	};
+
+	const markRunFailedOnRecoverySetup = (run: RunRecord, message: string): void => {
+		run.status = "failed";
+		run.error = sanitizeRunText(message);
+		run.finishedAt = Date.now();
+		runs.set(run.id, run);
+		publishRunSettled(run);
+		notifyWaiters(run);
+		void persist();
+	};
+
+	const launchStandaloneRecoveryAttempt = async (
+		previous: RunRecord,
+		classification: WorkerFailureClassification,
+	): Promise<void> => {
+		const recoveryState = previous.recovery;
+		if (!recoveryState || shuttingDown) return;
+		const nextAttempt = recoveryState.attempt + 1;
+		if (nextAttempt > recoveryState.retryLimit + 1) return;
+		const key = `retry:${recoveryState.operationId}:${nextAttempt}`;
+		const inFlight = standaloneRetryClaims.get(key);
+		if (inFlight) return inFlight;
+		const claim = (async () => {
+			const ctx = sessionContext;
+			if (!ctx || shuttingDown) return;
+			const id = randomUUID();
+			const runDir = path.join(sessionRunsDir, id);
+			const tmuxSession = tmuxSessionName(id);
+			const run: RunRecord = {
+				id,
+				task: previous.task,
+				cwd: previous.cwd,
+				provider: previous.provider,
+				model: previous.model,
+				thinking: previous.thinking,
+				tmuxSession,
+				tmuxTarget: `${tmuxSession}:0.0`,
+				attachCommand: "",
+				runDir,
+				resultPath: path.join(runDir, "result.json"),
+				trusted: previous.trusted,
+				status: "queued",
+				deliveryState: "unconsumed",
+				createdAt: Date.now(),
+				mode: previous.mode,
+				attempt: previous.attempt ?? 1,
+				...(previous.role ? { role: previous.role } : {}),
+				...(previous.tools ? { tools: [...previous.tools] } : {}),
+				...(previous.skills ? { skills: [...previous.skills] } : {}),
+				eligibleSkills: [...(previous.eligibleSkills ?? [])],
+				executionMode: previous.executionMode,
+				executionModeSource: previous.executionModeSource,
+				...(previous.capabilities ? { capabilities: [...previous.capabilities] } : {}),
+				...(previous.maxTurns !== undefined ? { maxTurns: previous.maxTurns } : {}),
+				...(previous.source ? { source: previous.source } : {}),
+				recovery: {
+					operationId: recoveryState.operationId,
+					taskId: recoveryState.taskId,
+					attempt: nextAttempt,
+					retryLimit: recoveryState.retryLimit,
+					parentRunId: previous.id,
+					classification,
+				},
+			};
+			updateAttachCommand(run);
+			try {
+				await mkdir(runDir, { recursive: true, mode: 0o700 });
+				await mkdir(path.join(runDir, "session"), { recursive: true, mode: 0o700 });
+				const activeTools = getActiveToolsForWorkerBrief();
+				if (usesSessionFile(run.mode ?? "standalone")) {
+					await requireInheritanceJustification(run, ctx);
+					run.workerBrief = buildRunWorkerBrief(run, ctx, activeTools);
+					await prepareHandoffSession(run, ctx);
+				}
+				await writeRunWorkerBrief(run, ctx, activeTools);
+				if (shuttingDown) return;
+				await startRun(run);
+			} catch (error) {
+				const message = sanitizeRunText(error instanceof Error ? error.message : String(error));
+				markRunFailedOnRecoverySetup(run, `Failed to launch recovery attempt: ${message}`);
+			}
+		})();
+		standaloneRetryClaims.set(key, claim.finally(() => standaloneRetryClaims.delete(key)));
+		await claim;
+	};
+
+	const handleRunFailureRecovery = async (
+		run: RunRecord,
+		failure?: RunFailureMetadata,
+	): Promise<WorkerFailureClassification | undefined> => {
+		if (run.status !== "failed") return undefined;
+		const classification = applyFailureClassification(run, failure);
+		if (run.planId && run.stepId) {
+			await advancePlanForRun(run, classification);
+			return classification;
+		}
+		const state = run.recovery;
+		if (classification.retryable && state && state.attempt <= state.retryLimit && !shuttingDown) {
+			notifyOperationalWarning(
+				`Worker retry scheduled for try ${state.attempt + 1}/${state.retryLimit + 1} after ${classification.kind}; original scope preserved. ${classification.remedy}`,
+			);
+			await persist();
+			await launchStandaloneRecoveryAttempt(run, classification);
+			return classification;
+		}
+		await persist();
+		if (classification.retryable && classification.takeoverAllowed && !shuttingDown) {
+			await offerParentTakeover({
+				run,
+				classification,
+				operationId: runOperationId(run),
+				attempts: state?.attempt ?? 1,
+				maxAttempts: (state?.retryLimit ?? 0) + 1,
+			});
+		}
+		return classification;
 	};
 
 	/**
@@ -3334,42 +4101,53 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 		run.model = result.model ?? run.model;
 		run.thinking = result.thinking ?? run.thinking;
 		if (result.activitySummary) run.activitySummary = result.activitySummary;
-		let output = result.output.trim();
+		let output = sanitizeRunText(result.output).trim();
 		if (result.status === "failed" && result.error?.trim()) {
-			output += `${output ? "\n\n" : ""}Error: ${result.error.trim()}`;
-			run.error = result.error.trim();
+			const safeError = sanitizeRunText(result.error.trim());
+			output += `${output ? "\n\n" : ""}Error: ${safeError}`;
+			run.error = safeError;
 		}
 		const reportText = output || "(no text output)";
 		run.output = truncateToolText(reportText);
 		await captureRunUsage(run);
 		// The artifact holds everything, including what `output` is about to lose to
 		// the display cap; the record keeps only a bounded head and the pointer.
-		run.report = await publishRunReport(run, reportText, resolveChildReport(result.report, result.output));
+		run.report = await publishRunReport(run, reportText, resolveChildReport(result.report, sanitizeRunText(result.output)));
 		if (isSettledRun(run)) return;
 		run.status = result.status === "completed" ? "completed" : "failed";
 		await settleRun(run);
 		notifyWaiters(run);
-		await advancePlanForRun(run);
+		if (run.status === "failed") {
+			await handleRunFailureRecovery(run, result.failure);
+		} else {
+			await advancePlanForRun(run);
+		}
 		void drainQueue();
 	};
 
-	const markRunFailed = async (run: RunRecord, message: string): Promise<void> => {
+	const markRunFailed = async (
+		run: RunRecord,
+		message: string,
+		failure?: RunFailureMetadata,
+	): Promise<void> => {
 		if (isSettledRun(run)) return;
 		// Capture usage (and discover sessionFile) before flipping to "failed", so a
 		// persisted/observable "failed" run never lacks usage or its transcript
 		// pointer. persist() runs once, inside settleRun, after capture.
 		await captureRunUsage(run);
+		const safeMessage = sanitizeRunText(message);
 		run.status = "failed";
 		run.interruptRequestedAt = undefined;
-		run.error = message;
+		run.error = safeMessage;
 		run.finishedAt = Date.now();
 		// A run that failed before its child reported still leaves a readable
 		// artifact: the failure text is its complete final report, and the plain
 		// text is marked as degraded rather than pretending an envelope existed.
-		run.report = await publishRunReport(run, message, resolveChildReport(undefined, ""));
+		run.report = await publishRunReport(run, safeMessage, resolveChildReport(undefined, ""));
+		if (failure) run.failure = failure;
 		await settleRun(run);
 		notifyWaiters(run);
-		await advancePlanForRun(run);
+		await handleRunFailureRecovery(run, failure);
 	};
 
 	/**
@@ -3906,6 +4684,7 @@ const installWidget = (): void => {
 					run,
 					launchContext,
 					getActiveToolsForWorkerBrief(),
+					deps.capabilityRegistry,
 				);
 				const childEnv: Record<string, string | undefined> = {
 					...process.env,
@@ -3949,6 +4728,11 @@ const installWidget = (): void => {
 						const injected = deps.authorizeWorker;
 						if (injected) return injected(info, ctx);
 						return requestWorkerAuthorization(pi, info, ctx);
+					},
+					syncWorkerPolicy: (info, ctx) => {
+						const injected = deps.syncWorkerPolicy;
+						if (injected) return injected(info, ctx);
+						return requestWorkerPolicySync(pi, info, ctx);
 					},
 					getCtx: () => sessionContext,
 					isShuttingDown: () => shuttingDown,
@@ -4009,6 +4793,7 @@ const installWidget = (): void => {
 							finishedAt: Date.now(),
 							...(parsedReport.ok ? { report: parsedReport.report } : {}),
 							...(payload.activitySummary ? { activitySummary: payload.activitySummary } : {}),
+							...(payload.failure ? { failure: payload.failure } : {}),
 						};
 						await finalizeRun(run, childResult);
 					},
@@ -4041,12 +4826,21 @@ const installWidget = (): void => {
 						notifyWaiters(run);
 						refreshStatusWidget();
 					},
-					onUnexpectedExit: async ({ code, signal, stderrTail, usage, activitySummary }) => {
+					onUnexpectedExit: async ({ code, signal, stderrTail, usage, activitySummary, failure }) => {
 						rpcHandles.delete(run.id);
 						if (usage) run.usage = usage;
 						if (activitySummary) run.activitySummary = activitySummary;
-						const detail = `Subagent RPC process exited before settling (code=${code ?? "null"}, signal=${signal ?? "null"})${stderrTail ? `:\n${stderrTail}` : "."}`;
-						await markRunFailed(run, detail);
+						const detail = sanitizeRunText(`Subagent RPC process exited before settling (code=${code ?? "null"}, signal=${signal ?? "null"})${stderrTail ? `:\n${stderrTail}` : "."}`);
+						await markRunFailed(
+							run,
+							detail,
+							failure ?? {
+								phase: "startup",
+								exitCode: code,
+								signal,
+								launchError: code !== 0 || Boolean(signal),
+							},
+						);
 						void drainQueue();
 					},
 				});
@@ -4066,7 +4860,12 @@ const installWidget = (): void => {
 					rpcHandles.delete(run.id);
 					await handle.cancel().catch(() => undefined);
 				}
-				await markRunFailed(run, message);
+				const launchUnavailable =
+					Boolean(error && typeof error === "object" && (error as { workerLaunchUnavailable?: unknown }).workerLaunchUnavailable === true);
+				await markRunFailed(run, message, {
+					phase: "launch",
+					...(launchUnavailable ? { launchError: true, spawnError: true } : {}),
+				});
 			}
 	};
 
@@ -4146,6 +4945,7 @@ const installWidget = (): void => {
 			skills?: string[];
 			capabilities?: string[];
 			maxTurns?: number;
+			retries?: number;
 			source?: string;
 		},
 	): Promise<RunRecord> => {
@@ -4163,7 +4963,9 @@ const installWidget = (): void => {
 		const mode = (params.handoff ?? "standalone") as LaunchMode;
 		const role = sanitizeRole(params.role);
 		const requestedTools = sanitizeTools(params.tools);
-		const executionMode = workerExecutionMode(role);
+		const selectedMode = workerModeSelection(role, await refreshParentExecutionMode(ctx));
+		const executionMode = selectedMode.mode;
+		const executionModeSource = selectedMode.modeSource;
 		const skillSelection = resolveWorkerSkills(role, params.skills, cwd, {
 			registry: deps.skillRegistry,
 			mode: executionMode,
@@ -4172,16 +4974,26 @@ const installWidget = (): void => {
 		const eligibleSkills = skillSelection.eligibleSkillIds;
 		const capabilities = sanitizeCapabilities(params.capabilities);
 		const maxTurns = resolveMaxTurns(params.maxTurns, role);
+		const retryLimit =
+			params.retries !== undefined
+				? params.retries
+				: deps.workerRecoveryRetryLimit ?? readNonNegativeIntEnv("PI_SUBAGENT_RECOVERY_RETRIES", 0);
+		if (!Number.isInteger(retryLimit) || retryLimit < 0) {
+			throw new Error("Subagent recovery retries must be a non-negative whole number.");
+		}
 		const id = randomUUID();
 		const runDir = path.join(sessionRunsDir, id);
 		const resultPath = path.join(runDir, "result.json");
 		const tmuxSession = tmuxSessionName(id);
 		const trusted = isSameOrDescendant(path.resolve(ctx.cwd), cwd) && ctx.isProjectTrusted();
 		const activeTools = getActiveToolsForWorkerBrief();
-		const tools = resolveWorkerTools(requestedTools, { activeTools, cwd, trusted });
+		const tools = capWorkerToolsForRole(
+			resolveWorkerTools(requestedTools, { activeTools, cwd, trusted }),
+			role,
+		);
 		const run: RunRecord = {
 			id,
-			task: params.task,
+			task: sanitizeRunText(params.task),
 			cwd,
 			provider: selectedModel.provider,
 			model: selectedModel.model,
@@ -4202,8 +5014,15 @@ const installWidget = (): void => {
 			...(skills ? { skills } : {}),
 			eligibleSkills,
 			executionMode,
+			executionModeSource,
 			...(capabilities ? { capabilities } : {}),
 			maxTurns,
+			recovery: {
+				operationId: id,
+				taskId: id,
+				attempt: 1,
+				retryLimit,
+			},
 			...(params.source?.trim() ? { source: params.source.trim() } : {}),
 		};
 		updateAttachCommand(run);
@@ -4290,10 +5109,21 @@ const installWidget = (): void => {
 			...(step.skills && step.skills.length > 0 ? { skills: [...step.skills] } : {}),
 			eligibleSkills: [...(step.eligibleSkills ?? [])],
 			executionMode: step.executionMode,
+			executionModeSource:
+				planExecutionModeSources.get(`${plan.id}:${step.id}`) ??
+				(step.executionMode === "review" || step.executionMode === "plan" ? "explicit" : "none"),
 			...(step.capabilities && step.capabilities.length > 0
 				? { capabilities: [...step.capabilities] as Capability[] }
 				: {}),
 			...(step.maxTurns !== undefined ? { maxTurns: step.maxTurns } : {}),
+			recovery: {
+				operationId: step.id,
+				taskId: step.id,
+				attempt: step.attempts + 1,
+				retryLimit: step.retries,
+				...(step.recovery?.classification ? { classification: step.recovery.classification } : {}),
+				...(step.recovery?.takeover ? { takeover: step.recovery.takeover } : {}),
+			},
 		};
 		updateAttachCommand(run);
 		return run;
@@ -4390,8 +5220,27 @@ const installWidget = (): void => {
 			await startRun(run);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
+			const launchUnavailable =
+				Boolean(error && typeof error === "object" && (error as { workerLaunchUnavailable?: unknown }).workerLaunchUnavailable === true);
+			const classification = classifyWorkerFailure({
+				status: "failed",
+				error: `Failed to launch step ${step.id}: ${message}`,
+				failure: {
+					phase: "launch",
+					...(launchUnavailable ? { launchError: true, spawnError: true } : {}),
+				},
+			});
 			await persist();
-			await applyPlanAdvance(plan, failPlanStep(plan, step.id, `Failed to launch step ${step.id}: ${message}`));
+			await applyPlanAdvance(
+				plan,
+				failPlanStep(
+					plan,
+					step.id,
+					`Failed to launch step ${step.id}: ${message}`,
+					Date.now(),
+					classification,
+				),
+			);
 		}
 	};
 
@@ -4457,7 +5306,28 @@ const installWidget = (): void => {
 			// reconciliation) may have launched this step already, and `pending` is
 			// the only truthful state to launch from.
 			if (!step || step.status !== "pending") continue;
+			if (step.attempts > 0) {
+				notifyOperationalWarning(
+					`Plan step "${step.id}" retry ${step.attempts + 1}/${step.retries + 1} scheduled after a retryable failure; original scope preserved.`,
+				);
+			}
 			await launchPlanStep(plan, step);
+		}
+		for (const candidate of advance.takeover ?? []) {
+			const step = plan.steps.find((candidateStep) => candidateStep.id === candidate.stepId);
+			if (!step) continue;
+			const runId = candidate.runId ?? step.runIds.at(-1);
+			const run = runId ? runs.get(runId) : undefined;
+			if (!run) continue;
+			await offerParentTakeover({
+				run,
+				plan,
+				step,
+				classification: candidate.classification,
+				operationId: runOperationId(run),
+				attempts: step.attempts,
+				maxAttempts: step.retries + 1,
+			});
 		}
 		notifyPlanWaiters(plan);
 		refreshStatusWidget();
@@ -4472,7 +5342,10 @@ const installWidget = (): void => {
 	 * produces no result file and never reaches the finaliser: without this the
 	 * step would stay `running` with nothing left able to settle it.
 	 */
-	const advancePlanForRun = async (run: RunRecord): Promise<ReturnType<typeof settlePlanStep> | undefined> => {
+	const advancePlanForRun = async (
+		run: RunRecord,
+		failure?: WorkerFailureClassification,
+	): Promise<ReturnType<typeof settlePlanStep> | undefined> => {
 		if (!run.planId || !run.stepId) return undefined;
 		const plan = plans.get(run.planId);
 		if (!plan) return undefined;
@@ -4485,6 +5358,7 @@ const installWidget = (): void => {
 							runId: run.id,
 							outcome: run.status,
 							error: run.error,
+							...(failure ? { failure } : {}),
 						})
 					: undefined;
 		if (!advance) return undefined;
@@ -4617,6 +5491,7 @@ const installWidget = (): void => {
 					status: run.status,
 					error: run.error,
 					createdAt: run.createdAt,
+					...(run.recovery?.classification ? { failure: run.recovery.classification } : {}),
 				});
 			}
 			const { advance, recovered } = reconcilePlan(plan, runsByStep);
@@ -4790,6 +5665,7 @@ const installWidget = (): void => {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		operationalWarningKeys.clear();
 		registerManagementTools();
 		await ensureSessionPaths(ctx);
 		// Remember where the widget would live, but do not install it yet: pi
@@ -4921,6 +5797,7 @@ const installWidget = (): void => {
 			skills: Type.Optional(Type.Array(Type.String())),
 			capabilities: Type.Optional(Type.Array(StringEnum(ALL_CAPABILITIES))),
 			maxTurns: Type.Optional(Type.Integer({ minimum: 1 })),
+			retries: Type.Optional(Type.Integer({ minimum: 0 })),
 			tasks: Type.Optional(Type.Array(stepParameters)),
 			failurePolicy: Type.Optional(StringEnum(["stop", "continue"] as const)),
 			retryLimit: Type.Optional(Type.Integer({ minimum: 0 })),
@@ -4937,6 +5814,8 @@ const installWidget = (): void => {
 				// any run exists: a rejected cwd, model or dependency graph must leave
 				// nothing launched and nothing half-written.
 				const specs: PlanStepSpec[] = [];
+				const planStepModeSources: AuthorizationContext["modeSource"][] = [];
+				const parentMode = await refreshParentExecutionMode(ctx);
 				for (const item of params.tasks) {
 					const cwd = path.resolve(ctx.cwd, item.cwd?.trim() || ".");
 					await validateCwd(cwd);
@@ -4944,7 +5823,9 @@ const installWidget = (): void => {
 					await validateModelSelection(ctx, selectedModel, hasExplicitModelOverride(item.provider, item.model));
 					const role = sanitizeRole(item.role);
 					const requestedTools = sanitizeTools(item.tools);
-					const executionMode = workerExecutionMode(role);
+					const selectedMode = workerModeSelection(role, parentMode);
+					const executionMode = selectedMode.mode;
+					planStepModeSources.push(selectedMode.modeSource);
 					const skillSelection = resolveWorkerSkills(role, item.skills, cwd, {
 						registry: deps.skillRegistry,
 						mode: executionMode,
@@ -4955,7 +5836,10 @@ const installWidget = (): void => {
 					const maxTurns = resolveMaxTurns(item.maxTurns, role);
 					const trusted = isSameOrDescendant(path.resolve(ctx.cwd), cwd) && ctx.isProjectTrusted();
 					const activeTools = getActiveToolsForWorkerBrief();
-					const tools = resolveWorkerTools(requestedTools, { activeTools, cwd, trusted });
+					const tools = capWorkerToolsForRole(
+						resolveWorkerTools(requestedTools, { activeTools, cwd, trusted }),
+						role,
+					);
 					specs.push({
 						id: item.id,
 						task: item.task,
@@ -4983,6 +5867,12 @@ const installWidget = (): void => {
 				});
 				if (!built.ok) throw new Error(`Plan rejected: ${built.error}`);
 				const plan = built.plan;
+				for (const [index, step] of plan.steps.entries()) {
+					planExecutionModeSources.set(
+						`${plan.id}:${step.id}`,
+						planStepModeSources[index] ?? "none",
+					);
+				}
 				plans.set(plan.id, plan);
 				await persist();
 
@@ -5032,6 +5922,7 @@ const installWidget = (): void => {
 				skills: params.skills,
 				capabilities: params.capabilities,
 				maxTurns: params.maxTurns,
+				retries: params.retries,
 			});
 			const id = run.id;
 
@@ -5661,29 +6552,42 @@ const installWidget = (): void => {
 					const id = randomUUID();
 					const runDir = path.join(sessionRunsDir, id);
 					const tmuxSession = tmuxSessionName(id);
-					const executionMode = previous.executionMode ?? workerExecutionMode(previous.role);
+					const parentMode = await refreshParentExecutionMode(ctx);
+					const executionMode =
+						parentMode.modeSource === "explicit"
+							? parentMode.mode
+							: previous.executionMode ?? workerExecutionMode(previous.role);
+					const executionModeSource: AuthorizationContext["modeSource"] =
+						parentMode.modeSource === "explicit"
+							? "explicit"
+							: previous.executionModeSource ??
+								(executionMode === "review" || executionMode === "plan" ? "explicit" : "none");
 					const resumedSelection = resolveWorkerSkills(previous.role, previous.skills, previous.cwd, {
 						registry: deps.skillRegistry,
 						mode: executionMode,
 					});
 					const resumedSkills = resumedSelection.paths;
 					const activeTools = getActiveToolsForWorkerBrief();
-					const tools = resolveWorkerTools(previous.tools, {
-						activeTools,
-						cwd: previous.cwd,
-						trusted: previous.trusted,
-					});
+					const tools = capWorkerToolsForRole(
+						resolveWorkerTools(previous.tools, {
+							activeTools,
+							cwd: previous.cwd,
+							trusted: previous.trusted,
+						}),
+						previous.role,
+					);
 					const run: RunRecord = {
 						...previous,
 						tools,
 						...(resumedSkills ? { skills: resumedSkills } : { skills: undefined }),
 						eligibleSkills: resumedSelection.eligibleSkillIds,
 						executionMode,
+						executionModeSource,
 						id,
 						// The follow-up becomes this attempt's task; the original stays on the
 						// ancestor record, which `resumeOf` points at. Appending instead
 						// would grow the field without bound across attempts.
-						task: message,
+						task: sanitizeRunText(message),
 						tmuxSession,
 						tmuxTarget: `${tmuxSession}:0.0`,
 						attachCommand: "",
@@ -5717,6 +6621,8 @@ const installWidget = (): void => {
 						mode: "resume",
 						workerBrief: undefined,
 						inheritanceJustification: undefined,
+						failure: undefined,
+						recovery: undefined,
 						resumeOf: previous.id,
 						attempt: (previous.attempt ?? 1) + 1,
 						planId: undefined,
@@ -5735,7 +6641,7 @@ const installWidget = (): void => {
 
 					const lines = [
 						`Resumed subagent ${previous.id} as ${id} (attempt ${run.attempt}).`,
-						`Follow-up: ${message.split("\n", 1)[0] ?? message}`,
+						`Follow-up: ${sanitizeRunText(message).split("\n", 1)[0] ?? sanitizeRunText(message)}`,
 						`Session: ${sessionFile}`,
 						`Attach: ${run.attachCommand}`,
 					];

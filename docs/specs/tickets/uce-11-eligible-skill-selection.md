@@ -1,6 +1,6 @@
 ---
 id: "uce-11"
-status: in-progress
+status: completed
 blocked-by: []
 ---
 
@@ -41,3 +41,7 @@ The launcher accepts an authoritative typed `SkillRegistry`; its default catalog
 - Red control: before the resolver fix, `node --test .pi/extensions/subagent/test/uce-10-worker-regressions.test.ts .pi/extensions/subagent/test/uce-11-skill-mounting.test.ts` ran 11 tests with 0 passed / 11 failed. All three original mounting probes failed: the single launch forwarded bare `tdd` instead of an absolute resolved file, and installed Pi `loadSkills({ includeDefaults: false })` loaded only `review-change` in the plan and resume probes.
 - Green: the same command now passes 14/14 across UCE-10/11; the five UCE-11 mounting tests cover default-catalog single, plan, and resume launches plus SDK name-mismatch and collision rejection. `node --test .pi/extensions/subagent/test/uce-11-skill-selection.test.ts .pi/extensions/subagent/test/uce-11-skill-mounting.test.ts` passes 11/11 for the original selector/mounting suite and all five production regressions, and the focused skill tests in `worker-guardrails.test.ts` pass 2/2.
 - The default resolver mounts the resolved exact file. It preserves a relative reference only when that file is directly addressable from child `cwd`; bare catalog names become absolute paths. Default files are validated with installed Pi `loadSkills`, including actual frontmatter names, descriptions, user-only flags, duplicate files, and collisions before spawn. Injected authoritative typed registries remain independent of filesystem fixtures. No external mutations were used.
+
+## Status reconciliation (2026-12-23)
+
+- All acceptance criteria above remain checked; fresh `node --test --test-concurrency=4 .pi/extensions/subagent/test/uce-*.test.ts` at `cc8ec64` → 93 passed, 0 failed (includes this ticket's regressions). Status updated to completed; no criteria reopened.

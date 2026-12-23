@@ -1,6 +1,6 @@
 ---
 id: "uce-10"
-status: in-progress
+status: completed
 blocked-by: []
 ---
 
@@ -44,3 +44,7 @@ Protected grant delivery and live execution-mode propagation remain later-ticket
 - Green: the same command now passes 14/14, including the added empty-loadout and SDK name/collision cases. `node --test .pi/extensions/subagent/test/subagent-role-tools.test.ts` passes 18/18 after updating its assertions from raw modifiers/omitted argv to the resolved loadout shared by run, brief, and child.
 - Production proof uses the real subagent tool and worker handlers plus installed Pi 1.10.0 `SessionManager`, `AgentSession._restoreToolsFromTranscript`, `parseArgs`, `applyToolModifiers`, and `loadSkills`. Fork files contain only user/assistant/tool-result conversation and compaction summaries; parent links and `firstKeptEntryId` are repaired, and system/custom authority is absent. Cookie/access/refresh assignments, quoted and escaped JSON are absent from fork, brief, task, and RPC prompt artifacts while canonical namespace IDs survive.
 - Tool resolution preserves ordered modifiers without pre-deduplication, applies them to child `SettingsManager` defaults, rejects mixed plain/modifier lists, and uses one exact loadout for brief and argv. Omitted requests retain the active snapshot; explicit or resolved empty ceilings emit `--no-tools`. Catalog-backed tool/integration lists over 64 entries pass while unknown IDs remain rejected. No live credentials or external mutations were used.
+
+## Status reconciliation (2026-12-23)
+
+- All acceptance criteria above remain checked; fresh `node --test --test-concurrency=4 .pi/extensions/subagent/test/uce-*.test.ts` at `cc8ec64` → 93 passed, 0 failed (includes this ticket's regressions). Status updated to completed; no criteria reopened.

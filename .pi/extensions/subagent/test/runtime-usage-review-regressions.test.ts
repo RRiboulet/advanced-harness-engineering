@@ -11,11 +11,18 @@ import {
 	syncPlanUsage,
 	type PlanRecord,
 } from "../plan.ts";
+import { classifyWorkerFailure } from "../recovery.ts";
 import {
 	readSessionUsage,
 	reconcileUsageSnapshots,
 	usageFromProvider,
 } from "../usage.ts";
+
+const retryableLaunchFailure = classifyWorkerFailure({
+	status: "failed",
+	error: "spawn EAGAIN: worker unavailable",
+	failure: { phase: "startup", launchError: true, sawToolExecution: false },
+});
 
 function providerUsage(input: number) {
 	return {
@@ -44,7 +51,13 @@ function retryPlan(): PlanRecord {
 	if (!built.ok) throw new Error(built.error);
 	const plan = built.plan;
 	assert.equal(markStepLaunched(plan, "step-fixed", "run-1"), true);
-	settlePlanStep(plan, { stepId: "step-fixed", runId: "run-1", outcome: "failed", error: "retry" });
+	settlePlanStep(plan, {
+		stepId: "step-fixed",
+		runId: "run-1",
+		outcome: "failed",
+		error: "spawn EAGAIN: worker unavailable",
+		failure: retryableLaunchFailure,
+	});
 	assert.equal(markStepLaunched(plan, "step-fixed", "run-2"), true);
 	settlePlanStep(plan, { stepId: "step-fixed", runId: "run-2", outcome: "completed" });
 	return plan;

@@ -71,8 +71,12 @@ test("plan status and wait reconcile task totals and every retry attempt", async
 		});
 		const plan = launched.details.plan as unknown as PlanRecord;
 		const first = (launched.details.runs as unknown as RunRecord[])[0]!;
+		const firstChild = await h.waitForChild(first.id);
 		await emitAssistantUsage(h, first, completeUsage(10, 5, 5, 0.01));
-		await h.completeRun(first, { status: "failed", error: "retry fixture", output: "first failed" });
+		// An unexpected exit before settling is an explicitly retryable launch /
+		// unavailability outcome, unlike a settled worker failure.
+		firstChild.exitWith(1);
+		await waitFor(async () => (await h.readRuns()).find((run) => run.id === first.id)?.status === "failed");
 
 		let second: RunRecord | undefined;
 		await waitFor(async () => {

@@ -1,6 +1,6 @@
 ---
 id: "uce-04"
-status: ready
+status: completed
 blocked-by: ["uce-03"]
 ---
 
@@ -44,3 +44,20 @@ Recorded after the final implementation pass:
 - `node --test --test-concurrency=1 .pi/extensions/subagent/test/worker-guardrails.test.ts` — exit 0 (14/14 passed).
 - `node tools/quality-gate.mjs --stage final_gate --no-cache` — exit 0: syntax, validate-skills, rule-table, skills-index passed; self-test 32/32, pi-subagent-tests 1893/1893, rule-table-tests 49/49, tools-tests 104/104.
 - `git diff --check` — exit 0 (no whitespace errors).
+
+## Status reconciliation (2026-12-23)
+
+- All acceptance criteria above remain checked; fresh `node --test --test-concurrency=4 .pi/extensions/subagent/test/uce-*.test.ts` at `cc8ec64` → 93 passed, 0 failed (includes this ticket's regressions). Status updated to completed; no criteria reopened.
+
+## Security review follow-up (2026-12-23, findings 2 and 6 scope)
+
+- Assigned scope only: grant/request nonce binding and worker protocol; parent session policy sidecar protection. Other security-review findings and UCE-18/UCE-19 evidence remain outside this pass and unverified here.
+- Red before implementation: `node --test .pi/extensions/subagent/test/uce-security-followup-worker-protocol-parent-sidecar.test.ts` → 0 passed, 4 failed. Failures reproduced missing worker request/grant nonce and approval-scope binding, cached serialized once-response replay authorizing a reconstructed child, consumed once grant-id reuse after branch reconstruction, and production launch/child hooks omitting protection for the parent session policy sidecar.
+- Green after implementation: `node --test --test-concurrency=1 .pi/extensions/subagent/test/uce-security-followup-worker-protocol-parent-sidecar.test.ts .pi/extensions/subagent/test/uce-04-worker-authorization.test.ts .pi/extensions/subagent/test/uce-04-production-worker-authorization.test.ts .pi/extensions/subagent/test/uce-04-permissions-and-scoped-grants.test.ts .pi/extensions/subagent/test/uce-03-policy-precedence.test.ts .pi/extensions/subagent/test/context-delta-delivery.test.ts .pi/extensions/subagent/test/worker-context-bootstrap.test.ts` → 47 passed, 0 failed. Coverage includes fresh per-prompt request nonce, exact grant binding to request nonce and approval scope, rejection of changed scope/nonce, denial of cached once-response replay after child reconstruction (empty or restored session branch), durable consumed-once grant ids restored from the session log, and denial of actual child `write`/`bash` mutations targeting the parent session policy sidecar while the parent file remains unchanged.
+- `node --check .pi/extensions/orchestrator/worker-authorization.ts && node --check .pi/extensions/orchestrator/policy.ts && node --check .pi/extensions/orchestrator/authorization.ts && node --check .pi/extensions/subagent/index.ts && node --check .pi/extensions/subagent/worker-authorization.ts` and `git diff --check` → exit 0. No full quality gate was run in this delegated scope; no real credentials or external mutations were used.
+
+## Security review remediation evidence (findings 1, 7, 8, 9; 2026-12-23)
+
+- Assigned scope only: shell authorization on disconnected-worker/explicit-review paths, credential-file SDK aliases, plan-artifact path resolution, and exported `GH_REPO` repository scoping. Other security-review findings (2–6, 10) and the UCE-18/UCE-19 evidence gap remain outside this pass and unverified here. Status remains completed; no acceptance criteria were reopened.
+- Red before implementation: `JITI_FS_CACHE=false node --test --test-concurrency=1 .pi/extensions/subagent/test/uce-security-review-shell-credential-plan.test.ts` → 0 passed, 4 failed. Failures reproduced explicit review and disconnected workers allowing `cd … > …`/`env` without invoking the central engine, headless `@.env`/`@auth.json` bypassing credential approval, plan-mode SDK path aliases (leading/trailing ASCII spaces and POSIX backslashes) authorized as the exact artifact, and `export GH_REPO=other/repo; gh …` reusing the local session grant.
+- Green after implementation: `JITI_FS_CACHE=false node --test --test-concurrency=2 .pi/extensions/subagent/test/uce-security-review-shell-credential-plan.test.ts .pi/extensions/subagent/test/uce-02-sensitive-classification.test.ts .pi/extensions/subagent/test/uce-04-permissions-and-scoped-grants.test.ts .pi/extensions/subagent/test/uce-04-production-worker-authorization.test.ts .pi/extensions/subagent/test/uce-04-worker-authorization.test.ts .pi/extensions/subagent/test/uce-07-execution-mode-ceilings.test.ts .pi/extensions/subagent/test/orchestrator-policy.test.ts` → 59 passed, 0 failed; `JITI_FS_CACHE=false node --test --test-concurrency=2 .pi/extensions/subagent/test/uce-05-live-policy-and-rejection-suppression.test.ts .pi/extensions/subagent/test/uce-06-shared-parent-worker-authorization.test.ts` → 10 passed, 0 failed. The new distinct file drives production orchestrator/subagent `tool_call` hooks (unavailable worker policy channel, headless parent, explicit plan mode, interactive GH_REPO prompts) and proves the four findings fail closed with structured rejections before side effects. No real credentials, external mutations, or live services were used.

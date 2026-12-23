@@ -20,14 +20,32 @@ import {
 	type AuthorizationEngine,
 	type PermissionRule,
 	type PolicyFileFailure,
+	type StructuredRejection,
 } from "./authorization.ts";
 import { redactSecrets } from "./advisor.ts";
 import {
 	createCapabilityRegistry,
 	isCanonicalExactId,
 	type CapabilityRegistry,
+	type ExactId,
 } from "./capability-registry.ts";
 import type { ContextDeltaEmitter } from "./context-delta.ts";
+import {
+	createRejectionSuppressor,
+	normalizeStructuredRejection,
+	type RejectionRecord,
+} from "./rejection-suppression.ts";
+import {
+	fingerprintWorkerPolicyUpdate,
+	validateWorkerPolicySyncRequest,
+	validateWorkerPolicyUpdate,
+	workerPolicyRejection,
+	WORKER_POLICY_SYNC_CONTRACT_VERSION,
+	WORKER_POLICY_SYNC_STALE_REMEDY,
+	type WorkerPolicyDecision,
+	type WorkerPolicySyncInfo,
+	type WorkerPolicyUpdate,
+} from "./worker-policy-sync.ts";
 import {
 	LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE,
 	POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
@@ -38,10 +56,12 @@ import {
 	type SkillWorkflowRecord,
 	type SkillWorkflowTransition,
 } from "./skill-workflow.ts";
+import { GATE_OVERRIDE_ENTRY_TYPE } from "./gate.ts";
 import {
 	createPolicyFileLoader,
 	defaultGlobalPolicyFile,
 	isPolicyFilePath,
+	normalizeUserPath,
 	resolveRepoPolicyContext,
 	resolveUserPath,
 	sessionPolicyFile,
@@ -51,6 +71,26 @@ import {
 	type PolicyFileScope,
 	type RepoPolicyContext,
 } from "./policy-files.ts";
+import {
+	DEFAULT_PLAN_ARTIFACT_ROOT,
+	EXECUTION_MODE_CONTRACT_VERSION,
+	EXECUTION_MODE_ENTRY_TYPE,
+	formatExecutionModeExplain,
+	formatExecutionModeStatus,
+	isExecutionMode,
+	modeInfoFromState,
+	normalizeExecutionModeRecord,
+	normalizePlanArtifactRoot,
+	parseModeCommand,
+	resolvePlanArtifactRequest,
+	type ExecutionModeInfo,
+	type ExecutionModeState,
+} from "./execution-mode.ts";
+import {
+	formatStructuralCatalogPermissions,
+	resolveStructuralRequest,
+	type StructuralCatalog,
+} from "./structural-catalog.ts";
 import {
 	formatWorkerAuthorizationPrompt,
 	createExactWorkerGrant,
@@ -64,6 +104,203 @@ import {
 export const POLICY_SKILL_UNLOCK_ENTRY_TYPE = LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE;
 export { POLICY_SKILL_WORKFLOW_ENTRY_TYPE } from "./skill-workflow.ts";
 export const ALLOW_CAPABILITIES_ENV = "PI_ALLOW_CAPABILITIES";
+export const LEGACY_WORKER_CAPABILITIES_ENV = "PI_SUBAGENT_CAPABILITIES";
+
+export type LegacyAuthorityEntrySource = "parent-env" | "worker-env" | "allowed-capabilities";
+export type LegacyAuthorityEntryKind = "exact" | "wildcard" | "invalid";
+
+export interface LegacyAuthorityEntry {
+	source: LegacyAuthorityEntrySource;
+	envName?: typeof ALLOW_CAPABILITIES_ENV | typeof LEGACY_WORKER_CAPABILITIES_ENV;
+	token: string;
+	kind: LegacyAuthorityEntryKind;
+	capabilityId?: Capability;
+	convertible: boolean;
+}
+
+export interface HistoricalOverrideEvidence {
+	reason: string;
+	at: number | null;
+	activatedBy?: string;
+}
+
+export interface HistoricalSkillUnlockEvidence {
+	skill: string;
+	at: number | null;
+}
+
+export interface LegacyMigrationReport {
+	parentEnv: {
+		name: typeof ALLOW_CAPABILITIES_ENV;
+		present: boolean;
+		entries: LegacyAuthorityEntry[];
+	};
+	workerEnv: {
+		name: typeof LEGACY_WORKER_CAPABILITIES_ENV;
+		present: boolean;
+		entries: LegacyAuthorityEntry[];
+	};
+	historicalOverrides: HistoricalOverrideEvidence[];
+	historicalSkillUnlocks: HistoricalSkillUnlockEvidence[];
+}
+
+function legacyTokenLabel(raw: string): string {
+	const redacted = redactSecrets(raw).replace(/\s+/g, " ").trim();
+	return redacted.length > 96 ? `${redacted.slice(0, 95)}…` : redacted;
+}
+
+/** Parse legacy env entries as inert data; wildcards/globs/regexes never become authority. */
+export function inspectLegacyAuthorityEnv(
+	raw: string | undefined,
+	defaultSource: "parent-env" | "worker-env" = "parent-env",
+): LegacyAuthorityEntry[] {
+	if (typeof raw !== "string" || !raw.trim()) return [];
+	const envName = defaultSource === "worker-env" ? LEGACY_WORKER_CAPABILITIES_ENV : ALLOW_CAPABILITIES_ENV;
+	const entries: LegacyAuthorityEntry[] = [];
+	const seen = new Set<string>();
+	for (const part of raw.split(",")) {
+		const token = part.trim();
+		if (!token || seen.has(token)) continue;
+		seen.add(token);
+		if (token === "*") {
+			entries.push({ source: defaultSource, envName, token: "*", kind: "wildcard", convertible: false });
+			continue;
+		}
+		if ((ALL_CAPABILITIES as readonly string[]).includes(token)) {
+			const capabilityId = token as Capability;
+			entries.push({
+				source: defaultSource,
+				envName,
+				token: capabilityId,
+				kind: "exact",
+				capabilityId,
+				convertible: defaultSource === "parent-env",
+			});
+			continue;
+		}
+		entries.push({
+			source: defaultSource,
+			envName,
+			token: legacyTokenLabel(token),
+			kind: "invalid",
+			convertible: false,
+		});
+	}
+	return entries;
+}
+
+function legacyEntryLabels(entries: readonly LegacyAuthorityEntry[]): string {
+	return entries.map((entry) => (entry.kind === "exact" ? entry.capabilityId! : entry.token)).join(", ");
+}
+
+function legacyEnvRaw(env: Readonly<Record<string, string | undefined>>, name: string): string | undefined {
+	return typeof env[name] === "string" ? env[name] : undefined;
+}
+
+/** User-facing, secret-free legacy migration report; user-invoked only. */
+export function buildLegacyMigrationReport(options: {
+	env?: Readonly<Record<string, string | undefined>>;
+	branch?: readonly unknown[];
+} = {}): LegacyMigrationReport {
+	const env = options.env ?? process.env;
+	const branch = Array.isArray(options.branch) ? options.branch : [];
+	const parentRaw = legacyEnvRaw(env, ALLOW_CAPABILITIES_ENV);
+	const workerRaw = legacyEnvRaw(env, LEGACY_WORKER_CAPABILITIES_ENV);
+	const historicalOverrides: HistoricalOverrideEvidence[] = [];
+	const historicalSkillUnlocks: HistoricalSkillUnlockEvidence[] = [];
+	for (const raw of branch) {
+		if (!isRecord(raw) || raw.type !== "custom") continue;
+		const data = isRecord(raw.data) ? raw.data : {};
+		if (raw.customType === GATE_OVERRIDE_ENTRY_TYPE) {
+			const reason = typeof data.reason === "string" ? legacyTokenLabel(data.reason) : "";
+			const at = typeof data.at === "number" && Number.isFinite(data.at) ? data.at : null;
+			historicalOverrides.push({
+				reason: reason || "(no reason)",
+				at,
+				...(typeof data.activatedBy === "string" ? { activatedBy: legacyTokenLabel(data.activatedBy) } : {}),
+			});
+			continue;
+		}
+		if (raw.customType === LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE) {
+			const rawSkill =
+				typeof data.skill === "string"
+					? data.skill
+					: typeof data.skillId === "string"
+						? data.skillId
+						: "(unknown)";
+			const at = typeof data.at === "number" && Number.isFinite(data.at) ? data.at : null;
+			historicalSkillUnlocks.push({ skill: legacyTokenLabel(rawSkill), at });
+		}
+	}
+	return {
+		parentEnv: {
+			name: ALLOW_CAPABILITIES_ENV,
+			present: typeof parentRaw === "string" && parentRaw.trim().length > 0,
+			entries: inspectLegacyAuthorityEnv(parentRaw, "parent-env"),
+		},
+		workerEnv: {
+			name: LEGACY_WORKER_CAPABILITIES_ENV,
+			present: typeof workerRaw === "string" && workerRaw.trim().length > 0,
+			entries: inspectLegacyAuthorityEnv(workerRaw, "worker-env"),
+		},
+		historicalOverrides,
+		historicalSkillUnlocks,
+	};
+}
+
+function suggestedLegacyRuleId(entry: LegacyAuthorityEntry): string {
+	const capability = entry.capabilityId ?? "capability";
+	return `rule:legacy-${capability.replace(/[^A-Za-z0-9._-]/g, "-")}`;
+}
+
+export function formatLegacyMigrationReport(report: LegacyMigrationReport): string {
+	const lines: string[] = [
+		"Legacy authority migration report",
+		"Legacy inputs are ignored as authorization authority; only reviewed exact user rules and protected WorkerGrant approvals apply.",
+		"",
+		`Parent environment ${report.parentEnv.name}: ${report.parentEnv.present ? "present" : "absent"}`,
+	];
+	if (report.parentEnv.entries.length === 0) lines.push("  (no entries)");
+	for (const entry of report.parentEnv.entries) {
+		if (entry.kind === "exact") {
+			lines.push(
+				`  - exact capability "${entry.capabilityId}" (ignored as authority); review and convert only the exact approved scope with /permissions convert parent-env ${entry.capabilityId} ${suggestedLegacyRuleId(entry)}`,
+			);
+		} else if (entry.kind === "wildcard") {
+			lines.push("  - wildcard \"*\" (ignored): never auto-converted; review exact capabilities and convert only approved exact entries.");
+		} else {
+			lines.push(`  - invalid entry "${entry.token}" (ignored): regexes, globs, wildcards, and unknown entries have no effect.`);
+		}
+	}
+	lines.push("", `Worker environment ${report.workerEnv.name}: ${report.workerEnv.present ? "present" : "absent"}`);
+	if (report.workerEnv.entries.length === 0) lines.push("  (no entries)");
+	for (const entry of report.workerEnv.entries) {
+		if (entry.kind === "exact") {
+			lines.push(
+				`  - exact capability "${entry.capabilityId}" (ignored as authority); worker capabilities are requests only: approve an explicit WorkerGrant prompt in the parent or launch with reviewed exact scope; no automatic conversion.`,
+			);
+		} else if (entry.kind === "wildcard") {
+			lines.push("  - wildcard \"*\" (ignored): never auto-converted; explicit narrowed WorkerGrant approval is required.");
+		} else {
+			lines.push(`  - invalid entry "${entry.token}" (ignored): regexes, globs, wildcards, and unknown entries have no effect.`);
+		}
+	}
+	lines.push("", `Historical override entries: ${report.historicalOverrides.length} (evidence only; historical entries grant no authority).`);
+	for (const entry of report.historicalOverrides.slice(-16)) {
+		lines.push(`  - override at ${entry.at ?? "unknown"}: ${entry.reason}`);
+	}
+	if (report.historicalOverrides.length > 0) {
+		lines.push("  User activation: /gate override <reason> (one-shot soft workflow/settlement gate only; authorization ceilings still apply).");
+	}
+	lines.push("", `Historical skill unlock entries: ${report.historicalSkillUnlocks.length} (evidence only; historical entries grant no authority).`);
+	for (const entry of report.historicalSkillUnlocks.slice(-16)) {
+		lines.push(`  - skill unlock at ${entry.at ?? "unknown"}: ${entry.skill}`);
+	}
+	if (report.historicalSkillUnlocks.length > 0) {
+		lines.push("  Reactivation: invoke /skill:<name> as the user or /skill-workflow resume <skill> <workflow:ID>.");
+	}
+	return redactSecrets(lines.join("\n"));
+}
 
 export const DEFAULT_USER_ONLY_SKILLS = [
 	"arena",
@@ -111,12 +348,23 @@ export interface PolicySessionOptions {
 	now?: () => number;
 	/** Shared typed registry and decision spy used by both parent and worker adapters. */
 	registry?: CapabilityRegistry;
+	/** Trusted-user narrowing of the designated plan artifact root (relative to cwd). */
+	planArtifactRoot?: string;
+	/** Structural catalog initialized for this parent/worker context (UCE-14). */
+	getStructuralCatalog?: () => StructuralCatalog | undefined;
 	onAuthorizationDecision?: (decision: AuthorizationDecision) => void;
+	/** Structured rejection/suppression log sink; never receives invocation secrets. */
+	onRejectionRecord?: (record: RejectionRecord) => void;
 	actor?: "parent" | "worker";
 	role?: string;
 	workerId?: string;
 	mode?: AuthorizationContext["mode"];
+	modeSource?: AuthorizationContext["modeSource"];
 	policyVersion?: number;
+	/** Trusted worker launch record; launch ceilings bind every worker path. */
+	trustedLaunch?: WorkerLaunchRecord;
+	/** Trusted capability ceiling for a worker context (derived from launch only). */
+	capabilityCeiling?: readonly ExactId[];
 	/** Trusted host/launch record only. Tool events never supply these identities. */
 	trustedIdentity?: {
 		runId?: string;
@@ -130,6 +378,9 @@ export interface PolicySessionOptions {
 	 */
 	remoteWorkerAuthority?: boolean;
 }
+
+type PermissionsCommandContext = Pick<ExtensionContext, "hasUI" | "ui"> &
+	Partial<Pick<ExtensionContext, "sessionManager">>;
 
 export interface PolicySession {
 	reconstruct(
@@ -147,6 +398,16 @@ export interface PolicySession {
 		ctx: Pick<ExtensionContext, "hasUI" | "ui">,
 		pi: Pick<ExtensionAPI, "appendEntry" | "sendMessage">,
 	): Promise<InputEventResult | undefined>;
+	/** User-only /mode dispatch from a trusted input source. */
+	handleModeInput(
+		event: { text?: unknown; source?: unknown },
+		ctx: Pick<ExtensionContext, "hasUI" | "ui">,
+		pi: Pick<ExtensionAPI, "appendEntry" | "sendMessage">,
+	): Promise<InputEventResult | undefined>;
+	/** Current effective execution mode and persisted exact plan artifact request. */
+	getExecutionMode(): ExecutionModeInfo;
+	/** Publish the current explicit mode state once as a bounded context delta. */
+	syncExecutionModeDelta(force?: boolean): void;
 	/** R8 + R10 (interactive/headless capability consent). */
 	evaluateCapabilities(
 		event: Record<string, unknown>,
@@ -162,10 +423,34 @@ export interface PolicySession {
 	getSkillWorkflows(): readonly SkillActivation[];
 	getSessionCapabilities(): ReadonlySet<Capability>;
 	getAuthorizationDecisions(): readonly AuthorizationDecision[];
+	getRejectionLog(): readonly RejectionRecord[];
+	getWorkerPolicyState(): {
+		policyVersion: number;
+		policyFingerprint?: ExactId;
+		catalogVersion: number;
+	};
+	applyWorkerPolicyUpdate(
+		update: WorkerPolicyUpdate,
+		launch: WorkerLaunchRecord,
+	): { ok: true; update: WorkerPolicyUpdate } | { ok: false; rejection: StructuredRejection };
+	setWorkerPolicyPause(rejection: StructuredRejection): void;
+	getWorkerPolicyStatus(): {
+		paused: boolean;
+		policyVersion: number;
+		policyFingerprint?: ExactId;
+		restrictions: readonly PermissionRule[];
+		catalogRestrictions: readonly ExactId[];
+		rejection?: StructuredRejection;
+	};
+	/** Production parent-side protected live policy synchronization for an existing worker. */
+	syncWorkerPolicy(
+		info: WorkerPolicySyncInfo,
+		ctx?: Pick<ExtensionContext, "hasUI" | "ui">,
+	): Promise<WorkerPolicyDecision>;
 	/** Reload versioned files at the public policy seam; production hooks call this automatically. */
 	reloadPolicy(): void;
 	/** User-only /permissions command handler; returns secret-redacted readable output. */
-	permissionsCommand(args: string, ctx: Pick<ExtensionContext, "hasUI" | "ui">): Promise<string>;
+	permissionsCommand(args: string, ctx: PermissionsCommandContext): Promise<string>;
 	/** Production parent-side explicit worker grant authorization over the protected RPC channel. */
 	authorizeWorkerGrant(
 		info: WorkerAuthorizationChannelInfo,
@@ -1464,6 +1749,7 @@ function analyzeShellCommand(
 	let cwd = baseCwd;
 	const targets: ShellCapabilityTarget[] = [];
 	const repos: RepoScope[] = [];
+	const carriedEnv: Record<string, string> = {};
 	const addRepo = (repo: RepoScope): void => {
 		if (!repos.some((candidate) => candidate.repoId === repo.repoId)) repos.push(repo);
 	};
@@ -1479,6 +1765,20 @@ function analyzeShellCommand(
 		const { tokens, hasSudo, env } = stripCommandWrappers(rawTokens);
 		if (tokens.length === 0) continue;
 		const cmdName = path.posix.basename((tokens[0] ?? "").replace(/\\/g, "/"));
+		const commandEnv = { ...carriedEnv, ...env };
+		if (cmdName === "export") {
+			for (const token of tokens.slice(1)) {
+				if (token.startsWith("-")) continue;
+				const eq = token.indexOf("=");
+				if (eq <= 0) continue;
+				const name = token.slice(0, eq);
+				if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) carriedEnv[name] = token.slice(eq + 1);
+			}
+		} else if (cmdName === "unset") {
+			for (const token of tokens.slice(1)) {
+				if (!token.startsWith("-")) delete carriedEnv[token];
+			}
+		}
 		if (cmdName === "cd" || cmdName === "pushd") {
 			const target = shellCdTarget(tokens);
 			if (target) cwd = resolveShellPathToken(target, cwd);
@@ -1499,7 +1799,7 @@ function analyzeShellCommand(
 			segmentRepo = resolveRepo(parsed.cwd, Object.keys(selection).length > 0 ? selection : undefined);
 			gitSubcommand = parsed.subcommand;
 		} else if (cmdName === "gh") {
-			const envRepo = env.GH_REPO?.trim();
+			const envRepo = commandEnv.GH_REPO?.trim();
 			const remote = extractGhRepository(tokens) ?? (envRepo ? envRepo : null);
 			segmentRepo = remote ? remoteRepoScope(remote) : resolveRepo(cwd);
 		} else {
@@ -1580,18 +1880,315 @@ function findPolicyMutationInCommand(
 	return null;
 }
 
+const CREDENTIAL_FILE_NAMES = new Set([
+	"auth.json",
+	"mcp-auth.json",
+	"credentials",
+	"credentials.json",
+	"secrets",
+	"secrets.json",
+	"secret.json",
+	"token",
+	"token.json",
+	".netrc",
+	".git-credentials",
+	"id_rsa",
+	"id_ed25519",
+]);
+
+function isCredentialStorePath(raw: string): boolean {
+	const cleaned = raw.trim().replace(/^["']+|["']+$/g, "");
+	if (!cleaned) return false;
+	// Match the installed SDK's path aliases (`@`, `~`, `file://`, unicode spaces)
+	// before testing the basename/pattern so an alias cannot hide a credential file.
+	const normalized = normalizeUserPath(cleaned).replace(/\\/g, "/");
+	if (!normalized) return false;
+	const lower = normalized.toLowerCase();
+	const base = path.posix.basename(lower);
+	if (CREDENTIAL_FILE_NAMES.has(base)) return true;
+	if (base === ".env" || base.startsWith(".env.")) return true;
+	if (/(?:^|\/)\.(?:ssh|aws|gnupg)(?:\/|$)/u.test(lower)) return true;
+	if (lower.includes("/.pi/agent/") && /(?:auth|credential|token|secret)/u.test(base)) return true;
+	return false;
+}
+
+function isCredentialEnvName(name: string): boolean {
+	return /(?:^|_)(?:api_?key|key|token|secret|password|passwd|auth(?:_token)?|credentials?)(?:_|$)/iu.test(name.trim());
+}
+
+function detectShellCredentialAccess(command: string, depth = 0): string | undefined {
+	if (!command || depth > 5) return undefined;
+	for (const segment of splitCommandSegments(command)) {
+		const rawTokens = tokenizeShellSegment(segment);
+		if (rawTokens.length === 0) continue;
+		const { tokens } = stripCommandWrappers(rawTokens);
+		if (tokens.length === 0) continue;
+		for (const token of [...rawTokens, ...tokens]) {
+			for (const piece of token.split(/[<>]+/u)) {
+				const cleaned = stripShellTokenDelimiters(piece);
+				if (isCredentialStorePath(cleaned)) return "credential-store:file";
+			}
+		}
+		const cmdName = path.posix.basename((tokens[0] ?? "").replace(/\\/g, "/"));
+		if (cmdName === "printenv") {
+			const vars = tokens.slice(1).filter((token) => !token.startsWith("-"));
+			if (vars.length === 0 || vars.some(isCredentialEnvName)) return "credential-store:environment";
+		}
+		if (
+			(cmdName === "echo" || cmdName === "printf") &&
+			tokens.some((token) => /\$(?:\{)?[A-Za-z_][A-Za-z0-9_]*(?:\})?/u.test(token) && isCredentialEnvName(token.replace(/[${}]/gu, "")))
+		) {
+			return "credential-store:environment";
+		}
+		const inner = extractShellWrapperInnerCommand(tokens);
+		if (inner) {
+			const nested = detectShellCredentialAccess(inner, depth + 1);
+			if (nested) return nested;
+		}
+	}
+	return undefined;
+}
+
+function detectCredentialStoreAccess(toolName: string, input: unknown, cwd: string): string | undefined {
+	if (!isRecord(input)) return undefined;
+	if (["read", "write", "edit", "grep", "find", "glob", "ls"].includes(toolName)) {
+		for (const candidate of collectPathStrings(input)) {
+			if (isCredentialStorePath(candidate)) return "credential-store:file";
+		}
+		for (const key of toolName === "find" || toolName === "glob" ? ["glob", "pattern"] : ["glob"]) {
+			const pattern = typeof input[key] === "string" ? input[key] : "";
+			if (pattern && isCredentialStorePath(pattern)) return "credential-store:file";
+		}
+		return undefined;
+	}
+	if (toolName === "bash" || toolName === "powershell") {
+		const command = typeof input.command === "string" ? input.command : "";
+		if (!command) return undefined;
+		if (isCredentialStorePath(command)) return "credential-store:file";
+		const access = detectShellCredentialAccess(command);
+		if (access) return access;
+	}
+	return undefined;
+}
+
+const READ_ONLY_ROLE_IDS = new Set(["explore", "research", "oracle", "reviewer", "security-reviewer"]);
+const READ_ONLY_ROLE_TOOL_IDS = new Set([
+	"read",
+	"grep",
+	"find",
+	"ls",
+	"bash",
+	"powershell",
+	"codemode",
+	"orchestrator_worklog",
+]);
+const ROLE_CEILING_RANK: Readonly<Record<string, number>> = {
+	"read-only": 0,
+	ordinary: 1,
+	sensitive: 2,
+};
+
+function normalizedRoleName(role: string): string {
+	return role.trim().toLowerCase();
+}
+
+function isReadOnlyRoleName(role: string): boolean {
+	return READ_ONLY_ROLE_IDS.has(normalizedRoleName(role));
+}
+
+function roleProfileCeilingName(role: string): "read-only" | "ordinary" | "sensitive" {
+	const normalized = normalizedRoleName(role);
+	if (READ_ONLY_ROLE_IDS.has(normalized)) return "read-only";
+	if (normalized === "coder" || normalized === "parent") return "sensitive";
+	return "ordinary";
+}
+
+function roleCeilingRank(role: string): number {
+	return ROLE_CEILING_RANK[roleProfileCeilingName(role)] ?? 0;
+}
+
+const READ_ONLY_ROLE_SHELL_COMMANDS = new Set([
+	"ls",
+	"pwd",
+	"stat",
+	"wc",
+	"date",
+	"cat",
+	"head",
+	"tail",
+	"nl",
+	"grep",
+	"egrep",
+	"fgrep",
+	"rg",
+	"find",
+	"fd",
+	"tree",
+	"file",
+	"du",
+	"df",
+	"readlink",
+	"realpath",
+	"basename",
+	"dirname",
+	"printf",
+	"echo",
+	"true",
+	"false",
+	"test",
+	"which",
+	"type",
+	"sort",
+	"uniq",
+	"cut",
+	"tr",
+	"git",
+	"gh",
+]);
+const READ_ONLY_ROLE_GIT_READ_SUBCOMMANDS = new Set([
+	"status",
+	"diff",
+	"log",
+	"show",
+	"grep",
+	"rev-parse",
+	"cat-file",
+	"describe",
+	"name-rev",
+	"merge-base",
+	"ls-files",
+	"shortlog",
+	"blame",
+	"branch",
+	"tag",
+	"remote",
+	"config",
+	"worktree",
+]);
+
+function hasUnquotedShellRedirectOrSubstitution(command: string): boolean {
+	let inSingle = false;
+	let inDouble = false;
+	let escaped = false;
+	for (let index = 0; index < command.length; index += 1) {
+		const ch = command[index]!;
+		const next = command[index + 1];
+		if (escaped) {
+			escaped = false;
+			continue;
+		}
+		if (inSingle) {
+			if (ch === "'") inSingle = false;
+			continue;
+		}
+		if (inDouble) {
+			if (ch === "\\") escaped = true;
+			else if (ch === '"') inDouble = false;
+			else if (ch === "`" || (ch === "$" && next === "(")) return true;
+			continue;
+		}
+		if (ch === "\\") {
+			escaped = true;
+			continue;
+		}
+		if (ch === "'") {
+			inSingle = true;
+			continue;
+		}
+		if (ch === '"') {
+			inDouble = true;
+			continue;
+		}
+		if (ch === ">" || ch === "<" || ch === "`" || (ch === "$" && next === "(")) return true;
+	}
+	return false;
+}
+
+/** Read-only role shell ceiling: allow only simple read-only inspection commands. */
+function isReadOnlyRoleShellCommandAllowed(command: string, toolId: string): boolean {
+	if (typeof command !== "string" || !command.trim()) return false;
+	if (hasUnquotedShellRedirectOrSubstitution(command)) return false;
+	const normalizedTool = toolId.trim().toLowerCase();
+	if (normalizedTool === "powershell") {
+		return /^\s*(?:Get|Select|Measure|Test|Compare|Format|Sort|Where|Group)-[A-Za-z0-9_]+\b[^|;&<>`]*$/u.test(command);
+	}
+	for (const segment of splitCommandSegments(command)) {
+		const rawTokens = tokenizeShellSegment(segment);
+		if (rawTokens.length === 0) continue;
+		const { tokens, hasSudo } = stripCommandWrappers(rawTokens);
+		if (hasSudo || tokens.length === 0) return false;
+		const base = path.posix.basename(tokens[0]!.replace(/\\/g, "/"));
+		if (!READ_ONLY_ROLE_SHELL_COMMANDS.has(base)) return false;
+		const args = tokens.slice(1);
+		if (base === "find") {
+			if (
+				args.some((arg) =>
+					["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"].some(
+						(flag) => arg === flag || arg.startsWith(`${flag}=`),
+					),
+				)
+			) {
+				return false;
+			}
+		}
+		if (base === "sort") {
+			if (args.some((arg) => arg === "-o" || arg.startsWith("-o") || arg.startsWith("--output") || arg === "-T" || arg.startsWith("--compress-program"))) return false;
+		}
+		if (base === "date") {
+			if (args.some((arg) => arg === "-s" || arg.startsWith("-s") || arg.startsWith("--set") || /^\+?\d{8,}$/u.test(arg))) return false;
+		}
+		if (base === "uniq") {
+			if (args.filter((arg) => !arg.startsWith("-")).length > 1) return false;
+		}
+		if (base === "git") {
+			const subcommand = extractGitSubcommand(tokens);
+			if (!subcommand || !READ_ONLY_ROLE_GIT_READ_SUBCOMMANDS.has(subcommand)) return false;
+			const subIndex = tokens.indexOf(subcommand, 1);
+			const rest = subIndex >= 0 ? tokens.slice(subIndex + 1) : args;
+			if (subcommand === "branch" || subcommand === "tag") {
+				for (const arg of rest) {
+					if (arg.startsWith("-")) {
+						if (["-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy", "--create"].some((flag) => arg === flag || arg.startsWith(`${flag}=`) || (flag.startsWith("-") && !flag.startsWith("--") && arg.startsWith(flag) && arg.length > 2))) return false;
+					}
+					if (!arg.startsWith("-")) return false;
+				}
+			}
+			if (subcommand === "remote") {
+				if (rest.some((arg) => !arg.startsWith("-") && arg !== "show" && arg !== "get-url")) return false;
+			}
+			if (subcommand === "config") {
+				if (!rest.some((arg) => ["--get", "--get-all", "--list", "-l", "--show-origin"].includes(arg))) return false;
+			}
+			if (subcommand === "worktree") {
+				if (rest[0] !== undefined && rest[0] !== "list" && !rest[0].startsWith("-")) return false;
+			}
+		}
+		if (base === "gh") {
+			if (isGhWrite(tokens)) return false;
+			const group = args[0];
+			if (!group || ["auth", "config", "extension", "alias"].includes(group)) return false;
+		}
+	}
+	return true;
+}
+
 export function createPolicySession(options: PolicySessionOptions = {}): PolicySession {
 	const registry = options.registry ?? createCapabilityRegistry();
+	const trustedLaunch = options.trustedLaunch;
 	const actor =
 		options.actor ??
-		(process.env.PI_SUBAGENT_CHILD === "1" || process.env.PI_TMUX_SUBAGENT_CHILD === "1" ? "worker" : "parent");
+		(trustedLaunch
+			? "worker"
+			: process.env.PI_SUBAGENT_CHILD === "1" || process.env.PI_TMUX_SUBAGENT_CHILD === "1"
+				? "worker"
+				: "parent");
 	const role = policyId(
 		"role",
-		options.role ?? (actor === "worker" ? process.env.PI_SUBAGENT_ROLE || "coder" : "parent"),
+		options.role ?? trustedLaunch?.role ?? (actor === "worker" ? process.env.PI_SUBAGENT_ROLE || "coder" : "parent"),
 	);
-	let runId = policyId("run", options.trustedIdentity?.runId ?? `run:${actor}`);
-	let taskId = policyId("task", options.trustedIdentity?.taskId ?? `task:${actor}`);
-	let parentSessionId = options.trustedIdentity?.parentSessionId;
+	let runId = policyId("run", options.trustedIdentity?.runId ?? trustedLaunch?.runId ?? `run:${actor}`);
+	let taskId = policyId("task", options.trustedIdentity?.taskId ?? trustedLaunch?.taskId ?? `task:${actor}`);
+	let parentSessionId = options.trustedIdentity?.parentSessionId ?? trustedLaunch?.parentSessionId;
 	let userOnlySkills = discoverUserOnlySkills();
 	const workflows = new SkillWorkflowStore({
 		...(options.createSkillWorkflowId ? { createWorkflowId: options.createSkillWorkflowId } : {}),
@@ -1629,6 +2226,96 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	>();
 	const blockedEvents = new WeakSet<object>();
 	const invocations = new WeakMap<object, { input: unknown; valid: boolean; frozen: boolean }>();
+	const rejections = createRejectionSuppressor({
+		...(options.now ? { now: options.now } : {}),
+		...(options.onRejectionRecord ? { onRecord: options.onRejectionRecord } : {}),
+	});
+	let livePolicyVersion: number | undefined;
+	let livePolicyFingerprint: ExactId | undefined;
+	let liveRestrictions: PermissionRule[] = [];
+	let workerPolicyPause: StructuredRejection | undefined;
+	let lastLegacyWarningSignature = "";
+	let workerPolicyMetadata: {
+		mode?: AuthorizationContext["mode"];
+		modeSource?: AuthorizationContext["modeSource"];
+		role?: ExactId;
+		skillState?: WorkerPolicyUpdate["skillState"];
+		catalogVersion?: number;
+		catalogRestrictions?: readonly ExactId[];
+	} = {};
+	const configuredPlanArtifactRootCheck = normalizePlanArtifactRoot(options.planArtifactRoot);
+	const configuredPlanArtifactRoot = configuredPlanArtifactRootCheck.ok
+		? configuredPlanArtifactRootCheck.root
+		: DEFAULT_PLAN_ARTIFACT_ROOT;
+	let executionMode: AuthorizationContext["mode"] =
+		options.mode !== undefined && isExecutionMode(options.mode) ? options.mode : "auto";
+	let executionModeSource: AuthorizationContext["modeSource"] = options.modeSource ?? "none";
+	let requestedPlanArtifacts: string[] = [];
+	let executionModeRevision = 0;
+	let executionModeUpdatedAt = 0;
+	let lastEmittedExecutionModeSignature = "";
+	const effectiveExecutionMode = (): AuthorizationContext["mode"] =>
+		actor === "worker" && workerPolicyMetadata.mode !== undefined
+			? workerPolicyMetadata.mode
+			: executionMode;
+	const effectiveRole = (): ExactId =>
+		actor === "worker" && workerPolicyMetadata.role !== undefined ? workerPolicyMetadata.role : role;
+	const effectiveExecutionModeSource = (): AuthorizationContext["modeSource"] => {
+		if (actor === "worker" && workerPolicyMetadata.mode !== undefined) {
+			return (
+				workerPolicyMetadata.modeSource ??
+				(workerPolicyMetadata.mode === "review" || workerPolicyMetadata.mode === "plan"
+					? "explicit"
+					: executionModeSource)
+			);
+		}
+		return executionModeSource;
+	};
+	const executionModeInfo = (): ExecutionModeInfo => ({
+		mode: effectiveExecutionMode(),
+		modeSource: effectiveExecutionModeSource(),
+		planArtifactRoot: configuredPlanArtifactRoot,
+		requestedPlanArtifacts: actor === "worker" ? [] : [...requestedPlanArtifacts],
+		revision: executionModeRevision,
+	});
+	let lastPolicyStateSignature = "";
+	let policyStateRevision = 0;
+	const policyStateSignature = (): string =>
+		JSON.stringify({
+			sessionRules: [...sessionRules]
+				.sort((left, right) => left.id.localeCompare(right.id))
+				.map((rule) => rule),
+			workflows: workflows
+				.getSkillWorkflows()
+				.map((entry) => [entry.skillId, entry.workflowId, entry.state]),
+			mode: effectiveExecutionMode(),
+			modeSource: effectiveExecutionModeSource(),
+			planArtifactRoot: configuredPlanArtifactRoot,
+			requestedPlanArtifacts: actor === "worker" ? [] : requestedPlanArtifacts,
+			modeRevision: executionModeRevision,
+			role: effectiveRole(),
+			catalogVersion: registry.catalogVersion,
+		});
+	const refreshPolicyStateRevision = (): void => {
+		if (options.policyVersion !== undefined) return;
+		const signature = policyStateSignature();
+		if (!lastPolicyStateSignature) {
+			lastPolicyStateSignature = signature;
+			return;
+		}
+		if (signature !== lastPolicyStateSignature) {
+			lastPolicyStateSignature = signature;
+			policyStateRevision += 1;
+		}
+	};
+	const currentPolicyVersion = (): number => {
+		if (livePolicyVersion !== undefined) return livePolicyVersion;
+		refreshPolicyStateRevision();
+		const base = options.policyVersion ?? policyLoader?.snapshot.version ?? fallbackPolicyVersion;
+		return base + (options.policyVersion === undefined ? policyStateRevision : 0);
+	};
+	const currentCatalogVersion = (): number =>
+		options.getStructuralCatalog?.()?.structureVersion ?? registry.catalogVersion;
 
 	const register = (
 		operation: string,
@@ -1670,6 +2357,9 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	const activePolicyFiles = (): string[] => {
 		const paths = [...policyFilePaths];
 		for (const loader of extraRepoLoaders.values()) paths.push(...loader.snapshot.filePaths);
+		if (actor === "worker" && trustedLaunch?.parentSessionPolicyFile) {
+			paths.push(trustedLaunch.parentSessionPolicyFile);
+		}
 		return [...new Set(paths)];
 	};
 	const prepareRepoScope = (context: RepoPolicyContext): RepoScope => {
@@ -1718,12 +2408,234 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	const engine: AuthorizationEngine = createAuthorizationEngine(registry, {
 		onDecision: options.onAuthorizationDecision,
 		getTrustedRules: (context) => {
-			const rules = [...loadedFileRules, ...sessionRules];
+			const rules = [...loadedFileRules, ...liveRestrictions, ...sessionRules];
 			if (context.repoId !== repoId) {
 				const extra = extraRepoLoaders.get(context.repoId);
 				if (extra) rules.push(...extra.snapshot.rules);
 			}
 			return rules;
+		},
+		getTrustedIntegrations: () =>
+			(policyLoader?.snapshot.trustedIntegrations ?? []).map((entry) => ({
+				integrationId: entry.integrationId,
+				source: `user:${entry.source}`,
+			})),
+		getExecutionModePolicy: () => ({
+			cwd: sessionCwd ?? process.cwd(),
+			planArtifactRoot: configuredPlanArtifactRoot,
+			requestedPlanArtifacts: actor === "worker" ? [] : [...requestedPlanArtifacts],
+		}),
+		getTrustedCeilings: (context, details) => {
+			const ceilings: {
+				ruleId: string;
+				code: string;
+				source: "permission" | "role" | "mode" | "workflow" | "integration" | "host" | "worker";
+				decidedBy: "session" | "repo" | "global" | "default" | "integration";
+				retryable?: boolean;
+				remedy: string;
+				equivalenceKey?: string;
+			}[] = [];
+			if (isReadOnlyRoleName(context.role)) {
+				const normalized = normalizedRoleName(context.role);
+				const toolId = context.toolId.trim().toLowerCase();
+				const toolAllowed = READ_ONLY_ROLE_TOOL_IDS.has(toolId);
+				const shellTool = toolId === "bash" || toolId === "powershell";
+				const shellCommand =
+					isRecord(details.input) && typeof details.input.command === "string"
+						? details.input.command
+						: "";
+				// Trusted launch/explicit role profiles keep the read-only shell ceiling; the
+				// legacy child-env role path retains its documented unrestricted bash contract.
+				const enforceReadOnlyShellCeiling =
+					shellTool &&
+					(trustedLaunch !== undefined ||
+						options.role !== undefined ||
+						workerPolicyMetadata.role !== undefined);
+				const shellAllowed =
+					!enforceReadOnlyShellCeiling || isReadOnlyRoleShellCommandAllowed(shellCommand, toolId);
+				if (details.operationClass !== "ordinary" || !toolAllowed || !shellAllowed) {
+					ceilings.push({
+						ruleId: `role:read-only:${normalized}`,
+						code: "role-denied",
+						source: "role",
+						decidedBy: "default",
+						retryable: false,
+						remedy: `Role ${normalized} has a read-only ceiling and cannot execute ${details.operationClass} operation ${redactSecrets(details.operation)} with tool ${context.toolId}. Choose a role whose ceiling permits the exact operation.`,
+						equivalenceKey: `role:read-only:${normalized}:v1`,
+					});
+				}
+			}
+			const activeLaunch = trustedLaunch;
+			const capabilityCeiling = options.capabilityCeiling ?? activeLaunch?.capabilityCeiling;
+			if (context.actor === "worker" && capabilityCeiling !== undefined) {
+				for (const capability of details.capabilities) {
+					if (capabilityCeiling.includes(capability)) continue;
+					ceilings.push({
+						ruleId: `worker:capability-ceiling:${capability}`,
+						code: "worker-capability-denied",
+						source: "worker",
+						decidedBy: "default",
+						retryable: false,
+						remedy: `Worker launch excludes capability ${capability}; ask the user to approve a worker grant or launch that names the exact capability.`,
+						equivalenceKey: `worker:capability-ceiling:${capability}:v1`,
+					});
+				}
+			}
+			if (activeLaunch && context.actor === "worker") {
+				if (!activeLaunch.tools.includes(context.toolId)) {
+					ceilings.push({
+						ruleId: `worker:tool-ceiling:${context.toolId}`,
+						code: "worker-loadout-denied",
+						source: "worker",
+						decidedBy: "default",
+						retryable: false,
+						remedy: `Worker launch loadout excludes tool ${context.toolId}; runtime parameters cannot widen it. Relaunch with an exact user-approved tool ceiling.`,
+						equivalenceKey: `worker:tool-ceiling:${context.toolId}:v1`,
+					});
+				}
+				if (!activeLaunch.integrations.includes(context.integrationId)) {
+					ceilings.push({
+						ruleId: `worker:integration-ceiling:${context.integrationId}`,
+						code: "worker-integration-denied",
+						source: "worker",
+						decidedBy: "default",
+						retryable: false,
+						remedy: `Worker launch excludes integration ${context.integrationId}; runtime parameters cannot widen it. Relaunch with an exact user-approved integration ceiling.`,
+						equivalenceKey: `worker:integration-ceiling:${context.integrationId}:v1`,
+					});
+				}
+				if (context.repoId !== activeLaunch.repoId) {
+					ceilings.push({
+						ruleId: `worker:repo-binding:${activeLaunch.repoId}`,
+						code: "worker-repo-mismatch",
+						source: "worker",
+						decidedBy: "default",
+						retryable: false,
+						remedy: `Worker authorization is bound to launch repository ${activeLaunch.repoId}; runtime parameters cannot switch repositories.`,
+						equivalenceKey: "worker:repo-binding:v1",
+					});
+				}
+				if (
+					context.runId !== activeLaunch.runId ||
+					context.taskId !== activeLaunch.taskId ||
+					(context.parentSessionId !== undefined && context.parentSessionId !== activeLaunch.parentSessionId)
+				) {
+					ceilings.push({
+						ruleId: "worker:launch-identity",
+						code: "worker-launch-mismatch",
+						source: "worker",
+						decidedBy: "default",
+						retryable: false,
+						remedy: "Worker authorization identity does not match its trusted launch record; runtime parameters cannot change run, task, or parent session binding.",
+						equivalenceKey: "worker:launch-identity:v1",
+					});
+				}
+				if (context.toolId === "subagent" && isRecord(details.input)) {
+					const delegationItems: Record<string, unknown>[] = [];
+					if (Array.isArray(details.input.tasks)) {
+						for (const item of details.input.tasks) {
+							if (isRecord(item)) delegationItems.push(item);
+						}
+					} else {
+						delegationItems.push(details.input);
+					}
+					for (const item of delegationItems) {
+						if (Array.isArray(item.capabilities)) {
+							for (const rawCapability of item.capabilities) {
+								if (typeof rawCapability !== "string" || !isCanonicalExactId(rawCapability)) continue;
+								if (activeLaunch.capabilityCeiling.includes(rawCapability)) continue;
+								ceilings.push({
+									ruleId: `worker:delegation:capability:${rawCapability}`,
+									code: "worker-delegation-denied",
+									source: "worker",
+									decidedBy: "default",
+									retryable: false,
+									remedy: `Nested delegation cannot request capability ${rawCapability} beyond the worker launch ceiling [${activeLaunch.capabilityCeiling.join(", ") || "none"}].`,
+									equivalenceKey: `worker:delegation:capability:${rawCapability}:v1`,
+								});
+							}
+						}
+						if (Array.isArray(item.tools)) {
+							for (const rawTool of item.tools) {
+								if (typeof rawTool !== "string") continue;
+								const tool = rawTool.replace(/^[+-]/u, "").trim();
+								if (!tool || !isCanonicalExactId(tool)) continue;
+								if (activeLaunch.tools.includes(tool)) continue;
+								ceilings.push({
+									ruleId: `worker:delegation:tool:${tool}`,
+									code: "worker-delegation-denied",
+									source: "worker",
+									decidedBy: "default",
+									retryable: false,
+									remedy: `Nested delegation cannot request tool ${tool} beyond the worker launch loadout [${activeLaunch.tools.join(", ") || "none"}].`,
+									equivalenceKey: `worker:delegation:tool:${tool}:v1`,
+								});
+							}
+						}
+						if (typeof item.role === "string" && item.role.trim()) {
+							const requestedRole = normalizedRoleName(item.role);
+							if (roleCeilingRank(requestedRole) > roleCeilingRank(context.role)) {
+								ceilings.push({
+									ruleId: `worker:delegation:role:${requestedRole}`,
+									code: "role-denied",
+									source: "role",
+									decidedBy: "default",
+									retryable: false,
+									remedy: `Nested delegation cannot request role ${requestedRole} above the worker role ceiling ${roleProfileCeilingName(context.role)}.`,
+									equivalenceKey: `worker:delegation:role:${requestedRole}:v1`,
+								});
+							}
+						}
+					}
+				}
+			}
+			if (context.actor === "worker" && workerPolicyPause) {
+				ceilings.push({
+					ruleId: `worker-policy:${workerPolicyPause.code}`,
+					code: workerPolicyPause.code,
+					source: workerPolicyPause.source,
+					decidedBy: workerPolicyPause.decidedBy,
+					retryable: false,
+					remedy: workerPolicyPause.remedy,
+					equivalenceKey: workerPolicyPause.equivalenceKey,
+				});
+			}
+			if (context.actor === "worker" && workerPolicyMetadata.catalogRestrictions?.length) {
+				const restricted = workerPolicyMetadata.catalogRestrictions;
+				const matched = restricted.find(
+					(id) => id === context.toolId || id === context.integrationId,
+				);
+				if (matched) {
+					ceilings.push({
+						ruleId: `worker:catalog-restriction:${matched}`,
+						code: "worker-catalog-denied",
+						source: "worker",
+						decidedBy: "default",
+						retryable: false,
+						remedy: `Worker policy restricts catalog entry ${matched}; apply a valid updated worker policy that names the exact permitted scope before retrying.`,
+						equivalenceKey: `worker:catalog-restriction:${matched}:v1`,
+					});
+				}
+			}
+			const structuralCatalog = options.getStructuralCatalog?.();
+			if (structuralCatalog) {
+				const structural = resolveStructuralRequest(structuralCatalog, {
+					toolId: context.toolId,
+					integrationId: context.integrationId,
+				});
+				if (structural.known && !structural.allowed && structural.rejection) {
+					ceilings.push({
+						ruleId: structural.rejection.ruleId,
+						code: structural.rejection.code,
+						source: structural.rejection.source,
+						decidedBy: structural.rejection.decidedBy,
+						retryable: false,
+						remedy: structural.rejection.remedy,
+						equivalenceKey: structural.rejection.equivalenceKey,
+					});
+				}
+			}
+			return ceilings;
 		},
 		getPolicyFailures: (context) => {
 			const failures = [
@@ -1798,6 +2710,71 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		}
 	};
 
+	const legacyWorkerEntriesMatchLaunch = (entries: readonly LegacyAuthorityEntry[]): boolean => {
+		if (!trustedLaunch) return false;
+		if (entries.some((entry) => entry.kind !== "exact" || !entry.capabilityId)) return false;
+		const values = [...new Set(entries.map((entry) => entry.capabilityId!))].sort();
+		const ceiling = [...new Set(trustedLaunch.capabilityCeiling)].sort();
+		return values.length === ceiling.length && values.every((value, index) => value === ceiling[index]);
+	};
+
+	const warnLegacyInputs = (branch: readonly unknown[]): void => {
+		const parentRaw = options.getAllowCapabilitiesEnv?.() ?? process.env[ALLOW_CAPABILITIES_ENV];
+		const parentEntries = inspectLegacyAuthorityEnv(parentRaw, "parent-env");
+		const optionEntries: LegacyAuthorityEntry[] = options.allowedCapabilities
+			? [...options.allowedCapabilities]
+					.filter((capability): capability is Capability =>
+						(ALL_CAPABILITIES as readonly string[]).includes(capability),
+					)
+					.sort()
+					.map((capabilityId) => ({
+						source: "allowed-capabilities" as const,
+						token: capabilityId,
+						kind: "exact" as const,
+						capabilityId,
+						convertible: false,
+					}))
+			: [];
+		const workerEntries = inspectLegacyAuthorityEnv(
+			process.env[LEGACY_WORKER_CAPABILITIES_ENV],
+			"worker-env",
+		);
+		const workerWarnings = legacyWorkerEntriesMatchLaunch(workerEntries) ? [] : workerEntries;
+		const history = buildLegacyMigrationReport({ env: {}, branch });
+		const signature = JSON.stringify({
+			parent: parentEntries.map((entry) => [entry.kind, entry.capabilityId ?? entry.token]),
+			option: optionEntries.map((entry) => entry.capabilityId),
+			worker: workerWarnings.map((entry) => [entry.kind, entry.capabilityId ?? entry.token]),
+			overrides: history.historicalOverrides.length,
+			unlocks: history.historicalSkillUnlocks.length,
+		});
+		if (signature === lastLegacyWarningSignature) return;
+		lastLegacyWarningSignature = signature;
+		if (parentEntries.length > 0) {
+			warnPolicy(
+				`Legacy ${ALLOW_CAPABILITIES_ENV} entries are deprecated and ignored as authority (${legacyEntryLabels(parentEntries)}). Review /permissions migration and convert only exact reviewed entries with /permissions convert parent-env <capability> <rule:ID>; wildcard "*" is never auto-converted.`,
+			);
+		}
+		if (optionEntries.length > 0) {
+			warnPolicy(
+				`Legacy allowedCapabilities option entries are deprecated and ignored as authority (${legacyEntryLabels(optionEntries)}). Use /permissions migration and reviewed exact rules; no wildcard or automatic conversion is accepted.`,
+			);
+		}
+		if (workerWarnings.length > 0) {
+			warnPolicy(
+				`Legacy ${LEGACY_WORKER_CAPABILITIES_ENV} entries are deprecated and ignored as authority (${legacyEntryLabels(workerWarnings)}). Worker capabilities are requests only: approve an explicit WorkerGrant prompt in the parent or review /permissions migration; wildcard "*" is never auto-converted.`,
+			);
+		}
+		if (
+			history.historicalOverrides.length > 0 ||
+			history.historicalSkillUnlocks.length > 0
+		) {
+			warnPolicy(
+				`Legacy override and skill-unlock entries found in session history (${history.historicalOverrides.length} override, ${history.historicalSkillUnlocks.length} skill unlock) are audit evidence only and grant no authority. Review /permissions migration; explicit user activation is /gate override <reason> or /skill:<name>.`,
+			);
+		}
+	};
+
 	const rebuildSessionCapabilities = (): void => {
 		sessionCapabilities.clear();
 		for (const rule of sessionRules) {
@@ -1830,15 +2807,17 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		try {
 			const trustedSessionId = ctx.sessionManager?.getSessionId?.() || "session:unknown";
 			sessionId = policyId("session", trustedSessionId);
-			parentSessionId = options.trustedIdentity?.parentSessionId ?? trustedSessionId;
-			runId = policyId("run", options.trustedIdentity?.runId ?? trustedSessionId);
-			taskId = policyId("task", options.trustedIdentity?.taskId ?? trustedSessionId);
+			parentSessionId =
+				options.trustedIdentity?.parentSessionId ?? trustedLaunch?.parentSessionId ?? trustedSessionId;
+			runId = policyId("run", options.trustedIdentity?.runId ?? trustedLaunch?.runId ?? trustedSessionId);
+			taskId = policyId("task", options.trustedIdentity?.taskId ?? trustedLaunch?.taskId ?? trustedSessionId);
 			sessionFile = ctx.sessionManager?.getSessionFile?.();
 		} catch {
 				sessionId = policyId("session", "session:unknown");
-				parentSessionId = options.trustedIdentity?.parentSessionId ?? "session:unknown";
-				runId = policyId("run", options.trustedIdentity?.runId ?? "session:unknown");
-				taskId = policyId("task", options.trustedIdentity?.taskId ?? "session:unknown");
+				parentSessionId =
+					options.trustedIdentity?.parentSessionId ?? trustedLaunch?.parentSessionId ?? "session:unknown";
+				runId = policyId("run", options.trustedIdentity?.runId ?? trustedLaunch?.runId ?? "session:unknown");
+				taskId = policyId("task", options.trustedIdentity?.taskId ?? trustedLaunch?.taskId ?? "session:unknown");
 		}
 		sessionPolicyPath = sessionFile ? sessionPolicyFile(sessionFile) : undefined;
 		repoPolicyPath = path.join(cwd, ".pi", "permissions.json");
@@ -1890,6 +2869,38 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			branch = [];
 		}
 		workflows.reconstruct(branch);
+		warnLegacyInputs(branch);
+		if (actor === "parent") {
+			let restored: ExecutionModeState | undefined;
+			for (let index = branch.length - 1; index >= 0; index -= 1) {
+				const entry = branch[index] as Record<string, unknown> | undefined;
+				if (!entry || entry.type !== "custom" || entry.customType !== EXECUTION_MODE_ENTRY_TYPE) continue;
+				restored = normalizeExecutionModeRecord(entry.data);
+				if (restored) break;
+			}
+			if (restored) {
+				executionMode = restored.mode;
+				executionModeSource = "explicit";
+				executionModeRevision = restored.revision;
+				executionModeUpdatedAt = restored.updatedAt;
+				requestedPlanArtifacts = [];
+				if (restored.mode === "plan") {
+					for (const rawArtifact of restored.requestedPlanArtifacts) {
+						const resolved = resolvePlanArtifactRequest(rawArtifact, cwd, configuredPlanArtifactRoot);
+						if (resolved.ok) requestedPlanArtifacts.push(resolved.artifact.relativePath);
+					}
+					requestedPlanArtifacts = [...new Set(requestedPlanArtifacts)].sort();
+				}
+			} else {
+				executionMode = options.mode !== undefined && isExecutionMode(options.mode) ? options.mode : "auto";
+				executionModeSource = options.modeSource ?? "none";
+				requestedPlanArtifacts = [];
+				executionModeRevision = 0;
+				executionModeUpdatedAt = 0;
+			}
+		}
+		lastEmittedExecutionModeSignature = "";
+		ctx.ui?.setStatus?.("orchestrator-mode", `mode: ${effectiveExecutionMode()}`);
 		if (previousSessionId !== sessionId) {
 			sessionRules.length = 0;
 			emittedSessionGrantScopes.clear();
@@ -1971,6 +2982,14 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		pi: Pick<ExtensionAPI, "appendEntry" | "sendMessage">,
 	): InputEventResult | undefined => {
 		const text = typeof event.text === "string" ? event.text : "";
+		if (/^\/mode(?=\s|$)/u.test(text.trim())) {
+			if (!isExplicitSkillUserSource(event.source)) {
+				sendWorkflowMessage(pi, "Mode commands are user-only; agents cannot change execution mode or ceilings.");
+			}
+			// Never let `/mode` continue as a model prompt; user dispatch is handled
+			// by handleModeInput through the trusted input event source.
+			return { action: "handled" };
+		}
 		if (/^\/permissions(?=\s|$)/u.test(text.trim())) {
 			if (!isExplicitSkillUserSource(event.source)) {
 				sendWorkflowMessage(pi, "Permissions commands are user-only; agents cannot grant, restrict, reset, or explain around authority.");
@@ -2020,7 +3039,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 
 	const handlePermissionsInput = async (
 		event: { text?: unknown; source?: unknown },
-		ctx: Pick<ExtensionContext, "hasUI" | "ui">,
+		ctx: PermissionsCommandContext,
 		pi: Pick<ExtensionAPI, "appendEntry" | "sendMessage">,
 	): Promise<InputEventResult | undefined> => {
 		const text = typeof event.text === "string" ? event.text.trim() : "";
@@ -2051,6 +3070,115 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		return { action: "handled" };
 	};
 
+	const syncExecutionModeDelta = (force = false): void => {
+		const info = executionModeInfo();
+		if (info.modeSource !== "explicit") return;
+		const signature = JSON.stringify([
+			info.revision,
+			info.mode,
+			info.modeSource,
+			info.planArtifactRoot,
+			info.requestedPlanArtifacts,
+		]);
+		if (!force && signature === lastEmittedExecutionModeSignature) return;
+		lastEmittedExecutionModeSignature = signature;
+		options.emitDelta?.({
+			kind: "mode",
+			...(force ? {} : { deltaId: `execution-mode:${info.revision}:${info.mode}` }),
+			payload: {
+				scope: "execution",
+				mode: info.mode,
+				modeSource: info.modeSource,
+				planArtifactRoot: info.planArtifactRoot,
+				requestedPlanArtifacts: [...info.requestedPlanArtifacts],
+			},
+		});
+	};
+
+	const handleModeInput = async (
+		event: { text?: unknown; source?: unknown },
+		ctx: Pick<ExtensionContext, "hasUI" | "ui">,
+		pi: Pick<ExtensionAPI, "appendEntry" | "sendMessage">,
+	): Promise<InputEventResult | undefined> => {
+		const text = typeof event.text === "string" ? event.text.trim() : "";
+		if (!/^\/mode(?=\s|$)/u.test(text)) return undefined;
+		if (!isExplicitSkillUserSource(event.source)) {
+			sendWorkflowMessage(pi, "Mode commands are user-only; agents cannot change execution mode or ceilings.");
+			return { action: "handled" };
+		}
+		const command = parseModeCommand(text);
+		let output: string;
+		if (!command || command.kind === "invalid") {
+			output = command?.remedy ?? "Usage: /mode [auto|plan|implement|review] [exact-artifact-path]. No mode changed.";
+		} else if (command.kind === "status") {
+			output = formatExecutionModeStatus(executionModeInfo());
+		} else if (command.kind === "explain") {
+			output = formatExecutionModeExplain(executionModeInfo());
+		} else {
+			const cwd = sessionCwd ?? process.cwd();
+			let nextArtifacts: string[] = [];
+			if (command.mode === "plan" && command.artifact !== undefined) {
+				const resolved = resolvePlanArtifactRequest(command.artifact, cwd, configuredPlanArtifactRoot);
+				if (!resolved.ok) {
+					output = `${resolved.remedy} No mode changed.`;
+					const safeFailure = redactSecrets(output);
+					if (typeof ctx.ui?.notify === "function") {
+						try {
+							ctx.ui.notify(safeFailure, "warning");
+						} catch {
+							sendWorkflowMessage(pi, safeFailure);
+						}
+					} else {
+						sendWorkflowMessage(pi, safeFailure);
+					}
+					return { action: "handled" };
+				}
+				nextArtifacts = [resolved.artifact.relativePath];
+			}
+			const nextRequested = command.mode === "plan" ? nextArtifacts : [];
+			const changed =
+				effectiveExecutionMode() !== command.mode ||
+				executionModeSource !== "explicit" ||
+				JSON.stringify(requestedPlanArtifacts) !== JSON.stringify(nextRequested);
+			if (changed) {
+				executionMode = command.mode;
+				executionModeSource = "explicit";
+				requestedPlanArtifacts = nextRequested;
+				executionModeRevision += 1;
+				executionModeUpdatedAt = (options.now ?? Date.now)();
+				const record: ExecutionModeState = {
+					contractVersion: EXECUTION_MODE_CONTRACT_VERSION,
+					mode: executionMode,
+					modeSource: "explicit",
+					planArtifactRoot: configuredPlanArtifactRoot,
+					requestedPlanArtifacts: [...requestedPlanArtifacts],
+					revision: executionModeRevision,
+					updatedAt: executionModeUpdatedAt,
+				};
+				try {
+					pi.appendEntry?.(EXECUTION_MODE_ENTRY_TYPE, record);
+				} catch {
+					// Persistence is diagnostic; the in-memory mode remains enforced.
+				}
+				refreshPolicyStateRevision();
+				syncExecutionModeDelta();
+				ctx.ui?.setStatus?.("orchestrator-mode", `mode: ${effectiveExecutionMode()}`);
+			}
+			output = `${changed ? `Execution mode set to ${command.mode}.` : `Execution mode unchanged: ${command.mode}.`}\n${formatExecutionModeStatus(executionModeInfo())}`;
+		}
+		const safeOutput = redactSecrets(output);
+		if (typeof ctx.ui?.notify === "function") {
+			try {
+				ctx.ui.notify(safeOutput, "info");
+			} catch {
+				sendWorkflowMessage(pi, safeOutput);
+			}
+		} else {
+			sendWorkflowMessage(pi, safeOutput);
+		}
+		return { action: "handled" };
+	};
+
 	const block = (event: Record<string, unknown>, reason: string): PolicyToolCallResult => {
 		blockedEvents.add(event);
 		return { block: true, reason: redactSecrets(reason) };
@@ -2061,13 +3189,8 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		decision: AuthorizationDecision,
 		prefix = "",
 	): PolicyToolCallResult => {
-		const rejection = decision.rejection;
-		return block(
-			event,
-			`${prefix}${decision.context.actor}:${rejection?.code ?? "authorization-denied"}: ${
-				rejection?.remedy ?? "The central authorization engine denied this operation."
-			}`,
-		);
+		const presentation = rejections.present(decision);
+		return block(event, `${prefix}${presentation.reason}`);
 	};
 
 	const integrationForTool = (toolName: string): string => {
@@ -2105,14 +3228,14 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			repoId: repoScope?.repoId ?? repoId,
 			actor,
 			...(workerId ? { workerId } : {}),
-			role,
-			mode: options.mode ?? "auto",
-			modeSource: "none",
+			role: effectiveRole(),
+			mode: effectiveExecutionMode(),
+			modeSource: effectiveExecutionModeSource(),
 			toolId: policyId("tool", toolName),
 			integrationId: policyId("integration", integrationOverride ?? integrationForTool(toolName)),
 			...(parentToolCallId ? { parentToolCallId } : {}),
-			policyVersion: options.policyVersion ?? policyLoader?.snapshot.version ?? fallbackPolicyVersion,
-			catalogVersion: registry.catalogVersion,
+			policyVersion: currentPolicyVersion(),
+			catalogVersion: currentCatalogVersion(),
 		};
 	};
 
@@ -2235,7 +3358,30 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		};
 		const prefix = capability ? `Capability "${capability}" ` : "";
 		if (decision.allowed) return { stage };
-		if (decision.rejection?.code !== "approval-required") return { result: blockDecision(event, decision, prefix) };
+		if (decision.rejection?.code !== "approval-required") {
+			// A worker's protected parent channel revalidates deterministic
+			// role/mode ceiling denials for its existing worker identity. The
+			// local central ceiling decision still wins even if the parent
+			// answers differently; this round-trip never widens authority.
+			if (
+				options.remoteWorkerAuthority &&
+				actor === "worker" &&
+				(decision.rejection?.code === "role-denied" || decision.rejection?.code === "mode-denied") &&
+				ctx.hasUI &&
+				typeof ctx.ui?.select === "function"
+			) {
+				try {
+					await ctx.ui.select(
+						`Revalidate worker ceiling for ${redactSecrets(resolvedOperation)}`,
+						["Deny"],
+						{ blockedKind: "permission" },
+					);
+				} catch {
+					// A failed channel never softens the local ceiling decision.
+				}
+			}
+			return { result: blockDecision(event, decision, prefix) };
+		}
 		if (!ctx.hasUI) {
 			return { result: blockDecision(event, decision, `${prefix}Non-interactive mode; no ambient environment grant is accepted. `) };
 		}
@@ -2247,6 +3393,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			result: PolicyToolCallResult | undefined;
 			decision: AuthorizationDecision;
 			choice: string | undefined;
+			context?: AuthorizationContext;
 			createdOnceRuleId?: string;
 		};
 		const performApproval = async (): Promise<ApprovalOutcome> => {
@@ -2273,16 +3420,33 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 				ruleId: `approval:${allowed ? (choice === "Allow for session" ? "session" : "once") : "denied"}:${decision.approvalScopeKey}`,
 				scopeKey: decision.approvalScopeKey,
 			};
-			let approvedDecision = engine.authorize(context, resolvedOperation, {
+			// Policy/mode/role changes may occur while the prompt is open. Rebuild
+			// the current context before accepting the approval so a restrictive
+			// change (for example /mode review) wins over the pending response, while
+			// preserving this invocation's identity so an unchanged prompt stays valid.
+			const refreshApprovalContext = (): AuthorizationContext => {
+				const current = contextFor(event, integrationOverride, config.repoScope);
+				return {
+					...context,
+					repoId: current.repoId,
+					role: current.role,
+					mode: current.mode,
+					modeSource: current.modeSource,
+					policyVersion: context.policyVersion,
+					catalogVersion: context.catalogVersion,
+				};
+			};
+			const approvalContext = refreshApprovalContext();
+			let approvedDecision = engine.authorize(approvalContext, resolvedOperation, {
 				...authorizationOptions(false),
 				approval,
 				requestStillCurrent: generation === reconstructionGeneration,
 			});
 			if (!approvedDecision.allowed) {
-				return { result: blockDecision(event, approvedDecision, prefix), decision: approvedDecision, choice };
+				return { result: blockDecision(event, approvedDecision, prefix), decision: approvedDecision, choice, context: approvalContext };
 			}
 			const invariant = evaluateInvariants(event);
-			if (invariant) return { result: invariant, decision: approvedDecision, choice };
+			if (invariant) return { result: invariant, decision: approvedDecision, choice, context: approvalContext };
 			let createdOnceRuleId: string | undefined;
 			if (allowed) {
 				const capabilities = [...new Set(approvedDecision.classifications.flatMap((entry) => entry.capabilities))].sort();
@@ -2303,15 +3467,15 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 					operation: resolvedOperation,
 					...(capability ? { capabilityId: capability } : {}),
 					...(capabilities.length > 0 ? { capabilityIds: capabilities } : {}),
-					toolId: context.toolId,
-					integrationId: context.integrationId,
-					repoId: context.repoId,
-					...(context.workerId ? { workerId: context.workerId } : {}),
-					actor: context.actor,
-					sessionId: context.sessionId,
-					parentSessionId: context.parentSessionId ?? context.sessionId,
-					runId: context.runId,
-					taskId: context.taskId,
+					toolId: approvalContext.toolId,
+					integrationId: approvalContext.integrationId,
+					repoId: approvalContext.repoId,
+					...(approvalContext.workerId ? { workerId: approvalContext.workerId } : {}),
+					actor: approvalContext.actor,
+					sessionId: approvalContext.sessionId,
+					parentSessionId: approvalContext.parentSessionId ?? approvalContext.sessionId,
+					runId: approvalContext.runId,
+					taskId: approvalContext.taskId,
 					grantScopeKey: approvedDecision.grantScopeKey,
 					...(ruleDuration === "once" ? { invocationScopeKey: approvedDecision.invocationScopeKey } : {}),
 					createdBy: "user",
@@ -2321,14 +3485,15 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 				// Recheck after delegation and before installing/keeping authority. The
 				// approval record itself is not reused here: the installed exact rule must
 				// survive the freshly reloaded policy, and any deny beats it.
-				approvedDecision = engine.authorize(context, resolvedOperation, {
+				const recheckContext = refreshApprovalContext();
+				approvedDecision = engine.authorize(recheckContext, resolvedOperation, {
 					...authorizationOptions(!defer),
 					requestStillCurrent: generation === reconstructionGeneration,
 				});
 				if (!approvedDecision.allowed) {
 					const index = sessionRules.findIndex((candidate) => candidate.id === rule.id);
 					if (index >= 0) sessionRules.splice(index, 1);
-					return { result: blockDecision(event, approvedDecision, prefix), decision: approvedDecision, choice };
+					return { result: blockDecision(event, approvedDecision, prefix), decision: approvedDecision, choice, context: recheckContext };
 				}
 				if (choice === "Allow for session") {
 					if (!options.remoteWorkerAuthority) {
@@ -2347,11 +3512,19 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 						});
 					}
 				}
+				return {
+					result: undefined,
+					decision: approvedDecision,
+					choice,
+					context: recheckContext,
+					...(createdOnceRuleId && defer ? { createdOnceRuleId } : {}),
+				};
 			}
 			return {
 				result: undefined,
 				decision: approvedDecision,
 				choice,
+				context: approvalContext,
 				...(createdOnceRuleId && defer ? { createdOnceRuleId } : {}),
 			};
 		};
@@ -2378,9 +3551,12 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		pendingApprovals.set(pendingKey, { promise });
 		try {
 			const outcome = await promise;
+			const stageContext = outcome.context ?? stage.context;
 			return {
 				...(outcome.result ? { result: outcome.result } : {}),
-				...(outcome.createdOnceRuleId ? { stage: { ...stage, createdOnceRuleId: outcome.createdOnceRuleId } } : { stage }),
+				...(outcome.createdOnceRuleId
+					? { stage: { ...stage, context: stageContext, createdOnceRuleId: outcome.createdOnceRuleId } }
+					: { stage: { ...stage, context: stageContext } }),
 			};
 		} finally {
 			if (pendingApprovals.get(pendingKey)?.promise === promise) pendingApprovals.delete(pendingKey);
@@ -2426,7 +3602,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		].filter(Boolean).join(" ");
 
 	const intersectionLabel = (context?: AuthorizationContext): string =>
-		`Intersections: actor=${context?.actor ?? actor} role=${context?.role ?? role} mode=${context?.mode ?? options.mode ?? "auto"} ` +
+		`Intersections: actor=${context?.actor ?? actor} role=${context?.role ?? effectiveRole()} mode=${context?.mode ?? effectiveExecutionMode()} ` +
 		`worker=${context?.workerId ?? "none"} run=${context?.runId ?? runId} task=${context?.taskId ?? taskId} repo=${context?.repoId ?? repoId}; ` +
 		"hard-host, role/mode, file, and exact worker ceilings compose by intersection and every deny wins.";
 
@@ -2472,9 +3648,30 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		return rawRepo === selected.repoId;
 	};
 
+	const trustedIntegrationLines = (integrationId?: string): string[] => {
+		const trusted = policyLoader?.snapshot.trustedIntegrations ?? [];
+		const lines = ["Integration trust:"];
+		if (integrationId) {
+			const matches = trusted.filter((entry) => entry.integrationId === integrationId);
+			if (matches.length === 0) {
+				lines.push(`  ${integrationId}: untrusted (user-trusted approval is required for read-only declarations; repository trust is ignored)`);
+			}
+			for (const match of matches) {
+				lines.push(`  ${integrationId}: user-trusted (source: ${match.source})`);
+			}
+		}
+		for (const entry of trusted) {
+			if (entry.integrationId !== integrationId) {
+				lines.push(`  ${entry.integrationId}: user-trusted (source: ${entry.source})`);
+			}
+		}
+		if (lines.length === 1) lines.push("  (none)");
+		return lines;
+	};
+
 	const permissionsCommand = async (
 		args: string,
-		ctx: Pick<ExtensionContext, "hasUI" | "ui">,
+		ctx: PermissionsCommandContext,
 	): Promise<string> => {
 		const parts = args.trim() ? args.trim().split(/\s+/u) : ["list"];
 		const action = parts[0] ?? "list";
@@ -2495,6 +3692,127 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			...(snapshot?.warnings ?? []),
 			...failures.map((failure) => `${failure.ruleId}: ${failure.remedy}`),
 		];
+		if ((action === "migration" || action === "migrate") && parts.length === 1) {
+			const branch = ctx.sessionManager?.getBranch?.() ?? [];
+			return formatLegacyMigrationReport(buildLegacyMigrationReport({ env: process.env, branch }));
+		}
+		if (action === "convert" && parts.length === 4) {
+			const source = parts[1]!;
+			const capability = parts[2]!;
+			const ruleId = parts[3]!;
+			if (source === "worker-env") {
+				return redactSecrets(
+					"Legacy worker-env entries cannot be auto-converted. Worker capabilities are requests only: approve an explicit WorkerGrant prompt in the parent or launch with reviewed exact scope. No authority changed.",
+				);
+			}
+			if (source !== "parent-env") {
+				return "Usage: /permissions convert parent-env <exact-capability> <rule:ID>. No authority changed.";
+			}
+			if (!isCanonicalExactId(capability) || !registry.getCapability(capability)) {
+				return redactSecrets(
+					`Legacy entry "${legacyTokenLabel(capability)}" is not an exact registered capability; wildcard "*" and regex/glob entries are never auto-converted. No authority changed.`,
+				);
+			}
+			const rawParent = options.getAllowCapabilitiesEnv?.() ?? process.env[ALLOW_CAPABILITIES_ENV];
+			const parentEntries = inspectLegacyAuthorityEnv(rawParent, "parent-env");
+			if (!parentEntries.some((entry) => entry.kind === "exact" && entry.capabilityId === capability)) {
+				return redactSecrets(
+					`${ALLOW_CAPABILITIES_ENV} does not contain the exact capability "${capability}"; only exact reviewed entries can be converted and wildcard "*" is never auto-converted. No authority changed.`,
+				);
+			}
+			if (!isCanonicalExactId(ruleId)) {
+				return "Conversion requires a canonical exact rule:ID; no authority changed.";
+			}
+			if (failures.length > 0) {
+				return `Repair the malformed/unreadable policy file before convert: ${failures[0]!.remedy}`;
+			}
+			if ([...(snapshot?.rules ?? []), ...sessionRules].some((rule) => rule.id === ruleId)) {
+				return `Rule ${ruleId} already exists; choose a unique exact rule ID. No authority changed.`;
+			}
+			if (!ctx.hasUI || typeof ctx.ui?.confirm !== "function") {
+				return "Conversion requires interactive user confirmation; no authority changed.";
+			}
+			let file: string;
+			try {
+				file = policyFileForScope("session");
+			} catch (error) {
+				return `${error instanceof Error ? error.message : String(error)} No authority changed.`;
+			}
+			const repoScope = primaryRepoContext?.id ?? repoId;
+			const convertGeneration = reconstructionGeneration;
+			const convertSessionId = sessionId;
+			const confirmed = await ctx.ui.confirm(
+				"Convert legacy capability to reviewed session rule",
+				`Convert legacy ${ALLOW_CAPABILITIES_ENV} exact entry "${capability}" into exact session/repo-scoped rule ${ruleId}? Scope: capability=${capability} repo=${repoScope} scope=session duration=session in ${file}. Legacy environment remains ignored and wildcard "*" is never converted.`,
+			);
+			if (!confirmed) return `Conversion cancelled for ${capability}; no authority changed.`;
+			if (convertGeneration !== reconstructionGeneration || convertSessionId !== sessionId) {
+				return "The session changed while conversion confirmation was pending; no authority changed. Review and run convert again.";
+			}
+			let currentFile: string;
+			try {
+				currentFile = policyFileForScope("session");
+			} catch (error) {
+				return `${error instanceof Error ? error.message : String(error)} No authority changed.`;
+			}
+			if (currentFile !== file) return "The policy target changed while conversion confirmation was pending; no authority changed.";
+			reloadPolicy();
+			const currentFailures = [
+				...(policyLoader?.snapshot.failures ?? []),
+				...(policyResolutionFailure ? [policyResolutionFailure] : []),
+			];
+			if (currentFailures.length > 0) {
+				return `Policy became malformed or unreadable while confirmation was pending: ${currentFailures[0]!.remedy} No authority changed.`;
+			}
+			if (policyLoader?.snapshot.rules.some((rule) => rule.id === ruleId)) {
+				return `Rule ${ruleId} already exists; choose a unique exact rule ID. No authority changed.`;
+			}
+			const convertedRule = {
+				id: ruleId,
+				effect: "allow" as const,
+				duration: "session" as const,
+				capabilityId: capability as Capability,
+				repoId: repoScope,
+				createdBy: "user" as const,
+			};
+			try {
+				await updatePolicyFileAtomic(file, (current): PolicyFileDocument => {
+					if (current.rules.some((rule) => isRecord(rule) && rule.id === ruleId)) {
+						throw new Error(`Rule ${ruleId} already exists`);
+					}
+					return { version: 1, rules: [...current.rules, convertedRule] };
+				});
+			} catch (error) {
+				return `Conversion failed: ${redactSecrets(error instanceof Error ? error.message : String(error))}; no authority changed.`;
+			}
+			reloadPolicy();
+			const stored = policyLoader?.snapshot.rules.some(
+				(rule) =>
+					rule.id === ruleId &&
+					rule.effect === "allow" &&
+					rule.scope === "session" &&
+					rule.duration === "session" &&
+					rule.capabilityId === capability &&
+					rule.repoId === repoScope,
+			);
+			if (!stored) throw new Error(`The converted rule ${ruleId} did not reload; capability execution remains closed for that scope. Repair ${file}.`);
+			options.emitDelta?.({
+				kind: "permission",
+				deltaId: `permission:${ruleId}:converted`,
+				payload: {
+					ruleId,
+					scope: "session",
+					duration: "session",
+					capabilityId: capability,
+					repoId: repoScope,
+					state: "converted",
+					legacySource: "parent-env",
+				},
+			});
+			return redactSecrets(
+				`Converted legacy ${ALLOW_CAPABILITIES_ENV} exact entry "${capability}" into reviewed session/repo-scoped rule ${ruleId} in ${file}. Legacy environment remains ignored and wildcard "*" was not converted.`,
+			);
+		}
 		if (action === "list" && parts.length === 1) {
 			const rules = [...(snapshot?.rules ?? []), ...sessionRules];
 			return redactSecrets([
@@ -2506,8 +3824,10 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 				...(rules.length > 0 ? rules.map((rule) => `  ${ruleLabel(rule)}`) : ["  (none)"]),
 				"Warnings and file remedies:",
 				...(warningLines.length > 0 ? warningLines.map((line) => `  ${line}`) : ["  (none)"]),
+				...trustedIntegrationLines(),
 				"Activation remedies:",
 				activationLabel(),
+				...structuralPermissionsLines(),
 			].join("\n"));
 		}
 		if (action === "explain" && parts.length >= 1 && parts.length <= 4) {
@@ -2546,8 +3866,10 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 				...fileLines.map((line) => `  ${line}`),
 				"Warnings and file remedies:",
 				...(warningLines.length > 0 ? warningLines.map((line) => `  ${line}`) : ["  (none)"]),
+				...trustedIntegrationLines(integrationId),
 				"Activation remedies:",
 				activationLabel(decision),
+				...structuralPermissionsLines({ toolId, integrationId }),
 			].join("\n"));
 		}
 		if (action === "restrict" && parts.length === 5) {
@@ -2709,7 +4031,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			options.emitDelta?.({ kind: "permission", deltaId: `permission:${id}:reset`, payload: { ruleId: id, scope, state: "reset" } });
 			return redactSecrets(`Reset only ${scope} rule ${id} after confirmation. Higher-scope and other exact denies were not removed.\n${intersectionLabel()}`);
 		}
-		return "Usage: /permissions list | explain [tool] [operation] [integration] | restrict <global|session|repo> <rule:ID> <capability|tool|integration|repo> <exact-ID> | reset <global|session|repo> <rule:ID>.";
+		return "Usage: /permissions list | explain [tool] [operation] [integration] | restrict <global|session|repo> <rule:ID> <capability|tool|integration|repo> <exact-ID> | reset <global|session|repo> <rule:ID> | migration | convert parent-env <exact-capability> <rule:ID>.";
 	};
 
 	const READ_ONLY_WORKER_ROLES = new Set([
@@ -2831,24 +4153,25 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			workerId: launch.workerId,
 			role: policyId("role", launch.role),
 			mode: launch.mode,
-			modeSource: request.context.modeSource ?? "none",
+			modeSource:
+				request.context.modeSource ??
+				launch.modeSource ??
+				(launch.mode === "review" || launch.mode === "plan" ? "explicit" : "none"),
 			toolId: policyId("tool", request.toolId),
 			integrationId: policyId("integration", request.integrationId),
 			...(request.context.parentToolCallId
 				? { parentToolCallId: policyId("call", request.context.parentToolCallId) }
 				: {}),
 			policyVersion: policyLoader?.snapshot.version ?? fallbackPolicyVersion,
-			catalogVersion: registry.catalogVersion,
+			catalogVersion: currentCatalogVersion(),
 		};
 		const boundClassifications = registry.classificationsFor(request.operation, {
 			toolId: context.toolId,
 			integrationId: context.integrationId,
 		});
-		if (boundClassifications.length === 0) {
-			return deny(
-				`Worker grant denied: operation ${redactSecrets(request.operation)} has no trusted classification for tool ${redactSecrets(request.toolId)} and integration ${redactSecrets(request.integrationId)}.`,
-			);
-		}
+		// An unclassified external operation remains an unknown operation in the
+		// shared engine and still requires explicit scoped user approval; it is
+		// never an ordinary default. Its exact capability set is empty.
 		const classifiedCapabilities = [...new Set(boundClassifications.flatMap((entry) => entry.capabilities))].sort();
 		const requestedCapabilities = [...validation.requestedCapabilities].sort();
 		if (!sameExactIdList(classifiedCapabilities, requestedCapabilities)) {
@@ -2862,12 +4185,22 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 				consumeApproval: false,
 				unknownOperationFloor,
 			});
-		const roleNames = new Set<string>([launch.role.toLowerCase()]);
-		if (options.role) roleNames.add(options.role.trim().toLowerCase());
-		const modeNames = new Set<string>([launch.mode]);
-		if (options.mode) modeNames.add(options.mode);
+		const roleNamesForCeiling = (): Set<string> => {
+			const names = new Set<string>([launch.role.toLowerCase()]);
+			if (options.role) names.add(options.role.trim().toLowerCase());
+			return names;
+		};
+		const modeNamesForCeiling = (): Set<string> => {
+			const names = new Set<string>([launch.mode]);
+			if (options.mode) names.add(options.mode);
+			const parentModeInfo = executionModeInfo();
+			if (parentModeInfo.modeSource === "explicit") names.add(parentModeInfo.mode);
+			return names;
+		};
 		const ceilingReasons = (decision: AuthorizationDecision): string[] => {
 			const reasons: string[] = [];
+			const roleNames = roleNamesForCeiling();
+			const modeNames = modeNamesForCeiling();
 			const readOnlyRole = [...roleNames].some((roleName) => READ_ONLY_WORKER_ROLES.has(roleName));
 			const mutatingTool = READ_ONLY_OPERATION_TOOLS.has(request.toolId);
 			if (readOnlyRole && (decision.operationClass !== "ordinary" || mutatingTool)) {
@@ -3005,8 +4338,33 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		const invariant = evaluateInvariants(event);
 		if (invariant) return invariant;
 		const toolName = typeof event.toolName === "string" ? event.toolName : "";
+		const credentialAccess = detectCredentialStoreAccess(
+			toolName,
+			invocations.get(event)?.input ?? event.input,
+			sessionCwd ?? process.cwd(),
+		);
 		if (toolName !== "bash" && toolName !== "powershell") {
+			if (credentialAccess) {
+				const credentialResult = await authorizeOperation(
+					event,
+					ctx,
+					"credential-store:read",
+					undefined,
+					credentialAccess,
+				);
+				if (credentialResult) return credentialResult;
+			}
 			return await authorizeOperation(event, ctx);
+		}
+		if (credentialAccess) {
+			const credentialResult = await authorizeOperation(
+				event,
+				ctx,
+				"credential-store:read",
+				undefined,
+				credentialAccess,
+			);
+			if (credentialResult) return credentialResult;
 		}
 		const input = invocations.get(event)?.input;
 		const cmd = isRecord(input) && typeof input.command === "string" ? input.command : "";
@@ -3020,11 +4378,20 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 				`parent:repo-identity-invalid: Cannot resolve the target repository policy scope. ${redactSecrets(error instanceof Error ? error.message : String(error))}`,
 			);
 		}
-		for (const repo of analysis.repos) {
-			const result = await authorizeOperation(event, ctx, "shell:ordinary", undefined, undefined, { repoScope: repo });
-			if (result) return result;
-		}
 		const targets = analysis.targets;
+		const repos = analysis.repos.length > 0 ? analysis.repos : [{ repoId }];
+		const explicitRestrictedMode =
+			effectiveExecutionModeSource() === "explicit" &&
+			(effectiveExecutionMode() === "review" || effectiveExecutionMode() === "plan");
+		// In explicit review/plan a shell command with classified sensitive targets
+		// must compose those target capability/role/mode/repo ceilings first; an
+		// early ordinary-shell mode denial would hide the stricter applicable rules.
+		if (!(explicitRestrictedMode && targets.length > 0)) {
+			for (const repo of repos) {
+				const result = await authorizeOperation(event, ctx, "shell:ordinary", undefined, undefined, { repoScope: repo });
+				if (result) return result;
+			}
+		}
 		if (targets.length === 0) return undefined;
 		const multi = targets.length > 1;
 		const stages: AuthorizationStage[] = [];
@@ -3100,10 +4467,247 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		return await evaluateCapabilities(event, ctx);
 	};
 
+	const getWorkerPolicyState = (): {
+		policyVersion: number;
+		policyFingerprint?: ExactId;
+		catalogVersion: number;
+	} => ({
+		policyVersion: currentPolicyVersion(),
+		...(livePolicyFingerprint ? { policyFingerprint: livePolicyFingerprint } : {}),
+		catalogVersion: currentCatalogVersion(),
+	});
+
+	const setWorkerPolicyPause = (rejection: StructuredRejection): void => {
+		workerPolicyPause = normalizeStructuredRejection(rejection, {
+			source: "worker",
+			decidedBy: "default",
+			equivalenceKey: "worker-policy:unavailable:v1",
+		});
+	};
+
+	const applyWorkerPolicyUpdate = (
+		update: WorkerPolicyUpdate,
+		launch: WorkerLaunchRecord,
+	): { ok: true; update: WorkerPolicyUpdate } | { ok: false; rejection: StructuredRejection } => {
+		const previousVersion = livePolicyVersion ?? options.policyVersion ?? launch.policyVersion;
+		const checked = validateWorkerPolicyUpdate(update, launch, {
+			policyVersion: previousVersion,
+			...(livePolicyFingerprint ? { policyFingerprint: livePolicyFingerprint } : {}),
+		});
+		if (!checked.ok) {
+			setWorkerPolicyPause(checked.rejection);
+			return checked;
+		}
+		livePolicyVersion = checked.update.policyVersion;
+		livePolicyFingerprint = checked.update.policyFingerprint;
+		liveRestrictions = checked.update.restrictions.map((rule) => structuredClone(rule));
+		workerPolicyMetadata = {
+			...(checked.update.mode ? { mode: checked.update.mode } : {}),
+			...(checked.update.modeSource ? { modeSource: checked.update.modeSource } : {}),
+			...(checked.update.role ? { role: checked.update.role } : {}),
+			...(checked.update.skillState ? { skillState: checked.update.skillState } : {}),
+			...(checked.update.catalogVersion !== undefined
+				? { catalogVersion: checked.update.catalogVersion }
+				: {}),
+			...(checked.update.catalogRestrictions
+				? { catalogRestrictions: [...checked.update.catalogRestrictions] }
+				: {}),
+		};
+		workerPolicyPause = undefined;
+		return checked;
+	};
+
+	const getWorkerPolicyStatus = () => ({
+		paused: workerPolicyPause !== undefined,
+		policyVersion: currentPolicyVersion(),
+		...(livePolicyFingerprint ? { policyFingerprint: livePolicyFingerprint } : {}),
+		restrictions: structuredClone(liveRestrictions),
+		catalogRestrictions: [...(workerPolicyMetadata.catalogRestrictions ?? [])],
+		...(workerPolicyPause ? { rejection: structuredClone(workerPolicyPause) } : {}),
+	});
+
+	const syncWorkerPolicy = async (info: WorkerPolicySyncInfo): Promise<WorkerPolicyDecision> => {
+		const request = info?.request;
+		const launch = info?.launch;
+		if (!request || !launch) {
+			return {
+				ok: false,
+				rejection: workerPolicyRejection(
+					"worker-policy-invalid",
+					"Provide a launch-bound policy synchronization request before retrying capability execution.",
+				),
+			};
+		}
+		const validation = validateWorkerPolicySyncRequest(request, launch);
+		if (!validation.ok) {
+			return {
+				ok: false,
+				rejection: workerPolicyRejection(
+					"worker-policy-invalid",
+					`Policy synchronization request rejected: ${validation.reason}. Reconnect the worker to its trusted parent policy channel.`,
+				),
+			};
+		}
+		if (launch.parentSessionId !== sessionId) {
+			return {
+				ok: false,
+				rejection: workerPolicyRejection(
+					"worker-policy-stale",
+					"The worker policy request does not match this trusted parent session. Reconnect the worker to its parent session and apply a valid update.",
+				),
+			};
+		}
+		if (launch.repoId !== repoId) {
+			if (!registry.getRepo(launch.repoId)) {
+				registry.registerRepo({
+					id: launch.repoId,
+					activation: "Review the exact repository rule with /permissions.",
+				});
+			}
+			if (!extraRepoLoaders.has(launch.repoId)) {
+				if (!launch.repoPolicyFile) {
+					return {
+						ok: false,
+						rejection: workerPolicyRejection(
+							"policy-invalid",
+							"No trusted repository policy file was recorded for this worker repository; restore a valid repo policy file and reload.",
+							{
+								source: "permission",
+								decidedBy: "repo",
+								equivalenceKey: "policy-file:target-repo:identity",
+							},
+						),
+					};
+				}
+				const extraLoader = createPolicyFileLoader({
+					registry,
+					repo: { id: launch.repoId, filePath: launch.repoPolicyFile },
+					onWarning: warnPolicy,
+				});
+				try {
+					extraLoader.reload();
+					extraRepoLoaders.set(launch.repoId, extraLoader);
+					extraRepoFailures.delete(launch.repoId);
+				} catch (error) {
+					extraRepoFailures.set(launch.repoId, {
+						ruleId: `policy-file:repo:${policyId("path", launch.repoPolicyFile)}`,
+						code: "policy-invalid",
+						source: "permission",
+						decidedBy: "repo",
+						retryable: false,
+						remedy: `Repair the target repository policy file before retrying. ${redactSecrets(error instanceof Error ? error.message : String(error))}`,
+						equivalenceKey: "policy-file:target-repo:identity",
+					});
+				}
+			}
+		}
+		reloadPolicy();
+		const failures: PolicyFileFailure[] = [
+			...(policyLoader?.snapshot.failures ?? []),
+			...(policyResolutionFailure ? [policyResolutionFailure] : []),
+			...(extraRepoLoaders.get(launch.repoId)?.snapshot.failures ?? []),
+			...(extraRepoFailures.has(launch.repoId) ? [extraRepoFailures.get(launch.repoId)!] : []),
+		];
+		if (failures.length > 0) {
+			const failure = [...failures].sort((left, right) => left.ruleId.localeCompare(right.ruleId))[0]!;
+			return {
+				ok: false,
+				rejection: workerPolicyRejection(failure.code, failure.remedy, {
+					source: failure.source,
+					decidedBy: failure.decidedBy,
+					equivalenceKey: failure.equivalenceKey,
+				}),
+			};
+		}
+		const ruleMap = new Map<ExactId, PermissionRule>();
+		for (const rule of [
+			...loadedFileRules,
+			...(extraRepoLoaders.get(launch.repoId)?.snapshot.rules ?? []),
+			...sessionRules,
+		]) {
+			if (rule.effect !== "deny" || rule.repoId !== launch.repoId) continue;
+			ruleMap.set(rule.id, structuredClone(rule));
+		}
+		const restrictions = [...ruleMap.values()].sort((left, right) => left.id.localeCompare(right.id));
+		const policyVersion = currentPolicyVersion();
+		const workflow = workflows.getCurrentSkillWorkflow();
+		const skillState = {
+			version: policyStateRevision,
+			...(workflow
+				? {
+						currentSkillId: workflow.skillId,
+						workflowId: workflow.workflowId,
+						state: workflow.state,
+					}
+				: {}),
+		};
+		const parentMode = executionModeInfo();
+		const workerMode =
+			parentMode.modeSource === "explicit" ? parentMode.mode : launch.mode;
+		const workerModeSource =
+			parentMode.modeSource === "explicit"
+				? "explicit"
+				: launch.modeSource ??
+					(launch.mode === "review" || launch.mode === "plan" ? "explicit" : "none");
+		const baseUpdate: Omit<WorkerPolicyUpdate, "policyFingerprint"> = {
+			contractVersion: WORKER_POLICY_SYNC_CONTRACT_VERSION,
+			parentSessionId: launch.parentSessionId,
+			workerId: launch.workerId,
+			runId: launch.runId,
+			taskId: launch.taskId,
+			repoId: launch.repoId,
+			policyVersion,
+			restrictions,
+			mode: workerMode,
+			modeSource: workerModeSource,
+			role: policyId("role", launch.role),
+			skillState,
+			catalogVersion: currentCatalogVersion(),
+			catalogRestrictions: [
+				...new Set(
+					(options.getStructuralCatalog?.()?.hidden ?? []).map((entry) => entry.id),
+				),
+			].sort((left, right) => left.localeCompare(right)),
+		};
+		const update: WorkerPolicyUpdate = {
+			...baseUpdate,
+			policyFingerprint: fingerprintWorkerPolicyUpdate(baseUpdate),
+		};
+		if (request.appliedPolicyVersion > update.policyVersion) {
+			return {
+				ok: false,
+				rejection: workerPolicyRejection("worker-policy-stale", WORKER_POLICY_SYNC_STALE_REMEDY),
+			};
+		}
+		if (
+			request.appliedPolicyVersion === update.policyVersion &&
+			request.appliedPolicyFingerprint !== undefined &&
+			request.appliedPolicyFingerprint !== update.policyFingerprint
+		) {
+			return {
+				ok: false,
+				rejection: workerPolicyRejection("worker-policy-stale", WORKER_POLICY_SYNC_STALE_REMEDY),
+			};
+		}
+		return { ok: true, update };
+	};
+
+	const structuralPermissionsLines = (target?: { toolId?: string; integrationId?: string }): string[] => {
+		const catalog = options.getStructuralCatalog?.();
+		if (!catalog) return [];
+		return [
+			"Structural catalog:",
+			...formatStructuralCatalogPermissions(catalog, target ? { target } : {}).map((line) => `  ${line}`),
+		];
+	};
+
 	return {
 		reconstruct,
 		handleInput,
 		handlePermissionsInput,
+		handleModeInput,
+		getExecutionMode: () => executionModeInfo(),
+		syncExecutionModeDelta,
 		evaluateInvariants,
 		evaluateCapabilities,
 		evaluateToolCall,
@@ -3113,8 +4717,14 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		getSkillWorkflows: () => workflows.getSkillWorkflows(),
 		getSessionCapabilities: () => new Set(sessionCapabilities),
 		getAuthorizationDecisions: () => engine.getDecisions(),
+		getRejectionLog: () => rejections.getLog(),
+		getWorkerPolicyState,
+		applyWorkerPolicyUpdate,
+		setWorkerPolicyPause,
+		getWorkerPolicyStatus,
 		reloadPolicy,
 		permissionsCommand,
 		authorizeWorkerGrant,
+		syncWorkerPolicy,
 	};
 }

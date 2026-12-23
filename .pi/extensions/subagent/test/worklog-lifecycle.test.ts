@@ -991,7 +991,7 @@ test("warn mode, !direct (directBypass), settleAttemptCap, and orchestrator_over
 		input: { path: "src/o.ts", oldText: "a", newText: "b" },
 		isError: false,
 	});
-	await overrideHost.callTool("orchestrator_override", { reason: "verified externally" });
+	await overrideHost.fire("input", { text: "/gate override verified externally", source: "interactive" });
 	const overrideSettle = (await overrideHost.fire("agent_before_settle", { outcome: "completed", entries: [] })) as
 		| { continue?: boolean }
 		| undefined;

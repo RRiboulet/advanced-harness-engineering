@@ -485,7 +485,7 @@ test("a failed verification blocks again until overridden, and the override is c
 			// An override settles it without spending another attempt.
 			const overridden = newHost(cwd, [...same, ...(next.entries as Entry[])]);
 			await overridden.fire("session_start", {});
-			await overridden.callTool("orchestrator_override", { reason: "ship the failure" });
+			await overridden.fire("input", { text: "/gate override ship the failure", source: "interactive" });
 			const done = (await overridden.fire("agent_before_settle", boundaryEvent())) as BoundaryProposal;
 			assert.equal(done.continue, undefined);
 			assert.equal(verdictOf(done).decision, "report");
@@ -571,7 +571,7 @@ test("a verification command that exceeds its timeout is reported as failed-open
 			assert.equal(await host.fire("tool_call", { toolName: "bash", input: { command: "ls" } }), undefined);
 			const again = (await host.fire("agent_before_settle", boundaryEvent())) as BoundaryProposal;
 			assert.equal(verdictOf(again).decision, "report");
-			await host.runCommand("gate");
+			await host.fire("input", { text: "/gate", source: "interactive" });
 			assert.match(String(host.messages.at(-1)?.message.content ?? ""), /timed-out|terminated/);
 		},
 	);

@@ -7,6 +7,8 @@
 import { createHash } from "node:crypto";
 import { serialize } from "node:v8";
 
+import { redactSecrets } from "./advisor.ts";
+
 import {
 	CapabilityRegistry,
 	isCanonicalExactId,
@@ -14,6 +16,7 @@ import {
 	type OperationClass,
 	type OperationClassification,
 } from "./capability-registry.ts";
+import { evaluateExplicitModeCeiling } from "./execution-mode.ts";
 
 export type {
 	CapabilityCatalogSnapshot,
@@ -115,6 +118,10 @@ export interface WorkerGrant {
 	grantScopeKey?: ExactId;
 	/** Exact invocation binding required for every worker grant response. */
 	invocationScopeKey?: ExactId;
+	/** Exact approval scope displayed for the issuing request. */
+	approvalScopeKey?: ExactId;
+	/** Exact per-prompt nonce binding for replay-resistant responses. */
+	requestNonce?: ExactId;
 }
 
 export interface AuthorizationApproval {
@@ -139,6 +146,11 @@ export interface AuthorizeOptions {
 	consumeApproval?: boolean;
 	/** Raise the operation-class floor to unknown without hiding descriptor/classifier floors. */
 	unknownOperationFloor?: boolean;
+}
+
+export interface TrustedIntegration {
+	integrationId: ExactId;
+	source: ExactId;
 }
 
 export interface DispatchRequest {
@@ -178,14 +190,34 @@ export interface PolicyFileFailure extends AuthorizationCeiling {
 	retryable: false;
 }
 
+export interface AuthorizationCeilingDetails {
+	operation: ExactId;
+	operationClass: OperationClass;
+	capabilities: readonly ExactId[];
+	toolId: ExactId;
+	integrationId: ExactId;
+	/** Exact frozen request input for trusted delegation/launch ceiling inspection only. */
+	input?: unknown;
+}
+
 export interface AuthorizationEngineOptions {
 	onDecision?: (decision: AuthorizationDecision) => void;
 	/** Trusted policy-session rules for this request context. Never populated from dispatch/request input. */
 	getTrustedRules?: (context: AuthorizationContext) => readonly PermissionRule[];
 	/** Trusted role/mode/worker intersections for the normalized request context. */
-	getTrustedCeilings?: (context: AuthorizationContext) => readonly AuthorizationCeiling[];
+	getTrustedCeilings?: (
+		context: AuthorizationContext,
+		details: AuthorizationCeilingDetails,
+	) => readonly AuthorizationCeiling[];
+	getTrustedIntegrations?: (context: AuthorizationContext) => readonly TrustedIntegration[];
 	/** Trusted versioned-file failures for this request context; malformed policy never disappears from a decision. */
 	getPolicyFailures?: (context: AuthorizationContext) => readonly PolicyFileFailure[];
+	/** Trusted explicit execution-mode state; inferred task types never populate this seam. */
+	getExecutionModePolicy?: (context: AuthorizationContext) => {
+		cwd: string;
+		planArtifactRoot: string;
+		requestedPlanArtifacts: readonly string[];
+	};
 	/** Atomic trusted once consumption. Returns false when another call consumed/revoked it. */
 	consumeTrustedRule?: (rule: PermissionRule, context: AuthorizationContext, operation: ExactId) => boolean;
 }
@@ -312,7 +344,7 @@ function normalizeCeiling(value: AuthorizationCeiling, policyFile: boolean): Aut
 			(candidate.source === "permission" &&
 				(candidate.decidedBy === "session" || candidate.decidedBy === "repo" || candidate.decidedBy === "global") &&
 				candidate.retryable === false));
-	if (valid) return clone(candidate);
+	if (valid) return { ...clone(candidate), remedy: redactSecrets(candidate.remedy) };
 	return {
 		ruleId: safeRecordId(candidate?.ruleId, policyFile ? "policy-file" : "ceiling"),
 		code: policyFile ? "policy-invalid" : "ceiling-invalid",
@@ -412,28 +444,44 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 				: []),
 			...registered.map(clone),
 		];
+		const trustedIntegrations = new Set(
+			(this.options.getTrustedIntegrations?.(decisionContext) ?? [])
+				.filter((entry) => entry && isCanonicalExactId(entry.integrationId))
+				.map((entry) => entry.integrationId),
+		);
+		const integrationTrusted = trustedIntegrations.has(decisionContext.integrationId);
+		const externalIntegration = decisionContext.integrationId !== "local";
+		const effectiveClassifications: OperationClassification[] = classifications.map((entry) => {
+			if (!externalIntegration || entry.class !== "ordinary") return entry;
+			if (!integrationTrusted) {
+				return { ...entry, class: "unknown", readOnlyDeclarationTrusted: false };
+			}
+			return { ...entry, readOnlyDeclarationTrusted: entry.readOnlyDeclarationTrusted && integrationTrusted };
+		});
 		const descriptorClasses: OperationClass[] = [];
 		const tool = this.registry.getTool(decisionContext.toolId);
 		const integration = this.registry.getIntegration(decisionContext.integrationId);
 		if (tool) descriptorClasses.push(tool.defaultClass);
-		if (integration) descriptorClasses.push(integration.defaultClass);
-		for (const classification of classifications) {
+		if (integration && registered.length === 0) descriptorClasses.push(integration.defaultClass);
+		for (const classification of effectiveClassifications) {
 			for (const capability of classification.capabilities) {
 				const descriptor = this.registry.getCapability(capability);
 				if (descriptor) descriptorClasses.push(descriptor.defaultClass);
 			}
 		}
-		const operationClass = [...classifications.map((classification) => classification.class), ...descriptorClasses].reduce<OperationClass>(
+		const operationClass = [...effectiveClassifications.map((classification) => classification.class), ...descriptorClasses].reduce<OperationClass>(
 			(strictest, classification) =>
 				CLASS_RANK[classification] > CLASS_RANK[strictest] ? classification : strictest,
 			"ordinary",
 		);
-		const capabilities = new Set(classifications.flatMap((classification) => classification.capabilities));
+		const capabilities = new Set(effectiveClassifications.flatMap((classification) => classification.capabilities));
 		const candidateRules = [
 			...(options.rules ?? []).filter((rule) => rule?.effect === "deny"),
 			...(this.options.getTrustedRules?.(decisionContext) ?? []),
 		];
 		const classificationKeys = classifications.map((classification) => classification.equivalenceKey).sort();
+		const equivalenceKey =
+			classificationKeys.length === 1 ? classificationKeys[0]! : `combined:${digest(classificationKeys.join("+"))}`;
 		const grantContext = { ...decisionContext };
 		delete grantContext.executionId;
 		delete grantContext.parentToolCallId;
@@ -488,9 +536,31 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 			approvalRecord && isCanonicalExactId(approvalRecord.scopeKey) ? approvalRecord.scopeKey : undefined;
 		const approvalValid =
 			hasApproval && approvalAllowed !== undefined && approvalRuleId !== undefined && approvalScope === approvalScopeKey;
-		const trustedCeilings = (this.options.getTrustedCeilings?.(decisionContext) ?? []).map((ceiling) =>
-			normalizeCeiling(ceiling, false),
-		);
+		const hasDetailsInput = Object.prototype.hasOwnProperty.call(options, "input");
+		const trustedCeilings = (
+			this.options.getTrustedCeilings?.(decisionContext, {
+				operation,
+				operationClass,
+				capabilities: [...capabilities].sort(),
+				toolId: decisionContext.toolId,
+				integrationId: decisionContext.integrationId,
+				...(hasDetailsInput ? { input: options.input } : {}),
+			}) ?? []
+		).map((ceiling) => normalizeCeiling(ceiling, false));
+		const modePolicy = this.options.getExecutionModePolicy?.(decisionContext);
+		const modeCeiling = evaluateExplicitModeCeiling({
+			context: decisionContext,
+			operation,
+			operationClass,
+			toolId: decisionContext.toolId,
+			integrationId: decisionContext.integrationId,
+			equivalenceKey,
+			...(hasDetailsInput ? { input: options.input } : {}),
+			cwd: modePolicy?.cwd ?? process.cwd(),
+			planArtifactRoot: modePolicy?.planArtifactRoot ?? "docs/specs",
+			requestedPlanArtifacts: modePolicy?.requestedPlanArtifacts ?? [],
+		});
+		if (modeCeiling) trustedCeilings.push(normalizeCeiling(modeCeiling, false));
 		const policyFailures = (this.options.getPolicyFailures?.(decisionContext) ?? []).map((failure) =>
 			normalizeCeiling(failure, true),
 		);
@@ -500,8 +570,6 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 			...policyFailures.map((failure) => failure.ruleId),
 			...(approvalValid && approvalRuleId ? [approvalRuleId] : []),
 		]);
-		const equivalenceKey =
-			classificationKeys.length === 1 ? classificationKeys[0]! : `combined:${digest(classificationKeys.join("+"))}`;
 		const scopeRank = { session: 1, global: 2, repo: 3 } as const;
 		const deny = applicable
 			.filter((rule) => rule.effect === "deny")
@@ -600,12 +668,18 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 					"Ask the user to approve the exact operation and scope before retrying.",
 				);
 			} else if (!hasApproval && !exactAllow) {
+				const activation = [
+					this.registry.getTool(decisionContext.toolId)?.activation,
+					this.registry.getIntegration(decisionContext.integrationId)?.activation,
+					...[...capabilities].map((id) => this.registry.getCapability(id)?.activation),
+				]
+					.filter((line): line is string => typeof line === "string" && line.trim().length > 0);
 				reject(
 					"approval-required",
 					"permission",
 					"default",
 					true,
-					"Approve the exact displayed operation and repository scope through the user-only authorization prompt.",
+					`Approve the exact displayed operation and repository scope through the user-only authorization prompt. ${activation.join(" ")}`.trim(),
 				);
 			}
 		}
@@ -632,7 +706,7 @@ class CentralAuthorizationEngine implements AuthorizationEngine {
 			grantScopeKey,
 			invocationScopeKey,
 			context: decisionContext,
-			classifications: clone(classifications),
+			classifications: clone(effectiveClassifications),
 			matchedRuleIds,
 			...(rejection ? { rejection } : {}),
 		});

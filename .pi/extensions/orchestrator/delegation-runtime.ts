@@ -101,6 +101,7 @@ import {
 	normalizeWorktreeCwd,
 	readDelegationConfig,
 	reclassifyTurn,
+	REVIEW_PROMPT_GENERATED_MAX_CHARS,
 	recordChildSettled,
 	recordFileMutation,
 	recordFileMutations,
@@ -553,6 +554,7 @@ export function registerDelegationRuntime(
 	};
 	let cachedBaseConfig: DelegationConfig | null = null;
 	let sessionModeOverride: DelegationMode | null = null;
+	let pendingDirectTurn = false;
 	const sessionRoleEnabledOverrides = new Map<string, boolean>();
 	let lastCwd: string | undefined;
 	let settleGateRegistered = false;
@@ -685,6 +687,7 @@ export function registerDelegationRuntime(
 			});
 		}
 		sessionModeOverride = null;
+		pendingDirectTurn = false;
 		sessionRoleEnabledOverrides.clear();
 		warnedFallbacks.clear();
 		warnedConfigWarnings.clear();
@@ -829,6 +832,10 @@ export function registerDelegationRuntime(
 		let reclassified = false;
 		if (isPromptStart) {
 			const classification = classifyTurn(event.prompt, config);
+			if (pendingDirectTurn) {
+				pendingDirectTurn = false;
+				classification.directBypass = true;
+			}
 			resetTurnState(state, classification);
 		} else if (
 			event.messageType === "custom" &&
@@ -1005,6 +1012,11 @@ export function registerDelegationRuntime(
 						gitEvidence = await collectGitReviewEvidence(targetCwd);
 						gitEvidenceByCwd.set(targetCwd, gitEvidence);
 					}
+					const originalTask = entry.task.trimEnd();
+					const separator = originalTask ? "\n\n" : "";
+					const remainingChars =
+						REVIEW_PROMPT_GENERATED_MAX_CHARS - originalTask.length - separator.length;
+					if (remainingChars <= 0) continue;
 					const bundle = formatReviewEvidenceBundle({
 						changedFiles: [...state.dirtyReviewFiles],
 						changedLines: state.dirtyReviewLines,
@@ -1012,9 +1024,10 @@ export function registerDelegationRuntime(
 						skippedTestWarnings: state.skippedTestWarnings,
 						diffStat: gitEvidence.diffStat,
 						qualityReceipts: gitEvidence.qualityReceipts,
+						maxChars: remainingChars,
 					});
 					if (bundle) {
-						entry.task = entry.task.trimEnd() ? `${entry.task.trimEnd()}\n\n${bundle}` : bundle;
+						entry.task = originalTask ? `${originalTask}${separator}${bundle}` : bundle;
 					}
 				}
 			}
@@ -1542,11 +1555,24 @@ export function registerDelegationRuntime(
 
 	pi.registerCommand("delegation", {
 		description:
-			"Inspect or toggle Pragmatic Orchestrator delegation mode or roles (enforce | warn | off | enable <role> | disable <role> | reset | --json)",
+			"Inspect or toggle Pragmatic Orchestrator delegation mode or roles (enforce | warn | off | direct | enable <role> | disable <role> | reset | --json)",
 		handler: async (args, ctx) => {
 			reloadBaseConfig(ctx);
 			const trimmed = args.trim();
 			const lower = trimmed.toLowerCase();
+			if (lower === "direct") {
+				pendingDirectTurn = true;
+				pi.sendMessage(
+					{
+						customType: DELEGATION_STATUS_MESSAGE_TYPE,
+						content:
+							"Direct bypass armed for the next single turn only. It bypasses delegation guardrails for that turn; central authorization, hard protections, execution modes, role/repo/worker ceilings, locked skills, and safety budgets still apply. In Pi interactive, use this command instead of leading !direct, which Pi runs as bash before extension input.",
+						display: true,
+					},
+					{ triggerTurn: false },
+				);
+				return;
+			}
 			if ((DELEGATION_MODES as readonly string[]).includes(lower)) {
 				sessionModeOverride = lower as DelegationMode;
 			}
@@ -1558,6 +1584,7 @@ export function registerDelegationRuntime(
 				const snapshot = {
 					mode: config.mode,
 					sessionModeOverride,
+					directNextTurn: pendingDirectTurn,
 					sessionRoleEnabledOverrides: Object.fromEntries(sessionRoleEnabledOverrides),
 					disabledRoles: Object.entries(config.roles)
 						.filter(([, spec]) => spec.enabled === false)
@@ -1677,10 +1704,13 @@ export function registerDelegationRuntime(
 
 			if (trimmed === "") {
 				const config = effectiveConfig(ctx);
+				const pendingNote = pendingDirectTurn
+					? "\nNext user turn: direct bypass armed (delegation guardrails only; consumed by the next user prompt)."
+					: "";
 				pi.sendMessage(
 					{
 						customType: DELEGATION_STATUS_MESSAGE_TYPE,
-						content: formatDelegationStatus(state, config, { sessionRoleEnabledOverrides }),
+						content: `${formatDelegationStatus(state, config, { sessionRoleEnabledOverrides })}${pendingNote}`,
 						display: true,
 					},
 					{ triggerTurn: false },
@@ -1692,7 +1722,7 @@ export function registerDelegationRuntime(
 				{
 					customType: DELEGATION_STATUS_MESSAGE_TYPE,
 					content:
-						"Usage: /delegation [enforce | warn | off | enable <role> | disable <role> | reset | --json]",
+						"Usage: /delegation [enforce | warn | off | direct | enable <role> | disable <role> | reset | --json]",
 					display: true,
 				},
 				{ triggerTurn: false },

@@ -1,13 +1,15 @@
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 
-import { ORCHESTRATION_EVENTS, subscribeOrchestrationEvent } from "../orchestrator/events.ts";
+import { ORCHESTRATION_EVENTS, redactSecrets, subscribeOrchestrationEvent } from "../orchestrator/events.ts";
 import {
 	createTranscriptCostCache,
+	createUnknownUsage,
 	formatSessionCostStatus,
 	readSubagentSessionCost,
 	renderSessionCostFooterLines,
 	summarizeMainSessionUsage,
+	type MainSessionUsageSummary,
 	type SubagentSessionCostResult,
 	type TranscriptCostCache,
 } from "./cost.ts";
@@ -15,6 +17,13 @@ import {
 const STATUS_KEY = "session-cost";
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const BUS_START_GRACE_POLLS = 2;
+const MAX_DEGRADED_MESSAGE_CHARS = 240;
+
+function degradedMessage(error: unknown, fallback: string): string {
+	const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+	const safe = redactSecrets(raw).replace(/\s+/g, " ").trim().slice(0, MAX_DEGRADED_MESSAGE_CHARS);
+	return safe ? `${fallback}: ${safe}` : fallback;
+}
 
 export interface SessionCostDeps {
 	pollIntervalMs?: number;
@@ -42,6 +51,7 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 	let footerInstalled = false;
 	let footerTui: Pick<TUI, "requestRender"> | undefined;
 	let statusInstalled = false;
+	let lastDegradedKey = "";
 	let subagentState: {
 		cost: number | null;
 		runCount: number;
@@ -72,6 +82,40 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 		pollTimer = timer;
 	};
 
+	const mainUsageFor = (
+		ctx: ExtensionContext,
+	): { usage: MainSessionUsageSummary; degradation?: string } => {
+		try {
+			return { usage: summarizeMainSessionUsage(ctx.sessionManager?.getEntries?.() ?? []) };
+		} catch (error) {
+			const message = degradedMessage(error, "main session usage unavailable; metrics unknown");
+			return {
+				usage: {
+					...createUnknownUsage(message),
+					latestCacheHitRate: undefined,
+					hasUsage: true,
+					degraded: [message],
+				},
+				degradation: message,
+			};
+		}
+	};
+
+	const announceDegradation = (ctx: ExtensionContext, warnings: readonly string[]): void => {
+		const key = warnings.join("\0");
+		if (!key) {
+			lastDegradedKey = "";
+			return;
+		}
+		if (key === lastDegradedKey) return;
+		lastDegradedKey = key;
+		try {
+			ctx.ui?.notify?.(`session-cost degraded: ${warnings.join("; ")}`, "warning");
+		} catch {
+			// Visibility is best-effort and never becomes a hard stop.
+		}
+	};
+
 	const refresh = async (ctx: ExtensionContext, fromPoll = false): Promise<void> => {
 		if (!active || !ctx.hasUI) return;
 		latestCtx = ctx;
@@ -81,16 +125,32 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 		refreshing = true;
 
 		try {
-			const entries = ctx.sessionManager?.getEntries?.() ?? [];
-			const sessionId = ctx.sessionManager?.getSessionId?.() ?? "";
-			const mainUsage = summarizeMainSessionUsage(entries);
+			const degradedNotices: string[] = [];
+			const main = mainUsageFor(ctx);
+			const mainUsage = main.usage;
+			if (main.degradation) degradedNotices.push(main.degradation);
 			const mainCost = mainUsage.cost;
-			const subagent = await readSubagentCost(getAgentDir(), sessionId, cache);
+			let subagent: SubagentSessionCostResult;
+			try {
+				const sessionId = ctx.sessionManager?.getSessionId?.() ?? "";
+				subagent = await readSubagentCost(getAgentDir(), sessionId, cache);
+				if (subagent.degraded?.length) degradedNotices.push(...subagent.degraded);
+			} catch (error) {
+				const message = degradedMessage(error, "subagent cost reader unavailable; metrics unknown");
+				subagent = {
+					...createUnknownUsage(message),
+					runCount: 0,
+					hasLiveRuns: false,
+					degraded: [message],
+				};
+				degradedNotices.push(message);
+			}
 
 			if (!active || myGeneration !== generation || mySeq !== refreshSeq || !ctx.hasUI) {
 				return;
 			}
 
+			announceDegradation(ctx, [...new Set(degradedNotices)]);
 			subagentState = { cost: subagent.cost, runCount: subagent.runCount, usage: subagent };
 
 			if (footerInstalled) {
@@ -142,6 +202,7 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 		footerInstalled = false;
 		footerTui = undefined;
 		statusInstalled = false;
+		lastDegradedKey = "";
 		stopPollTimer();
 		clearBusSubscriptions();
 		cache?.clear();
@@ -167,6 +228,7 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 		pendingBusGraceTicks = 0;
 		busActiveRuns.clear();
 		subagentState = { cost: 0, runCount: 0 };
+		lastDegradedKey = "";
 		latestCtx = ctx;
 		cache = createTranscriptCostCache();
 
@@ -191,8 +253,7 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 						invalidate() {},
 						render(width: number): string[] {
 							const currentCtx = latestCtx ?? ctx;
-							const entries = currentCtx.sessionManager?.getEntries?.() ?? [];
-							const usage = summarizeMainSessionUsage(entries);
+							const usage = mainUsageFor(currentCtx).usage;
 							const cwd = currentCtx.sessionManager?.getCwd?.() ?? currentCtx.cwd ?? "";
 							const sessionName = currentCtx.sessionManager?.getSessionName?.();
 							const thinkingLevel =

@@ -174,7 +174,7 @@ test("plan tasks[] preserve role and tools across launch and retries and emit en
 		assert.equal(flagValue(h.spawnedRpc.at(-1)?.options.args ?? [], "--tools"), "read,grep");
 
 		// Fail attempt 1 so retry launches attempt 2; retry must keep role/tools.
-		await h.failRun(initialRun, { error: "transient failure" });
+		await h.failRun(initialRun);
 		await waitFor(async () => {
 			const runs = await h.readRuns();
 			return runs.filter((r) => r.stepId === "explore-step").length === 2;
@@ -378,7 +378,7 @@ test("plan tasks[] preserve skills across launch and retries", async () => {
 		const skillFlagsOf = (args: string[]) => args.flatMap((a, i, arr) => (a === "--skill" && arr[i + 1] ? [arr[i + 1]] : []));
 		assert.deepEqual(skillFlagsOf(h.spawnedRpc.at(-1)?.options.args ?? []), ["skills/tdd/SKILL.md"]);
 
-		await h.failRun(initialRun, { error: "retry me" });
+		await h.failRun(initialRun);
 		await waitFor(async () => {
 			const runs = await h.readRuns();
 			return runs.filter((r) => r.stepId === "skill-step").length === 2;

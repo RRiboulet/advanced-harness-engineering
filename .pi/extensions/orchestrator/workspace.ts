@@ -233,7 +233,7 @@ export function deliveredDir(registryDir: string, sessionId: string): string {
  * without accepting `..` or a path separator.
  */
 export function isSafeId(value: string): boolean {
-	return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
+	return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
 }
 
 function safeId(value: string): string {

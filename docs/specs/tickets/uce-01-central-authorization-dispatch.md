@@ -1,6 +1,6 @@
 ---
 id: "uce-01"
-status: in-progress
+status: completed
 blocked-by: []
 ---
 
@@ -50,3 +50,13 @@ No live credentials or external mutations were used. The existing worker calls `
 - Surrounding integration: `node --test .pi/extensions/subagent/test/orchestrator-policy.test.ts .pi/extensions/subagent/test/orchestrator-events.test.ts .pi/extensions/subagent/test/extension-load.test.ts .pi/extensions/subagent/test/worker-guardrails.test.ts .pi/extensions/subagent/test/orchestrator-delegation-runtime.test.ts .pi/extensions/subagent/test/context-delta-delivery.test.ts .pi/extensions/subagent/test/worker-context-bootstrap.test.ts` → 169 passed, 0 failed.
 - Approval responses now precede session allows, reconstruction generations reject stale responses before rules/deltas, and session rules bind the classified operation. The post-delegation adapter deep-freezes shell and non-ordinary validated input and binds its digest into `approvalScopeKey`; the installed SDK executed that same frozen object for both parent and worker. Unknown operations retain an unknown floor and all descriptor/classifier floors, while only bound extension operations supply extension classifications. Credential-shaped decision IDs are hashed without rejecting ordinary namespace IDs, and the three built-in MCP resource tools have a dedicated unknown-default `mcp:resources` integration.
 - Trust boundary: `DispatchRequest.execute` now receives the immutable invocation snapshot as its required argument and is documented as a trusted executor. As with any in-process JavaScript callback, malicious executor code can ignore that argument and close over external mutable state; the extension hook cannot sandbox such code. The production SDK path is tested with an executor that consumes its received arguments.
+
+## Status reconciliation (2026-12-23)
+
+- All acceptance criteria above remain checked; fresh `node --test --test-concurrency=4 .pi/extensions/subagent/test/uce-*.test.ts` at `cc8ec64` → 93 passed, 0 failed (includes this ticket's regressions). Status updated to completed; no criteria reopened.
+
+## Security review remediation evidence (findings 1, 7, 8, 9; 2026-12-23)
+
+- Assigned scope only: shell authorization on disconnected-worker/explicit-review paths, credential-file SDK aliases, plan-artifact path resolution, and exported `GH_REPO` repository scoping. Other security-review findings (2–6, 10) and the UCE-18/UCE-19 evidence gap remain outside this pass and unverified here. Status remains completed; no acceptance criteria were reopened.
+- Red before implementation: `JITI_FS_CACHE=false node --test --test-concurrency=1 .pi/extensions/subagent/test/uce-security-review-shell-credential-plan.test.ts` → 0 passed, 4 failed. Failures reproduced explicit review and disconnected workers allowing `cd … > …`/`env` without invoking the central engine, headless `@.env`/`@auth.json` bypassing credential approval, plan-mode SDK path aliases (leading/trailing ASCII spaces and POSIX backslashes) authorized as the exact artifact, and `export GH_REPO=other/repo; gh …` reusing the local session grant.
+- Green after implementation: `JITI_FS_CACHE=false node --test --test-concurrency=2 .pi/extensions/subagent/test/uce-security-review-shell-credential-plan.test.ts .pi/extensions/subagent/test/uce-02-sensitive-classification.test.ts .pi/extensions/subagent/test/uce-04-permissions-and-scoped-grants.test.ts .pi/extensions/subagent/test/uce-04-production-worker-authorization.test.ts .pi/extensions/subagent/test/uce-04-worker-authorization.test.ts .pi/extensions/subagent/test/uce-07-execution-mode-ceilings.test.ts .pi/extensions/subagent/test/orchestrator-policy.test.ts` → 59 passed, 0 failed; `JITI_FS_CACHE=false node --test --test-concurrency=2 .pi/extensions/subagent/test/uce-05-live-policy-and-rejection-suppression.test.ts .pi/extensions/subagent/test/uce-06-shared-parent-worker-authorization.test.ts` → 10 passed, 0 failed. The new distinct file drives production orchestrator/subagent `tool_call` hooks (unavailable worker policy channel, headless parent, explicit plan mode, interactive GH_REPO prompts) and proves the four findings fail closed with structured rejections before side effects. No real credentials, external mutations, or live services were used.

@@ -302,7 +302,7 @@ test("an override lets the repeated call run, is consumed, and is recorded", asy
 		await runCall(host, "edit", { path: "src/a.ts", oldText: "a", newText: "b" });
 		await runCall(host, "edit", { path: "src/a.ts", oldText: "a", newText: "b" });
 
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "iterating on a flaky network failure" });
+		await host.fire("input", { text: "/gate override iterating on a flaky network failure", source: "interactive" });
 		assert.ok(host.appended.some((entry) => entry.customType === GATE_OVERRIDE_ENTRY_TYPE), "the grant is recorded");
 
 		const allowed = await runCall(host, "edit", { path: "src/a.ts", oldText: "a", newText: "b" });
@@ -554,12 +554,12 @@ test("/gate shows a loop block, and --json returns it", async () => {
 		await runCall(host, "edit", { path: "src/a.ts", oldText: "a", newText: "b" });
 		await runCall(host, "edit", { path: "src/a.ts", oldText: "a", newText: "b" });
 
-		await host.runCommand("gate");
+		await host.fire("input", { text: "/gate", source: "interactive" });
 		const text = String(host.messages.at(-1)?.message.content ?? "");
 		assert.match(text, /LOOP BLOCKED/);
 		assert.match(text, /src\/a\.ts/);
 
-		await host.runCommand("gate", "--json");
+		await host.fire("input", { text: "/gate --json", source: "interactive" });
 		const parsed = JSON.parse(String(host.messages.at(-1)?.message.content ?? "")) as {
 			loop?: LoopVerdict;
 			verdict?: unknown;

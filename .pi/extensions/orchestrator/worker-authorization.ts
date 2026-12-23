@@ -30,6 +30,9 @@ export const WORKER_AUTHORIZATION_PREFIX = "UCE_WORKER_AUTHORIZATION_V1\n";
 export const WORKER_AUTHORIZATION_OPTIONS = ["Allow once", "Allow for session", "Deny"] as const;
 /** Parent-injected trusted launch record; never an authorization grant by itself. */
 export const WORKER_LAUNCH_ENV = "PI_SUBAGENT_LAUNCH_V1";
+/** Durable session-log record used to reject replayed consumed worker once grants. */
+export const WORKER_GRANT_CONSUMED_ENTRY_TYPE = "uce-worker-grant-consumed";
+export const WORKER_GRANT_CONSUMED_CONTRACT_VERSION = 1 as const;
 
 export type WorkerAuthorizationDuration = "once" | "session";
 
@@ -41,14 +44,19 @@ export interface WorkerLaunchRecord {
 	taskId: ExactId;
 	repoId: ExactId;
 	repoPolicyFile?: string;
+	/** Trusted parent session policy sidecar, protected from worker edits. */
+	parentSessionPolicyFile?: string;
 	role: ExactId;
 	mode: AuthorizationContext["mode"];
+	modeSource?: AuthorizationContext["modeSource"];
 	tools: readonly ExactId[];
 	integrations: readonly ExactId[];
 	/** Requested capability ceiling; a grant still needs explicit user approval. */
 	capabilityCeiling: readonly ExactId[];
 	policyVersion?: number;
 	policyFingerprint?: ExactId;
+	/** Production launch opt-in for protected live parent policy synchronization. */
+	livePolicyChannel?: boolean;
 }
 
 export interface WorkerAuthorizationContextSnapshot {
@@ -77,6 +85,8 @@ export interface WorkerAuthorizationRequest {
 	approvalScopeKey: ExactId;
 	grantScopeKey: ExactId;
 	invocationScopeKey: ExactId;
+	/** Fresh per-prompt binding; a replayed response from another request must not validate. */
+	requestNonce?: ExactId;
 	policyFingerprint: ExactId;
 	policyVersion: number;
 	context: WorkerAuthorizationContextSnapshot;
@@ -274,6 +284,14 @@ export function normalizeWorkerLaunchRecord(value: unknown): WorkerLaunchRecord 
 		if (!isCanonicalExactId(value[field])) throw new Error(`Worker launch ${field} must be a canonical exact ID`);
 	}
 	if (!validMode(value.mode)) throw new Error("Worker launch mode is invalid");
+	if (
+		value.modeSource !== undefined &&
+		value.modeSource !== "explicit" &&
+		value.modeSource !== "inferred" &&
+		value.modeSource !== "none"
+	) {
+		throw new Error("Worker launch modeSource is invalid");
+	}
 	const tools = uniqueSortedExactIds(value.tools, "launch.tools");
 	const integrations = uniqueSortedExactIds(value.integrations, "launch.integrations");
 	const capabilityCeiling = uniqueSortedExactIds(value.capabilityCeiling, "launch.capabilityCeiling");
@@ -287,6 +305,9 @@ export function normalizeWorkerLaunchRecord(value: unknown): WorkerLaunchRecord 
 	if (value.policyFingerprint !== undefined && !isCanonicalExactId(value.policyFingerprint)) {
 		throw new Error("Worker launch policyFingerprint must be a canonical exact ID");
 	}
+	if (value.livePolicyChannel !== undefined && typeof value.livePolicyChannel !== "boolean") {
+		throw new Error("Worker launch livePolicyChannel must be a boolean");
+	}
 	return {
 		parentSessionId: value.parentSessionId,
 		workerId: value.workerId,
@@ -296,13 +317,25 @@ export function normalizeWorkerLaunchRecord(value: unknown): WorkerLaunchRecord 
 		...(value.repoPolicyFile !== undefined
 			? { repoPolicyFile: boundedPath(value.repoPolicyFile, "launch.repoPolicyFile") }
 			: {}),
+		...(value.parentSessionPolicyFile !== undefined
+			? {
+					parentSessionPolicyFile: boundedPath(
+						value.parentSessionPolicyFile,
+						"launch.parentSessionPolicyFile",
+					),
+				}
+			: {}),
 		role: value.role,
 		mode: value.mode,
+		...(value.modeSource !== undefined
+			? { modeSource: value.modeSource as AuthorizationContext["modeSource"] }
+			: {}),
 		tools,
 		integrations,
 		capabilityCeiling,
 		...(policyVersion !== undefined ? { policyVersion } : {}),
 		...(value.policyFingerprint !== undefined ? { policyFingerprint: value.policyFingerprint } : {}),
+		...(value.livePolicyChannel === true ? { livePolicyChannel: true } : {}),
 	};
 }
 
@@ -395,6 +428,9 @@ export function parseWorkerAuthorizationRequest(rawPayload: unknown): ParsedWork
 	if (!Number.isSafeInteger(payload.policyVersion) || (payload.policyVersion as number) < 0) {
 		return { ok: false, reason: "Worker authorization policyVersion must be a non-negative integer." };
 	}
+	if (payload.requestNonce !== undefined && !isCanonicalExactId(payload.requestNonce)) {
+		return { ok: false, reason: "Worker authorization requestNonce must be a canonical exact ID." };
+	}
 	const context = parseContextSnapshot(payload.context);
 	if (!context) return { ok: false, reason: "Worker authorization context is missing exact run/task/repo binding." };
 	let capabilities: ExactId[];
@@ -413,6 +449,9 @@ export function parseWorkerAuthorizationRequest(rawPayload: unknown): ParsedWork
 			approvalScopeKey: payload.approvalScopeKey as string,
 			grantScopeKey: payload.grantScopeKey as string,
 			invocationScopeKey: payload.invocationScopeKey as string,
+			...(payload.requestNonce !== undefined
+				? { requestNonce: payload.requestNonce as string }
+				: {}),
 			policyFingerprint: payload.policyFingerprint as string,
 			policyVersion: payload.policyVersion as number,
 			context,
@@ -574,6 +613,8 @@ export function createExactWorkerGrant(
 		duration,
 		grantScopeKey: request.grantScopeKey,
 		invocationScopeKey: request.invocationScopeKey,
+		approvalScopeKey: request.approvalScopeKey,
+		...(request.requestNonce !== undefined ? { requestNonce: request.requestNonce } : {}),
 	};
 }
 
@@ -616,6 +657,16 @@ export function validateExactWorkerGrant(
 	}
 	if (!isCanonicalExactId(grant.invocationScopeKey) || grant.invocationScopeKey !== request.invocationScopeKey) {
 		return { ok: false, reason: "Worker grant invocation binding mismatch." };
+	}
+	if (!isCanonicalExactId(grant.approvalScopeKey) || grant.approvalScopeKey !== request.approvalScopeKey) {
+		return { ok: false, reason: "Worker grant approval scope binding mismatch." };
+	}
+	if (request.requestNonce !== undefined) {
+		if (!isCanonicalExactId(grant.requestNonce) || grant.requestNonce !== request.requestNonce) {
+			return { ok: false, reason: "Worker grant request nonce binding mismatch." };
+		}
+	} else if (grant.requestNonce !== undefined) {
+		return { ok: false, reason: "Worker grant request nonce binding mismatch." };
 	}
 	let capabilities: ExactId[];
 	let tools: ExactId[];
@@ -665,6 +716,8 @@ export function validateExactWorkerGrant(
 			duration: grant.duration,
 			grantScopeKey: request.grantScopeKey,
 			invocationScopeKey: request.invocationScopeKey,
+			approvalScopeKey: request.approvalScopeKey,
+			...(request.requestNonce !== undefined ? { requestNonce: request.requestNonce } : {}),
 		},
 	};
 }
@@ -748,6 +801,7 @@ export function buildWorkerAuthorizationRequest(
 		approvalScopeKey: decision.approvalScopeKey,
 		grantScopeKey: decision.grantScopeKey,
 		invocationScopeKey: decision.invocationScopeKey,
+		requestNonce: `nonce:${randomUUID()}`,
 		policyFingerprint: launch.policyFingerprint ?? `policy:${context.policyVersion}`,
 		policyVersion: context.policyVersion,
 		context: {

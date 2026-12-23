@@ -26,6 +26,21 @@ const MAX_STRING_BYTES = 4096;
 const MAX_DEPTH = 6;
 const MAX_ARRAY_ITEMS = 16;
 const MAX_OBJECT_KEYS = 16;
+const CATALOG_RESTRICTION_PAYLOAD_KEYS = new Set([
+	"effect",
+	"state",
+	"scope",
+	"toolId",
+	"tool",
+	"integrationId",
+	"capabilityId",
+	"ruleId",
+	"structureVersion",
+	"runId",
+	"workerId",
+	"sessionId",
+	"contextId",
+]);
 
 export const CONTEXT_DELTA_KINDS = [
 	"mode",
@@ -101,6 +116,20 @@ export interface ContextSuppressionRecord {
 	sequence?: number;
 }
 
+export const MAX_OPERATIONAL_DEGRADATIONS = 8;
+const MAX_OPERATIONAL_MESSAGE_CHARS = 512;
+const OPERATIONAL_DEGRADATION_SOURCES = ["cache", "telemetry", "budget", "progress", "recovery"] as const;
+export type OperationalDegradationSource = (typeof OPERATIONAL_DEGRADATION_SOURCES)[number];
+
+/** A bounded, redacted soft operational warning; never an authorization failure. */
+export interface OperationalDegradation {
+	source: OperationalDegradationSource;
+	code: string;
+	status: "degraded";
+	message: string;
+	remedy: string;
+}
+
 export interface ContextRuntimeState {
 	contextId: string;
 	actor: "parent" | "worker";
@@ -112,6 +141,7 @@ export interface ContextRuntimeState {
 	delivered: ContextDelta[];
 	rebuilds: ContextRebuildRecord[];
 	suppressions: ContextSuppressionRecord[];
+	degradations: OperationalDegradation[];
 	cache: ContextCacheReport;
 }
 
@@ -151,7 +181,14 @@ export interface ContextDeltaRuntime {
 		detail?: string;
 	}): ContextRebuildRecord | null;
 	/** Supply provider-measured usage only; builder intent never sets these fields. */
-	recordUsage(usage: MeasuredContextUsage | null): void;
+	recordUsage(usage: MeasuredContextUsage | null, options?: { reason?: string }): void;
+	/** Record a bounded, redacted soft warning and append an advisory progress delta. */
+	reportDegradation(input: {
+		source?: OperationalDegradationSource;
+		code?: string;
+		message: string;
+		remedy?: string;
+	}): OperationalDegradation | null;
 	serialize(options?: { labels?: Readonly<Record<string, string>> }): string;
 	getState(): ContextRuntimeState;
 }
@@ -241,6 +278,21 @@ function boundedPayload(value: unknown): unknown {
 	return { truncated: true };
 }
 
+/**
+ * Catalog-restriction deltas have a fixed typed payload. Project onto the known
+ * structural fields so arbitrary invocation data or synthetic secrets cannot be
+ * persisted in runtime records even when a producer publishes them directly.
+ */
+function normalizeDeltaPayload(kind: ContextDeltaKind, value: unknown): unknown {
+	const normalized = normalizeValue(value);
+	if (kind !== "catalog-restriction" || !isRecord(normalized)) return normalized;
+	const output: Record<string, unknown> = {};
+	for (const key of Object.keys(normalized).sort()) {
+		if (CATALOG_RESTRICTION_PAYLOAD_KEYS.has(key)) output[key] = normalized[key];
+	}
+	return output;
+}
+
 function unknownCacheReport(): ContextCacheReport {
 	return {
 		source: "unknown",
@@ -281,6 +333,28 @@ export function cacheReportFromUsage(usage: MeasuredContextUsage | null): Contex
 				? cacheRead / promptTokens
 				: "unknown",
 	};
+}
+
+function normalizeOperationalDegradation(input: {
+	source?: OperationalDegradationSource;
+	code?: string;
+	message: string;
+	remedy?: string;
+}): OperationalDegradation | null {
+	const source = input.source && (OPERATIONAL_DEGRADATION_SOURCES as readonly string[]).includes(input.source)
+		? input.source
+		: "telemetry";
+	const rawCode = typeof input.code === "string" && input.code.trim() ? input.code : `${source}-degraded`;
+	const code = truncateUtf8(cleanString(rawCode).replace(/[^A-Za-z0-9._:/-]/g, "-"), 128) || "degraded";
+	const message = truncateUtf8(cleanString(input.message), MAX_OPERATIONAL_MESSAGE_CHARS).trim();
+	if (!message) return null;
+	const remedy = truncateUtf8(
+		cleanString(
+			input.remedy ?? "Continue with affected metrics marked unknown; restore the cache or telemetry provider before relying on them.",
+		),
+		MAX_OPERATIONAL_MESSAGE_CHARS,
+	).trim();
+	return { source, code, status: "degraded", message, remedy };
 }
 
 function validVersion(value: number | undefined, fallback: number): number {
@@ -344,6 +418,8 @@ export function registerContextDeltaRuntime(
 	let delivered: ContextDelta[] = [];
 	let rebuilds: ContextRebuildRecord[] = [];
 	let suppressions: ContextSuppressionRecord[] = [];
+	let degradations: OperationalDegradation[] = [];
+	const degradationKeys = new Set<string>();
 	const lastFingerprints = new Map<string, string>();
 	const emitted = new Map<string, string>();
 	const deliveredIds = new Set<string>();
@@ -381,6 +457,7 @@ export function registerContextDeltaRuntime(
 		delivered: structuredClone(delivered),
 		rebuilds: structuredClone(rebuilds),
 		suppressions: structuredClone(suppressions),
+		degradations: structuredClone(degradations),
 		cache: { ...cache },
 	});
 
@@ -482,7 +559,7 @@ export function registerContextDeltaRuntime(
 			suppress("invalid-delta-kind");
 			return null;
 		}
-		const normalized = normalizeValue(input.payload);
+		const normalized = normalizeDeltaPayload(input.kind, input.payload);
 		const bounded = boundedPayload(normalized);
 		const fingerprint = sha256(JSON.stringify(normalized));
 		const fingerprintKey = `${input.kind}\0${structureVersion}\0${fingerprint}`;
@@ -535,7 +612,7 @@ export function registerContextDeltaRuntime(
 			sequence: value.sequence,
 			baseStructureVersion: value.baseStructureVersion,
 			kind: value.kind,
-			payload: boundedPayload(value.payload),
+			payload: boundedPayload(normalizeDeltaPayload(value.kind, value.payload)),
 		};
 	};
 
@@ -631,6 +708,8 @@ export function registerContextDeltaRuntime(
 		delivered = [];
 		rebuilds = [];
 		suppressions = [];
+		degradations = [];
+		degradationKeys.clear();
 		lastFingerprints.clear();
 		emitted.clear();
 		deliveredIds.clear();
@@ -784,15 +863,60 @@ export function registerContextDeltaRuntime(
 		if (projected.length > 0) return { messages: [...event.messages, ...projected] };
 	});
 
+	const reportDegradation: ContextDeltaRuntime["reportDegradation"] = (input) => {
+		const notice = normalizeOperationalDegradation(input);
+		if (!notice) return null;
+		const key = `${notice.source}\0${notice.code}\0${notice.message}`;
+		if (degradationKeys.has(key)) return null;
+		if (degradations.length >= MAX_OPERATIONAL_DEGRADATIONS) return null;
+		degradationKeys.add(key);
+		degradations.push(notice);
+		publish({
+			kind: "progress",
+			payload: {
+				source: "operational-degradation",
+				...notice,
+			},
+		});
+		return structuredClone(notice);
+	};
+
 	return {
 		publish,
 		deliver,
 		flush,
 		build,
 		rebuild,
-		recordUsage: (usage) => {
+		recordUsage: (usage, options) => {
 			cache = cacheReportFromUsage(usage);
+			if (!usage) {
+				reportDegradation({
+					source: "cache",
+					code: "cache-unavailable",
+					message: options?.reason ?? "cache/usage telemetry unavailable; affected metrics marked unknown",
+					remedy: "Continue uncached or restore the cache/usage telemetry provider; metrics remain unknown until measured.",
+				});
+				return;
+			}
+			const unknown = [
+				["uncachedInput", cache.uncachedInput],
+				["cacheRead", cache.cacheRead],
+				["cacheWrite", cache.cacheWrite],
+				["output", cache.output],
+				["cost", cache.cost],
+			]
+				.filter(([, value]) => value === "unknown")
+				.map(([name]) => name);
+			if (unknown.length > 0) {
+				reportDegradation({
+					source: "telemetry",
+					code: "telemetry-incomplete",
+					message: `usage telemetry missing ${unknown.join(", ")}; affected metrics marked unknown`,
+					remedy: "Continue with measured fields; missing cache, output, or cost metrics stay unknown.",
+				});
+			}
 		},
+		reportDegradation,
 		serialize: (serializeOptions = {}) =>
 			JSON.stringify(normalizeValue(applyLabels(state(), serializeOptions.labels ?? {}))),
 		getState: () => structuredClone(state()),

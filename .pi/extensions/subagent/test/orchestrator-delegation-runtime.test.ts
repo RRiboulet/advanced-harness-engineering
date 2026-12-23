@@ -456,7 +456,7 @@ test("RB-7: orchestrator_override stays registered with exposure='codemode' unde
 		);
 
 		// Calling orchestrator_override (as codemode script would) allows one nested git commit
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "override nested commit gate" });
+		await host.fire("input", { text: "/gate override override nested commit gate", source: "interactive" });
 		assert.equal(
 			await host.fire("tool_call", nestedCall("cm-o", 3, "bash", { command: "git commit -m 'wip'" })),
 			undefined,
@@ -633,7 +633,7 @@ test("RB-8: explicit waitForSubagents: false settlement with live workers blocks
 		assert.match(gateMsg.content ?? "", /subagent_wait|subagent_status/);
 
 		// Override skips the live-run block once
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "intentionally leave background worker running" });
+		await host.fire("input", { text: "/gate override intentionally leave background worker running", source: "interactive" });
 		const overridden = await fireBoundary(host);
 		assert.notEqual(overridden.continue, true);
 
@@ -943,7 +943,7 @@ test("Ticket #05: !direct and orchestrator_override suppress parking/wake when w
 			status: "running",
 			at: Date.now(),
 		});
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "intentionally settle without waiting" });
+		await host.fire("input", { text: "/gate override intentionally settle without waiting", source: "interactive" });
 
 		const overrideBoundary = await fireBoundary(host);
 		assert.notEqual(overrideBoundary.continue, true);
@@ -989,9 +989,7 @@ test("orchestrator_override is not double-consumed between openTodos settle gate
 					at: Date.now(),
 				});
 
-				await host.callTool(GATE_OVERRIDE_TOOL, {
-					reason: "intentionally settle despite open todo and live run",
-				});
+				await host.fire("input", { text: "/gate override intentionally settle despite open todo and live run", source: "interactive" });
 
 				const boundary = await fireBoundary(host);
 				assert.notEqual(
@@ -4058,7 +4056,7 @@ test("Ticket 03 runtime: autonomous-frontier coerces to enforce in env & file co
 			await host.runCommand("delegation", "autonomous-frontier");
 			assert.equal(
 				String(host.messages.at(-1)?.message.content ?? ""),
-				"Usage: /delegation [enforce | warn | off | enable <role> | disable <role> | reset | --json]",
+				"Usage: /delegation [enforce | warn | off | direct | enable <role> | disable <role> | reset | --json]",
 			);
 
 			// Disabled coder in enforce still allows [tests] to be satisfied via parent bash
@@ -5009,7 +5007,7 @@ test("Ticket 01: blocking review finding -> settle override clears gate state so
 			"expected orchestrator-delegation-gate entry before override",
 		);
 
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "accept risk and settle" });
+		await host.fire("input", { text: "/gate override accept risk and settle", source: "interactive" });
 		const overridden = await fireBoundary(host);
 		assert.equal(overridden.continue, false, "settle override must allow settlement");
 		assert.equal(
@@ -5079,7 +5077,7 @@ test("Ticket 01: commit/PR gate override clears overridden gate state so next re
 		})) as { block?: boolean; reason?: string } | undefined;
 		assert.equal(blockedCommit?.block, true, "commit must be blocked while completion gate is pending");
 
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "allow wip commit" });
+		await host.fire("input", { text: "/gate override allow wip commit", source: "interactive" });
 		const allowedCommit = (await host.fire("tool_call", {
 			toolName: "bash",
 			toolCallId: "tc-commit-allowed",
@@ -5124,7 +5122,7 @@ test("Ticket 01: live-runs settle override does NOT clear dirty test/review stat
 			at: now + 20,
 		});
 
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "settle while background explore runs" });
+		await host.fire("input", { text: "/gate override settle while background explore runs", source: "interactive" });
 		const liveOverridden = await fireBoundary(host);
 		assert.equal(liveOverridden.continue, false, "live-runs settle override must allow current settle");
 

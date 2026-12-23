@@ -1,6 +1,6 @@
 ---
 id: "uce-13"
-status: ready
+status: completed
 blocked-by: []
 ---
 
@@ -22,10 +22,17 @@ Create one context builder that keeps the system-prompt prefix stable and append
 No stable-prefix rewriting for temporary state, duplicate delta effects, secret payloads, assumed parent/worker cache sharing, guaranteed hits, or live CI hit-rate thresholds. Section 8's exact hashing/serialization conventions are proposals; byte stability and measured behavior are required.
 
 ## Acceptance criteria
-- [ ] Before/after worklog or mode input has a byte-identical original prefix and one ordered delta; replay produces no duplicate effect and no sentinel appears.
-- [ ] Repeated unchanged builds preserve the serialized prefix and emit no delta; dynamic updates append without rebuild.
-- [ ] Each forced permitted rebuild has a recorded reason, while temporary policy/mode/skill/progress changes have none.
-- [ ] Two fixed-clock/seed runs produce identical canonical prefix/budget/progress/delta output after volatile-ID labeling; cache claims use actual usage fields or `unknown`.
+- [x] Before/after worklog or mode input has a byte-identical original prefix and one ordered delta; replay produces no duplicate effect and no sentinel appears.
+- [x] Repeated unchanged builds preserve the serialized prefix and emit no delta; dynamic updates append without rebuild.
+- [x] Each forced permitted rebuild has a recorded reason, while temporary policy/mode/skill/progress changes have none.
+- [x] Two fixed-clock/seed runs produce identical canonical prefix/budget/progress/delta output after volatile-ID labeling; cache claims use actual usage fields or `unknown`.
 
 ## Validation
 Capture serialized model input at the public context-build/delta-delivery seam with fixed fixtures, duplicate delivery, compaction/fork/structure changes, and synthetic secrets. Record red before implementation and green afterward with `node --test <actual-new-test-path>`. Include unchanged input, cross-parent/worker contexts, replay, avoidable-rebuild, and leakage negative cases. Defer real provider/cache capture to uce-18 and mark it `not_run` here rather than claiming a hit.
+
+## Implementation evidence (2026-12-23)
+
+- Red before implementation: archived `c902101` to `/tmp/uce-13-15-base-red`, linked the existing `node_modules`, copied the UCE-13 regression files from `db536c9`, and ran `node --test .pi/extensions/subagent/test/orchestrator-context-deltas.test.ts .pi/extensions/subagent/test/context-delta-delivery.test.ts .pi/extensions/subagent/test/worker-context-bootstrap.test.ts` → 0 passed, 3 failed (`context-delta.ts` and its runtime wiring were absent).
+- Green: `node --test --test-concurrency=1 .pi/extensions/subagent/test/orchestrator-context-deltas.test.ts .pi/extensions/subagent/test/context-delta-delivery.test.ts .pi/extensions/subagent/test/worker-context-bootstrap.test.ts` → 19 passed, 0 failed. Coverage includes byte-identical prefixes, bounded secret-redacted deltas for mode/permission/worklog/skill/progress/catalog-restriction, replay suppression, unchanged builds, avoidable-rebuild suppression, recorded compaction/fork/structure/explicit rebuild reasons, measured-or-unknown cache reporting, deterministic fixed-clock/seed canonical state, cross-parent/worker isolation, and the actual installed SDK delivery/compaction seams.
+- Producer integration: `node --test --test-concurrency=1 .pi/extensions/subagent/test/orchestrator-advisor.test.ts .pi/extensions/subagent/test/orchestrator-compact-snapshot.test.ts .pi/extensions/subagent/test/worklog-lifecycle.test.ts .pi/extensions/subagent/test/orchestrator-delegation-runtime.test.ts` → 179 passed, 0 failed. Delegation, advisor, worklog, and compaction keep their existing state ownership and emit/append the shared delta contract.
+- Real provider/cache capture is `not_run` here and deferred to UCE-18; no live credentials, external services, or cache-hit claim was used.

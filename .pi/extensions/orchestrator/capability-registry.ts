@@ -339,18 +339,36 @@ export class CapabilityRegistry {
 	}
 
 	private registerBuiltIns(): void {
-		const jiraTools = [
-			"jira_check_auth",
+		const jiraReadTools = [
 			"jira_get_issue",
 			"jira_search",
 			"jira_get_comments",
 			"jira_get_transitions",
 			"jira_get_project",
+		];
+		const jiraWriteTools = [
 			"jira_add_comment",
 			"jira_transition_issue",
 			"jira_create_issue",
 			"jira_update_issue",
 		];
+		const jiraTools = ["jira_check_auth", ...jiraReadTools, ...jiraWriteTools];
+		const credentialTools = [
+			"bash",
+			"powershell",
+			"read",
+			"write",
+			"edit",
+			"grep",
+			"find",
+			"glob",
+			"ls",
+		];
+		const credentialIntegrations = [
+			"credential-store:pi-auth",
+			"credential-store:environment",
+			"credential-store:file",
+		] as const;
 		const localTools = [
 			"bash",
 			"powershell",
@@ -395,6 +413,12 @@ export class CapabilityRegistry {
 				tools: [],
 				activation: "Approve the exact environment credential read; never display its contents.",
 			},
+			{
+				id: "credential-store:file",
+				defaultClass: "unknown",
+				tools: [],
+				activation: "Approve the exact credential-file read; never display its contents.",
+			},
 			{ id: "web", defaultClass: "unknown", tools: ["web_search", "web_fetch"], activation: "Approve the exact web operation." },
 			{
 				id: "mcp:resources",
@@ -425,7 +449,7 @@ export class CapabilityRegistry {
 			this.registerTool({
 				id,
 				integrationId: "jira",
-				defaultClass: "unknown",
+				defaultClass: jiraReadTools.includes(id) ? "ordinary" : "sensitive",
 				activation: `Approve the exact ${id} Jira operation and issue scope.`,
 			});
 		}
@@ -464,6 +488,122 @@ export class CapabilityRegistry {
 				tools: ["bash", "powershell"],
 				integrations: integrationsForCapability,
 				activation: `Approve the exact ${id} operation for the displayed repository and scope.`,
+			});
+		}
+		this.registerCapability({
+			id: "credential-store:read",
+			defaultClass: "sensitive",
+			tools: [...credentialTools, "jira_check_auth"],
+			integrations: [...credentialIntegrations, "jira"],
+			activation: "Approve the exact credential-store read; never display credential contents.",
+		});
+		this.registerCapability({
+			id: "external:mutate",
+			defaultClass: "sensitive",
+			tools: jiraWriteTools,
+			integrations: ["jira"],
+			activation: "Approve the exact external mutation and integration scope.",
+		});
+
+		for (const id of jiraReadTools) {
+			this.registerClassification({
+				operation: `tool:${id}`,
+				class: "ordinary",
+				capabilities: [],
+				source: "builtin-jira",
+				toolId: id,
+				integrationId: "jira",
+				readOnlyDeclarationTrusted: true,
+				equivalenceKey: `tool:${id}:jira:v1`,
+			});
+		}
+		this.registerClassification({
+			operation: "tool:jira_check_auth",
+			class: "sensitive",
+			capabilities: ["credential-store:read"],
+			source: "builtin-jira",
+			toolId: "jira_check_auth",
+			integrationId: "jira",
+			readOnlyDeclarationTrusted: false,
+			equivalenceKey: "tool:jira_check_auth:jira:v1",
+		});
+		for (const id of jiraWriteTools) {
+			this.registerClassification({
+				operation: `tool:${id}`,
+				class: "sensitive",
+				capabilities: ["external:mutate"],
+				source: "builtin-jira",
+				toolId: id,
+				integrationId: "jira",
+				readOnlyDeclarationTrusted: false,
+				equivalenceKey: `tool:${id}:jira:v1`,
+			});
+		}
+		for (const id of MCP_RESOURCE_TOOL_NAMES) {
+			this.registerClassification({
+				operation: `tool:${id}`,
+				class: "unknown",
+				capabilities: [],
+				source: "builtin-mcp:resources",
+				toolId: id,
+				integrationId: "mcp:resources",
+				readOnlyDeclarationTrusted: false,
+				equivalenceKey: `tool:${id}:mcp:resources:v1`,
+			});
+		}
+		for (const [server, tools] of Object.entries(MCP_TOOL_NAMES)) {
+			for (const tool of tools) {
+				const id = mcpToolId(server, tool);
+				this.registerClassification({
+					operation: `tool:${id}`,
+					class: "unknown",
+					capabilities: [],
+					source: `builtin-mcp:${server}`,
+					toolId: id,
+					integrationId: `mcp:${server}`,
+					readOnlyDeclarationTrusted: false,
+					equivalenceKey: `tool:${id}:mcp:${server}:v1`,
+				});
+			}
+		}
+		for (const toolId of credentialTools) {
+			for (const integrationId of credentialIntegrations) {
+				this.registerClassification({
+					operation: "credential-store:read",
+					class: "sensitive",
+					capabilities: ["credential-store:read"],
+					source: `builtin-credential-store:${toolId}:${integrationId}`,
+					toolId,
+					integrationId,
+					readOnlyDeclarationTrusted: false,
+					equivalenceKey: `credential-store:read:${toolId}:${integrationId}:v1`,
+				});
+			}
+		}
+		for (const toolId of ["bash", "powershell"]) {
+			for (const operation of ["host:socket-chmod", "host:destructive-root", "host:policy-file"]) {
+				this.registerClassification({
+					operation,
+					class: "hard-denied",
+					capabilities: [],
+					source: `builtin-host:${toolId}`,
+					toolId,
+					integrationId: "local",
+					readOnlyDeclarationTrusted: false,
+					equivalenceKey: `${operation}:${toolId}:v1`,
+				});
+			}
+		}
+		for (const toolId of ["write", "edit"]) {
+			this.registerClassification({
+				operation: "host:policy-file",
+				class: "hard-denied",
+				capabilities: [],
+				source: `builtin-host:${toolId}`,
+				toolId,
+				integrationId: "local",
+				readOnlyDeclarationTrusted: false,
+				equivalenceKey: `host:policy-file:${toolId}:v1`,
 			});
 		}
 	}

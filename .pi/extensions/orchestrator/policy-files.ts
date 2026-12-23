@@ -57,6 +57,8 @@ export interface PolicyFileFailureRecord extends PolicyFileFailure {
 
 export interface PolicySnapshot {
 	version: number;
+	/** User-trusted integrations from global/session files; repo files never confer trust. */
+	trustedIntegrations: readonly { integrationId: ExactId; source: "global" | "session" }[];
 	/** Digest of trusted global/repo bytes; session-specific grants are excluded. */
 	authorizationFingerprint: ExactId;
 	rules: readonly PermissionRule[];
@@ -212,6 +214,7 @@ interface LoadedFile {
 	rules: PermissionRule[];
 	warnings: string[];
 	failures: FileFailureDraft[];
+	trustedIntegrations?: ExactId[];
 }
 
 const RULE_FIELDS = new Set([
@@ -251,6 +254,7 @@ class VersionedPolicyFileLoader implements PolicyFileLoader {
 	private readonly options: PolicyFileLoaderOptions;
 	private current: PolicySnapshot = {
 		version: 0,
+		trustedIntegrations: [],
 		authorizationFingerprint: digest("[]"),
 		rules: [],
 		warnings: [],
@@ -462,14 +466,35 @@ class VersionedPolicyFileLoader implements PolicyFileLoader {
 			return base;
 		}
 		const record = document as unknown as Record<string, unknown>;
+		const trustedIntegrations: ExactId[] = [];
 		for (const key of Object.keys(record)) {
 			if (key === "version" || key === "rules") continue;
-			if (["trust", "trusted", "trustedIntegrations", "defaults", "roles", "modes", "workers"].includes(key)) {
+			if (key === "trustedIntegrations") {
+				if (scope === "repo") {
+					base.warnings.push(this.warning(scope, resolved, null, "repository files cannot confer integration trust; trustedIntegrations ignored"));
+					continue;
+				}
+				const entries = record[key];
+				if (!Array.isArray(entries)) {
+					base.warnings.push(this.warning(scope, resolved, null, "trustedIntegrations must be an exact ID array; field ignored"));
+					continue;
+				}
+				for (const entry of entries) {
+					if (!isCanonicalExactId(entry) || !this.options.registry.getIntegration(entry)) {
+						base.warnings.push(this.warning(scope, resolved, null, "trustedIntegrations contains an unknown or invalid exact integration ID; entry ignored"));
+						continue;
+					}
+					trustedIntegrations.push(entry);
+				}
+				continue;
+			}
+			if (["trust", "trusted", "defaults", "roles", "modes", "workers"].includes(key)) {
 				base.warnings.push(this.warning(scope, resolved, null, `${key} cannot grant, trust, or widen authority; field ignored`));
 				continue;
 			}
 			base.failures.push(this.failure(scope, resolved));
 		}
+		base.trustedIntegrations = [...new Set(trustedIntegrations)].sort();
 		if (!Array.isArray(record.rules)) return base;
 		for (const [index, value] of record.rules.entries()) {
 			const parsed = this.parseRule(value, scope, resolved, index);
@@ -495,9 +520,15 @@ class VersionedPolicyFileLoader implements PolicyFileLoader {
 		const rules: PermissionRule[] = [];
 		const warnings: string[] = [];
 		const failures: PolicyFileFailureRecord[] = [];
+		const trustedIntegrations: { integrationId: ExactId; source: "global" | "session" }[] = [];
 		const seenRules = new Map<string, string>();
 		for (const file of loaded) {
 			warnings.push(...file.warnings);
+			if (file.scope === "global" || file.scope === "session") {
+				for (const integrationId of file.trustedIntegrations ?? []) {
+					trustedIntegrations.push({ integrationId, source: file.scope });
+				}
+			}
 			failures.push(...file.failures.map((failure) => this.materializeFailure(failure)));
 			for (const rule of file.rules) {
 				const previous = seenRules.get(rule.id);
@@ -509,6 +540,8 @@ class VersionedPolicyFileLoader implements PolicyFileLoader {
 				rules.push(rule);
 			}
 		}
+		trustedIntegrations.sort((left, right) => left.integrationId.localeCompare(right.integrationId) || left.source.localeCompare(right.source));
+		const uniqueTrusted = trustedIntegrations.filter((entry, index, all) => index === 0 || entry.integrationId !== all[index - 1]!.integrationId || entry.source !== all[index - 1]!.source);
 		rules.sort((left, right) => left.id.localeCompare(right.id));
 		warnings.sort();
 		failures.sort((left, right) => left.ruleId.localeCompare(right.ruleId));
@@ -532,6 +565,7 @@ class VersionedPolicyFileLoader implements PolicyFileLoader {
 				),
 			),
 			rules: clone(rules),
+			trustedIntegrations: clone(uniqueTrusted),
 			warnings: clone(warnings),
 			failures: clone(failures),
 			filePaths: loaded.map((file) => file.filePath),

@@ -21,6 +21,13 @@ import {
 	type PlanStepRun,
 	type PlanStepSpec,
 } from "../plan.ts";
+import { classifyWorkerFailure } from "../recovery.ts";
+
+const retryableLaunchFailure = classifyWorkerFailure({
+	status: "failed",
+	error: "spawn EAGAIN: worker unavailable",
+	failure: { phase: "startup", launchError: true, sawToolExecution: false },
+});
 
 function spec(id: string, overrides: Partial<PlanStepSpec> = {}): PlanStepSpec {
 	return {
@@ -167,7 +174,13 @@ test("retries are new attempts, stop at the cap, and stay visible in the plan", 
 	const plan = build([spec("a", { retries: 1 })], { retryLimit: 5 });
 
 	launch(plan, "a", "run-1");
-	const first = settlePlanStep(plan, { stepId: "a", runId: "run-1", outcome: "failed", error: "boom" });
+	const first = settlePlanStep(plan, {
+		stepId: "a",
+		runId: "run-1",
+		outcome: "failed",
+		error: "spawn EAGAIN: worker unavailable",
+		failure: retryableLaunchFailure,
+	});
 	assert.deepEqual(first.launch, ["a"]);
 	assert.equal(plan.steps[0].status, "pending");
 	assert.equal(plan.steps[0].attempts, 1);
@@ -178,7 +191,13 @@ test("retries are new attempts, stop at the cap, and stay visible in the plan", 
 	assert.deepEqual(plan.steps[0].runIds, ["run-1", "run-2"]);
 	assert.equal(plan.steps[0].attempts, 2);
 
-	const second = settlePlanStep(plan, { stepId: "a", runId: "run-2", outcome: "failed", error: "still boom" });
+	const second = settlePlanStep(plan, {
+		stepId: "a",
+		runId: "run-2",
+		outcome: "failed",
+		error: "spawn EAGAIN: worker unavailable",
+		failure: retryableLaunchFailure,
+	});
 	assert.deepEqual(second.launch, []);
 	assert.equal(plan.steps[0].status, "failed");
 	assert.equal(plan.steps[0].attempts, 2);
@@ -190,25 +209,38 @@ test("a failed launch consumes retry budget instead of retrying forever", () => 
 	const plan = build([spec("a", { retries: 1 })]);
 	launch(plan, "a", "run-1");
 
-	const retry = failPlanStep(plan, "a", "mkdir failed");
+	const retry = failPlanStep(plan, "a", "spawn EAGAIN: worker unavailable", 1_000, retryableLaunchFailure);
 	assert.deepEqual(retry.launch, ["a"]);
 	launch(plan, "a", "run-2");
 
-	const capped = failPlanStep(plan, "a", "mkdir failed again");
+	const capped = failPlanStep(plan, "a", "spawn EAGAIN: worker unavailable", 2_000, retryableLaunchFailure);
 	assert.deepEqual(capped.launch, []);
 	assert.equal(plan.steps[0].status, "failed");
 	assert.equal(plan.steps[0].attempts, 2);
+	assert.equal(capped.takeover?.length, 1, "retry exhaustion asks for takeover consent");
 });
 
 test("a duplicate settlement (or a stale attempt) launches nothing", () => {
 	const plan = build([spec("a", { retries: 1 }), spec("b", { dependsOn: ["a"] })]);
 	launch(plan, "a", "run-1");
-	const first = settlePlanStep(plan, { stepId: "a", runId: "run-1", outcome: "failed", error: "boom" });
+	const first = settlePlanStep(plan, {
+		stepId: "a",
+		runId: "run-1",
+		outcome: "failed",
+		error: "spawn EAGAIN: worker unavailable",
+		failure: retryableLaunchFailure,
+	});
 	assert.deepEqual(first.launch, ["a"]);
 
 	// The retry is in flight; a duplicate settlement of the FIRST attempt must not
 	// cancel it or start anything twice.
-	const duplicate = settlePlanStep(plan, { stepId: "a", runId: "run-1", outcome: "failed", error: "boom" });
+	const duplicate = settlePlanStep(plan, {
+		stepId: "a",
+		runId: "run-1",
+		outcome: "failed",
+		error: "spawn EAGAIN: worker unavailable",
+		failure: retryableLaunchFailure,
+	});
 	assert.equal(duplicate.changed, false);
 	assert.deepEqual(duplicate.launch, []);
 
@@ -363,17 +395,13 @@ test("a running step with no live run is reported interrupted, never complete", 
 	assert.deepEqual(advance.launch, []);
 });
 
-test("an orphaned attempt spends the retry budget like any other failure", () => {
+test("an orphaned attempt is not automatically retried without retryable evidence", () => {
 	const plan = relaid([spec("a", { retries: 1 })], [["a", "run-a"]]);
 	const { advance } = reconcilePlan(plan, {}, 2_000);
-	assert.deepEqual(advance.launch, ["a"], "a retry is the policy's answer, not a silent relaunch");
-	assert.equal(step(plan, "a").status, "pending");
-	assert.equal(step(plan, "a").attempts, 1);
-
-	launch(plan, "a", "run-a2");
-	const capped = reconcilePlan(plan, {}, 3_000);
+	assert.deepEqual(advance.launch, [], "orphaned work has ambiguous side effects and is never silently retried");
 	assert.equal(step(plan, "a").status, "failed");
-	assert.deepEqual(capped.advance.launch, []);
+	assert.equal(step(plan, "a").attempts, 1);
+	assert.deepEqual(advance.takeover, undefined);
 });
 
 test("a cancelled run is folded in as a cancelled step", () => {

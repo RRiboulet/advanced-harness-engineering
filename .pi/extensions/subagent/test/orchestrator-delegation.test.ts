@@ -1823,7 +1823,7 @@ test("multi-file or large edit arms tests + review gates, requires fresh reviewe
 		);
 
 		// orchestrator_override clears the overridden gate state so this settle and a subsequent read-only settle pass
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "testing override" });
+		await host.fire("input", { text: "/gate override testing override", source: "interactive" });
 		const overriddenSettle = await fireBoundary(host);
 		assert.notEqual(overriddenSettle.continue, true);
 		const readOnlySettle = await fireBoundary(host);
@@ -2301,7 +2301,7 @@ test("Fix 5a: trusted project without .pi/orchestrator.json registers orchestrat
 		});
 
 		// Grant override -> allows blocked git commit and clears the overridden gate state
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "skip commit gate once" });
+		await host.fire("input", { text: "/gate override skip commit gate once", source: "interactive" });
 		assert.equal(
 			await host.fire("tool_call", { toolName: "bash", input: { command: "git commit -m 'wip'" } }),
 			undefined,
@@ -2329,7 +2329,7 @@ test("Fix 5a: trusted project without .pi/orchestrator.json registers orchestrat
 		assert.equal(reArmedCommit?.block, true);
 
 		// Grant override -> allows blocked agent_before_settle and clears the overridden gate state
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "skip settle gate once" });
+		await host.fire("input", { text: "/gate override skip settle gate once", source: "interactive" });
 		const settled = await fireBoundary(host);
 		assert.notEqual(settled.continue, true);
 		const nextSettled = await fireBoundary(host);
@@ -2370,7 +2370,7 @@ test("Fix 5b: consuming orchestrator_override on a loop-breaker block does not s
 		})) as { block?: boolean } | undefined;
 		assert.equal(loopBlocked?.block, true);
 
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "retry git status once" });
+		await host.fire("input", { text: "/gate override retry git status once", source: "interactive" });
 		const loopOverridden = await host.fire("tool_call", {
 			toolName: "bash",
 			toolCallId: "loop-4",
@@ -5030,12 +5030,12 @@ test("Ticket 03: /delegation disable and enable toggle built-in and custom roles
 		await host.runCommand("delegation", "bogus");
 		assert.equal(
 			String(host.messages.at(-1)?.message.content ?? ""),
-			"Usage: /delegation [enforce | warn | off | enable <role> | disable <role> | reset | --json]",
+			"Usage: /delegation [enforce | warn | off | direct | enable <role> | disable <role> | reset | --json]",
 		);
 		await host.runCommand("delegation", "autonomous-frontier");
 		assert.equal(
 			String(host.messages.at(-1)?.message.content ?? ""),
-			"Usage: /delegation [enforce | warn | off | enable <role> | disable <role> | reset | --json]",
+			"Usage: /delegation [enforce | warn | off | direct | enable <role> | disable <role> | reset | --json]",
 		);
 
 		// Disable built-in role
@@ -6245,7 +6245,7 @@ test("PR #22 Ticket 05 (RB-9c): same-layer case-insensitive role key collision e
 
 test("PR #22 Ticket 05 (RB-9d & RB-10): disabled reviewer/security-reviewer prompt formatting and updated /delegation escape-hatch syntax", () => {
 	const escapeHatchPattern =
-		/\/delegation \[enforce\|warn\|off\|enable <role>\|disable <role>\|reset\|--json\]/;
+		/\/delegation \[enforce\|warn\|off\|direct\|enable <role>\|disable <role>\|reset\|--json\]/;
 
 	// Enabled coder section advertises full /delegation syntax
 	const defaultSection = formatDelegationSection(enforceConfig());

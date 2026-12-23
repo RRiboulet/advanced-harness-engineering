@@ -1422,7 +1422,7 @@ test("a configured open-todo check blocks until overridden, carrying drafts forw
 					cwd,
 				});
 				await withOverride.fire("session_start", {});
-				await withOverride.callTool(GATE_OVERRIDE_TOOL, { reason: "ship anyway" });
+				await withOverride.fire("input", { text: "/gate override ship anyway", source: "interactive" });
 				const settled = (await withOverride.fire("agent_before_settle", boundaryEvent())) as BoundaryProposal;
 				const verdict = gateVerdictOf(settled);
 				assert.equal(settled.continue, undefined);
@@ -1444,7 +1444,7 @@ test("an override lets a blocked settlement settle, and is recorded in the sessi
 
 				const host = await startHost({ branch: [], cwd });
 				await host.fire("session_start", {});
-				await host.callTool(GATE_OVERRIDE_TOOL, { reason: "the todo is a scratch note" });
+				await host.fire("input", { text: "/gate override the todo is a scratch note", source: "interactive" });
 				assert.ok(host.appended.some((entry) => entry.customType === GATE_OVERRIDE_ENTRY_TYPE));
 
 				const result = (await host.fire("agent_before_settle", boundaryEvent())) as BoundaryProposal;
@@ -1943,12 +1943,12 @@ test("/gate shows the last verdict, and --json returns the verdict, the last loo
 		const result = (await host.fire("agent_before_settle", boundaryEvent())) as BoundaryProposal;
 		const verdict = gateVerdictOf(result);
 
-		await host.runCommand("gate");
+		await host.fire("input", { text: "/gate", source: "interactive" });
 		const text = String(host.messages.at(-1)?.message.content ?? "");
 		assert.match(text, /Orchestration gate: CLEAR \(report-only\)/);
 		assert.match(text, new RegExp(`Attempt ${verdict.attempts} of 3 gate blocks`));
 
-		await host.runCommand("gate", "--json");
+		await host.fire("input", { text: "/gate --json", source: "interactive" });
 		const json = String(host.messages.at(-1)?.message.content ?? "");
 		assert.deepEqual(JSON.parse(json), { verdict, loop: null, advisor: null });
 	});

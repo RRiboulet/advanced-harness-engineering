@@ -8,6 +8,7 @@ import {
 	normalizeRunUsage,
 	readSessionUsage,
 	reconcileUsageSnapshots,
+	redactSecrets,
 	sumUsage,
 	sumUsageAttributions,
 	usageFromProvider,
@@ -16,6 +17,8 @@ import {
 
 const LIVE_RUN_STATUSES = new Set(["queued", "running"]);
 const DEFAULT_CACHE_MAX_ENTRIES = 256;
+const MAX_DEGRADATION_WARNINGS = 8;
+const MAX_DEGRADATION_CHARS = 240;
 
 export interface CachedTranscriptCost {
 	mtimeMs: number;
@@ -35,6 +38,8 @@ export interface TranscriptCostCache {
 export interface SubagentSessionCostResult extends RunUsage {
 	runCount: number;
 	hasLiveRuns: boolean;
+	/** Soft operational degradation notices (cache/telemetry adapter failures), bounded and redacted. */
+	degraded?: string[];
 }
 
 export interface SessionCostStatusInput {
@@ -50,6 +55,8 @@ export interface MainSessionUsageSummary extends RunUsage {
 	latestCacheHitRate: number | undefined;
 	/** Distinguishes an empty session from provider fields that are unknown. */
 	hasUsage?: boolean;
+	/** Soft operational degradation notices (usage-reader failures), bounded and redacted. */
+	degraded?: string[];
 }
 
 export interface FooterTheme {
@@ -135,6 +142,69 @@ function unknownUsage(warning: string): RunUsage {
 		cacheHitRate: null,
 		incomplete: true,
 		warnings: [warning],
+	};
+}
+
+/** Build an all-unknown usage record for a disabled/unavailable telemetry adapter. */
+export function createUnknownUsage(warning: string): RunUsage {
+	return unknownUsage(warning);
+}
+
+function noteDegradation(warnings: string[], message: string): void {
+	const safe = redactSecrets(message).replace(/\s+/g, " ").trim();
+	if (!safe) return;
+	const bounded = safe.length <= MAX_DEGRADATION_CHARS ? safe : `${safe.slice(0, MAX_DEGRADATION_CHARS - 1)}…`;
+	if (warnings.includes(bounded) || warnings.length >= MAX_DEGRADATION_WARNINGS) return;
+	warnings.push(bounded);
+}
+
+function safeTranscriptCache(
+	cache: TranscriptCostCache | undefined,
+	onFailure: (message: string) => void,
+): TranscriptCostCache | undefined {
+	if (!cache) return undefined;
+	let usable = true;
+	const fail = (error: unknown): void => {
+		if (!usable) return;
+		usable = false;
+		const detail = error instanceof Error ? error.message : String(error);
+		onFailure(detail ? `transcript cost cache unavailable; continuing uncached: ${detail}` : "transcript cost cache unavailable; continuing uncached");
+	};
+	return {
+		get size(): number {
+			if (!usable) return 0;
+			try {
+				return cache.size;
+			} catch (error) {
+				fail(error);
+				return 0;
+			}
+		},
+		get(key: string): CachedTranscriptCost | undefined {
+			if (!usable) return undefined;
+			try {
+				return cache.get(key);
+			} catch (error) {
+				fail(error);
+				return undefined;
+			}
+		},
+		set(key: string, value: CachedTranscriptCost): void {
+			if (!usable) return;
+			try {
+				cache.set(key, value);
+			} catch (error) {
+				fail(error);
+			}
+		},
+		clear(): void {
+			if (!usable) return;
+			try {
+				cache.clear();
+			} catch (error) {
+				fail(error);
+			}
+		},
 	};
 }
 
@@ -687,8 +757,14 @@ function subagentResult(
 	runCount: number,
 	hasLiveRuns: boolean,
 	onWarning?: (warning: string) => void,
+	degraded: readonly string[] = [],
 ): SubagentSessionCostResult {
-	const result: SubagentSessionCostResult = { ...usage, runCount, hasLiveRuns };
+	const result: SubagentSessionCostResult = {
+		...usage,
+		runCount,
+		hasLiveRuns,
+		...(degraded.length > 0 ? { degraded: [...degraded] } : {}),
+	};
 	if (onWarning) {
 		for (const warning of result.warnings ?? []) onWarning(warning);
 	}
@@ -710,10 +786,13 @@ export async function readSubagentSessionCost(
 ): Promise<SubagentSessionCostResult> {
 	if (!agentDir || !sessionId) return subagentResult(zeroUsage(), 0, false, onWarning);
 
+	const degraded: string[] = [];
+	const effectiveCache = safeTranscriptCache(cache, (message) => noteDegradation(degraded, message));
+
 	const primaryRuns = await readRunsFile(path.join(agentDir, RUNS_DIR, sessionId, "runs.json"));
 	const root = primaryRuns !== undefined ? RUNS_DIR : LEGACY_RUNS_DIR;
 	const runs = primaryRuns ?? (await readRunsFile(path.join(agentDir, LEGACY_RUNS_DIR, sessionId, "runs.json"))) ?? [];
-	if (runs.length === 0) return subagentResult(zeroUsage(), 0, false, onWarning);
+	if (runs.length === 0) return subagentResult(zeroUsage(), 0, false, onWarning, degraded);
 
 	const entries: RunUsageEntry[] = runs.map((run, index) => {
 		const entry: RunUsageEntry = { run, index, usage: undefined };
@@ -765,7 +844,7 @@ export async function readSubagentSessionCost(
 				continue;
 			}
 			if (!hasRangeEvidence) {
-				const read = await readTranscriptUsage(sessionFile, runFromLine(entry.run), cache);
+				const read = await readTranscriptUsage(sessionFile, runFromLine(entry.run), effectiveCache);
 				total = mergeUsage(total, usageAfterTranscriptRead(read, entry.usage));
 				continue;
 			}
@@ -814,7 +893,7 @@ export async function readSubagentSessionCost(
 		// Wholly legacy records have no explicit range evidence. Retain their
 		// historical suffix/max-baseline contract; mixed groups never use it.
 		const minFromLine = Math.min(...group.map((entry) => runFromLine(entry.run)));
-		const read = await readTranscriptUsage(sessionFile, minFromLine, cache);
+		const read = await readTranscriptUsage(sessionFile, minFromLine, effectiveCache);
 		if (read.usage) {
 			total = mergeUsage(total, read.usage);
 			continue;
@@ -824,7 +903,7 @@ export async function readSubagentSessionCost(
 		total = mergeUsage(total, fallback);
 	}
 
-	return subagentResult(total ?? zeroUsage(), runs.length, hasLiveRuns, onWarning);
+	return subagentResult(total ?? zeroUsage(), runs.length, hasLiveRuns, onWarning, degraded);
 }
 
 /**
@@ -849,7 +928,7 @@ function sanitizeSingleLine(text: string): string {
 		.trim();
 }
 
-type DisplayUsage = RunUsage & { latestCacheHitRate?: number; hasUsage?: boolean };
+type DisplayUsage = RunUsage & { latestCacheHitRate?: number; hasUsage?: boolean; degraded?: string[] };
 
 function isKnownMetric(value: number | null | undefined): value is number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -931,6 +1010,7 @@ function formatDetailedUsage(usage: DisplayUsage): string {
 		const firstWarning = usage.warnings?.[0];
 		parts.push(`incomplete (${warningCount} warnings${firstWarning ? `: ${firstWarning}` : ""})`);
 	}
+	if (usage.degraded?.length) parts.push(`degraded (${usage.degraded.join("; ")})`);
 	return parts.join(" ");
 }
 
@@ -941,7 +1021,7 @@ export function formatSessionCostStatus(params: SessionCostStatusInput): string 
 	const safeMain = toFiniteNonNegative(mainCost) ?? 0;
 	const safeSub = toFiniteNonNegative(subagentCost) ?? 0;
 	const safeRunCount = toNonNegInt(runCount);
-	const total = mainUnknown || subUnknown ? "unknown" : formatCurrency(safeMain + safeSub);
+	const total = mainUnknown || subUnknown ? "cost unknown" : formatCurrency(safeMain + safeSub);
 	const main = mainUnknown ? "cost unknown" : formatCurrency(safeMain);
 	const sub = subUnknown ? "cost unknown" : formatCurrency(safeSub);
 	let text = `Total ${total}`;
@@ -950,8 +1030,12 @@ export function formatSessionCostStatus(params: SessionCostStatusInput): string 
 		text += ` (main ${main} + sub ${sub} · ${runLabel})`;
 	}
 	const details: string[] = [];
-	if (mainUsage && usageHasWork(mainUsage)) details.push(`main ${formatDetailedUsage(mainUsage)}`);
-	if (subagentUsage && safeRunCount > 0) details.push(`sub ${formatDetailedUsage(subagentUsage)}`);
+	if (mainUsage && (usageHasWork(mainUsage) || (mainUsage.degraded?.length ?? 0) > 0)) {
+		details.push(`main ${formatDetailedUsage(mainUsage)}`);
+	}
+	if (subagentUsage && (safeRunCount > 0 || (subagentUsage.degraded?.length ?? 0) > 0 || subagentUsage.incomplete)) {
+		details.push(`sub ${formatDetailedUsage(subagentUsage)}`);
+	}
 	return sanitizeSingleLine([text, ...details].join(" · "));
 }
 
@@ -1005,8 +1089,10 @@ export function renderSessionCostFooterLines(params: SessionCostFooterParams, wi
 	const safeMainCost = toFiniteNonNegative(usage.cost) ?? 0;
 	const safeSubCost = toFiniteNonNegative(params.subagentCost) ?? 0;
 	const safeRunCount = toNonNegInt(params.runCount);
-	const mainHasUsage = usageHasWork(usage);
-	const subHasUsage = Boolean(subagentUsage && safeRunCount > 0);
+	const mainHasUsage = usageHasWork(usage) || (usage.degraded?.length ?? 0) > 0;
+	const subHasUsage = Boolean(
+		subagentUsage && (safeRunCount > 0 || (subagentUsage.degraded?.length ?? 0) > 0),
+	);
 	const mainCostUnknown = usage.cost === null || usage.cost === undefined;
 	const subCostUnknown = params.subagentCost === null || params.subagentCost === undefined;
 
@@ -1030,10 +1116,14 @@ export function renderSessionCostFooterLines(params: SessionCostFooterParams, wi
 		appendCompactUsage(subParts, subagentUsage);
 		subParts.push(displayCost(subagentUsage.cost, 6));
 		if (subagentUsage.incomplete) subParts.push(`incomplete (${subagentUsage.warnings?.length ?? 0} warnings)`);
+		if (subagentUsage.degraded?.length) subParts.push(`degraded (${subagentUsage.degraded.join("; ")})`);
 		statsParts.push(`sub ${subParts.join(" ")}`);
 	}
 	if (mainHasUsage && usage.incomplete) {
 		statsParts.push(`incomplete (${usage.warnings?.length ?? 0} warnings)`);
+	}
+	if (mainHasUsage && usage.degraded?.length) {
+		statsParts.push(`degraded (${usage.degraded.join("; ")})`);
 	}
 
 	const contextUsage = params.contextUsage;

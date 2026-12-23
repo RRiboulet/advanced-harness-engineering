@@ -2,8 +2,8 @@
  * Orchestrator extension: the settlement gate, the loop breaker, the override,
  * the advisor, and the typed event bus.
  *
- * Loaded in every session, so load does nothing but register handlers and one
- * command. It starts no timer. The project config and the todo directory are
+ * Loaded in every session, so load does nothing but register handlers. It
+ * starts no timer. The project config and the todo directory are
  * read only when something actually needs them: at `session_start` (once, for
  * the loop breaker and to decide whether the override tool is worth
  * registering), at the settlement boundary (once per run), and cached in
@@ -100,6 +100,7 @@ import {
 } from "./gate.ts";
 import { ORCHESTRATION_EVENTS, ORCHESTRATOR_CUSTOM_TYPES, publishOrchestrationEvent, subscribeOrchestrationEvent, type LiveRunStatus } from "./events.ts";
 import { buildCompactSnapshot } from "./compact-snapshot.ts";
+import { createCapabilityRegistry, type CapabilityRegistry } from "./capability-registry.ts";
 import {
 	registerContextDeltaRuntime,
 	type ContextDeltaEmitter,
@@ -107,10 +108,22 @@ import {
 	type ContextDeltaRuntimeOptions,
 } from "./context-delta.ts";
 import { createPolicySession } from "./policy.ts";
+import { registerExecutionModeProvider } from "./execution-mode.ts";
+import {
+	createStructuralCatalog,
+	recordStructuralCatalogRebuild,
+	refreshStructuralCatalog,
+	type StructuralCatalog,
+	type StructuralCatalogInput,
+} from "./structural-catalog.ts";
+import { REJECTION_LOG_ENTRY_TYPE } from "./rejection-suppression.ts";
 import { registerWorkerAuthorizationHandler } from "./worker-authorization.ts";
+import { registerWorkerPolicySyncHandler } from "./worker-policy-sync.ts";
 import { isWorkerRole, ORCHESTRATOR_ROLE, type OrchestratorRole } from "./role.ts";
+import { isExplicitSkillUserSource } from "./skill-workflow.ts";
 import { registerWorkspace, resolveWorkspaceToolExposure } from "./workspace-runtime.ts";
 import { registerDelegationRuntime } from "./delegation-runtime.ts";
+import { isReadOnlyWorkerToolRole } from "./delegation.ts";
 import { registerWorklogRuntime } from "./worklog-runtime.ts";
 import { readOpenTodos } from "./todo-state.ts";
 import { runVerification, type VerificationExec, type VerificationOutcome } from "./verify.ts";
@@ -168,6 +181,14 @@ export default function orchestratorExtension(
 		role?: OrchestratorRole;
 		subagentRole?: string;
 		contextDeltaOptions?: Omit<ContextDeltaRuntimeOptions, "actor">;
+		/** Shared typed capability registry for distributed fixture descriptors/classifiers. */
+		capabilityRegistry?: CapabilityRegistry;
+		/** Trusted parent role/mode profile used for central ceiling intersection. */
+		policyRole?: string;
+		policyMode?: "auto" | "plan" | "implement" | "review";
+		policyModeSource?: "explicit" | "inferred" | "none";
+		/** Trusted-user narrowing of the designated plan artifact root. */
+		planArtifactRoot?: string;
 	} = {},
 ) {
 	/** A delegated worker reports and never acts; see the header. */
@@ -234,6 +255,21 @@ export default function orchestratorExtension(
 		pendingOverride = null;
 		return true;
 	};
+	const armOverride = (reason: string, source: "gate-command" | "orchestrator_override"): number => {
+		const safeReason = redactSecrets(reason.replace(/\s+/g, " ").trim()).slice(0, 512);
+		const at = Date.now();
+		pendingOverride = { reason: safeReason, at };
+		pi.appendEntry(GATE_OVERRIDE_ENTRY_TYPE, {
+			version: GATE_VERSION,
+			action: "grant",
+			reason: safeReason,
+			at,
+			activatedBy: "user",
+			scope: "soft-workflow",
+			source,
+		});
+		return at;
+	};
 
 	// Producers close over this slot; delivery is registered last so every
 	// before_agent_start producer has emitted before the runtime flushes in order.
@@ -242,29 +278,120 @@ export default function orchestratorExtension(
 
 	// Parent and worker both reach the same central engine through this adapter.
 	// Override consumption remains a soft delegation/gate concern, never authorization.
+	const registry = deps.capabilityRegistry ?? createCapabilityRegistry();
+	let structuralCatalog: StructuralCatalog | undefined;
 	const policy = createPolicySession({
 		actor: "parent",
+		role: deps.policyRole,
+		mode: deps.policyMode,
+		modeSource: deps.policyModeSource,
+		...(deps.planArtifactRoot !== undefined ? { planArtifactRoot: deps.planArtifactRoot } : {}),
 		emitDelta,
+		registry,
+		getStructuralCatalog: () => structuralCatalog,
+		onRejectionRecord: (record) => {
+			try {
+				pi.appendEntry?.(REJECTION_LOG_ENTRY_TYPE, record);
+			} catch {
+				// Persistence is diagnostic and never changes an authorization decision.
+			}
+		},
 	});
 	if (!worker) {
 		const unregisterWorkerAuthorization = registerWorkerAuthorizationHandler(
 			(info, ctx) => policy.authorizeWorkerGrant(info, ctx),
 			pi,
 		);
+		const unregisterWorkerPolicySync = registerWorkerPolicySyncHandler(
+			(info, ctx) => policy.syncWorkerPolicy(info, ctx),
+			pi,
+		);
+		const unregisterExecutionModeProvider = registerExecutionModeProvider(
+			() => policy.getExecutionMode(),
+			pi,
+		);
 		pi.on("session_shutdown", () => {
 			unregisterWorkerAuthorization();
+			unregisterWorkerPolicySync();
+			unregisterExecutionModeProvider();
 		});
 	}
+
+	const sendGateReport = (content: string): void => {
+		pi.sendMessage(
+			{ customType: GATE_REPORT_TYPE, content: redactSecrets(content), display: true },
+			{ triggerTurn: false },
+		);
+	};
+	/** `/gate` is dispatched through the input hook, not a registered command:
+	 *  Pi runs registered commands before input hooks, so a command handler
+	 *  cannot distinguish trusted user input from extension `sendUserMessage`. */
+	const handleGateInput = (
+		event: { text?: unknown; source?: unknown },
+		ctx: Pick<ExtensionContext, "isProjectTrusted">,
+	): { action: "handled" } | undefined => {
+		const text = typeof event.text === "string" ? event.text.trim() : "";
+		if (!/^\/gate(?:\s|$)/u.test(text)) return undefined;
+		if (!isExplicitSkillUserSource(event.source)) {
+			sendGateReport(
+				"Gate commands are user-only; extension or agent input cannot display status or activate overrides.",
+			);
+			return { action: "handled" };
+		}
+		const trimmedArgs = text.slice("/gate".length).trim();
+		if (/^override(?:\s|$)/u.test(trimmedArgs)) {
+			if (worker) {
+				sendGateReport("Override refused: delegated workers report and never activate overrides.");
+				return { action: "handled" };
+			}
+			const trusted = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true;
+			if (!trusted) {
+				sendGateReport("Override refused in an untrusted project; no authority changed.");
+				return { action: "handled" };
+			}
+			const reasonRaw = trimmedArgs.slice("override".length).trim();
+			const safeReason = redactSecrets(reasonRaw.replace(/\s+/g, " ").trim()).slice(0, 512);
+			if (!safeReason) {
+				sendGateReport("Usage: /gate override <reason>. No override recorded.");
+				return { action: "handled" };
+			}
+			armOverride(safeReason, "gate-command");
+			sendGateReport(
+				`Explicit user activation recorded for one-shot soft workflow override: ${safeReason}. It applies to the next soft workflow/settlement gate only; central authorization, hard-host, mode, repo, role, worker, and locked-skill ceilings still apply.`,
+			);
+			return { action: "handled" };
+		}
+		const json = trimmedArgs === "--json";
+		if (lastVerdict === null && lastLoopVerdict === null && lastAdvisor === null) {
+			sendGateReport("No settlement gate decision has been recorded in this session yet.");
+			return { action: "handled" };
+		}
+		let content: string;
+		if (json) {
+			content = JSON.stringify({ verdict: lastVerdict, loop: lastLoopVerdict, advisor: lastAdvisor }, null, 2);
+		} else {
+			const parts: string[] = [];
+			if (lastVerdict) parts.push(formatVerdict(lastVerdict));
+			if (lastLoopVerdict) parts.push(formatLoopVerdict(lastLoopVerdict));
+			if (lastAdvisor) parts.push(formatAdvisorRecord(lastAdvisor));
+			content = parts.join("\n\n");
+		}
+		sendGateReport(content);
+		return { action: "handled" };
+	};
 
 	// Registered first on purpose: pi stops at the first `tool_call` handler
 	// that blocks, so a reserved path or capability/skill policy must refuse the
 	// call before delegation-runtime or the loop breaker acts on it.
 	registerWorkspace(pi);
+	pi.on("input", async (event, ctx) => handleGateInput(event, ctx));
 	if (!worker) {
 		pi.on("input", async (event, ctx) => {
-			// `/permissions` is dispatched here, not as a registered extension
-			// command: Pi executes registered commands before input hooks, so a
+			// `/permissions` and `/mode` are dispatched here, not as registered extension
+			// commands: Pi executes registered commands before input hooks, so a
 			// command handler would not see the trusted user input source.
+			const modeResult = await policy.handleModeInput(event, ctx, pi);
+			if (modeResult) return modeResult;
 			const permissionsResult = await policy.handlePermissionsInput(event, ctx, pi);
 			if (permissionsResult) return permissionsResult;
 			return policy.handleInput(event, pi);
@@ -406,32 +533,72 @@ export default function orchestratorExtension(
 			name: GATE_OVERRIDE_TOOL,
 			label: "Orchestration override",
 			description:
-				"Grant a one-shot override for the next orchestration gate or loop-breaker block (session-only, recorded with reason).",
-			promptSnippet: "Override the next orchestration gate block (settlement check or loop break)",
+				"Request explicit user activation for a one-shot soft workflow override of the next orchestration gate or loop-breaker block (session-only, audited with reason).",
+			promptSnippet: "Request user activation for a one-shot soft workflow override",
 			promptGuidelines: [
-				"Call only when a gate block is wrong for deliberate iteration, stating the real reason.",
+				"Call only when a soft workflow gate block is wrong for deliberate iteration; explicit user confirmation is required and every authorization/hard-host/mode/repo/role/worker/skill ceiling still applies.",
 			],
 			parameters: Type.Object({
 				reason: Type.String({
-					description: "Non-empty reason why the block is overridden.",
+					description: "Non-empty reason why the soft workflow block is overridden.",
 				}),
 			}),
-			async execute(_toolCallId: string, params: Record<string, unknown>) {
+			async execute(
+				_toolCallId: string,
+				params: Record<string, unknown>,
+				_signal?: unknown,
+				_onUpdate?: unknown,
+				ctx?: ExtensionContext,
+			) {
 				const reason = String(params.reason ?? "").trim();
 				if (!reason) {
 					throw new Error("orchestrator_override needs a non-empty reason; it is recorded so an override is auditable");
 				}
-				const at = Date.now();
-				pendingOverride = { reason, at };
-				pi.appendEntry(GATE_OVERRIDE_ENTRY_TYPE, { version: GATE_VERSION, action: "grant", reason, at });
+				const safeReason = redactSecrets(reason.replace(/\s+/g, " ").trim()).slice(0, 512);
+				const notActivated = (message: string) => {
+					try {
+						ctx?.ui?.notify?.(message, "warning");
+					} catch {
+						// User visibility is best-effort and never authority.
+					}
+					return {
+						content: [{ type: "text" as const, text: message }],
+						details: { activated: false, reason: safeReason, scope: "soft-workflow", activatedBy: "none" },
+					};
+				};
+				if (typeof ctx?.isProjectTrusted === "function" && !ctx.isProjectTrusted()) {
+					return notActivated(
+						"Override not activated: untrusted project. No authority changed; authorization ceilings still apply.",
+					);
+				}
+				if (!ctx?.hasUI || typeof ctx.ui?.confirm !== "function") {
+					return notActivated(
+						"Override not activated: explicit user confirmation is required. Ask the user to run /gate override <reason>; no authority changed and authorization ceilings still apply.",
+					);
+				}
+				let approved = false;
+				try {
+					approved = await ctx.ui.confirm(
+						"Activate one-shot soft workflow override?",
+						`Reason: ${safeReason}\n\nThis bypasses only the next soft workflow/settlement gate block. Central authorization, hard-host protections, explicit mode/repo/role/worker ceilings, and locked user-only skills still apply. Activation is audited.`,
+					);
+				} catch {
+					approved = false;
+				}
+				if (!approved) {
+					return notActivated(
+						"Override not activated: explicit user confirmation was declined; no authority changed and authorization ceilings still apply.",
+					);
+				}
+				const at = armOverride(safeReason, "orchestrator_override");
 				return {
 					content: [
 						{
 							type: "text" as const,
-							text: `Override granted for the next orchestration gate block: ${reason}. It is consumed by that block and applies to this session only.`,
+							text: `Override activated by explicit user confirmation for the next soft workflow gate block: ${safeReason}. It is consumed once and applies to this session only; authorization ceilings still apply.`,
 						},
 					],
-					details: { reason, at },
+					details: { activated: true, reason: safeReason, at, activatedBy: "user", scope: "soft-workflow" },
 				};
 			},
 		};
@@ -735,6 +902,7 @@ ${conversationText}
 			// Pi replaced the conversation structure. Record that unavoidable rebuild
 			// before restoring a bounded snapshot as a new, deduplicated delta.
 			contextDeltas?.rebuild({ reason: "sdk-compaction" });
+			if (!worker) policy.syncExecutionModeDelta(true);
 			const currentSkillWorkflow = policy.getCurrentSkillWorkflow();
 			if (currentSkillWorkflow) {
 				emitDelta({
@@ -913,6 +1081,7 @@ ${conversationText}
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (!worker) {
+			policy.syncExecutionModeDelta();
 			const trusted = ctx.isProjectTrusted();
 			try {
 				const config = trusted ? cachedConfigAt(ctx.cwd) : DEFAULT_GATE_CONFIG;
@@ -1306,34 +1475,132 @@ ${conversationText}
 		actor: worker ? "worker" : "parent",
 	});
 
-	// --- /gate -------------------------------------------------------------
+	// --- Deterministic structural catalog ----------------------------------
 
-	pi.registerCommand("gate", {
-		description: "Show the last orchestration settlement verdict, loop block and advisor consultation",
-		handler: async (args, ctx) => {
-			const json = args.trim() === "--json";
-			if (lastVerdict === null && lastLoopVerdict === null && lastAdvisor === null) {
-				pi.sendMessage(
-					{
-						customType: GATE_REPORT_TYPE,
-						content: "No settlement gate decision has been recorded in this session yet.",
-						display: true,
-					},
-					{ triggerTurn: false },
-				);
-				return;
+	const captureParentStructuralInput = (): StructuralCatalogInput | undefined => {
+		if (worker) return undefined;
+		const catalog = registry.snapshot();
+		let observed: string[] | undefined;
+		let completeToolInventory = false;
+		const toolSchemas: Record<string, unknown> = {};
+		try {
+			if (typeof pi.getAllTools === "function") {
+				const all = pi.getAllTools();
+				if (Array.isArray(all)) {
+					const names: string[] = [];
+					for (const tool of all) {
+						if (!tool || typeof tool.name !== "string" || !tool.name.trim()) continue;
+						const name = tool.name.trim();
+						names.push(name);
+						toolSchemas[name] = {
+							name,
+							description: typeof tool.description === "string" ? tool.description : "",
+							...(tool.parameters !== undefined ? { parameters: tool.parameters } : {}),
+						};
+					}
+					observed = [...new Set(names)].sort();
+					completeToolInventory = true;
+				}
+			} else if (typeof pi.getActiveTools === "function") {
+				const active = pi.getActiveTools();
+				if (Array.isArray(active)) {
+					observed = [
+						...new Set(
+							active
+								.filter((name): name is string => typeof name === "string" && name.trim().length > 0)
+								.map((name) => name.trim()),
+						),
+					].sort();
+				}
 			}
-			let content: string;
-			if (json) {
-				content = JSON.stringify({ verdict: lastVerdict, loop: lastLoopVerdict, advisor: lastAdvisor }, null, 2);
-			} else {
-				const parts: string[] = [];
-				if (lastVerdict) parts.push(formatVerdict(lastVerdict));
-				if (lastLoopVerdict) parts.push(formatLoopVerdict(lastLoopVerdict));
-				if (lastAdvisor) parts.push(formatAdvisorRecord(lastAdvisor));
-				content = parts.join("\n\n");
+		} catch {
+			return undefined;
+		}
+		if (!observed) return undefined;
+		const observedSet = new Set(observed);
+		const mcpAvailability = new Map<string, boolean>();
+		try {
+			if (typeof pi.getMcpServers === "function") {
+				const servers = pi.getMcpServers();
+				if (Array.isArray(servers)) {
+					for (const server of servers) {
+						if (!server || typeof server.name !== "string") continue;
+						const config = server.config as { enabled?: unknown } | undefined;
+						mcpAvailability.set(server.name, config?.enabled !== false);
+					}
+				}
 			}
-			pi.sendMessage({ customType: GATE_REPORT_TYPE, content, display: true }, { triggerTurn: false });
-		},
+		} catch {
+			// Missing MCP metadata is treated as unavailable, never as ambient trust.
+		}
+		// getActiveTools() is a temporary model-exposure set, not a structural
+		// inventory: delegation intentionally hides/shows tools there. Treat
+		// parent tools as structurally available unless the host provides the
+		// complete getAllTools() inventory, so ordinary Pi tools never fail closed.
+		const availableIntegrations = completeToolInventory
+			? catalog.integrations
+					.map((integration) => integration.id)
+					.filter((id) => {
+						if (id === "local") return true;
+						const descriptor = catalog.integrations.find((candidate) => candidate.id === id);
+						if (!descriptor || descriptor.tools.length === 0) return true;
+						if (id.startsWith("mcp:")) {
+							const server = id.slice("mcp:".length);
+							const enabled = mcpAvailability.get(server);
+							if (enabled === false) return false;
+							if (descriptor.tools.some((tool) => observedSet.has(tool))) return true;
+							return enabled === true;
+						}
+						return descriptor.tools.some((tool) => observedSet.has(tool));
+					})
+			: catalog.integrations.map((integration) => integration.id);
+		// Session-start extension hooks may register local tools after this
+		// inventory snapshot (for example the subagent management tools); a parent
+		// local built-in stays structurally available even when observed later.
+		const availableTools = completeToolInventory
+			? [
+					...new Set([
+						...observed,
+						...catalog.tools.filter((tool) => tool.integrationId === "local").map((tool) => tool.id),
+					]),
+				].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+			: undefined;
+		const parentRole = deps.policyRole ?? "parent";
+		return {
+			actor: "parent",
+			role: parentRole,
+			...(isReadOnlyWorkerToolRole(parentRole) ? { roleOperationCeiling: "read-only" as const } : {}),
+			catalog,
+			availableIntegrations,
+			...(availableTools ? { availableTools } : {}),
+			observedTools: observed,
+			toolSchemas,
+		};
+	};
+
+	const initializeParentStructuralCatalog = (): void => {
+		const input = captureParentStructuralInput();
+		if (!input || !contextDeltas) return;
+		const runtimeVersion = contextDeltas.getState().structureVersion;
+		if (!structuralCatalog) {
+			structuralCatalog = createStructuralCatalog({ ...input, structureVersion: runtimeVersion });
+			return;
+		}
+		const refresh = refreshStructuralCatalog(structuralCatalog, input);
+		structuralCatalog = refresh.catalog;
+		if (refresh.changed) {
+			recordStructuralCatalogRebuild(contextDeltas, refresh, "host tool or integration availability changed");
+		}
+	};
+
+	pi.on("session_start", async () => {
+		initializeParentStructuralCatalog();
 	});
+	pi.on("session_tree", async () => {
+		initializeParentStructuralCatalog();
+	});
+	pi.on("mcp_servers_change", async () => {
+		initializeParentStructuralCatalog();
+	});
+
 }

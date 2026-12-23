@@ -7,9 +7,20 @@ import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { redactSecrets, isCanonicalExactId } from "../orchestrator/events.ts";
+import { redactSecrets, isCanonicalExactId, sanitizeStructuredValue } from "../orchestrator/events.ts";
+import {
+	WORKER_POLICY_SYNC_PREFIX,
+	buildUnavailableWorkerPolicyRejection,
+	parseWorkerPolicySyncTitle,
+	serializeWorkerPolicySyncResponse,
+	validateWorkerPolicySyncRequest,
+	workerPolicyRejection,
+	type WorkerPolicyDecision,
+	type WorkerPolicySyncHandler,
+} from "../orchestrator/events.ts";
 import type { ChildActivitySummary, ChildPassedCommandSummary } from "../orchestrator/events.ts";
 import { extractNonZeroSkippedTestCount, extractTextFromContent } from "../orchestrator/skipped-tests.ts";
+import type { ExternalMutationEvidence, RunFailureMetadata } from "./recovery.ts";
 import { createUsageAccumulator, sumUsage as addRunUsage, usageFromProvider, type RunUsage } from "./usage.ts";
 import {
 	WORKER_AUTHORIZATION_OPTIONS,
@@ -96,6 +107,8 @@ export interface RpcSettledPayload {
 	usage?: RunUsage;
 	activitySummary?: ChildActivitySummary;
 	sessionFile?: string;
+	/** Trusted supervisor evidence for UCE-08 recovery classification. */
+	failure?: RunFailureMetadata;
 }
 
 export interface RpcWorkerUiHooks {
@@ -131,6 +144,8 @@ export interface RpcSupervisorOptions {
 	 * generic prompt (see worker-authorization.ts for parent integration notes).
 	 */
 	authorizeWorker?: WorkerAuthorizationHandler;
+	/** Connected parent policy channel for live worker policy version sync. */
+	syncWorkerPolicy?: WorkerPolicySyncHandler;
 	getCtx?: () => ExtensionContext | undefined;
 	isShuttingDown?: () => boolean;
 	uiHooks?: RpcWorkerUiHooks;
@@ -146,6 +161,8 @@ export interface RpcSupervisorOptions {
 		stderrTail: string;
 		usage?: RunUsage;
 		activitySummary?: ChildActivitySummary;
+		/** Trusted supervisor evidence for UCE-08 recovery classification. */
+		failure?: RunFailureMetadata;
 	}) => void | Promise<void>;
 }
 
@@ -735,7 +752,7 @@ export function createChildActivityTracker(now: () => number = Date.now, cwd?: s
 				const outputText = extractToolResultText(event.result);
 				const skippedCount = outputText ? extractNonZeroSkippedTestCount(outputText) : null;
 				passedCommands.push({
-					command: rawCommand.slice(0, MAX_PASSED_COMMAND_CHARS),
+					command: redactSecrets(rawCommand).slice(0, MAX_PASSED_COMMAND_CHARS),
 					at: completedAt,
 					...(skippedCount !== null ? { skippedCount } : {}),
 				});
@@ -837,7 +854,7 @@ function extractToolScope(args: unknown): string | undefined {
 	for (const key of ["path", "command", "query", "pattern"]) {
 		const value = args[key];
 		if (typeof value === "string" && value.trim()) {
-			return value.trim().slice(0, 120);
+			return redactSecrets(value.trim()).slice(0, 120);
 		}
 	}
 	return undefined;
@@ -886,6 +903,38 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 	let trustedLaunch: WorkerLaunchRecord | undefined;
 	let launchRecordFailure: string | undefined;
 	const forwardedOnceGrantIds = new Set<string>();
+	let promptAccepted = false;
+	let sawToolExecution = false;
+	let externalMutation: ExternalMutationEvidence | undefined;
+	let policyRejection: RunFailureMetadata["policyRejection"];
+	let authorizationDenied = false;
+	const isExternalMutationTool = (toolName: string | undefined): boolean => {
+		const normalized = toolName?.trim().toLowerCase() ?? "";
+		return (
+			normalized === "jira_add_comment" ||
+			normalized === "jira_transition_issue" ||
+			normalized === "jira_create_issue" ||
+			normalized === "jira_update_issue" ||
+			normalized.startsWith("mcp__")
+		);
+	};
+	const integrationForTool = (toolName: string | undefined): string | undefined => {
+		const normalized = toolName?.trim().toLowerCase() ?? "";
+		if (normalized.startsWith("jira_")) return "jira";
+		if (normalized.startsWith("mcp__")) {
+			const server = normalized.split("__")[1];
+			if (server) return `mcp:${server === "chrome_devtools" ? "chrome-devtools" : server}`;
+		}
+		return "local";
+	};
+	const failureMetadata = (overrides: Partial<RunFailureMetadata> = {}): RunFailureMetadata => ({
+		phase: promptAccepted ? "running" : "startup",
+		sawToolExecution,
+		...(externalMutation ? { externalMutation: { ...externalMutation } } : {}),
+		...(policyRejection !== undefined ? { policyRejection } : {}),
+		...(authorizationDenied ? { authorizationDenied: true } : {}),
+		...overrides,
+	});
 	if (options.launchRecord !== undefined) {
 		try {
 			trustedLaunch = normalizeWorkerLaunchRecord(options.launchRecord);
@@ -895,12 +944,19 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 	}
 	const spawnedDetached = process.platform !== "win32" && spawnFn === defaultSpawnRpc;
 	const streamPath = path.join(options.runDir, STREAM_FILE_NAME);
-	const child = spawnFn({
-		command: options.command,
-		args: options.args,
-		cwd: options.cwd,
-		env: options.env,
-	});
+	let child: RpcChildProcess;
+	try {
+		child = spawnFn({
+			command: options.command,
+			args: options.args,
+			cwd: options.cwd,
+			env: options.env,
+		});
+	} catch (error) {
+		const wrapped = error instanceof Error ? error : new Error(String(error));
+		(wrapped as Error & { workerLaunchUnavailable?: boolean }).workerLaunchUnavailable = true;
+		throw wrapped;
+	}
 	child.stdin?.on("error", () => {
 		/* ignore EPIPE on fast-exiting child */
 	});
@@ -976,8 +1032,10 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		const ts = Date.now();
 		const seq = ++streamSeq;
 		const stamped = { ts, seq, ...record };
-		options.onStreamEvent?.({ runId: options.runId, ts, seq, record: stamped });
-		pendingStreamLines.push(`${JSON.stringify(stamped)}\n`);
+		const sanitized = sanitizeStructuredValue(stamped);
+		const safeRecord = isRecord(sanitized) ? sanitized : { ts, seq };
+		options.onStreamEvent?.({ runId: options.runId, ts, seq, record: safeRecord });
+		pendingStreamLines.push(`${JSON.stringify(safeRecord)}\n`);
 		void scheduleStreamDrain();
 	};
 
@@ -1218,7 +1276,14 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 
 	const writeWorkerAuthorizationResponse = (id: string, response: WorkerAuthorizationResponse): void => {
 		if (!id) return;
+		authorizationDenied = response.allowed !== true;
 		writeStdin({ type: "extension_ui_response", id, value: serializeWorkerAuthorizationResponse(response) });
+	};
+
+	const writeWorkerPolicySyncResponse = (id: string, response: WorkerPolicyDecision): void => {
+		if (!id) return;
+		policyRejection = response.ok === true ? undefined : response.rejection;
+		writeStdin({ type: "extension_ui_response", id, value: serializeWorkerPolicySyncResponse(response) });
 	};
 
 	const denyWorkerAuthorization = (id: string, reason: string): void => {
@@ -1349,6 +1414,115 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		});
 	};
 
+	const handleProtectedWorkerPolicySync = async (
+		id: string,
+		method: string,
+		rawTitle: string,
+	): Promise<void> => {
+		if (method !== "select") {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: workerPolicyRejection(
+					"worker-policy-invalid",
+					"Worker policy sync rejected an unsupported request method.",
+				),
+			});
+			return;
+		}
+		if (cancelled || (options.isShuttingDown?.() ?? false)) {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: buildUnavailableWorkerPolicyRejection(),
+			});
+			return;
+		}
+		if (!trustedLaunch) {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: workerPolicyRejection(
+					"worker-policy-unavailable",
+					launchRecordFailure
+						? "Worker policy channel unavailable: trusted launch record is invalid; relaunch before retrying capability execution."
+						: "Worker policy channel unavailable: no trusted launch record is connected; relaunch before retrying capability execution.",
+				),
+			});
+			return;
+		}
+		if (typeof options.syncWorkerPolicy !== "function") {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: buildUnavailableWorkerPolicyRejection(),
+			});
+			return;
+		}
+		const parsed = parseWorkerPolicySyncTitle(rawTitle);
+		if (!parsed.ok) {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: workerPolicyRejection(
+					"worker-policy-invalid",
+					`Worker policy sync request rejected: ${redactSecrets(parsed.reason)}.`,
+				),
+			});
+			return;
+		}
+		const validation = validateWorkerPolicySyncRequest(parsed.request, trustedLaunch);
+		if (!validation.ok) {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: workerPolicyRejection(
+					"worker-policy-invalid",
+					`Worker policy sync request rejected: ${validation.reason}. Reconnect the worker to its trusted parent policy channel.`,
+				),
+			});
+			return;
+		}
+		let decision: WorkerPolicyDecision;
+		try {
+			decision = await options.syncWorkerPolicy(
+				{ request: validation.request, launch: trustedLaunch },
+				options.getCtx?.(),
+			);
+		} catch {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: buildUnavailableWorkerPolicyRejection(),
+			});
+			return;
+		}
+		if (!decision || typeof decision !== "object" || typeof decision.ok !== "boolean") {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: workerPolicyRejection(
+					"worker-policy-invalid",
+					"Worker policy sync received a malformed parent decision; resynchronize with a valid update.",
+				),
+			});
+			return;
+		}
+		if (
+			decision.ok &&
+			decision.update &&
+			(decision.update.mode === "auto" ||
+				decision.update.mode === "plan" ||
+				decision.update.mode === "implement" ||
+				decision.update.mode === "review")
+		) {
+			const nextModeSource =
+				decision.update.modeSource === "explicit" ||
+				decision.update.modeSource === "inferred" ||
+				decision.update.modeSource === "none"
+					? decision.update.modeSource
+					: trustedLaunch.modeSource;
+			trustedLaunch = {
+				...trustedLaunch,
+				mode: decision.update.mode,
+				...(nextModeSource !== undefined ? { modeSource: nextModeSource } : {}),
+			};
+		}
+		writeWorkerPolicySyncResponse(id, decision);
+	};
+
 	const handleUiRequest = async (record: Record<string, unknown>): Promise<void> => {
 		const id = typeof record.id === "string" ? record.id : "";
 		const method = typeof record.method === "string" ? record.method : "";
@@ -1357,6 +1531,11 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		if (rawTitle.startsWith(WORKER_AUTHORIZATION_PREFIX)) {
 			if (!id) return;
 			await handleProtectedWorkerAuthorization(id, method, rawTitle);
+			return;
+		}
+		if (rawTitle.startsWith(WORKER_POLICY_SYNC_PREFIX)) {
+			if (!id) return;
+			await handleProtectedWorkerPolicySync(id, method, rawTitle);
 			return;
 		}
 
@@ -1566,7 +1745,17 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 
 		if (type === "tool_execution_start") {
 			phase = "active";
+			sawToolExecution = true;
 			activeToolName = typeof record.toolName === "string" ? record.toolName : undefined;
+			if (isExternalMutationTool(activeToolName)) {
+				externalMutation = {
+					...(activeToolName ? { toolId: activeToolName } : {}),
+					...(integrationForTool(activeToolName) ? { integrationId: integrationForTool(activeToolName) } : {}),
+					operation: typeof activeToolName === "string" && activeToolName.startsWith("jira_")
+						? "external:mutate"
+						: "external",
+				};
+			}
 			activeScope = extractToolScope(record.args);
 			activityTracker.onStart({
 				toolCallId: record.toolCallId,
@@ -1578,6 +1767,16 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		}
 
 		if (type === "tool_execution_end") {
+			const toolName = typeof record.toolName === "string" ? record.toolName : activeToolName;
+			if (isExternalMutationTool(toolName)) {
+				externalMutation = {
+					...(externalMutation ?? {}),
+					...(toolName ? { toolId: toolName } : {}),
+					...(integrationForTool(toolName) ? { integrationId: integrationForTool(toolName) } : {}),
+					operation: typeof toolName === "string" && toolName.startsWith("jira_") ? "external:mutate" : "external",
+					...(record.isError === true ? { failed: true } : { succeeded: true }),
+				};
+			}
 			const resultUsage = isRecord(record.result) ? record.result.usage : undefined;
 			recordNestedUsage(record.usage ?? resultUsage, record.toolCallId, record.parentToolCallId);
 			activityTracker.onEnd({
@@ -1665,6 +1864,12 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 											: !lastAssistant
 												? "Subagent exited without an assistant response."
 												: "Subagent run failed."),
+									failure: failureMetadata({
+										phase: "settled",
+										...(stopReason ? { stopReason } : {}),
+										aborted,
+										...(maxTurnsExceeded ? { maxTurnsExceeded: true } : {}),
+									}),
 								}
 							: {}),
 						...(stopReason ? { stopReason } : {}),
@@ -1791,6 +1996,12 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 					stderrTail: stderrTail.trim(),
 					usage: latestUsage,
 					activitySummary,
+					failure: failureMetadata({
+						phase: promptAccepted ? "running" : "startup",
+						exitCode: code,
+						signal,
+						...(!promptAccepted && !sawToolExecution ? { launchError: true } : {}),
+					}),
 				}),
 			);
 		}
@@ -1808,6 +2019,13 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 					stderrTail: err.message,
 					usage: latestUsage,
 					activitySummary,
+					failure: failureMetadata({
+						phase: promptAccepted ? "running" : "startup",
+						launchError: true,
+						spawnError: true,
+						exitCode: null,
+						signal: null,
+					}),
 				}),
 			);
 		}
@@ -1834,6 +2052,9 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		if (!alive || settled || cancelled) return;
 		try {
 			const promptRes = await sendCommand({ type: "prompt", message: options.initialPrompt });
+			if (promptRes.success && !settled && !cancelled) {
+				promptAccepted = true;
+			}
 			if (!promptRes.success) {
 				if (!settled && !cancelled) {
 					settled = true;
@@ -1846,6 +2067,10 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 							usage: latestUsage,
 							...(activitySummary ? { activitySummary } : {}),
 							sessionFile,
+							failure: failureMetadata({
+								phase: promptAccepted ? "running" : "startup",
+								launchError: !promptAccepted && !sawToolExecution,
+							}),
 						}),
 					);
 					closeAndTerminate();
@@ -1878,6 +2103,10 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 						usage: latestUsage,
 						...(activitySummary ? { activitySummary } : {}),
 						sessionFile,
+						failure: failureMetadata({
+							phase: promptAccepted ? "running" : "startup",
+							launchError: !promptAccepted && !sawToolExecution,
+						}),
 					}),
 				);
 				closeAndTerminate();

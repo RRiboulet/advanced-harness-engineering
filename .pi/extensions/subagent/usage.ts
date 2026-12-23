@@ -20,6 +20,8 @@
 
 import { readFile } from "node:fs/promises";
 
+import { redactSecrets } from "../orchestrator/events.ts";
+
 export type UsageMetric = number | null;
 
 export interface RunUsage {
@@ -104,7 +106,7 @@ function finiteNonNegative(value: unknown): value is number {
 }
 
 function boundedWarning(value: string): string {
-	const collapsed = value.replace(/\s+/g, " ").trim();
+	const collapsed = redactSecrets(value).replace(/\s+/g, " ").trim();
 	return collapsed.length <= MAX_WARNING_CHARS ? collapsed : `${collapsed.slice(0, MAX_WARNING_CHARS - 1)}…`;
 }
 

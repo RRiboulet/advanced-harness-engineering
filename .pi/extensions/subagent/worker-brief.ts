@@ -19,6 +19,8 @@ import {
 } from "../orchestrator/events.ts";
 
 export const WORKER_BRIEF_CONTRACT_VERSION = 1 as const;
+/** Bounded task text; large enough for the preserved `/review` rubric prompt. */
+export const MAX_WORKER_BRIEF_TASK_CHARS = 16_000;
 
 export type WorkerHandoffMode = "standalone" | "lineage" | "fork";
 export type RoleOperationCeiling = "read-only" | "ordinary" | "sensitive";
@@ -386,7 +388,7 @@ export function buildWorkerBrief(input: WorkerBriefInput): WorkerBrief {
 	};
 	const brief: WorkerBrief = {
 		contractVersion: WORKER_BRIEF_CONTRACT_VERSION,
-		task: cleanText(input.task, "task"),
+		task: cleanText(input.task, "task", MAX_WORKER_BRIEF_TASK_CHARS),
 		repoScope: {
 			repoId: launch.repoId,
 			artifactScope: cleanList(input.artifactScope, "artifactScope", { nonEmpty: true, max: 128 }),
