@@ -643,13 +643,19 @@ test("handle.cancel() terminates grandchild subprocesses on POSIX", async (t) =>
 		await worker.cancel();
 		await waitFor(() => !worker.alive, 5_000);
 
+		await waitFor(() => {
+			try {
+				process.kill(grandchildPid!, 0);
+				return false;
+			} catch (err) {
+				return (err as NodeJS.ErrnoException).code === "ESRCH";
+			}
+		}, 3_000);
 		let grandchildAlive = true;
 		try {
 			process.kill(grandchildPid, 0);
 		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code === "ESRCH") {
-				grandchildAlive = false;
-			}
+			if ((err as NodeJS.ErrnoException).code === "ESRCH") grandchildAlive = false;
 		}
 		if (grandchildAlive) {
 			try {
