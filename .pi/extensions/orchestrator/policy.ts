@@ -48,7 +48,6 @@ import {
 	type WorkerPolicyUpdate,
 } from "./worker-policy-sync.ts";
 import {
-	LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE,
 	POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
 	SkillWorkflowStore,
 	isExplicitSkillUserSource,
@@ -57,7 +56,6 @@ import {
 	type SkillWorkflowRecord,
 	type SkillWorkflowTransition,
 } from "./skill-workflow.ts";
-import { GATE_OVERRIDE_ENTRY_TYPE } from "./gate.ts";
 import {
 	createPolicyFileLoader,
 	defaultGlobalPolicyFile,
@@ -102,209 +100,7 @@ import {
 	type WorkerLaunchRecord,
 } from "./worker-authorization.ts";
 
-export const POLICY_SKILL_UNLOCK_ENTRY_TYPE = LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE;
 export { POLICY_SKILL_WORKFLOW_ENTRY_TYPE } from "./skill-workflow.ts";
-export const ALLOW_CAPABILITIES_ENV = "PI_ALLOW_CAPABILITIES";
-export const LEGACY_WORKER_CAPABILITIES_ENV = "PI_SUBAGENT_CAPABILITIES";
-
-export type LegacyAuthorityEntrySource = "parent-env" | "worker-env" | "allowed-capabilities";
-export type LegacyAuthorityEntryKind = "exact" | "wildcard" | "invalid";
-
-export interface LegacyAuthorityEntry {
-	source: LegacyAuthorityEntrySource;
-	envName?: typeof ALLOW_CAPABILITIES_ENV | typeof LEGACY_WORKER_CAPABILITIES_ENV;
-	token: string;
-	kind: LegacyAuthorityEntryKind;
-	capabilityId?: Capability;
-	convertible: boolean;
-}
-
-export interface HistoricalOverrideEvidence {
-	reason: string;
-	at: number | null;
-	activatedBy?: string;
-}
-
-export interface HistoricalSkillUnlockEvidence {
-	skill: string;
-	at: number | null;
-}
-
-export interface LegacyMigrationReport {
-	parentEnv: {
-		name: typeof ALLOW_CAPABILITIES_ENV;
-		present: boolean;
-		entries: LegacyAuthorityEntry[];
-	};
-	workerEnv: {
-		name: typeof LEGACY_WORKER_CAPABILITIES_ENV;
-		present: boolean;
-		entries: LegacyAuthorityEntry[];
-	};
-	historicalOverrides: HistoricalOverrideEvidence[];
-	historicalSkillUnlocks: HistoricalSkillUnlockEvidence[];
-}
-
-function legacyTokenLabel(raw: string): string {
-	const redacted = redactSecrets(raw).replace(/\s+/g, " ").trim();
-	return redacted.length > 96 ? `${redacted.slice(0, 95)}…` : redacted;
-}
-
-/** Parse legacy env entries as inert data; wildcards/globs/regexes never become authority. */
-export function inspectLegacyAuthorityEnv(
-	raw: string | undefined,
-	defaultSource: "parent-env" | "worker-env" = "parent-env",
-): LegacyAuthorityEntry[] {
-	if (typeof raw !== "string" || !raw.trim()) return [];
-	const envName = defaultSource === "worker-env" ? LEGACY_WORKER_CAPABILITIES_ENV : ALLOW_CAPABILITIES_ENV;
-	const entries: LegacyAuthorityEntry[] = [];
-	const seen = new Set<string>();
-	for (const part of raw.split(",")) {
-		const token = part.trim();
-		if (!token || seen.has(token)) continue;
-		seen.add(token);
-		if (token === "*") {
-			entries.push({ source: defaultSource, envName, token: "*", kind: "wildcard", convertible: false });
-			continue;
-		}
-		if ((ALL_CAPABILITIES as readonly string[]).includes(token)) {
-			const capabilityId = token as Capability;
-			entries.push({
-				source: defaultSource,
-				envName,
-				token: capabilityId,
-				kind: "exact",
-				capabilityId,
-				convertible: defaultSource === "parent-env",
-			});
-			continue;
-		}
-		entries.push({
-			source: defaultSource,
-			envName,
-			token: legacyTokenLabel(token),
-			kind: "invalid",
-			convertible: false,
-		});
-	}
-	return entries;
-}
-
-function legacyEntryLabels(entries: readonly LegacyAuthorityEntry[]): string {
-	return entries.map((entry) => (entry.kind === "exact" ? entry.capabilityId! : entry.token)).join(", ");
-}
-
-function legacyEnvRaw(env: Readonly<Record<string, string | undefined>>, name: string): string | undefined {
-	return typeof env[name] === "string" ? env[name] : undefined;
-}
-
-/** User-facing, secret-free legacy migration report; user-invoked only. */
-export function buildLegacyMigrationReport(options: {
-	env?: Readonly<Record<string, string | undefined>>;
-	branch?: readonly unknown[];
-	getAllowCapabilitiesEnv?: () => string | undefined;
-} = {}): LegacyMigrationReport {
-	const env = options.env ?? process.env;
-	const branch = Array.isArray(options.branch) ? options.branch : [];
-	const parentRaw = options.getAllowCapabilitiesEnv
-		? options.getAllowCapabilitiesEnv()
-		: legacyEnvRaw(env, ALLOW_CAPABILITIES_ENV);
-	const workerRaw = legacyEnvRaw(env, LEGACY_WORKER_CAPABILITIES_ENV);
-	const historicalOverrides: HistoricalOverrideEvidence[] = [];
-	const historicalSkillUnlocks: HistoricalSkillUnlockEvidence[] = [];
-	for (const raw of branch) {
-		if (!isRecord(raw) || raw.type !== "custom") continue;
-		const data = isRecord(raw.data) ? raw.data : {};
-		if (raw.customType === GATE_OVERRIDE_ENTRY_TYPE) {
-			const reason = typeof data.reason === "string" ? legacyTokenLabel(data.reason) : "";
-			const at = typeof data.at === "number" && Number.isFinite(data.at) ? data.at : null;
-			historicalOverrides.push({
-				reason: reason || "(no reason)",
-				at,
-				...(typeof data.activatedBy === "string" ? { activatedBy: legacyTokenLabel(data.activatedBy) } : {}),
-			});
-			continue;
-		}
-		if (raw.customType === LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE) {
-			const rawSkill =
-				typeof data.skill === "string"
-					? data.skill
-					: typeof data.skillId === "string"
-						? data.skillId
-						: "(unknown)";
-			const at = typeof data.at === "number" && Number.isFinite(data.at) ? data.at : null;
-			historicalSkillUnlocks.push({ skill: legacyTokenLabel(rawSkill), at });
-		}
-	}
-	return {
-		parentEnv: {
-			name: ALLOW_CAPABILITIES_ENV,
-			present: typeof parentRaw === "string" && parentRaw.trim().length > 0,
-			entries: inspectLegacyAuthorityEnv(parentRaw, "parent-env"),
-		},
-		workerEnv: {
-			name: LEGACY_WORKER_CAPABILITIES_ENV,
-			present: typeof workerRaw === "string" && workerRaw.trim().length > 0,
-			entries: inspectLegacyAuthorityEnv(workerRaw, "worker-env"),
-		},
-		historicalOverrides,
-		historicalSkillUnlocks,
-	};
-}
-
-function suggestedLegacyRuleId(entry: LegacyAuthorityEntry): string {
-	const capability = entry.capabilityId ?? "capability";
-	return `rule:legacy-${capability.replace(/[^A-Za-z0-9._-]/g, "-")}`;
-}
-
-export function formatLegacyMigrationReport(report: LegacyMigrationReport): string {
-	const lines: string[] = [
-		"Legacy authority migration report",
-		"Legacy inputs are ignored as authorization authority; only reviewed exact user rules and protected WorkerGrant approvals apply.",
-		"",
-		`Parent environment ${report.parentEnv.name}: ${report.parentEnv.present ? "present" : "absent"}`,
-	];
-	if (report.parentEnv.entries.length === 0) lines.push("  (no entries)");
-	for (const entry of report.parentEnv.entries) {
-		if (entry.kind === "exact") {
-			lines.push(
-				`  - exact capability "${entry.capabilityId}" (ignored as authority); review and convert only the exact approved scope with /permissions convert parent-env ${entry.capabilityId} ${suggestedLegacyRuleId(entry)}`,
-			);
-		} else if (entry.kind === "wildcard") {
-			lines.push("  - wildcard \"*\" (ignored): never auto-converted; review exact capabilities and convert only approved exact entries.");
-		} else {
-			lines.push(`  - invalid entry "${entry.token}" (ignored): regexes, globs, wildcards, and unknown entries have no effect.`);
-		}
-	}
-	lines.push("", `Worker environment ${report.workerEnv.name}: ${report.workerEnv.present ? "present" : "absent"}`);
-	if (report.workerEnv.entries.length === 0) lines.push("  (no entries)");
-	for (const entry of report.workerEnv.entries) {
-		if (entry.kind === "exact") {
-			lines.push(
-				`  - exact capability "${entry.capabilityId}" (ignored as authority); worker capabilities are requests only: approve an explicit WorkerGrant prompt in the parent or launch with reviewed exact scope; no automatic conversion.`,
-			);
-		} else if (entry.kind === "wildcard") {
-			lines.push("  - wildcard \"*\" (ignored): never auto-converted; explicit narrowed WorkerGrant approval is required.");
-		} else {
-			lines.push(`  - invalid entry "${entry.token}" (ignored): regexes, globs, wildcards, and unknown entries have no effect.`);
-		}
-	}
-	lines.push("", `Historical override entries: ${report.historicalOverrides.length} (evidence only; historical entries grant no authority).`);
-	for (const entry of report.historicalOverrides.slice(-16)) {
-		lines.push(`  - override at ${entry.at ?? "unknown"}: ${entry.reason}`);
-	}
-	if (report.historicalOverrides.length > 0) {
-		lines.push("  User activation: /gate override <reason> (one-shot soft workflow/settlement gate only; authorization ceilings still apply).");
-	}
-	lines.push("", `Historical skill unlock entries: ${report.historicalSkillUnlocks.length} (evidence only; historical entries grant no authority).`);
-	for (const entry of report.historicalSkillUnlocks.slice(-16)) {
-		lines.push(`  - skill unlock at ${entry.at ?? "unknown"}: ${entry.skill}`);
-	}
-	if (report.historicalSkillUnlocks.length > 0) {
-		lines.push("  Reactivation: invoke /skill:<name> as the user or /skill-workflow resume <skill> <workflow:ID>.");
-	}
-	return redactSecrets(lines.join("\n"));
-}
 
 export const DEFAULT_USER_ONLY_SKILLS = [
 	"arena",
@@ -337,12 +133,6 @@ export interface PolicyToolCallResult {
 }
 
 export interface PolicySessionOptions {
-	/** @deprecated Soft-gate overrides never bypass central authorization. */
-	consumeOverride?: () => boolean;
-	/** @deprecated Legacy request metadata only; never an authorization grant. */
-	allowedCapabilities?: ReadonlySet<Capability>;
-	/** @deprecated Legacy environment is ignored as authority. */
-	getAllowCapabilitiesEnv?: () => string | undefined;
 	/** Model-facing notification only; policy state remains in this session. */
 	emitDelta?: ContextDeltaEmitter;
 	/** Visible warning sink for ignored invalid/widening file constructs. */
@@ -538,14 +328,6 @@ export function parseUserSkillSlashCommand(text: string): string | null {
 	const trimmed = text.trim();
 	const match = trimmed.match(/^\/(?:skill:)?([a-z0-9][a-z0-9-]*)(?=\s|$)/i);
 	return match ? match[1].toLowerCase() : null;
-}
-
-/**
- * Legacy unlock entries are audit evidence only. Current authority comes only
- * from an explicit user transition in SkillWorkflowStore, never this history.
- */
-export function reconstructUnlockedSkills(_branch: readonly unknown[]): Set<string> {
-	return new Set();
 }
 
 function collectPathStrings(input: Record<string, unknown>): string[] {
@@ -1598,22 +1380,6 @@ export function detectRequiredCapabilities(command: string, depth = 0): Capabili
 	return [...found];
 }
 
-export function parseAllowedCapabilitiesEnv(raw?: string): Set<Capability> | "*" {
-	if (!raw || typeof raw !== "string") return new Set();
-	const tokens = raw
-		.split(",")
-		.map((s) => s.trim())
-		.filter(Boolean);
-	if (tokens.includes("*")) return "*";
-	const allowed = new Set<Capability>();
-	for (const tok of tokens) {
-		if ((ALL_CAPABILITIES as readonly string[]).includes(tok)) {
-			allowed.add(tok as Capability);
-		}
-	}
-	return allowed;
-}
-
 const CAPABILITY_COMMAND_PREVIEW_MAX_CHARS = 180;
 
 export function buildCapabilityPromptTitle(capability: Capability, command: string): string {
@@ -2627,7 +2393,6 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	let livePolicyFingerprint: ExactId | undefined;
 	let liveRestrictions: PermissionRule[] = [];
 	let workerPolicyPause: StructuredRejection | undefined;
-	let lastLegacyWarningSignature = "";
 	let workerPolicyMetadata: {
 		mode?: AuthorizationContext["mode"];
 		modeSource?: AuthorizationContext["modeSource"];
@@ -3183,71 +2948,6 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		}
 	};
 
-	const legacyWorkerEntriesMatchLaunch = (entries: readonly LegacyAuthorityEntry[]): boolean => {
-		if (!trustedLaunch) return false;
-		if (entries.some((entry) => entry.kind !== "exact" || !entry.capabilityId)) return false;
-		const values = [...new Set(entries.map((entry) => entry.capabilityId!))].sort();
-		const ceiling = [...new Set(trustedLaunch.capabilityCeiling)].sort();
-		return values.length === ceiling.length && values.every((value, index) => value === ceiling[index]);
-	};
-
-	const warnLegacyInputs = (branch: readonly unknown[]): void => {
-		const parentRaw = options.getAllowCapabilitiesEnv?.() ?? process.env[ALLOW_CAPABILITIES_ENV];
-		const parentEntries = inspectLegacyAuthorityEnv(parentRaw, "parent-env");
-		const optionEntries: LegacyAuthorityEntry[] = options.allowedCapabilities
-			? [...options.allowedCapabilities]
-					.filter((capability): capability is Capability =>
-						(ALL_CAPABILITIES as readonly string[]).includes(capability),
-					)
-					.sort()
-					.map((capabilityId) => ({
-						source: "allowed-capabilities" as const,
-						token: capabilityId,
-						kind: "exact" as const,
-						capabilityId,
-						convertible: false,
-					}))
-			: [];
-		const workerEntries = inspectLegacyAuthorityEnv(
-			process.env[LEGACY_WORKER_CAPABILITIES_ENV],
-			"worker-env",
-		);
-		const workerWarnings = legacyWorkerEntriesMatchLaunch(workerEntries) ? [] : workerEntries;
-		const history = buildLegacyMigrationReport({ env: {}, branch });
-		const signature = JSON.stringify({
-			parent: parentEntries.map((entry) => [entry.kind, entry.capabilityId ?? entry.token]),
-			option: optionEntries.map((entry) => entry.capabilityId),
-			worker: workerWarnings.map((entry) => [entry.kind, entry.capabilityId ?? entry.token]),
-			overrides: history.historicalOverrides.length,
-			unlocks: history.historicalSkillUnlocks.length,
-		});
-		if (signature === lastLegacyWarningSignature) return;
-		lastLegacyWarningSignature = signature;
-		if (parentEntries.length > 0) {
-			warnPolicy(
-				`Legacy ${ALLOW_CAPABILITIES_ENV} entries are deprecated and ignored as authority (${legacyEntryLabels(parentEntries)}). Review /permissions migration and convert only exact reviewed entries with /permissions convert parent-env <capability> <rule:ID>; wildcard "*" is never auto-converted.`,
-			);
-		}
-		if (optionEntries.length > 0) {
-			warnPolicy(
-				`Legacy allowedCapabilities option entries are deprecated and ignored as authority (${legacyEntryLabels(optionEntries)}). Use /permissions migration and reviewed exact rules; no wildcard or automatic conversion is accepted.`,
-			);
-		}
-		if (workerWarnings.length > 0) {
-			warnPolicy(
-				`Legacy ${LEGACY_WORKER_CAPABILITIES_ENV} entries are deprecated and ignored as authority (${legacyEntryLabels(workerWarnings)}). Worker capabilities are requests only: approve an explicit WorkerGrant prompt in the parent or review /permissions migration; wildcard "*" is never auto-converted.`,
-			);
-		}
-		if (
-			history.historicalOverrides.length > 0 ||
-			history.historicalSkillUnlocks.length > 0
-		) {
-			warnPolicy(
-				`Legacy override and skill-unlock entries found in session history (${history.historicalOverrides.length} override, ${history.historicalSkillUnlocks.length} skill unlock) are audit evidence only and grant no authority. Review /permissions migration; explicit user activation is /gate override <reason> or /skill:<name>.`,
-			);
-		}
-	};
-
 	const rebuildSessionCapabilities = (): void => {
 		sessionCapabilities.clear();
 		for (const rule of sessionRules) {
@@ -3344,7 +3044,6 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			branch = [];
 		}
 		workflows.reconstruct(branch);
-		warnLegacyInputs(branch);
 		if (actor === "parent") {
 			let restored: ExecutionModeState | undefined;
 			for (let index = branch.length - 1; index >= 0; index -= 1) {
@@ -4256,133 +3955,6 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			...(snapshot?.warnings ?? []),
 			...failures.map((failure) => `${failure.ruleId}: ${failure.remedy}`),
 		];
-		if ((action === "migration" || action === "migrate") && parts.length === 1) {
-			const branch = ctx.sessionManager?.getBranch?.() ?? [];
-			return formatLegacyMigrationReport(
-				buildLegacyMigrationReport({
-					env: process.env,
-					branch,
-					...(options.getAllowCapabilitiesEnv ? { getAllowCapabilitiesEnv: options.getAllowCapabilitiesEnv } : {}),
-				}),
-			);
-		}
-		if (action === "convert" && parts.length === 4) {
-			const source = parts[1]!;
-			const capability = parts[2]!;
-			const ruleId = parts[3]!;
-			if (source === "worker-env") {
-				return redactSecrets(
-					"Legacy worker-env entries cannot be auto-converted. Worker capabilities are requests only: approve an explicit WorkerGrant prompt in the parent or launch with reviewed exact scope. No authority changed.",
-				);
-			}
-			if (source !== "parent-env") {
-				return "Usage: /permissions convert parent-env <exact-capability> <rule:ID>. No authority changed.";
-			}
-			if (!isCanonicalExactId(capability) || !registry.getCapability(capability)) {
-				return redactSecrets(
-					`Legacy entry "${legacyTokenLabel(capability)}" is not an exact registered capability; wildcard "*" and regex/glob entries are never auto-converted. No authority changed.`,
-				);
-			}
-			const rawParent = options.getAllowCapabilitiesEnv?.() ?? process.env[ALLOW_CAPABILITIES_ENV];
-			const parentEntries = inspectLegacyAuthorityEnv(rawParent, "parent-env");
-			if (!parentEntries.some((entry) => entry.kind === "exact" && entry.capabilityId === capability)) {
-				return redactSecrets(
-					`${ALLOW_CAPABILITIES_ENV} does not contain the exact capability "${capability}"; only exact reviewed entries can be converted and wildcard "*" is never auto-converted. No authority changed.`,
-				);
-			}
-			if (!isCanonicalExactId(ruleId)) {
-				return "Conversion requires a canonical exact rule:ID; no authority changed.";
-			}
-			if (failures.length > 0) {
-				return `Repair the malformed/unreadable policy file before convert: ${failures[0]!.remedy}`;
-			}
-			if ([...(snapshot?.rules ?? []), ...sessionRules].some((rule) => rule.id === ruleId)) {
-				return `Rule ${ruleId} already exists; choose a unique exact rule ID. No authority changed.`;
-			}
-			if (!ctx.hasUI || typeof ctx.ui?.confirm !== "function") {
-				return "Conversion requires interactive user confirmation; no authority changed.";
-			}
-			let file: string;
-			try {
-				file = policyFileForScope("session");
-			} catch (error) {
-				return `${error instanceof Error ? error.message : String(error)} No authority changed.`;
-			}
-			const repoScope = primaryRepoContext?.id ?? repoId;
-			const convertGeneration = reconstructionGeneration;
-			const convertSessionId = sessionId;
-			const confirmed = await ctx.ui.confirm(
-				"Convert legacy capability to reviewed session rule",
-				`Convert legacy ${ALLOW_CAPABILITIES_ENV} exact entry "${capability}" into exact session/repo-scoped rule ${ruleId}? Scope: capability=${capability} repo=${repoScope} scope=session duration=session in ${file}. Legacy environment remains ignored and wildcard "*" is never converted.`,
-			);
-			if (!confirmed) return `Conversion cancelled for ${capability}; no authority changed.`;
-			if (convertGeneration !== reconstructionGeneration || convertSessionId !== sessionId) {
-				return "The session changed while conversion confirmation was pending; no authority changed. Review and run convert again.";
-			}
-			let currentFile: string;
-			try {
-				currentFile = policyFileForScope("session");
-			} catch (error) {
-				return `${error instanceof Error ? error.message : String(error)} No authority changed.`;
-			}
-			if (currentFile !== file) return "The policy target changed while conversion confirmation was pending; no authority changed.";
-			reloadPolicy();
-			const currentFailures = [
-				...(policyLoader?.snapshot.failures ?? []),
-				...(policyResolutionFailure ? [policyResolutionFailure] : []),
-			];
-			if (currentFailures.length > 0) {
-				return `Policy became malformed or unreadable while confirmation was pending: ${currentFailures[0]!.remedy} No authority changed.`;
-			}
-			if (policyLoader?.snapshot.rules.some((rule) => rule.id === ruleId)) {
-				return `Rule ${ruleId} already exists; choose a unique exact rule ID. No authority changed.`;
-			}
-			const convertedRule = {
-				id: ruleId,
-				effect: "allow" as const,
-				duration: "session" as const,
-				capabilityId: capability as Capability,
-				repoId: repoScope,
-				createdBy: "user" as const,
-			};
-			try {
-				await updatePolicyFileAtomic(file, (current): PolicyFileDocument => {
-					if (current.rules.some((rule) => isRecord(rule) && rule.id === ruleId)) {
-						throw new Error(`Rule ${ruleId} already exists`);
-					}
-					return { version: 1, rules: [...current.rules, convertedRule] };
-				});
-			} catch (error) {
-				return `Conversion failed: ${redactSecrets(error instanceof Error ? error.message : String(error))}; no authority changed.`;
-			}
-			reloadPolicy();
-			const stored = policyLoader?.snapshot.rules.some(
-				(rule) =>
-					rule.id === ruleId &&
-					rule.effect === "allow" &&
-					rule.scope === "session" &&
-					rule.duration === "session" &&
-					rule.capabilityId === capability &&
-					rule.repoId === repoScope,
-			);
-			if (!stored) throw new Error(`The converted rule ${ruleId} did not reload; capability execution remains closed for that scope. Repair ${file}.`);
-			options.emitDelta?.({
-				kind: "permission",
-				deltaId: `permission:${ruleId}:converted`,
-				payload: {
-					ruleId,
-					scope: "session",
-					duration: "session",
-					capabilityId: capability,
-					repoId: repoScope,
-					state: "converted",
-					legacySource: "parent-env",
-				},
-			});
-			return redactSecrets(
-				`Converted legacy ${ALLOW_CAPABILITIES_ENV} exact entry "${capability}" into reviewed session/repo-scoped rule ${ruleId} in ${file}. Legacy environment remains ignored and wildcard "*" was not converted.`,
-			);
-		}
 		if (action === "list" && parts.length === 1) {
 			const rules = [...(snapshot?.rules ?? []), ...sessionRules];
 			return redactSecrets([
@@ -4601,7 +4173,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			options.emitDelta?.({ kind: "permission", deltaId: nextPermissionTransitionDeltaId(id, "reset"), payload: { ruleId: id, scope, state: "reset" } });
 			return redactSecrets(`Reset only ${scope} rule ${id} after confirmation. Higher-scope and other exact denies were not removed.\n${intersectionLabel()}`);
 		}
-		return "Usage: /permissions list | explain [tool] [operation] [integration] | restrict <global|session|repo> <rule:ID> <capability|tool|integration|repo> <exact-ID> | reset <global|session|repo> <rule:ID> | migration | convert parent-env <exact-capability> <rule:ID>.";
+		return "Usage: /permissions list | explain [tool] [operation] [integration] | restrict <global|session|repo> <rule:ID> <capability|tool|integration|repo> <exact-ID> | reset <global|session|repo> <rule:ID>.";
 	};
 
 	const READ_ONLY_WORKER_ROLES = new Set([

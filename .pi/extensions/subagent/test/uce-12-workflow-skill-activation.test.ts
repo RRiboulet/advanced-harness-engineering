@@ -5,15 +5,12 @@ import * as path from "node:path";
 import { test } from "node:test";
 
 import orchestratorExtension from "../../orchestrator/index.ts";
-import {
-	POLICY_SKILL_UNLOCK_ENTRY_TYPE,
-	createPolicySession,
-	reconstructUnlockedSkills,
-} from "../../orchestrator/policy.ts";
+import { createPolicySession } from "../../orchestrator/policy.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
 import { withEnv } from "./helpers.ts";
 
 const WORKFLOW_ENTRY = "orchestrator-policy-skill-workflow";
+const LEGACY_SKILL_UNLOCK_ENTRY_TYPE = "orchestrator-policy-skill-unlock";
 let toolCallCounter = 0;
 
 async function workflowModule() {
@@ -136,11 +133,10 @@ test("UCE-12 public workflow state requires explicit user transitions and never 
 	const legacy = [
 		{
 			type: "custom",
-			customType: POLICY_SKILL_UNLOCK_ENTRY_TYPE,
+			customType: LEGACY_SKILL_UNLOCK_ENTRY_TYPE,
 			data: { skill: "implement", state: "active", workflowId: "workflow:legacy" },
 		},
 	];
-	assert.deepEqual(reconstructUnlockedSkills(legacy), new Set());
 	assert.deepEqual(reconstructSkillWorkflows(legacy), []);
 	const restarted = new SkillWorkflowStore();
 	restarted.reconstruct(legacy);
@@ -248,7 +244,7 @@ test("UCE-12 restart and cross-workflow replay grant nothing without explicit us
 		{
 			type: "custom",
 			id: "legacy-unlock",
-			customType: POLICY_SKILL_UNLOCK_ENTRY_TYPE,
+			customType: LEGACY_SKILL_UNLOCK_ENTRY_TYPE,
 			data: { skill: "to-spec", at: 1 },
 		},
 		{
@@ -272,7 +268,6 @@ test("UCE-12 restart and cross-workflow replay grant nothing without explicit us
 			assertBlocked(await readSkill(host, "to-spec"), "to-spec");
 			assertBlocked(await readSkill(host, "implement"), "implement");
 			assert.equal(branch.some((entry) => entry.id === "legacy-unlock"), true, "audit history was erased");
-			assert.deepEqual(reconstructUnlockedSkills(branch), new Set());
 
 			const agentResume = await host.fire("input", {
 				text: "/skill-workflow resume implement workflow:historic",

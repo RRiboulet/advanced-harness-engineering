@@ -4,11 +4,9 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
-import { GATE_OVERRIDE_TOOL } from "../../orchestrator/gate.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
 import {
 	DEFAULT_USER_ONLY_SKILLS,
-	POLICY_SKILL_UNLOCK_ENTRY_TYPE,
 	POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
 	buildCapabilityPromptTitle,
 	createPolicySession,
@@ -19,6 +17,8 @@ import {
 	parseUserSkillSlashCommand,
 } from "../../orchestrator/policy.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
+
+const LEGACY_SKILL_UNLOCK_ENTRY_TYPE = "orchestrator-policy-skill-unlock";
 import { withEnv } from "./helpers.ts";
 
 async function withIsolatedPolicyEnv<T>(
@@ -237,7 +237,7 @@ test("R6/AC6: blocks direct and nested codemode reads/searches until explicit us
 		assert.equal(data.state, "active");
 		assert.equal(data.activatedBy, "user");
 		assert.match(String(data.workflowId), /^workflow:/);
-		assert.equal(host.appended.some((entry) => entry.customType === POLICY_SKILL_UNLOCK_ENTRY_TYPE), false);
+		assert.equal(host.appended.some((entry) => entry.customType === LEGACY_SKILL_UNLOCK_ENTRY_TYPE), false);
 		assert.equal(
 			await host.fire("tool_call", {
 				toolName: "read",
@@ -274,7 +274,7 @@ test("R6/AC6: workflow state relocks on reconstruction and legacy history requir
 		branch.push({
 			type: "custom",
 			id: "u-1",
-			customType: POLICY_SKILL_UNLOCK_ENTRY_TYPE,
+			customType: LEGACY_SKILL_UNLOCK_ENTRY_TYPE,
 			data: { skill: "implement", at: Date.now() },
 		});
 		await host.fire("session_start", {});
@@ -343,9 +343,9 @@ test("R7/AC7: hard-blocks world-writable socket chmod despite UI, PI_ALLOW_CAPAB
 		assert.match(blocked?.reason ?? "", /sg docker -c/);
 		assert.equal(selectCalls, 0, "hard-blocked invariant must not prompt UI");
 
-		// Keep the legacy override entry point for soft workflow gates, but it is
-		// not authority over host-integrity or central authorization decisions.
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "deliberate host diagnostic" });
+		// An explicit user soft-workflow override is not authority over
+		// host-integrity or central authorization decisions.
+		await host.fire("input", { text: "/gate override deliberate host diagnostic", source: "interactive" });
 		const overrideBlocked = (await host.fire("tool_call", {
 			toolName: "bash",
 			input: { command: "chmod 666 /var/run/docker.sock" },
@@ -726,44 +726,28 @@ test("R6 adversarial: locked skill path normalization, grep/find globs, skills r
 	assert.equal(detectLockedSkillAccess("grep", { path: "../repo-dir", pattern: "foo", glob: "*implement*.ts" }, arenaLocked, unlocked, "/home/example/work/repo-dir"), null);
 });
 
-test("R8/AC8 adversarial: legacy environment and allowedCapabilities cannot bypass central UI authorization", async () => {
-	let selectCalls = 0;
-	const uiCtx = {
-		hasUI: true,
-		ui: {
-			select: async () => {
-				selectCalls += 1;
-				return "Deny";
+test("R8/AC8 adversarial: legacy environment inputs cannot bypass central UI authorization", async () => {
+	await withEnv({ PI_ALLOW_CAPABILITIES: "*", PI_SUBAGENT_CAPABILITIES: "git:push" }, async () => {
+		let selectCalls = 0;
+		const uiCtx = {
+			hasUI: true,
+			ui: {
+				select: async () => {
+					selectCalls += 1;
+					return "Deny";
+				},
 			},
-		},
-	} as unknown as Parameters<ReturnType<typeof createPolicySession>["evaluateCapabilities"]>[1];
+		} as unknown as Parameters<ReturnType<typeof createPolicySession>["evaluateCapabilities"]>[1];
 
-	// Legacy compatibility inputs remain accepted by the adapter, but neither an
-	// exact environment entry nor a caller-supplied capability set is a grant.
-	const allowedSession = createPolicySession({
-		allowedCapabilities: new Set(["git:push"]),
-		getAllowCapabilitiesEnv: () => "git:push",
+		const session = createPolicySession({});
+		const legacyDenied = await session.evaluateCapabilities(
+			{ toolName: "bash", input: { command: "git push origin dev" } },
+			uiCtx,
+		);
+		assert.equal(legacyDenied?.block, true);
+		assert.match(legacyDenied?.reason ?? "", /approval-denied/);
+		assert.equal(selectCalls, 1, "legacy environment must not replace central authorization");
 	});
-	const legacyAllowed = await allowedSession.evaluateCapabilities(
-		{ toolName: "bash", input: { command: "git push origin dev" } },
-		uiCtx,
-	);
-	assert.equal(legacyAllowed?.block, true);
-	assert.match(legacyAllowed?.reason ?? "", /git:push/);
-	assert.match(legacyAllowed?.reason ?? "", /approval-denied/);
-	assert.equal(selectCalls, 1, "legacy inputs must not suppress the explicit user prompt");
-
-	const deniedSession = createPolicySession({
-		allowedCapabilities: new Set(),
-		getAllowCapabilitiesEnv: () => "git:push",
-	});
-	const legacyDenied = await deniedSession.evaluateCapabilities(
-		{ toolName: "bash", input: { command: "git push origin dev" } },
-		uiCtx,
-	);
-	assert.equal(legacyDenied?.block, true);
-	assert.match(legacyDenied?.reason ?? "", /approval-denied/);
-	assert.equal(selectCalls, 2, "an empty legacy set must not replace central authorization");
 });
 
 test("buildCapabilityPromptTitle collapses huge multi-line commands and stays <= 4 lines", () => {

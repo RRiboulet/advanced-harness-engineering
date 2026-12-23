@@ -29,7 +29,7 @@
  *     field is renamed for what it bounds and nothing else. Setting
  *     `attemptCap: 0` or `loopAttemptCap: 0` disables blocking for that gate
  *     without disabling reporting.
- *   * An override — the `orchestrator_override` tool — is consumed by the next
+ *   * A soft-workflow override — activated explicitly by the user with `/gate override <reason>` — is consumed by the next
  *     block it prevents, including a repeated block on unchanged evidence. It
  *     spends no attempt and is named in every block reason.
  *
@@ -69,8 +69,6 @@ export const GATE_ENTRY_TYPE = "orchestrator-gate";
 export const GATE_LOOP_ENTRY_TYPE = "orchestrator-gate-loop";
 export const GATE_OVERRIDE_ENTRY_TYPE = "orchestrator-gate-override";
 export const GATE_VERSION = 2;
-/** The tool a block reason names, so a model has a mechanical way out. */
-export const GATE_OVERRIDE_TOOL = "orchestrator_override";
 
 const EDIT_TOOLS = new Set(["edit", "write"]);
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
@@ -1098,7 +1096,7 @@ export function evaluateGate(input: GateEvaluationInput): GateVerdict {
 		: decision === "continue"
 			? `the gate did not settle this run: ${candidates
 					.map((condition) => condition.summary)
-					.join("; ")}. Address it, or call \`${GATE_OVERRIDE_TOOL}\` with a reason to settle anyway; it will block again until the condition changes, is overridden, or the attempt budget runs out (${attempts} of ${attemptCap} gate blocks used).`
+					.join("; ")}. Address it, or ask the user to run \`/gate override <reason>\` if they explicitly choose to settle anyway; it will block again until the condition changes, is overridden, or the attempt budget runs out (${attempts} of ${attemptCap} gate blocks used).`
 			: summarizeReport(candidates, alreadyBlocked, previousAttempts, attemptCap);
 
 	return {

@@ -258,7 +258,7 @@ Extensions supply capabilities; they do not decide that a capability is needed.
 |---|---|---|---|
 | **Todos** | `todo`, `/todos` | Track remaining work, ownership, and closure | Not a spec or decision history |
 | **Subagent** | `subagent`, management tools, `--attach-subagent` | Isolated research, implementation, fan-out, dependency plans | Pass canonical `role`; parent verifies results |
-| **Orchestrator** | `/gate`, `/delegation`, workspace tools, `orchestrator_worklog`, override | Settlement evidence, delegation guardrails, loop control, write coordination, ephemeral intra-run worklog | This repo's ordinary gate is report-only; delegation defaults to `enforce` |
+| **Orchestrator** | `/gate`, `/delegation`, workspace tools, `orchestrator_worklog` | Settlement evidence, delegation guardrails, loop control, write coordination, ephemeral intra-run worklog | This repo's ordinary gate is report-only; delegation defaults to `warn`; authorization ceilings are normative in the [UCE spec](../specs/2026-12-22-unified-capability-execution-and-context-architecture.md) |
 | **Review** | `/review` | Isolated `reviewer` subagent dispatch (`REVIEW_GUIDELINES.md`) | Ad-hoc when requested or automatic delegation-gated review; one structured multi-axis fan-out with a single deduplicating verifier allowed, never redundant re-reviews |
 
 `codemode` and `tool_search` are harness capabilities configured in settings, not
@@ -336,6 +336,8 @@ Start work and wait once (pass `timeoutMs > 600_000`, e.g., `1_800_000`, for lon
 
 ## 9. Gates and authority
 
+Capability authorization, policy precedence, execution modes, `WorkerGrant` ceilings, workflow skill locks, catalog/context deltas, and usage accounting are normative in the [unified capability execution and context architecture spec](../specs/2026-12-22-unified-capability-execution-and-context-architecture.md); the gates below route workflow evidence only.
+
 | Gate | Trigger | Pass evidence | Authority |
 |---|---|---|---|
 | Acceptance | Unit or project completion | Observable criteria satisfied | Spec/ticket and user request |
@@ -352,7 +354,7 @@ A configured settlement gate can block on open todos, repeated failures, loop
 evidence, or its verification command. This repository commits no
 `.pi/orchestrator.json`, so those checks are report-only here.
 
-An override is a recorded one-shot escape hatch, not proof. A cap or timeout that
+An explicit user `/gate override <reason>` is a recorded one-shot soft workflow escape hatch, not proof; it cannot bypass authorization or hard-host ceilings. A cap or timeout that
 fails open is not a pass. A missing credential or unavailable check is a reported
 limitation, never fabricated success.
 

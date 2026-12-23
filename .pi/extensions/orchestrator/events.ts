@@ -334,31 +334,17 @@ export {
 } from "./delegation.ts";
 export * from "./worker-authorization.ts";
 export {
-	ALLOW_CAPABILITIES_ENV,
 	ALL_CAPABILITIES,
 	DEFAULT_USER_ONLY_SKILLS,
-	LEGACY_WORKER_CAPABILITIES_ENV,
-	POLICY_SKILL_UNLOCK_ENTRY_TYPE,
 	buildCapabilityPromptTitle,
-	buildLegacyMigrationReport,
 	createPolicySession,
 	detectHostIntegrityViolation,
 	detectLockedSkillAccess,
 	detectRequiredCapabilities,
 	discoverUserOnlySkills,
-	formatLegacyMigrationReport,
-	inspectLegacyAuthorityEnv,
-	parseAllowedCapabilitiesEnv,
 	parseUserSkillSlashCommand,
-	reconstructUnlockedSkills,
 	type Capability,
-	type HistoricalOverrideEvidence,
-	type HistoricalSkillUnlockEvidence,
 	type HostIntegrityViolation,
-	type LegacyAuthorityEntry,
-	type LegacyAuthorityEntryKind,
-	type LegacyAuthorityEntrySource,
-	type LegacyMigrationReport,
 	type PolicySession,
 	type PolicySessionOptions,
 	type PolicyToolCallResult,
@@ -382,7 +368,6 @@ export {
 } from "./policy-files.ts";
 export { createSkillRegistry } from "./skill-registry.ts";
 export {
-	LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE,
 	POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
 	SKILL_WORKFLOW_CONTRACT_VERSION,
 	SkillWorkflowStore,

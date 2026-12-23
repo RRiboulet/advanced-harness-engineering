@@ -24,7 +24,6 @@ import {
 	GATE_ENTRY_TYPE,
 	GATE_LOOP_ENTRY_TYPE,
 	GATE_OVERRIDE_ENTRY_TYPE,
-	GATE_OVERRIDE_TOOL,
 	hasEditsInWorkspace,
 	reconstructGateState,
 	scanEditVerification,
@@ -380,7 +379,7 @@ test("the same evidence keeps blocking until overridden, and new evidence re-arm
 	assert.deepEqual(blocked.blockedBy, ["todos"]);
 	assert.deepEqual(blocked.blockedConditions, ["todos"]);
 	assert.equal(blocked.attempts, 1);
-	assert.match(blocked.reason, new RegExp(GATE_OVERRIDE_TOOL));
+	assert.match(blocked.reason, /\/gate override/);
 
 	// Same evidence, next settlement: a condition that must be resolved blocks
 	// again and spends another attempt. This is what makes the override needed.
@@ -1104,7 +1103,7 @@ test("scanFailures still blocks inside the same run when a gate continuation cus
 		const continuation = result.entries?.find((e) => e.customType === "orchestrator-gate-continuation") as
 			| { content?: string }
 			| undefined;
-		assert.match(continuation?.content ?? "", /awaiting user: <question>/);
+		assert.match(continuation?.content ?? "", /user can run `\/gate override <reason>`/);
 	});
 });
 
@@ -1406,7 +1405,7 @@ test("a configured open-todo check blocks until overridden, carrying drafts forw
 				assert.ok(first.entries?.includes(sentinel as never), "the gate must not drop an earlier handler's entries");
 				const message = first.entries?.find((entry) => entry.type === "custom_message");
 				assert.match(String(message?.content ?? ""), /did not settle/);
-				assert.match(String(message?.content ?? ""), new RegExp(GATE_OVERRIDE_TOOL));
+				assert.match(String(message?.content ?? ""), /\/gate override/);
 
 				// The same evidence blocks again: a report-only settlement here would
 				// make the override decorative.
@@ -1470,33 +1469,37 @@ function newHostFrom(cwd: string, branch: Entry[]) {
 	return host;
 }
 
-test("the override tool refuses an empty reason", async () => {
+test("the retired model override tool is absent and an empty /gate override records nothing", async () => {
 	await withTempDir(async (cwd) => {
 		await mkdir(path.join(cwd, ".pi"), { recursive: true });
 		await writeFile(gateConfigPath(cwd), JSON.stringify({ version: 1, block: { openTodos: true } }));
 		const host = await startHost({ cwd });
 		await host.fire("session_start", {});
-		await assert.rejects(async () => await host.callTool(GATE_OVERRIDE_TOOL, { reason: "  " }), /non-empty reason/);
+		assert.equal(host.tools.has("orchestrator_override"), false);
+		await host.fire("input", { text: "/gate override   ", source: "interactive" });
+		assert.equal(host.appended.some((entry) => entry.customType === GATE_OVERRIDE_ENTRY_TYPE), false);
 	});
 });
 
-test("a report-only project pays nothing for the override: the tool is not registered", async () => {
+test("a report-only project has no model override tool", async () => {
 	await withEnv({ PI_ORCHESTRATOR_DELEGATION: "off" }, async () => {
 		await withTempDir(async (cwd) => {
 			const host = await startHost({ cwd });
 			await host.fire("session_start", {});
-			assert.equal(host.tools.has(GATE_OVERRIDE_TOOL), false, "no block is possible, so no escape hatch is advertised");
+			assert.equal(host.tools.has("orchestrator_override"), false, "the retired override tool is never registered");
 		});
 	});
 });
 
-test("a project that opts into a check gets the override tool at session start", async () => {
+test("a project that opts into a check keeps explicit /gate override without a model override tool", async () => {
 	await withTempDir(async (cwd) => {
 		await mkdir(path.join(cwd, ".pi"), { recursive: true });
 		await writeFile(gateConfigPath(cwd), JSON.stringify({ version: 1, block: { loops: true } }));
 		const host = await startHost({ cwd });
 		await host.fire("session_start", {});
-		assert.equal(host.tools.has(GATE_OVERRIDE_TOOL), true);
+		assert.equal(host.tools.has("orchestrator_override"), false);
+		await host.fire("input", { text: "/gate override review complete", source: "interactive" });
+		assert.ok(host.appended.some((entry) => entry.customType === GATE_OVERRIDE_ENTRY_TYPE));
 	});
 });
 
@@ -1531,7 +1534,7 @@ test("an untrusted project's config is never executed and never blocks", async (
 		assert.match(String(suppressed?.summary ?? ""), /not trusted/);
 		assert.equal(verdict.verification, null, "no command may run in an untrusted project");
 		assert.equal(
-			host.toolOrder.includes(GATE_OVERRIDE_TOOL),
+			host.toolOrder.includes("orchestrator_override"),
 			false,
 			"a project the gate will not act in gets no escape hatch",
 		);
@@ -1592,91 +1595,23 @@ test("an untrusted project with .pi/orchestrator.json emits a one-time warning, 
 	});
 });
 
-test("orchestrator_override uses codemode exposure when codemode or tool_search is active and stays omitted when untrusted", async () => {
+test("retired model override tool is never registered regardless of codemode or trust", async () => {
 	for (const activeTool of ["codemode", "tool_search"]) {
 		await withTempDir(async (dir) => {
 			await mkdir(path.join(dir, ".pi"), { recursive: true });
 			await writeFile(gateConfigPath(dir), JSON.stringify({ version: 1, block: { openTodos: true } }));
-
-			let activeTools = ["read", "bash", "edit", "write", activeTool];
-			const host = createFakeHost({ sessionId: `override-codemode-${activeTool}`, cwd: dir, trusted: true });
-			(host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => [...activeTools];
+			const host = createFakeHost({ sessionId: `override-removed-${activeTool}`, cwd: dir, trusted: true });
+			(host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => [
+				"read",
+				"bash",
+				"edit",
+				"write",
+				activeTool,
+			];
 			orchestratorExtension(host.pi, { role: "parent" });
-
 			await host.fire("session_start", {});
-			assert.equal(
-				host.tools.get(GATE_OVERRIDE_TOOL)?.exposure,
-				"codemode",
-				`orchestrator_override must adopt codemode exposure when ${activeTool} is active`,
-			);
-			const registrationsAfterStart = host.toolOrder.filter((name) => name === GATE_OVERRIDE_TOOL).length;
-
-			// Unchanged active tools on before_agent_start must not churn registrations.
 			await host.fire("before_agent_start", { systemPromptOptions: { sections: {} } });
-			assert.equal(host.toolOrder.filter((name) => name === GATE_OVERRIDE_TOOL).length, registrationsAfterStart);
-
-			// Turning codemode/tool_search off mid-session re-registers as direct.
-			activeTools = ["read", "bash", "edit", "write"];
-			await host.fire("before_agent_start", { systemPromptOptions: { sections: {} } });
-			assert.equal(host.tools.get(GATE_OVERRIDE_TOOL)?.exposure, undefined);
-		});
-	}
-
-	// Untrusted projects never register orchestrator_override even when codemode is active.
-	await withTempDir(async (dir) => {
-		await mkdir(path.join(dir, ".pi"), { recursive: true });
-		await writeFile(gateConfigPath(dir), JSON.stringify({ version: 1, block: { openTodos: true } }));
-
-		const host = createFakeHost({ sessionId: "override-untrusted-codemode", cwd: dir, trusted: false });
-		(host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => ["read", "codemode", "tool_search"];
-		orchestratorExtension(host.pi, { role: "parent" });
-
-		await host.fire("session_start", {});
-		await host.fire("before_agent_start", { systemPromptOptions: { sections: {} } });
-		await host.fire("agent_before_settle", boundaryEvent());
-		assert.equal(host.tools.has(GATE_OVERRIDE_TOOL), false);
-	});
-});
-
-test("orchestrator_override transitioning direct to codemode calls setActiveTools to remove it from activeTools", async () => {
-	for (const activeTool of ["codemode", "tool_search"]) {
-		await withTempDir(async (dir) => {
-			await mkdir(path.join(dir, ".pi"), { recursive: true });
-			await writeFile(
-				gateConfigPath(dir),
-				JSON.stringify({ version: 1, block: { openTodos: true }, delegation: { mode: "enforce" } }),
-			);
-
-			let activeTools = ["read", "bash", "edit", "write", GATE_OVERRIDE_TOOL];
-			const setActiveCalls: string[][] = [];
-			const host = createFakeHost({ sessionId: `override-direct-to-${activeTool}`, cwd: dir, trusted: true });
-			const api = host.pi as unknown as {
-				getActiveTools: () => string[];
-				setActiveTools: (names: string[]) => void;
-			};
-			api.getActiveTools = () => [...activeTools];
-			api.setActiveTools = (names: string[]) => {
-				setActiveCalls.push([...names]);
-				activeTools = [...names];
-			};
-			orchestratorExtension(host.pi, { role: "parent" });
-
-			await host.fire("session_start", {});
-			assert.equal(host.tools.get(GATE_OVERRIDE_TOOL)?.exposure, undefined);
-			assert.equal(setActiveCalls.length, 0, "enforce mode keeps parent write visible on session_start");
-			assert.deepEqual(activeTools, ["read", "bash", "edit", "write", GATE_OVERRIDE_TOOL]);
-
-			activeTools = [...activeTools, activeTool];
-			await host.fire("before_agent_start", { systemPromptOptions: { sections: {} } });
-			assert.equal(host.tools.get(GATE_OVERRIDE_TOOL)?.exposure, "codemode");
-			assert.equal(
-				setActiveCalls.length,
-				2,
-				"workspace and override transitions update activeTools without hiding parent write",
-			);
-			assert.equal(activeTools.includes(GATE_OVERRIDE_TOOL), false);
-			assert.equal(activeTools.includes("write"), true);
-			assert.deepEqual(activeTools, ["read", "bash", "edit", "write", activeTool]);
+			assert.equal(host.tools.has("orchestrator_override"), false);
 		});
 	}
 });
@@ -1723,7 +1658,7 @@ test("a delegated worker reports, runs no command and blocks nothing after its c
 					assert.match(String(suppressed?.summary ?? ""), /PI_SUBAGENT_CHILD=1/);
 					assert.match(String(suppressed?.summary ?? ""), /PI_TMUX_SUBAGENT_CHILD/);
 					assert.equal(
-						host.tools.has(GATE_OVERRIDE_TOOL),
+						host.tools.has("orchestrator_override"),
 						false,
 						"a child gets no escape hatch, at session start or at the boundary",
 					);

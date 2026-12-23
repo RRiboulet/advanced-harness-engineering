@@ -62,7 +62,6 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { convertToLlm, serializeConversation, type ExtensionAPI, type ExtensionContext, type ToolExposure } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
 
 import {
 	ADVISOR_ENTRY_TYPE,
@@ -87,7 +86,6 @@ import {
 	GATE_ENTRY_TYPE,
 	GATE_LOOP_ENTRY_TYPE,
 	GATE_OVERRIDE_ENTRY_TYPE,
-	GATE_OVERRIDE_TOOL,
 	GATE_VERSION,
 	hasEditsInWorkspace,
 	reconstructGateState,
@@ -166,7 +164,7 @@ function continuationText(verdict: GateVerdict): string {
 		lines.push("```", "");
 	}
 	lines.push(
-		"If you need the user's input to proceed, call `orchestrator_override` with reason `awaiting user: <question>`.",
+		"Ask the user for input if you need it; only the user can run `/gate override <reason>` to bypass a soft workflow gate block.",
 		`Gate blocks used on this branch: ${verdict.attempts} of ${verdict.attemptCap}.`,
 	);
 	return lines.join("\n");
@@ -255,7 +253,7 @@ export default function orchestratorExtension(
 		pendingOverride = null;
 		return true;
 	};
-	const armOverride = (reason: string, source: "gate-command" | "orchestrator_override"): number => {
+	const armOverride = (reason: string, source: "gate-command"): number => {
 		const safeReason = redactSecrets(reason.replace(/\s+/g, " ").trim()).slice(0, 512);
 		const at = Date.now();
 		pendingOverride = { reason: safeReason, at };
@@ -507,116 +505,6 @@ export default function orchestratorExtension(
 		finishedWhileParked.clear();
 	});
 
-	/**
-	 * Register the override tool on demand.
-	 *
-	 * A registered tool's declaration rides on every request, so a report-only
-	 * project should not pay for the escape hatch from a block it cannot get. The
-	 * registration happens at `session_start` for a config that opts into action,
-	 * and again at a settlement boundary — pi allows `registerTool` after startup
-	 * and refreshes the tool list immediately, which covers a config added
-	 * mid-session. Idempotent, so the second path is free.
-	 */
-	let overrideToolRegistered = false;
-	let appliedOverrideExposure: ToolExposure | undefined;
-	const registerOverrideTool = (canAct: boolean): void => {
-		// A worker never acts, so it must never get the escape hatch from a block.
-		if (worker) return;
-		if (!canAct) return; // never offer an escape hatch in a project the gate will not act in
-		let exposure: ToolExposure | undefined;
-		try {
-			if (typeof pi.getActiveTools === "function") {
-				exposure = resolveWorkspaceToolExposure(pi.getActiveTools());
-			}
-		} catch (error) {
-			console.error(
-				`[orchestrator] could not resolve override tool exposure: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
-		if (overrideToolRegistered && appliedOverrideExposure === exposure) return;
-		const wasDirect = overrideToolRegistered && appliedOverrideExposure === undefined;
-		overrideToolRegistered = true;
-		appliedOverrideExposure = exposure;
-		const definition = {
-			name: GATE_OVERRIDE_TOOL,
-			label: "Orchestration override",
-			description:
-				"Request explicit user activation for a one-shot soft workflow override of the next orchestration gate or loop-breaker block (session-only, audited with reason).",
-			promptSnippet: "Request user activation for a one-shot soft workflow override",
-			promptGuidelines: [
-				"Call only when a soft workflow gate block is wrong for deliberate iteration; explicit user confirmation is required and every authorization/hard-host/mode/repo/role/worker/skill ceiling still applies.",
-			],
-			parameters: Type.Object({
-				reason: Type.String({
-					description: "Non-empty reason why the soft workflow block is overridden.",
-				}),
-			}),
-			async execute(
-				_toolCallId: string,
-				params: Record<string, unknown>,
-				_signal?: unknown,
-				_onUpdate?: unknown,
-				ctx?: ExtensionContext,
-			) {
-				const reason = String(params.reason ?? "").trim();
-				if (!reason) {
-					throw new Error("orchestrator_override needs a non-empty reason; it is recorded so an override is auditable");
-				}
-				const safeReason = redactSecrets(reason.replace(/\s+/g, " ").trim()).slice(0, 512);
-				const notActivated = (message: string) => {
-					try {
-						ctx?.ui?.notify?.(message, "warning");
-					} catch {
-						// User visibility is best-effort and never authority.
-					}
-					return {
-						content: [{ type: "text" as const, text: message }],
-						details: { activated: false, reason: safeReason, scope: "soft-workflow", activatedBy: "none" },
-					};
-				};
-				if (typeof ctx?.isProjectTrusted === "function" && !ctx.isProjectTrusted()) {
-					return notActivated(
-						"Override not activated: untrusted project. No authority changed; authorization ceilings still apply.",
-					);
-				}
-				if (!ctx?.hasUI || typeof ctx.ui?.confirm !== "function") {
-					return notActivated(
-						"Override not activated: explicit user confirmation is required. Ask the user to run /gate override <reason>; no authority changed and authorization ceilings still apply.",
-					);
-				}
-				let approved = false;
-				try {
-					approved = await ctx.ui.confirm(
-						"Activate one-shot soft workflow override?",
-						`Reason: ${safeReason}\n\nThis bypasses only the next soft workflow/settlement gate block. Central authorization, hard-host protections, explicit mode/repo/role/worker ceilings, and locked user-only skills still apply. Activation is audited.`,
-					);
-				} catch {
-					approved = false;
-				}
-				if (!approved) {
-					return notActivated(
-						"Override not activated: explicit user confirmation was declined; no authority changed and authorization ceilings still apply.",
-					);
-				}
-				const at = armOverride(safeReason, "orchestrator_override");
-				return {
-					content: [
-						{
-							type: "text" as const,
-							text: `Override activated by explicit user confirmation for the next soft workflow gate block: ${safeReason}. It is consumed once and applies to this session only; authorization ceilings still apply.`,
-						},
-					],
-					details: { activated: true, reason: safeReason, at, activatedBy: "user", scope: "soft-workflow" },
-				};
-			},
-		};
-		pi.registerTool(exposure ? { ...definition, exposure } : definition);
-		if (wasDirect && exposure === "codemode" && typeof pi.getActiveTools === "function" && typeof pi.setActiveTools === "function") {
-			const retargetedNames = new Set([GATE_OVERRIDE_TOOL]);
-			pi.setActiveTools(pi.getActiveTools().filter((name) => !retargetedNames.has(name)));
-		}
-	};
-
 	const cachedConfigAt = (cwd: string): GateConfig => {
 		if (cachedConfig?.cwd !== cwd) cachedConfig = { cwd, read: readGateConfig(cwd) };
 		return cachedConfig.read.config;
@@ -665,13 +553,6 @@ export default function orchestratorExtension(
 		cachedConfig = trusted
 			? { cwd: ctx.cwd, read: readGateConfig(ctx.cwd) }
 			: { cwd: ctx.cwd, read: { config: DEFAULT_GATE_CONFIG, source: "default" } };
-		const shouldRegisterOverride =
-			(trusted && (gateConfigCanAct(cachedConfig.read.config) || delegation.isEnforcing())) ||
-			delegation.hasPendingGate() ||
-			delegation.hasAnyPendingGate();
-		if (shouldRegisterOverride) {
-			registerOverrideTool(true);
-		}
 		pendingOverride = null;
 		overrideConsumedInSettle = false;
 		parked = false;
@@ -1113,23 +994,6 @@ ${conversationText}
 				}
 			}
 			policy.syncExecutionModeDelta();
-			const trusted = ctx.isProjectTrusted();
-			try {
-				const config = trusted ? cachedConfigAt(ctx.cwd) : DEFAULT_GATE_CONFIG;
-				const shouldRegisterOverride =
-					(trusted && (gateConfigCanAct(config) || delegation.isEnforcing())) ||
-					delegation.hasPendingGate() ||
-					delegation.hasAnyPendingGate();
-				if (
-					shouldRegisterOverride ||
-					(overrideToolRegistered &&
-						(trusted || delegation.hasPendingGate() || delegation.hasAnyPendingGate()))
-				) {
-					registerOverrideTool(true);
-				}
-			} catch {
-				// An unreadable config is reported at settlement.
-			}
 		}
 		try {
 			await advise(event, ctx);
@@ -1160,11 +1024,6 @@ ${conversationText}
 			: { config: DEFAULT_GATE_CONFIG, source: "default" };
 		cachedConfig = { cwd: ctx.cwd, read: configRead };
 		const config: GateConfig = configRead.config;
-		const shouldRegisterOverride =
-			(trusted && (gateConfigCanAct(config) || delegation.isEnforcing())) ||
-			delegation.hasPendingGate() ||
-			delegation.hasAnyPendingGate();
-		if (shouldRegisterOverride) registerOverrideTool(true);
 		const state = reconstructGateState(branch);
 		attempts = state.attempts;
 		lastVerdict = state.lastVerdict ?? lastVerdict;
@@ -1337,7 +1196,6 @@ ${conversationText}
 					attempts: verdict.attempts,
 					attemptCap: verdict.attemptCap,
 					blockedBy: verdict.blockedBy,
-					overrideTool: GATE_OVERRIDE_TOOL,
 				},
 			});
 		} else if (verdict.decision === "report" && verdict.verification?.status === "passed") {
@@ -1394,7 +1252,7 @@ ${conversationText}
 	pi.on("tool_call", async (event, ctx) => {
 		if (policy.wasBlocked(event)) return;
 		const tool = typeof event.toolName === "string" ? event.toolName : "";
-		if (!tool || tool === GATE_OVERRIDE_TOOL) return;
+		if (!tool) return;
 		if (worker) return;
 		// Same boundary as the settlement: a project pi does not trust supplies the
 		// config, so its policy is not honoured here either.
@@ -1463,7 +1321,7 @@ ${conversationText}
 		// readable instead of being poisoned by a call that never happened.
 		loop.blocksTheTurn += 1;
 		loopAttempts += 1;
-		const reason = loopBlockReason(evidence, GATE_OVERRIDE_TOOL);
+		const reason = loopBlockReason(evidence);
 		const record: LoopVerdict = {
 			version: GATE_VERSION,
 			action: "block",

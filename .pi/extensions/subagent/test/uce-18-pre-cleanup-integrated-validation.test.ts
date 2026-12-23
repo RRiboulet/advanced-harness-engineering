@@ -14,6 +14,8 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
+const LEGACY_SKILL_UNLOCK_ENTRY_TYPE = "orchestrator-policy-skill-unlock";
+
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import {
@@ -30,11 +32,9 @@ import orchestratorExtension from "../../orchestrator/index.ts";
 import { CONTEXT_DELTA_MESSAGE_TYPE } from "../../orchestrator/context-delta.ts";
 import {
 	GATE_OVERRIDE_ENTRY_TYPE,
-	GATE_OVERRIDE_TOOL,
 	GATE_VERSION,
 } from "../../orchestrator/gate.ts";
 import {
-	POLICY_SKILL_UNLOCK_ENTRY_TYPE,
 	POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
 	WORKER_AUTHORIZATION_PREFIX,
 	WORKER_GRANT_CONSUMED_ENTRY_TYPE,
@@ -2079,7 +2079,7 @@ test("UCE-18 cross-task/run grant replay, duplicate deltas, restart, and legacy 
 				{
 					type: "custom",
 					id: "historical-skill-unlock",
-					customType: POLICY_SKILL_UNLOCK_ENTRY_TYPE,
+					customType: LEGACY_SKILL_UNLOCK_ENTRY_TYPE,
 					data: { skill: "implement", state: "active", workflowId: "workflow:legacy" },
 				},
 			],
@@ -2270,7 +2270,7 @@ test("UCE-18 worker once grant replay across child restart stays consumed and re
 	});
 });
 
-test("UCE-18 migration-release warnings and exact conversion, worker-grant, override, and skill-reactivation paths are observed", async () => {
+test("UCE-19 post-cleanup legacy env, historical override, and skill-unlock inputs remain inert with no migration conversion path", async () => {
 	const SENTINEL = "uce18-synthetic-token-7c2a";
 	await withWorkspace(
 		"uce18-migration-",
@@ -2289,7 +2289,7 @@ test("UCE-18 migration-release warnings and exact conversion, worker-grant, over
 				{
 					type: "custom",
 					id: "legacy-skill-unlock-evidence",
-					customType: POLICY_SKILL_UNLOCK_ENTRY_TYPE,
+					customType: LEGACY_SKILL_UNLOCK_ENTRY_TYPE,
 					data: { skill: "implement", at: 11 },
 				},
 			];
@@ -2307,34 +2307,10 @@ test("UCE-18 migration-release warnings and exact conversion, worker-grant, over
 				},
 			});
 			const warnings = host.notifications.filter((entry) => entry.type === "warning").map((entry) => entry.message);
-			assert.ok(
-				warnings.some(
-					(message) =>
-						/PI_ALLOW_CAPABILITIES/.test(message) &&
-						/ignored|no authority/i.test(message) &&
-						/git:push/.test(message) &&
-						/env:deploy/.test(message) &&
-						/\*/.test(message) &&
-						/\/permissions migration/.test(message),
-				),
-				JSON.stringify(warnings),
-			);
-			assert.ok(
-				warnings.some(
-					(message) =>
-						/PI_SUBAGENT_CAPABILITIES/.test(message) &&
-						/ignored|no authority/i.test(message) &&
-						/system:sudo/.test(message) &&
-						/WorkerGrant/.test(message),
-				),
-				JSON.stringify(warnings),
-			);
-			assert.ok(
-				warnings.some(
-					(message) =>
-						/historical|legacy/i.test(message) && /override/i.test(message) && /skill/i.test(message) && /evidence|no authority/i.test(message),
-				),
-				JSON.stringify(warnings),
+			assert.equal(
+				warnings.some((message) => /PI_ALLOW_CAPABILITIES|PI_SUBAGENT_CAPABILITIES|migration/i.test(message)),
+				false,
+				"legacy env warnings and migration compatibility path are removed after cleanup",
 			);
 			assert.equal(warnings.some((message) => message.includes(SENTINEL)), false);
 
@@ -2348,62 +2324,13 @@ test("UCE-18 migration-release warnings and exact conversion, worker-grant, over
 			assert.equal(selectCalls, 1);
 
 			const report = await runPermissions(host, "migration");
-			assert.match(report, /Legacy authority migration report/);
-			assert.match(report, /PI_ALLOW_CAPABILITIES/);
-			assert.match(report, /exact capability "git:push"/);
-			assert.match(report, /exact capability "env:deploy"/);
-			assert.match(report, /wildcard "\*".*never auto-converted/i);
-			assert.match(report, /\/permissions convert parent-env git:push/);
-			assert.match(report, /PI_SUBAGENT_CAPABILITIES/);
-			assert.match(report, /exact capability "system:sudo"/);
-			assert.match(report, /WorkerGrant/);
-			assert.match(report, /Historical override entries: 1/);
-			assert.match(report, /Historical skill unlock entries: 1/);
-			assert.match(report, /\/skill-workflow resume|\/skill:<name>|skill:implement/i);
-			assert.equal(report.includes(SENTINEL), false, "migration report redacts secret-like tokens");
+			assert.match(report, /Usage: \/permissions/);
+			assert.doesNotMatch(report, /Legacy authority migration report/);
 
 			const sessionPolicy = sessionPolicyFile(sessionFile);
-			assert.match(await runPermissions(host, "convert parent-env * rule:uce18-wildcard"), /wildcard|exact/i);
-			assert.match(await runPermissions(host, "convert worker-env git:push rule:uce18-worker"), /worker-env|WorkerGrant|explicit/i);
-			assert.match(await runPermissions(host, "convert parent-env system:sudo rule:uce18-sudo"), /PI_ALLOW_CAPABILITIES|not.*present/i);
+			assert.match(await runPermissions(host, "convert parent-env * rule:uce18-wildcard"), /Usage: \/permissions/);
+			assert.match(await runPermissions(host, "convert worker-env git:push rule:uce18-worker"), /Usage: \/permissions/);
 			await assert.rejects(() => readFile(sessionPolicy, "utf8"));
-
-			const converted = await runPermissions(host, "convert parent-env git:push rule:uce18-migrated-push");
-			assert.match(converted, /Converted/i);
-			const policyDocument = await readJson<{ version: number; rules: Record<string, unknown>[] }>(sessionPolicy);
-			assert.equal(policyDocument.version, 1);
-			assert.equal(policyDocument.rules.length, 1);
-			assert.deepEqual(policyDocument.rules[0], {
-				id: "rule:uce18-migrated-push",
-				effect: "allow",
-				duration: "session",
-				capabilityId: "git:push",
-				repoId: resolveRepoPolicyContext(cwd).id,
-				createdBy: "user",
-			});
-			assert.equal(
-				await fireTool(host, {
-					toolName: "bash",
-					toolCallId: "call:uce18:converted-push",
-					input: { command: "git push origin main" },
-				}),
-				undefined,
-			);
-			assert.equal(selectCalls, 1);
-			const unconverted = await fireTool(host, {
-				toolName: "bash",
-				toolCallId: "call:uce18:unconverted-deploy",
-				input: { command: "terraform apply -auto-approve" },
-			});
-			assert.ok(blocked(unconverted), "wildcard and other legacy entries are never auto-converted");
-			assert.match((unconverted as { reason?: string }).reason ?? "", /env:deploy/);
-			assert.equal(selectCalls, 2);
-
-			await host.fire("input", { text: "/gate override uce18 migration evidence", source: "interactive" });
-			const overrideAudit = host.appended.find((entry) => entry.customType === GATE_OVERRIDE_ENTRY_TYPE);
-			assert.ok(overrideAudit);
-			assert.equal((overrideAudit.data as Record<string, unknown>).activatedBy, "user");
-			assert.equal((overrideAudit.data as Record<string, unknown>).scope, "soft-workflow");
 
 			const lockedBefore = await fireTool(host, {
 				toolName: "read",
@@ -2450,20 +2377,6 @@ test("UCE-18 migration-release warnings and exact conversion, worker-grant, over
 				input: { path: "skills/implement/SKILL.md" },
 			});
 			assert.ok(blocked(relocked), "workflow completion relocks the user-only skill");
-
-			await recordEvidence("migration-paths", {
-				parentSessionId: "session:uce18-migration",
-				repoId: resolveRepoPolicyContext(cwd).id,
-				warnings,
-				reportSha256: sha256(report),
-				report,
-				convertedRule: policyDocument.rules[0],
-				sessionPolicyFileSha256: (await fileHash(sessionPolicy)).sha256,
-				promptCounts: { legacyDenied: 1, convertedPush: 1, unconvertedDeploy: 2 },
-				workerGrantPathObserved: /WorkerGrant/.test(warnings.join("\n")),
-				overrideAudit: overrideAudit.data,
-				workflow: { workflowId, agentReactivationCreated: false, activatedBy: workflowData.activatedBy, completed: true },
-			});
 			await host.fire("session_shutdown", {});
 		},
 	);

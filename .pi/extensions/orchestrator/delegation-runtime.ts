@@ -1678,7 +1678,7 @@ let pendingInputSource: "user" | "extension" | undefined;
 				const isGateCriticalForMode = config.mode === "enforce" && GATE_CRITICAL_ROLES.has(roleLower);
 				let gateWarning = "";
 				if (!enabled && isGateCriticalForMode) {
-					gateWarning = ` Warning: "${matchedRoleKey}" is a gate-critical role in "${config.mode}" mode; pending completion gates requiring it cannot be delegated while disabled. Re-enable with /delegation enable ${matchedRoleKey} or use orchestrator_override if needed.`;
+					gateWarning = ` Warning: "${matchedRoleKey}" is a gate-critical role in "${config.mode}" mode; pending completion gates requiring it cannot be delegated while disabled. Re-enable with /delegation enable ${matchedRoleKey} or ask the user to run /gate override <reason> if needed.`;
 					ctx.ui?.notify?.(gateWarning.trim(), "warning");
 				}
 				pi.sendMessage(

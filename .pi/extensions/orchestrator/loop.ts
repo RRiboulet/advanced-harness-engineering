@@ -283,7 +283,7 @@ export function recordResult(
 }
 
 /** The reason a blocked call carries: what was seen, and how to proceed anyway. */
-export function loopBlockReason(evidence: LoopEvidence, overrideTool: string): string {
+export function loopBlockReason(evidence: LoopEvidence): string {
 	const seen =
 		evidence.kind === "repeated-failure"
 			? `the same failure ${evidence.count} times: ${evidence.detail}`
@@ -291,6 +291,6 @@ export function loopBlockReason(evidence: LoopEvidence, overrideTool: string): s
 	const called = evidence.invocation ? `\`${evidence.tool} ${evidence.invocation}\`` : `\`${evidence.tool}\``;
 	return [
 		`Blocked by the orchestration loop breaker: ${called} was called with the same input and ${seen}.`,
-		`Nothing changes by repeating it. Change the input, edit something, or call \`${overrideTool}\` with a reason if you are deliberately iterating — the override is recorded and this call then runs.`,
+		`Nothing changes by repeating it. Change the input, edit something, or ask the user to run \`/gate override <reason>\` if they explicitly choose to bypass this soft workflow block — the override is recorded and this call then runs.`,
 	].join(" ");
 }
