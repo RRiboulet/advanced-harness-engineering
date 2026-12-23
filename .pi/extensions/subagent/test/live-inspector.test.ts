@@ -734,6 +734,54 @@ test("inspector handleInput uses overlay render width instead of terminal.column
 	});
 });
 
+test("inspector renders nullable cost as unknown instead of free or omitted", async () => {
+	await withTempAgentDir(async (agentDir) => {
+		const runId = "eeeeeeee-4444-4444-8444-444444444444";
+		const runDir = path.join(agentDir, runId);
+		await mkdir(runDir, { recursive: true });
+		let renderRequests = 0;
+		let controls: { close: () => void } | undefined;
+		const component = createInspectorComponent({
+			tui: { terminal: { rows: 30, columns: 120 }, requestRender: () => { renderRequests += 1; } } as never,
+			theme: fakeTheme as never,
+			keybindings: fakeKeybindings as never,
+			done: () => undefined,
+			getRun: () => ({
+				id: runId,
+				status: "completed",
+				task: "Nullable usage fixture",
+				createdAt: 1000,
+				startedAt: 1000,
+				finishedAt: 2000,
+				runDir,
+				usage: {
+					input: 10,
+					output: null,
+					cacheRead: 2,
+					cacheWrite: 0,
+					totalTokens: 12,
+					cost: null,
+					turns: 1,
+					promptTokens: 12,
+					cacheHitRate: 2 / 12,
+					incomplete: true,
+					warnings: ["missing cost"],
+				},
+			}),
+			runId,
+			subscribeStream: () => () => undefined,
+			onSteer: async () => true,
+			onAbort: async () => true,
+			onMount: (mounted) => { controls = mounted; },
+		});
+		await waitFor(() => renderRequests > 0);
+		const header = component.render(240).slice(0, 3).join("\n");
+		assert.match(header, /cost unknown/);
+		assert.doesNotMatch(header, /\$0\.0000/);
+		controls?.close();
+	});
+});
+
 test("--attach-subagent returns early without registering tools, commands, or event handlers", () => {
 	const originalArgv = process.argv;
 	const attachTargets: string[] = [];

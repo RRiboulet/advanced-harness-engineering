@@ -250,6 +250,7 @@ const MODULES: Record<string, string[]> = {
 	],
 	"../../orchestrator/policy.ts": [
 		"POLICY_SKILL_UNLOCK_ENTRY_TYPE",
+		"POLICY_SKILL_WORKFLOW_ENTRY_TYPE",
 		"ALLOW_CAPABILITIES_ENV",
 		"DEFAULT_USER_ONLY_SKILLS",
 		"ALL_CAPABILITIES",
@@ -262,6 +263,19 @@ const MODULES: Record<string, string[]> = {
 		"parseAllowedCapabilitiesEnv",
 		"buildCapabilityPromptTitle",
 		"createPolicySession",
+	],
+	"../../orchestrator/skill-workflow.ts": [
+		"SkillWorkflowStore",
+		"isExplicitSkillUserSource",
+		"parseSkillWorkflowCommand",
+		"reconstructSkillWorkflows",
+	],
+	"../../orchestrator/policy-files.ts": [
+		"createPolicyFileLoader",
+		"defaultGlobalPolicyFile",
+		"resolveRepoPolicyContext",
+		"sessionPolicyFile",
+		"writePolicyFileAtomic",
 	],
 	"../attach-cli.ts": [
 		"TranscriptAccumulator",
@@ -338,10 +352,17 @@ const CONSTANT_EXPORTS: Record<string, string[]> = {
 	],
 	"../../orchestrator/policy.ts": [
 		"POLICY_SKILL_UNLOCK_ENTRY_TYPE",
+		"POLICY_SKILL_WORKFLOW_ENTRY_TYPE",
 		"ALLOW_CAPABILITIES_ENV",
 		"DEFAULT_USER_ONLY_SKILLS",
 		"ALL_CAPABILITIES",
 	],
+	"../../orchestrator/skill-workflow.ts": [
+		"LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE",
+		"POLICY_SKILL_WORKFLOW_ENTRY_TYPE",
+		"SKILL_WORKFLOW_CONTRACT_VERSION",
+	],
+	"../../orchestrator/policy-files.ts": ["POLICY_FILE_BASENAME", "POLICY_FILE_VERSION"],
 };
 
 for (const [relative, exports] of Object.entries(MODULES)) {

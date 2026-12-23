@@ -186,6 +186,56 @@ describe("renderLifecycleResultLines", () => {
 		assert.ok(!joined.includes("raw output line 1"));
 	});
 
+	test("extended card metrics preserve complete cache buckets and independent unknowns", () => {
+		const complete = makeRun({
+			usage: {
+				input: 10,
+				output: 5,
+				cacheRead: 6,
+				cacheWrite: 4,
+				totalTokens: 25,
+				cost: 0.1,
+				turns: 1,
+				promptTokens: 20,
+				cacheHitRate: 0.3,
+				incomplete: false,
+				warnings: [],
+			},
+		});
+		const completeText = renderLifecycleResultLines({ details: complete }, { expanded: false }, plainTheme).join("\n");
+		assert.match(completeText, /input 10/);
+		assert.match(completeText, /output 5/);
+		assert.match(completeText, /R6/);
+		assert.match(completeText, /W4/);
+		assert.match(completeText, /prompt 20/);
+		assert.match(completeText, /CH30\.0%/);
+		assert.match(completeText, /cost \$0\.100000/);
+
+		const partial = makeRun({
+			usage: {
+				input: 10,
+				output: null,
+				cacheRead: null,
+				cacheWrite: 0,
+				totalTokens: 10,
+				cost: 0.02,
+				turns: 1,
+				promptTokens: null,
+				cacheHitRate: null,
+				incomplete: true,
+				warnings: ["provider usage: missing fields"],
+			},
+		});
+		const partialText = renderLifecycleResultLines({ details: partial }, { expanded: false }, plainTheme).join("\n");
+		assert.match(partialText, /output unknown/);
+		assert.match(partialText, /Runknown/);
+		assert.match(partialText, /W0/);
+		assert.match(partialText, /CHunknown/);
+		assert.match(partialText, /cost \$0\.020000/, "known cost survives unknown output/cache fields");
+		assert.match(partialText, /incomplete/);
+		assert.doesNotMatch(partialText, /output 0|\$0\.000000/);
+	});
+
 	test("collapsed active run uses animated Braille spinner and agent#<4char> fallback", () => {
 		const run = makeRun({
 			id: "b31cffff",

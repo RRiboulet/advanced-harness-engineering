@@ -1,3 +1,5 @@
+import { redactSecrets, sanitizeStructuredValue } from "./advisor.ts";
+
 /**
  * The loop breaker's evidence rules, as a pure state machine.
  *
@@ -146,17 +148,21 @@ export function resultSignature(text: string): string {
 
 /** Short human form of a call, for the block reason and the session entry. */
 export function invocationLabel(tool: string, input: unknown): string {
+	// Select only the field displayed for known tools, then sanitize while its
+	// string boundaries are still intact. Collapsing or cutting first can make an
+	// encoded credential impossible for the text redactor to parse. Other tools
+	// display the canonical input, so their complete structured value is needed.
 	const record = (input ?? {}) as Record<string, unknown>;
 	let detail: string;
 	if (tool === "bash" || tool === "powershell") detail = typeof record.command === "string" ? record.command : "";
 	else if (tool === "edit" || tool === "write") detail = typeof record.path === "string" ? record.path : "";
-	else detail = canonical(input ?? {});
-	const collapsed = collapse(detail);
+	else detail = canonical(sanitizeStructuredValue(input ?? {}));
+	const collapsed = collapse(redactSecrets(detail));
 	return collapsed.length > INVOCATION_LIMIT ? `${collapsed.slice(0, INVOCATION_LIMIT)}…` : collapsed;
 }
 
 function firstLine(text: string): string {
-	return collapse(text.split("\n", 1)[0] ?? "").slice(0, 160);
+	return collapse(redactSecrets(text).split("\n", 1)[0] ?? "").slice(0, 160);
 }
 
 function isAbortedError(text: string): boolean {

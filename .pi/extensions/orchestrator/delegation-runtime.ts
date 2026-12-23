@@ -101,6 +101,7 @@ import {
 	normalizeWorktreeCwd,
 	readDelegationConfig,
 	reclassifyTurn,
+	REVIEW_PROMPT_GENERATED_MAX_CHARS,
 	recordChildSettled,
 	recordFileMutation,
 	recordFileMutations,
@@ -128,6 +129,7 @@ import {
 	type RunsSnapshotPayload,
 } from "./events.ts";
 import { isWorkerRole, ORCHESTRATOR_ROLE } from "./role.ts";
+import type { ContextDeltaEmitter } from "./context-delta.ts";
 import { resolveWorkspaceToolExposure } from "./workspace-runtime.ts";
 
 export const DELEGATION_GATE_MESSAGE_TYPE = "orchestrator-delegation-gate";
@@ -150,6 +152,8 @@ export interface DelegationRuntimeOptions {
 	consumeSettleOverride?: () => boolean;
 	hasSettleOverride?: () => boolean;
 	isPolicyBlocked?: (event: object) => boolean;
+	/** Append dynamic mode/budget state without rewriting the system-prompt prefix. */
+	emitDelta?: ContextDeltaEmitter;
 }
 
 export interface DelegationRuntimeHandle {
@@ -550,6 +554,8 @@ export function registerDelegationRuntime(
 	};
 	let cachedBaseConfig: DelegationConfig | null = null;
 	let sessionModeOverride: DelegationMode | null = null;
+	let pendingDirectTurn = false;
+let pendingInputSource: "user" | "extension" | undefined;
 	const sessionRoleEnabledOverrides = new Map<string, boolean>();
 	let lastCwd: string | undefined;
 	let settleGateRegistered = false;
@@ -682,6 +688,8 @@ export function registerDelegationRuntime(
 			});
 		}
 		sessionModeOverride = null;
+		pendingDirectTurn = false;
+		pendingInputSource = undefined;
 		sessionRoleEnabledOverrides.clear();
 		warnedFallbacks.clear();
 		warnedConfigWarnings.clear();
@@ -817,15 +825,26 @@ export function registerDelegationRuntime(
 		resetSessionState(ctx);
 	});
 
+	pi.on("input", (event) => {
+		pendingInputSource =
+			event.source === "interactive" || event.source === "rpc" ? "user" : "extension";
+	});
+
 	pi.on("before_agent_start", async (event, ctx) => {
 		registerRecordReviewTool();
 		reloadBaseConfig(ctx);
 		const config = effectiveConfig(ctx);
 
 		const isPromptStart = typeof event.prompt === "string";
+		const verifiedUserTurn = pendingInputSource === "user";
+		pendingInputSource = undefined;
 		let reclassified = false;
 		if (isPromptStart) {
 			const classification = classifyTurn(event.prompt, config);
+			if (pendingDirectTurn && verifiedUserTurn) {
+				pendingDirectTurn = false;
+				classification.directBypass = true;
+			}
 			resetTurnState(state, classification);
 		} else if (
 			event.messageType === "custom" &&
@@ -854,19 +873,42 @@ export function registerDelegationRuntime(
 			}
 		}
 
-		if ((isPromptStart || event.messageType === "custom") && config.mode !== "off") {
+		const dynamicContext = isPromptStart || event.messageType === "custom";
+		let sectionText = "";
+		if (dynamicContext && config.mode !== "off") {
+			sectionText = formatDelegationSection(config);
+			const cwd = ctx.cwd || process.cwd();
+			const qualityYamlPath = path.join(cwd, ".agent", "quality.yaml");
+			const qgPath = resolveQualityGatePath();
+			if (qgPath && fs.existsSync(qualityYamlPath) && fs.existsSync(qgPath)) {
+				const quotedQgPath = /[\s"'\\$`!#&*()|;<>?[\]{}~]/.test(qgPath)
+					? `'${qgPath.replace(/'/g, `'\\''`)}'`
+					: qgPath;
+				sectionText += `\nQuality gate: run \`node ${quotedQgPath} --stage <stage>\` (caches passing .agent/quality.yaml checks by working-tree hash).`;
+			}
+		}
+
+		if (dynamicContext && options.emitDelta) {
+			// One producer emission covers the complete changed mode/budget state.
+			// The runtime deduplicates identical builds and appends changes instead of
+			// mutating sections.delegation or replacing the original prompt prefix.
+			options.emitDelta({
+				kind: "mode",
+				payload: {
+					source: "delegation",
+					mode: config.mode,
+					turnMode: state.turnMode,
+					directBypass: state.directBypass,
+					discovery: { count: state.discoveryCount, budget: state.discoveryBudget },
+					section: config.mode === "off" ? null : sectionText,
+					directive: config.mode === "off" ? null : formatTurnDirective(state, config),
+				},
+			});
+		} else if (dynamicContext && config.mode !== "off") {
+			// Standalone users of this runtime retain the legacy delivery contract.
+			// The orchestrator supplies emitDelta and therefore never takes this path.
 			const sections = event.systemPromptOptions?.sections;
 			if (isRecord(sections)) {
-				let sectionText = formatDelegationSection(config);
-				const cwd = ctx.cwd || process.cwd();
-				const qualityYamlPath = path.join(cwd, ".agent", "quality.yaml");
-				const qgPath = resolveQualityGatePath();
-				if (qgPath && fs.existsSync(qualityYamlPath) && fs.existsSync(qgPath)) {
-					const quotedQgPath = /[\s"'\\$`!#&*()|;<>?[\]{}~]/.test(qgPath)
-						? `'${qgPath.replace(/'/g, `'\\''`)}'`
-						: qgPath;
-					sectionText += `\nQuality gate: run \`node ${quotedQgPath} --stage <stage>\` (caches passing .agent/quality.yaml checks by working-tree hash).`;
-				}
 				sections[DELEGATION_SECTION] = sectionText;
 			} else if (!warnedMissingSections) {
 				warnedMissingSections = true;
@@ -879,7 +921,7 @@ export function registerDelegationRuntime(
 
 		syncParentWriteTool(ctx);
 
-		if ((isPromptStart || reclassified) && config.mode !== "off") {
+		if (!options.emitDelta && (isPromptStart || reclassified) && config.mode !== "off") {
 			return {
 				message: {
 					customType: DELEGATION_TURN_MESSAGE_TYPE,
@@ -979,6 +1021,11 @@ export function registerDelegationRuntime(
 						gitEvidence = await collectGitReviewEvidence(targetCwd);
 						gitEvidenceByCwd.set(targetCwd, gitEvidence);
 					}
+					const originalTask = entry.task.trimEnd();
+					const separator = originalTask ? "\n\n" : "";
+					const remainingChars =
+						REVIEW_PROMPT_GENERATED_MAX_CHARS - originalTask.length - separator.length;
+					if (remainingChars <= 0) continue;
 					const bundle = formatReviewEvidenceBundle({
 						changedFiles: [...state.dirtyReviewFiles],
 						changedLines: state.dirtyReviewLines,
@@ -986,9 +1033,10 @@ export function registerDelegationRuntime(
 						skippedTestWarnings: state.skippedTestWarnings,
 						diffStat: gitEvidence.diffStat,
 						qualityReceipts: gitEvidence.qualityReceipts,
+						maxChars: remainingChars,
 					});
 					if (bundle) {
-						entry.task = entry.task.trimEnd() ? `${entry.task.trimEnd()}\n\n${bundle}` : bundle;
+						entry.task = originalTask ? `${originalTask}${separator}${bundle}` : bundle;
 					}
 				}
 			}
@@ -1516,11 +1564,24 @@ export function registerDelegationRuntime(
 
 	pi.registerCommand("delegation", {
 		description:
-			"Inspect or toggle Pragmatic Orchestrator delegation mode or roles (enforce | warn | off | enable <role> | disable <role> | reset | --json)",
+			"Inspect or toggle Pragmatic Orchestrator delegation mode or roles (enforce | warn | off | direct | enable <role> | disable <role> | reset | --json)",
 		handler: async (args, ctx) => {
 			reloadBaseConfig(ctx);
 			const trimmed = args.trim();
 			const lower = trimmed.toLowerCase();
+			if (lower === "direct") {
+				pendingDirectTurn = true;
+				pi.sendMessage(
+					{
+						customType: DELEGATION_STATUS_MESSAGE_TYPE,
+						content:
+							"Direct bypass armed for the next single turn only. It bypasses delegation guardrails for that turn; central authorization, hard protections, execution modes, role/repo/worker ceilings, locked skills, and safety budgets still apply. In Pi interactive, use this command instead of leading !direct, which Pi runs as bash before extension input.",
+						display: true,
+					},
+					{ triggerTurn: false },
+				);
+				return;
+			}
 			if ((DELEGATION_MODES as readonly string[]).includes(lower)) {
 				sessionModeOverride = lower as DelegationMode;
 			}
@@ -1532,6 +1593,7 @@ export function registerDelegationRuntime(
 				const snapshot = {
 					mode: config.mode,
 					sessionModeOverride,
+					directNextTurn: pendingDirectTurn,
 					sessionRoleEnabledOverrides: Object.fromEntries(sessionRoleEnabledOverrides),
 					disabledRoles: Object.entries(config.roles)
 						.filter(([, spec]) => spec.enabled === false)
@@ -1651,10 +1713,13 @@ export function registerDelegationRuntime(
 
 			if (trimmed === "") {
 				const config = effectiveConfig(ctx);
+				const pendingNote = pendingDirectTurn
+					? "\nNext user turn: direct bypass armed (delegation guardrails only; consumed by the next user prompt)."
+					: "";
 				pi.sendMessage(
 					{
 						customType: DELEGATION_STATUS_MESSAGE_TYPE,
-						content: formatDelegationStatus(state, config, { sessionRoleEnabledOverrides }),
+						content: `${formatDelegationStatus(state, config, { sessionRoleEnabledOverrides })}${pendingNote}`,
 						display: true,
 					},
 					{ triggerTurn: false },
@@ -1666,7 +1731,7 @@ export function registerDelegationRuntime(
 				{
 					customType: DELEGATION_STATUS_MESSAGE_TYPE,
 					content:
-						"Usage: /delegation [enforce | warn | off | enable <role> | disable <role> | reset | --json]",
+						"Usage: /delegation [enforce | warn | off | direct | enable <role> | disable <role> | reset | --json]",
 					display: true,
 				},
 				{ triggerTurn: false },

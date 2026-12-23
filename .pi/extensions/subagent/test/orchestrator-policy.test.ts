@@ -9,6 +9,7 @@ import orchestratorExtension from "../../orchestrator/index.ts";
 import {
 	DEFAULT_USER_ONLY_SKILLS,
 	POLICY_SKILL_UNLOCK_ENTRY_TYPE,
+	POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
 	buildCapabilityPromptTitle,
 	createPolicySession,
 	detectHostIntegrityViolation,
@@ -147,6 +148,20 @@ test("policy: detectRequiredCapabilities classifies git:push, gh:write, env:depl
 	assert.deepEqual(detectRequiredCapabilities("gh pr view 42"), []);
 	assert.deepEqual(detectRequiredCapabilities("gh pr list"), []);
 	assert.deepEqual(detectRequiredCapabilities("gh api repos/o/r/pulls"), []);
+	assert.deepEqual(detectRequiredCapabilities("gh auth status"), []);
+	assert.deepEqual(detectRequiredCapabilities("gh api repos/o/r -XGET"), []);
+	for (const command of [
+		"gh secret set FOO --body bar",
+		"gh variable set FOO --body bar",
+		"gh cache delete --all",
+		"gh pr checkout 5",
+		"gh release download v1.0.0",
+		"gh workflow run ci.yml",
+		"gh repo clone owner/repo /tmp/repo",
+		"gh api repos/o/r -XPOST",
+	]) {
+		assert.deepEqual(detectRequiredCapabilities(command), ["gh:write"], command);
+	}
 
 	assert.deepEqual(detectRequiredCapabilities("terraform apply -auto-approve"), ["env:deploy"]);
 	assert.deepEqual(detectRequiredCapabilities("cdk deploy --all"), ["env:deploy"]);
@@ -164,9 +179,10 @@ test("policy: detectRequiredCapabilities classifies git:push, gh:write, env:depl
 
 // --- R6 / AC6: Runtime lock on disable-model-invocation: true skills --------
 
-test("R6/AC6: blocks direct and nested codemode reads/searches of user-only skills until unlocked by user input", async () => {
+test("R6/AC6: blocks direct and nested codemode reads/searches until explicit user workflow activation", async () => {
 	await withIsolatedPolicyEnv({}, async (cwd) => {
-		const host = await startParentHost(cwd, { hasUI: false });
+		const host = await startParentHost(cwd, { hasUI: true });
+		host.ctx.ui.confirm = async () => true;
 
 		// Direct read of locked skill is blocked
 		const directRead = (await host.fire("tool_call", {
@@ -203,20 +219,25 @@ test("R6/AC6: blocks direct and nested codemode reads/searches of user-only skil
 			undefined,
 		);
 
-		// Extension-sourced input must NOT unlock
-		await host.fire("input", { text: "/to-spec", source: "extension" });
+		// Extension-sourced input is handled and must NOT unlock or reach skill expansion.
+		const agentInput = await host.fire("input", { text: "/to-spec", source: "extension" });
+		assert.deepEqual(agentInput, { action: "handled" });
 		const stillBlocked = (await host.fire("tool_call", {
 			toolName: "read",
 			input: { path: "skills/to-spec/SKILL.md" },
 		})) as { block?: boolean } | undefined;
 		assert.equal(stillBlocked?.block, true);
 
-		// Explicit user input unlocks to-spec and persists entry
+		// Explicit user input activates one workflow and persists its exact scope.
 		await host.fire("input", { text: "/skill:to-spec build feature X", source: "interactive" });
-		assert.ok(
-			host.appended.some((e) => e.customType === POLICY_SKILL_UNLOCK_ENTRY_TYPE),
-			"expected skill unlock entry appended to branch",
-		);
+		const activation = host.appended.find((entry) => entry.customType === POLICY_SKILL_WORKFLOW_ENTRY_TYPE);
+		assert.ok(activation, "expected workflow activation entry appended to branch");
+		const data = activation.data as Record<string, unknown>;
+		assert.equal(data.skillId, "to-spec");
+		assert.equal(data.state, "active");
+		assert.equal(data.activatedBy, "user");
+		assert.match(String(data.workflowId), /^workflow:/);
+		assert.equal(host.appended.some((entry) => entry.customType === POLICY_SKILL_UNLOCK_ENTRY_TYPE), false);
 		assert.equal(
 			await host.fire("tool_call", {
 				toolName: "read",
@@ -228,10 +249,11 @@ test("R6/AC6: blocks direct and nested codemode reads/searches of user-only skil
 	});
 });
 
-test("R6/AC6: skill unlock state reconstructs across session_start and session_tree branch switches", async () => {
+test("R6/AC6: workflow state relocks on reconstruction and legacy history requires explicit resumption", async () => {
 	await withIsolatedPolicyEnv({}, async (cwd) => {
 		const branch: Record<string, unknown>[] = [];
-		const host = await startParentHost(cwd, { branch });
+		const host = await startParentHost(cwd, { branch, hasUI: true });
+		host.ctx.ui.confirm = async () => true;
 
 		await host.fire("input", { text: "/implement", source: "interactive" });
 		assert.equal(
@@ -248,7 +270,7 @@ test("R6/AC6: skill unlock state reconstructs across session_start and session_t
 		})) as { block?: boolean } | undefined;
 		assert.equal(relocked?.block, true);
 
-		// Simulate reloading a branch that has the unlock entry
+		// Legacy unlocks remain visible history but provide no authority on restart.
 		branch.push({
 			type: "custom",
 			id: "u-1",
@@ -256,6 +278,36 @@ test("R6/AC6: skill unlock state reconstructs across session_start and session_t
 			data: { skill: "implement", at: Date.now() },
 		});
 		await host.fire("session_start", {});
+		const legacyBlocked = (await host.fire("tool_call", {
+			toolName: "read",
+			input: { path: "skills/implement/SKILL.md" },
+		})) as { block?: boolean } | undefined;
+		assert.equal(legacyBlocked?.block, true);
+		assert.equal(branch.some((entry) => entry.id === "u-1"), true, "legacy audit history was erased");
+
+		// Explicit user invocation creates a fresh workflow after the upgrade.
+		await host.fire("input", { text: "/implement explicit-reactivation", source: "interactive" });
+		const activation = host.appended.findLast(
+			(entry) => entry.customType === POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
+		);
+		const workflowId = String((activation?.data as Record<string, unknown>).workflowId);
+		assert.equal(
+			await host.fire("tool_call", { toolName: "read", input: { path: "skills/implement/SKILL.md" } }),
+			undefined,
+		);
+
+		// Even new active history grants nothing after a restart until the user resumes it.
+		await host.fire("session_start", {});
+		const restartedBlocked = (await host.fire("tool_call", {
+			toolName: "read",
+			input: { path: "skills/implement/SKILL.md" },
+		})) as { block?: boolean } | undefined;
+		assert.equal(restartedBlocked?.block, true);
+		const resumed = await host.fire("input", {
+			text: `/skill-workflow resume implement ${workflowId}`,
+			source: "interactive",
+		});
+		assert.deepEqual(resumed, { action: "handled" });
 		assert.equal(
 			await host.fire("tool_call", { toolName: "read", input: { path: "skills/implement/SKILL.md" } }),
 			undefined,
@@ -265,7 +317,7 @@ test("R6/AC6: skill unlock state reconstructs across session_start and session_t
 
 // --- R7 / AC7: Hard-blocked host-integrity invariants -----------------------
 
-test("R7/AC7: hard-blocks world-writable socket chmod even with UI or PI_ALLOW_CAPABILITIES=*, bypassable once via orchestrator_override", async () => {
+test("R7/AC7: hard-blocks world-writable socket chmod despite UI, PI_ALLOW_CAPABILITIES=*, and orchestrator_override", async () => {
 	await withIsolatedPolicyEnv({ PI_ALLOW_CAPABILITIES: "*" }, async (cwd) => {
 		await mkdir(path.join(cwd, ".pi"), { recursive: true });
 		await writeFile(
@@ -291,23 +343,23 @@ test("R7/AC7: hard-blocks world-writable socket chmod even with UI or PI_ALLOW_C
 		assert.match(blocked?.reason ?? "", /sg docker -c/);
 		assert.equal(selectCalls, 0, "hard-blocked invariant must not prompt UI");
 
-		// Grant one-shot orchestrator_override
+		// Keep the legacy override entry point for soft workflow gates, but it is
+		// not authority over host-integrity or central authorization decisions.
 		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "deliberate host diagnostic" });
-		assert.equal(
-			await host.fire("tool_call", {
-				toolName: "bash",
-				input: { command: "chmod 666 /var/run/docker.sock" },
-			}),
-			undefined,
-			"one-shot override permits the invariant once",
-		);
+		const overrideBlocked = (await host.fire("tool_call", {
+			toolName: "bash",
+			input: { command: "chmod 666 /var/run/docker.sock" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(overrideBlocked?.block, true, "override must not permit the invariant once");
+		assert.match(overrideBlocked?.reason ?? "", /hard-denied/);
 
-		// Second call is blocked again
+		// Replaying the same protected operation is blocked again.
 		const blockedAgain = (await host.fire("tool_call", {
 			toolName: "bash",
 			input: { command: "chmod 666 /var/run/docker.sock" },
 		})) as { block?: boolean } | undefined;
 		assert.equal(blockedAgain?.block, true);
+		assert.equal(selectCalls, 0, "hard-blocked invariant must never prompt UI");
 	});
 });
 
@@ -399,7 +451,7 @@ test("R10/AC10: env:deploy UI prompt surfaces the 4-item read-only pre-flight ch
 	});
 });
 
-test("R8/AC8: headless (!ctx.hasUI) fails closed unless PI_ALLOW_CAPABILITIES permits the capability", async () => {
+test("R8/AC8: headless (!ctx.hasUI) fails closed and ignores exact or wildcard PI_ALLOW_CAPABILITIES entries", async () => {
 	await withIsolatedPolicyEnv({}, async (cwd) => {
 		const host = await startParentHost(cwd, { hasUI: false });
 
@@ -423,22 +475,25 @@ test("R8/AC8: headless (!ctx.hasUI) fails closed unless PI_ALLOW_CAPABILITIES pe
 		}
 	});
 
-	await withIsolatedPolicyEnv({ PI_ALLOW_CAPABILITIES: "git:push, env:deploy" }, async (cwd) => {
-		const host = await startParentHost(cwd, { hasUI: false });
-		assert.equal(
-			await host.fire("tool_call", { toolName: "bash", input: { command: "git push origin dev" } }),
-			undefined,
-		);
-		assert.equal(
-			await host.fire("tool_call", { toolName: "bash", input: { command: "./deploy.sh" } }),
-			undefined,
-		);
-		const ghBlocked = (await host.fire("tool_call", {
-			toolName: "bash",
-			input: { command: "gh pr merge 1" },
-		})) as { block?: boolean } | undefined;
-		assert.equal(ghBlocked?.block, true);
-	});
+	for (const legacyEntries of ["git:push, env:deploy", "*"]) {
+		await withIsolatedPolicyEnv({ PI_ALLOW_CAPABILITIES: legacyEntries }, async (cwd) => {
+			const host = await startParentHost(cwd, { hasUI: false });
+			for (const [cap, cmd] of [
+				["git:push", "git push origin dev"],
+				["gh:write", "gh pr merge 1"],
+				["env:deploy", "./deploy.sh"],
+				["system:sudo", "sudo id"],
+			] as const) {
+				const blocked = (await host.fire("tool_call", {
+					toolName: "bash",
+					input: { command: cmd },
+				})) as { block?: boolean; reason?: string } | undefined;
+				assert.equal(blocked?.block, true, `${cap} must ignore legacy entries ${legacyEntries}`);
+				assert.match(blocked?.reason ?? "", new RegExp(cap));
+				assert.match(blocked?.reason ?? "", /no ambient environment grant|approval-required/i);
+			}
+		});
+	}
 });
 
 // --- Adversarial regression tests for security & policy review findings ----
@@ -671,41 +726,44 @@ test("R6 adversarial: locked skill path normalization, grep/find globs, skills r
 	assert.equal(detectLockedSkillAccess("grep", { path: "../repo-dir", pattern: "foo", glob: "*implement*.ts" }, arenaLocked, unlocked, "/home/example/work/repo-dir"), null);
 });
 
-test("R8/AC8 adversarial: PI_ALLOW_CAPABILITIES is honored before UI prompt while respecting allowedCapabilities bounds", async () => {
-	let selectCalled = false;
+test("R8/AC8 adversarial: legacy environment and allowedCapabilities cannot bypass central UI authorization", async () => {
+	let selectCalls = 0;
 	const uiCtx = {
 		hasUI: true,
 		ui: {
 			select: async () => {
-				selectCalled = true;
+				selectCalls += 1;
 				return "Deny";
 			},
 		},
 	} as unknown as Parameters<ReturnType<typeof createPolicySession>["evaluateCapabilities"]>[1];
 
-	// 1. Bounded worker with PI_ALLOW_CAPABILITIES=git:push skips UI prompt
+	// Legacy compatibility inputs remain accepted by the adapter, but neither an
+	// exact environment entry nor a caller-supplied capability set is a grant.
 	const allowedSession = createPolicySession({
 		allowedCapabilities: new Set(["git:push"]),
 		getAllowCapabilitiesEnv: () => "git:push",
 	});
-	const ok = await allowedSession.evaluateCapabilities(
+	const legacyAllowed = await allowedSession.evaluateCapabilities(
 		{ toolName: "bash", input: { command: "git push origin dev" } },
 		uiCtx,
 	);
-	assert.equal(ok, undefined);
-	assert.equal(selectCalled, false, "must not prompt UI when PI_ALLOW_CAPABILITIES already permits it");
+	assert.equal(legacyAllowed?.block, true);
+	assert.match(legacyAllowed?.reason ?? "", /git:push/);
+	assert.match(legacyAllowed?.reason ?? "", /approval-denied/);
+	assert.equal(selectCalls, 1, "legacy inputs must not suppress the explicit user prompt");
 
-	// 2. Worker WITHOUT git:push in allowedCapabilities is STILL blocked even if PI_ALLOW_CAPABILITIES=git:push
 	const deniedSession = createPolicySession({
 		allowedCapabilities: new Set(),
 		getAllowCapabilitiesEnv: () => "git:push",
 	});
-	const blocked = await deniedSession.evaluateCapabilities(
+	const legacyDenied = await deniedSession.evaluateCapabilities(
 		{ toolName: "bash", input: { command: "git push origin dev" } },
 		uiCtx,
 	);
-	assert.equal(blocked?.block, true);
-	assert.match(blocked?.reason ?? "", /allowedCapabilities/);
+	assert.equal(legacyDenied?.block, true);
+	assert.match(legacyDenied?.reason ?? "", /approval-denied/);
+	assert.equal(selectCalls, 2, "an empty legacy set must not replace central authorization");
 });
 
 test("buildCapabilityPromptTitle collapses huge multi-line commands and stays <= 4 lines", () => {

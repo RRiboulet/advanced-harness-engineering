@@ -31,7 +31,7 @@ For a `pi` child rooted in `.worktrees/<slug>`, inherit the per-checkout agent d
 cd .worktrees/<slug> && PI_CODING_AGENT_DIR="$(bin/pi-agent-dir --print)" pi -p "<task>"
 ```
 
-Management tools (`subagent_wait`, `subagent_status`, `subagent_cancel`, `subagent_interrupt`, `subagent_resume`, `subagent_clean`) are accessed via `tools.subagent_*` in `codemode`. Pass `role` (`explore`, `research`, `oracle`, `coder`, `reviewer`, `security-reviewer`) and optional `tools` on `subagent`; use `/delegation [enforce|warn|off|enable <role>|disable <role>|reset|--json]` to inspect or toggle mode/roles (`docs/harness/subagents.md`).
+Management tools (`subagent_wait`, `subagent_status`, `subagent_cancel`, `subagent_interrupt`, `subagent_resume`, `subagent_clean`) are accessed via `tools.subagent_*` in `codemode`. Pass `role` (`explore`, `research`, `oracle`, `coder`, `reviewer`, `security-reviewer`) and optional `tools` on `subagent`; use `/delegation [enforce|warn|off|direct|enable <role>|disable <role>|reset|--json]` to inspect or toggle mode/roles; in Pi interactive use `/delegation direct` for a one-turn direct bypass instead of leading `!direct` (Pi runs leading `!` as bash first) (`docs/harness/subagents.md`).
 
 ## Reviews
 

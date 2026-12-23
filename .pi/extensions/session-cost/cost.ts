@@ -2,13 +2,30 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
+import {
+	ADVISOR_ENTRY_TYPE,
+	createUsageAccumulator,
+	normalizeRunUsage,
+	readSessionUsage,
+	reconcileUsageSnapshots,
+	redactSecrets,
+	sumUsage,
+	sumUsageAttributions,
+	usageFromProvider,
+	type RunUsage,
+} from "../orchestrator/events.ts";
+
 const LIVE_RUN_STATUSES = new Set(["queued", "running"]);
 const DEFAULT_CACHE_MAX_ENTRIES = 256;
+const MAX_DEGRADATION_WARNINGS = 8;
+const MAX_DEGRADATION_CHARS = 240;
 
 export interface CachedTranscriptCost {
 	mtimeMs: number;
 	size: number;
-	cost: number;
+	cost: number | null;
+	usage?: RunUsage;
+	warning?: string;
 }
 
 export interface TranscriptCostCache {
@@ -18,25 +35,28 @@ export interface TranscriptCostCache {
 	clear(): void;
 }
 
-export interface SubagentSessionCostResult {
-	cost: number;
+export interface SubagentSessionCostResult extends RunUsage {
 	runCount: number;
 	hasLiveRuns: boolean;
+	/** Soft operational degradation notices (cache/telemetry adapter failures), bounded and redacted. */
+	degraded?: string[];
 }
 
 export interface SessionCostStatusInput {
-	mainCost: number;
-	subagentCost: number;
+	mainCost: number | null;
+	subagentCost: number | null;
 	runCount: number;
+	mainUsage?: MainSessionUsageSummary;
+	subagentUsage?: SubagentSessionCostResult;
 }
 
-export interface MainSessionUsageSummary {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-	cost: number;
+export interface MainSessionUsageSummary extends RunUsage {
+	/** Legacy latest-assistant percentage; cacheHitRate is the aggregate ratio. */
 	latestCacheHitRate: number | undefined;
+	/** Distinguishes an empty session from provider fields that are unknown. */
+	hasUsage?: boolean;
+	/** Soft operational degradation notices (usage-reader failures), bounded and redacted. */
+	degraded?: string[];
 }
 
 export interface FooterTheme {
@@ -62,7 +82,8 @@ export interface SessionCostFooterParams {
 	branch?: string | null;
 	sessionName?: string | null;
 	usage: MainSessionUsageSummary;
-	subagentCost: number;
+	subagentCost: number | null;
+	subagentUsage?: SubagentSessionCostResult;
 	runCount: number;
 	contextUsage?: FooterContextUsage;
 	model?: FooterModelInfo;
@@ -90,74 +111,218 @@ function toNonNegInt(value: unknown): number {
 	return Math.floor(value);
 }
 
-function extractTotalCost(usage: unknown): number {
-	if (!isRecord(usage)) return 0;
-	const cost = usage.cost;
-	if (!isRecord(cost)) return 0;
-	return toFiniteNonNegative(cost.total) ?? 0;
-}
+const MAX_ACCOUNTING_WARNINGS = 50;
 
-function addUsageToSummary(summary: MainSessionUsageSummary, usage: unknown): void {
-	if (!isRecord(usage)) return;
-	summary.input += toFiniteNonNegative(usage.input) ?? 0;
-	summary.output += toFiniteNonNegative(usage.output) ?? 0;
-	summary.cacheRead += toFiniteNonNegative(usage.cacheRead) ?? 0;
-	summary.cacheWrite += toFiniteNonNegative(usage.cacheWrite) ?? 0;
-	summary.cost += extractTotalCost(usage);
-}
-
-/**
- * Summarize main-session token usage, cost, and latest cache hit rate across
- * the same four entry categories as Pi's built-in FooterComponent:
- * usage entries, assistant messages, toolResult messages with usage, and
- * branch_summary / compaction entries with usage.
- */
-export function summarizeMainSessionUsage(entries: readonly unknown[]): MainSessionUsageSummary {
-	const summary: MainSessionUsageSummary = {
+function zeroUsage(): RunUsage {
+	return {
 		input: 0,
 		output: 0,
 		cacheRead: 0,
 		cacheWrite: 0,
+		totalTokens: 0,
 		cost: 0,
-		latestCacheHitRate: undefined,
+		turns: 0,
+		promptTokens: 0,
+		cacheHitRate: null,
+		incomplete: false,
+		warnings: [],
 	};
-	if (!Array.isArray(entries)) return summary;
-	for (const entry of entries) {
-		if (!isRecord(entry)) continue;
-		const type = entry.type;
-		if (type === "usage") {
-			if (entry.kind !== "subagent") {
-				addUsageToSummary(summary, entry.usage);
-			}
-		} else if (type === "message") {
-			const message = entry.message;
-			if (!isRecord(message)) continue;
-			if (message.role === "assistant") {
-				addUsageToSummary(summary, message.usage);
-				if (isRecord(message.usage)) {
-					const input = toFiniteNonNegative(message.usage.input) ?? 0;
-					const cacheRead = toFiniteNonNegative(message.usage.cacheRead) ?? 0;
-					const cacheWrite = toFiniteNonNegative(message.usage.cacheWrite) ?? 0;
-					const latestPromptTokens = input + cacheRead + cacheWrite;
-					summary.latestCacheHitRate =
-						latestPromptTokens > 0 ? (cacheRead / latestPromptTokens) * 100 : undefined;
-				}
-			} else if (message.role === "toolResult" && message.usage) {
-				addUsageToSummary(summary, message.usage);
-			}
-		} else if ((type === "branch_summary" || type === "compaction") && entry.usage) {
-			addUsageToSummary(summary, entry.usage);
-		}
-	}
-	return summary;
 }
 
+function unknownUsage(warning: string): RunUsage {
+	return {
+		input: null,
+		output: null,
+		cacheRead: null,
+		cacheWrite: null,
+		totalTokens: null,
+		cost: null,
+		turns: 0,
+		promptTokens: null,
+		cacheHitRate: null,
+		incomplete: true,
+		warnings: [warning],
+	};
+}
+
+/** Build an all-unknown usage record for a disabled/unavailable telemetry adapter. */
+export function createUnknownUsage(warning: string): RunUsage {
+	return unknownUsage(warning);
+}
+
+function noteDegradation(warnings: string[], message: string): void {
+	const safe = redactSecrets(message).replace(/\s+/g, " ").trim();
+	if (!safe) return;
+	const bounded = safe.length <= MAX_DEGRADATION_CHARS ? safe : `${safe.slice(0, MAX_DEGRADATION_CHARS - 1)}…`;
+	if (warnings.includes(bounded) || warnings.length >= MAX_DEGRADATION_WARNINGS) return;
+	warnings.push(bounded);
+}
+
+function safeTranscriptCache(
+	cache: TranscriptCostCache | undefined,
+	onFailure: (message: string) => void,
+): TranscriptCostCache | undefined {
+	if (!cache) return undefined;
+	let usable = true;
+	const fail = (error: unknown): void => {
+		if (!usable) return;
+		usable = false;
+		const detail = error instanceof Error ? error.message : String(error);
+		onFailure(detail ? `transcript cost cache unavailable; continuing uncached: ${detail}` : "transcript cost cache unavailable; continuing uncached");
+	};
+	return {
+		get size(): number {
+			if (!usable) return 0;
+			try {
+				return cache.size;
+			} catch (error) {
+				fail(error);
+				return 0;
+			}
+		},
+		get(key: string): CachedTranscriptCost | undefined {
+			if (!usable) return undefined;
+			try {
+				return cache.get(key);
+			} catch (error) {
+				fail(error);
+				return undefined;
+			}
+		},
+		set(key: string, value: CachedTranscriptCost): void {
+			if (!usable) return;
+			try {
+				cache.set(key, value);
+			} catch (error) {
+				fail(error);
+			}
+		},
+		clear(): void {
+			if (!usable) return;
+			try {
+				cache.clear();
+			} catch (error) {
+				fail(error);
+			}
+		},
+	};
+}
+
+function addWarning(usage: RunUsage, warning: string): RunUsage {
+	const normalized = normalizeRunUsage(usage) ?? unknownUsage(warning);
+	const warnings = [...(normalized.warnings ?? [])];
+	if (!warnings.includes(warning) && warnings.length < MAX_ACCOUNTING_WARNINGS) warnings.push(warning);
+	normalized.warnings = warnings;
+	normalized.incomplete = true;
+	return normalized;
+}
+
+function mergeUsage(left: RunUsage | undefined, right: RunUsage | undefined): RunUsage | undefined {
+	return sumUsage(left, right) ?? left ?? right;
+}
+
+const USAGE_METRICS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "cost"] as const;
+
 /**
- * Sum main-session cost across the same four entry categories as Pi's built-in
- * FooterComponent: assistant messages, toolResult messages with usage,
- * branch_summary/compaction entries, and standalone usage entries.
+ * Summarize main-session usage across the same four entry categories as Pi's
+ * built-in footer. Nested advisor/tool-result work is included; standalone
+ * subagent entries are excluded because their own run records account for them.
+ * Provider fields remain independently nullable throughout aggregation.
  */
-export function sumMainSessionCost(entries: readonly unknown[]): number {
+export function summarizeMainSessionUsage(entries: readonly unknown[]): MainSessionUsageSummary {
+	const accumulator = createUsageAccumulator();
+	let customTurns = 0;
+	let hasUsage = false;
+	let latestCacheHitRate: number | undefined;
+	const piAdvisorUsage: { entry: Record<string, unknown>; usage: RunUsage; matched: boolean }[] = [];
+	const add = (raw: unknown, turns: number, label = "provider usage"): RunUsage | undefined => {
+		hasUsage = true;
+		accumulator.add(raw, turns > 0, label);
+		return isRecord(raw) ? usageFromProvider(raw, turns) : undefined;
+	};
+
+	if (Array.isArray(entries)) {
+		// Collect Pi's numeric usage entries first so custom advisor records can
+		// be deduplicated against them regardless of session entry order.
+		for (const entry of entries) {
+			if (!isRecord(entry)) continue;
+			const type = entry.type;
+			if (type === "usage") {
+				if (entry.kind !== "subagent") {
+					const next = add(entry.usage, 0, entry.kind === "advisor" ? "advisor usage" : "provider usage");
+					if (entry.kind === "advisor" && next) piAdvisorUsage.push({ entry, usage: next, matched: false });
+				}
+			} else if (type === "message") {
+				const message = entry.message;
+				if (!isRecord(message)) continue;
+				if (message.role === "assistant") {
+					const next = add(message.usage, 1, "assistant usage");
+					latestCacheHitRate = next?.cacheHitRate === null || next?.cacheHitRate === undefined
+						? undefined
+						: next.cacheHitRate * 100;
+				} else if (message.role === "toolResult" && Object.hasOwn(message, "usage")) {
+					add(message.usage, 0, "tool-result usage");
+				}
+			} else if ((type === "branch_summary" || type === "compaction") && Object.hasOwn(entry, "usage")) {
+				add(entry.usage, 0, `${type} usage`);
+			}
+		}
+
+		for (const entry of entries) {
+			if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== ADVISOR_ENTRY_TYPE) continue;
+			const record = entry.data;
+			if (!isRecord(record) || record.called !== true) continue;
+			if (!isRecord(record.usage)) {
+				hasUsage = true;
+				accumulator.add(record.usage, false, "advisor call");
+				continue;
+			}
+			const next = normalizeRunUsage(record.usage)!;
+			const incomplete = Boolean(next.incomplete || USAGE_METRICS.some((name) => next[name] === null));
+			if (incomplete) {
+				// appendUsage rejects this record; the custom entry is the only
+				// authoritative accounting surface for the called advisor.
+				hasUsage = true;
+				next.incomplete = true;
+				accumulator.add(record.usage, false, "advisor call");
+				accumulator.inheritDiagnostics(next);
+				customTurns += next.turns;
+				continue;
+			}
+
+			const model = isRecord(record.model) ? record.model : {};
+			const provider = typeof model.provider === "string" ? model.provider : undefined;
+			const modelId = typeof model.model === "string" ? model.model : undefined;
+			const represented = piAdvisorUsage.find((candidate) => {
+				if (candidate.matched) return false;
+				const candidateProvider = typeof candidate.entry.provider === "string" ? candidate.entry.provider : undefined;
+				const candidateModel = typeof candidate.entry.model === "string" ? candidate.entry.model : undefined;
+				return (!provider || !candidateProvider || provider === candidateProvider) &&
+					(!modelId || !candidateModel || modelId === candidateModel) &&
+					USAGE_METRICS.every((name) => candidate.usage[name] === next[name]);
+			});
+			if (represented) {
+				represented.matched = true;
+				continue;
+			}
+			// A complete record still needs accounting when appendUsage was absent.
+			hasUsage = true;
+			accumulator.add(record.usage, false, "advisor call");
+			accumulator.inheritDiagnostics(next);
+			customTurns += next.turns;
+		}
+	}
+	const total = accumulator.finish();
+	total.turns += customTurns;
+	return {
+		...total,
+		latestCacheHitRate,
+		hasUsage,
+	};
+}
+
+/** Return the known parent cost baseline, or null when any contributed cost is unknown. */
+export function sumMainSessionCost(entries: readonly unknown[]): number | null {
 	return summarizeMainSessionUsage(entries).cost;
 }
 
@@ -186,95 +351,33 @@ export function createTranscriptCostCache(maxEntries = DEFAULT_CACHE_MAX_ENTRIES
 	};
 }
 
-function sumTranscriptLines(content: string, fromLine: number): number {
-	let cost = 0;
-	const lines = content.split("\n");
-	for (let index = fromLine; index < lines.length; index++) {
-		const line = lines[index];
-		if (!line || !line.trim()) continue;
-		let entry: unknown;
-		try {
-			entry = JSON.parse(line);
-		} catch {
-			// Tolerate partially-written or corrupt JSONL lines
-			continue;
-		}
-		if (!isRecord(entry) || entry.type !== "message") continue;
-		const message = entry.message;
-		if (!isRecord(message)) continue;
-		if (message.role === "assistant" || message.role === "toolResult") {
-			cost += extractTotalCost(message.usage);
-		}
-	}
-	return cost;
-}
-
-async function readTranscriptCost(
-	filePath: string,
-	fromLine: number,
-	cache?: TranscriptCostCache,
-): Promise<number | undefined> {
-	let st: { mtimeMs: number; size: number };
-	try {
-		st = await stat(filePath);
-	} catch {
-		return undefined;
-	}
-
-	const cacheKey = `${filePath}\0${fromLine}`;
-	const cached = cache?.get(cacheKey);
-	if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-		return cached.cost;
-	}
-
-	let content: string;
-	try {
-		content = await readFile(filePath, "utf8");
-	} catch {
-		return undefined;
-	}
-
-	const cost = sumTranscriptLines(content, fromLine);
-	cache?.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, cost });
-	return cost;
-}
-
 function extractRunRecords(parsed: unknown): Record<string, unknown>[] {
 	let rawList: unknown[] = [];
 	if (Array.isArray(parsed)) {
 		rawList = parsed;
 	} else if (isRecord(parsed)) {
-		if (Array.isArray(parsed.runs)) {
-			rawList = parsed.runs;
-		} else if (isRecord(parsed.runs)) {
-			rawList = Object.values(parsed.runs);
-		}
+		if (Array.isArray(parsed.runs)) rawList = parsed.runs;
+		else if (isRecord(parsed.runs)) rawList = Object.values(parsed.runs);
 	}
 
-	// Deduplicate records that share the same non-empty string id, keeping the latest.
+	// Duplicate ids represent a replaced record, not another attempt.
 	const byId = new Map<string, number>();
 	const deduped: Record<string, unknown>[] = [];
 	for (const item of rawList) {
 		if (!isRecord(item)) continue;
 		const id = typeof item.id === "string" && item.id.length > 0 ? item.id : undefined;
-		if (id !== undefined) {
-			const existingIndex = byId.get(id);
-			if (existingIndex !== undefined) {
-				deduped[existingIndex] = item;
-			} else {
-				byId.set(id, deduped.length);
-				deduped.push(item);
-			}
-		} else {
+		if (id === undefined) {
+			deduped.push(item);
+			continue;
+		}
+		const existingIndex = byId.get(id);
+		if (existingIndex !== undefined) deduped[existingIndex] = item;
+		else {
+			byId.set(id, deduped.length);
 			deduped.push(item);
 		}
 	}
 	return deduped;
-}
-
-function settledRunCost(run: Record<string, unknown>): number | undefined {
-	if (!isRecord(run.usage)) return undefined;
-	return toFiniteNonNegative(run.usage.cost);
 }
 
 const RUNS_DIR = "subagents";
@@ -288,7 +391,6 @@ async function discoverStandaloneSessionFile(
 ): Promise<string | undefined> {
 	const runDir = typeof run.runDir === "string" && run.runDir.trim().length > 0 ? run.runDir.trim() : undefined;
 	const runId = typeof run.id === "string" && run.id.trim().length > 0 ? run.id.trim() : undefined;
-
 	const candidateDirs: string[] = [];
 	if (runDir) {
 		candidateDirs.push(path.join(runDir, "session"));
@@ -299,8 +401,6 @@ async function discoverStandaloneSessionFile(
 			path.join(agentDir, fallbackRoot, sessionId, runId, "session"),
 		);
 	}
-	if (candidateDirs.length === 0) return undefined;
-
 	for (const sessionDir of candidateDirs) {
 		let entries: string[];
 		try {
@@ -308,10 +408,8 @@ async function discoverStandaloneSessionFile(
 		} catch {
 			continue;
 		}
-
 		const jsonl = entries.filter((name) => name.endsWith(".jsonl"));
 		if (jsonl.length === 0) continue;
-
 		const match =
 			(runId ? jsonl.find((name) => name.endsWith(`_${runId}.jsonl`)) : undefined) ??
 			(jsonl.length === 1 ? jsonl[0] : undefined);
@@ -329,122 +427,483 @@ async function readRunsFile(runsPath: string): Promise<Record<string, unknown>[]
 		return [];
 	}
 	if (!raw.trim()) return [];
-	let parsed: unknown;
 	try {
-		parsed = JSON.parse(raw);
+		return extractRunRecords(JSON.parse(raw));
 	} catch {
 		return [];
 	}
-	return extractRunRecords(parsed);
+}
+
+interface RunUsageEntry {
+	run: Record<string, unknown>;
+	index: number;
+	usage: RunUsage | undefined;
+}
+
+interface TranscriptUsageRead {
+	usage?: RunUsage;
+	warning?: string;
+	/** Actual finite coverage after open live suffixes are bounded by EOF. */
+	coverage?: TranscriptRange[];
+}
+
+function runFromLine(run: Record<string, unknown>): number {
+	return toNonNegInt(run.usageFromLine);
+}
+
+function hasUsageRange(usage: RunUsage): boolean {
+	return (
+		typeof usage.fromLine === "number" &&
+		typeof usage.toLine === "number" &&
+		usage.toLine >= usage.fromLine
+	);
+}
+
+function recordedRunUsage(entry: RunUsageEntry): RunUsage | undefined {
+	const usage = normalizeRunUsage(entry.run.usage);
+	if (!usage) return undefined;
+	if (usage.incomplete && (usage.warnings?.length ?? 0) === 0) {
+		return addWarning(usage, `run ${entry.index + 1}: persisted usage has unknown fields; accounting incomplete`);
+	}
+	return usage;
+}
+
+async function readTranscriptUsage(
+	filePath: string,
+	fromLine: number,
+	cache?: TranscriptCostCache,
+): Promise<TranscriptUsageRead> {
+	let st: { mtimeMs: number; size: number };
+	try {
+		st = await stat(filePath);
+	} catch {
+		return { warning: `transcript unavailable from line ${fromLine + 1}; accounting incomplete` };
+	}
+
+	const cacheKey = `${filePath}\0${fromLine}`;
+	const cached = cache?.get(cacheKey);
+	if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+		if (cached.usage) return { usage: cached.usage, ...(cached.warning ? { warning: cached.warning } : {}) };
+		if (cached.warning) return { warning: cached.warning };
+		// Compatibility with callers that populated the old numeric-only cache.
+		const legacy = unknownUsage("legacy cached cost baseline; token usage unknown");
+		legacy.cost = cached.cost;
+		return { usage: legacy };
+	}
+
+	let usage: RunUsage | undefined;
+	try {
+		usage = await readSessionUsage(filePath, { fromLine });
+	} catch {
+		usage = undefined;
+	}
+	const result: TranscriptUsageRead = usage
+		? { usage }
+		: { warning: `transcript has no readable usage from line ${fromLine + 1}; accounting incomplete` };
+	cache?.set(cacheKey, {
+		mtimeMs: st.mtimeMs,
+		size: st.size,
+		cost: usage?.cost ?? null,
+		...(usage ? { usage } : {}),
+		...(result.warning ? { warning: result.warning } : {}),
+	});
+	return result;
+}
+
+interface TranscriptRange {
+	fromLine: number;
+	toLine: number;
+}
+
+function mergeTranscriptRanges(ranges: readonly { fromLine: number; toLine?: number }[]): TranscriptRange[] {
+	const sorted = ranges
+		.map((range) => ({
+			fromLine: Math.max(0, Math.floor(range.fromLine)),
+			toLine: range.toLine === undefined ? Number.POSITIVE_INFINITY : Math.max(0, Math.floor(range.toLine)),
+		}))
+		.sort((a, b) => a.fromLine - b.fromLine || a.toLine - b.toLine);
+	const merged: TranscriptRange[] = [];
+	for (const range of sorted) {
+		const previous = merged.at(-1);
+		if (previous && range.fromLine <= previous.toLine) {
+			previous.toLine = Math.max(previous.toLine, range.toLine);
+		} else {
+			merged.push({ ...range });
+		}
+	}
+	return merged;
+}
+
+interface SharedFileRange {
+	fromLine: number;
+	toLine?: number;
+	entry: RunUsageEntry;
+}
+
+interface SharedFilePlan {
+	/** Explicit settled ranges and genuinely live suffixes; never inferred settled ends. */
+	ranges: SharedFileRange[];
+	/** Unranged settled snapshots remain independent persisted contributions. */
+	snapshots: RunUsageEntry[];
+	missing: RunUsageEntry[];
+	overlap: boolean;
+}
+
+/** Plan shared-file attribution from range evidence, not from whether a run is live. */
+function planSharedFileRanges(entries: readonly RunUsageEntry[]): SharedFilePlan {
+	const ranges: SharedFileRange[] = [];
+	const snapshots: RunUsageEntry[] = [];
+	const missing: RunUsageEntry[] = [];
+	for (const entry of entries) {
+		const isLive = LIVE_RUN_STATUSES.has(typeof entry.run.status === "string" ? entry.run.status : "");
+		const ranged = entry.usage && hasUsageRange(entry.usage);
+		if (isLive) {
+			ranges.push({
+				fromLine: ranged ? (entry.usage!.fromLine ?? 0) : runFromLine(entry.run),
+				entry,
+			});
+		} else if (ranged) {
+			ranges.push({
+				fromLine: entry.usage!.fromLine ?? 0,
+				toLine: entry.usage!.toLine,
+				entry,
+			});
+		} else if (entry.usage) {
+			snapshots.push(entry);
+		} else {
+			missing.push(entry);
+		}
+	}
+
+	const uniqueRanges = new Map<string, TranscriptRange>();
+	for (const range of ranges) {
+		const normalized = { fromLine: range.fromLine, toLine: range.toLine ?? Number.POSITIVE_INFINITY };
+		uniqueRanges.set(`${normalized.fromLine}\0${normalized.toLine}`, normalized);
+	}
+	let overlap = false;
+	let groupEnd = Number.NEGATIVE_INFINITY;
+	for (const range of [...uniqueRanges.values()].sort((a, b) => a.fromLine - b.fromLine || a.toLine - b.toLine)) {
+		if (range.fromLine < groupEnd) overlap = true;
+		groupEnd = Math.max(groupEnd, range.toLine);
+	}
+	return { ranges, snapshots, missing, overlap };
+}
+
+function usageAtLeast(left: RunUsage, right: RunUsage): boolean {
+	return left.turns >= right.turns && USAGE_METRICS.every((name) => {
+		const a = left[name];
+		const b = right[name];
+		// Null is an unobserved field, not evidence that the other baseline is
+		// ahead. Known fields still determine whether the transcript is lagging.
+		return a === null || b === null || a >= b;
+	});
+}
+
+interface RecordedRangeUsage {
+	recorded?: RunUsage;
+	lagging: boolean;
+}
+
+/** Reconcile the readable union without discarding persisted ranges not yet flushed. */
+function recordedUsageForReadCoverage(
+	plan: SharedFilePlan,
+	sessionFile: string,
+	read: TranscriptUsageRead,
+): RecordedRangeUsage {
+	if (plan.overlap || !read.usage || !read.coverage) return { lagging: false };
+	const recorded = sumUsageAttributions(plan.ranges.flatMap((range) =>
+		range.entry.usage ? [{ sessionFile, usage: range.entry.usage }] : [],
+	));
+	// A strictly larger persisted baseline is transcript lag. A larger transcript
+	// remains authoritative when a live run has added work since its RPC snapshot.
+	const lagging = Boolean(
+		recorded && usageAtLeast(recorded, read.usage) && !usageAtLeast(read.usage, recorded),
+	);
+	return { ...(recorded ? { recorded } : {}), lagging };
+}
+
+/** Diagnostics survive a transcript reread without adding a second set of metrics. */
+function inheritPersistedDiagnostics(usage: RunUsage, entries: readonly RunUsageEntry[]): RunUsage {
+	const inherited = normalizeRunUsage(usage) ?? zeroUsage();
+	inherited.incomplete = Boolean(
+		inherited.incomplete || entries.some((entry) => entry.usage?.incomplete),
+	);
+	inherited.warnings = [...new Set([
+		...(inherited.warnings ?? []),
+		...entries.flatMap((entry) => entry.usage?.warnings ?? []),
+	])].slice(0, MAX_ACCOUNTING_WARNINGS);
+	return inherited;
+}
+
+function persistedPlanFallback(
+	plan: SharedFilePlan,
+	entries: readonly RunUsageEntry[],
+	sessionFile: string,
+	warning: string,
+): RunUsage {
+	const persisted = sumUsageAttributions(entries.flatMap((entry) =>
+		entry.usage ? [{ sessionFile, usage: entry.usage }] : [],
+	));
+	let fallback = persisted ?? unknownUsage(warning);
+	if (persisted) fallback = addWarning(fallback, warning);
+	for (const entry of plan.missing) {
+		fallback = addWarning(fallback, `run ${entry.index + 1}: no persisted usage or explicit range; accounting incomplete`);
+	}
+	if (plan.overlap) fallback = addWarning(fallback, "ambiguous overlapping transcript ranges; accounting incomplete");
+	return fallback;
+}
+
+/** Read exactly a union of half-open JSONL ranges, excluding inherited gaps. */
+async function readTranscriptUsageRanges(
+	filePath: string,
+	ranges: readonly { fromLine: number; toLine?: number }[],
+): Promise<TranscriptUsageRead> {
+	const mergedRanges = mergeTranscriptRanges(ranges);
+	if (mergedRanges.length === 0) return { warning: "no transcript ranges selected; accounting incomplete" };
+	let content: string;
+	try {
+		content = await readFile(filePath, "utf8");
+	} catch {
+		return { warning: "transcript unavailable for shared ranges; accounting incomplete" };
+	}
+
+	const lines = content.split("\n");
+	const physicalLineCount = lines.length > 0 && lines.at(-1) === "" ? lines.length - 1 : lines.length;
+	const coverage = mergedRanges.map((range) => {
+		const fromLine = Math.min(range.fromLine, physicalLineCount);
+		const requestedToLine = range.toLine === Number.POSITIVE_INFINITY ? physicalLineCount : range.toLine;
+		return { fromLine, toLine: Math.max(fromLine, Math.min(requestedToLine, physicalLineCount)) };
+	});
+	const accumulator = createUsageAccumulator();
+	for (const range of mergedRanges) {
+		if (range.fromLine > physicalLineCount || (Number.isFinite(range.toLine) && range.toLine > physicalLineCount)) {
+			accumulator.warn(`transcript range ${range.fromLine + 1}-${range.toLine === Number.POSITIVE_INFINITY ? "EOF" : range.toLine} exceeds ${physicalLineCount} lines; accounting incomplete`);
+		}
+	}
+	const contains = (index: number): boolean => mergedRanges.some((range) =>
+		index >= range.fromLine && index < range.toLine,
+	);
+	for (const [index, line] of lines.entries()) {
+		if (!contains(index) || !line.trim()) continue;
+		let entry: unknown;
+		try {
+			entry = JSON.parse(line);
+		} catch {
+			accumulator.warn(`line ${index + 1}: corrupt JSON; usage line skipped`);
+			continue;
+		}
+		if (!isRecord(entry)) continue;
+		const label = `line ${index + 1}`;
+		if (entry.type === "message" && isRecord(entry.message)) {
+			const role = entry.message.role;
+			if (role === "assistant" || (role === "toolResult" && Object.hasOwn(entry.message, "usage"))) {
+				accumulator.add(entry.message.usage, role === "assistant", label);
+			}
+		} else if (entry.type === "usage" && entry.kind === "advisor") {
+			accumulator.add(entry.usage, false, label);
+		} else if ((entry.type === "branch_summary" || entry.type === "compaction") && Object.hasOwn(entry, "usage")) {
+			accumulator.add(entry.usage, false, label);
+		}
+	}
+
+	if (!accumulator.sawUsage && !accumulator.hasWarnings) {
+		return { warning: "transcript has no readable usage in shared ranges; accounting incomplete" };
+	}
+	const fromLine = mergedRanges[0]!.fromLine;
+	const toLine = mergedRanges.reduce((max, range) =>
+		Math.max(max, range.toLine === Number.POSITIVE_INFINITY ? physicalLineCount : range.toLine),
+		0,
+	);
+	return { usage: accumulator.finish({ fromLine, toLine: Math.max(fromLine, toLine) }), coverage };
+}
+
+function usageAfterTranscriptRead(read: TranscriptUsageRead, recorded: RunUsage | undefined): RunUsage {
+	if (read.usage) return reconcileUsageSnapshots(recorded, read.usage) ?? read.usage;
+	const warning = read.warning ?? "transcript usage unavailable; accounting incomplete";
+	return recorded ? addWarning(recorded, warning) : unknownUsage(warning);
+}
+
+/** Legacy records have no toLine; retain the historical latest/max baseline fallback. */
+function aggregateLegacyRanges(entries: readonly RunUsageEntry[]): RunUsage {
+	const byFromLine = new Map<number, RunUsageEntry>();
+	let total: RunUsage | undefined;
+	for (const entry of entries) {
+		if (!entry.usage) {
+			total = mergeUsage(total, unknownUsage(`run ${entry.index + 1}: no persisted usage; accounting incomplete`));
+			continue;
+		}
+		const fromLine = hasUsageRange(entry.usage) ? (entry.usage.fromLine ?? 0) : runFromLine(entry.run);
+		const previous = byFromLine.get(fromLine);
+		if (!previous) {
+			byFromLine.set(fromLine, entry);
+			continue;
+		}
+		const previousCost = previous.usage?.cost;
+		const cost = entry.usage.cost;
+		if (previousCost === null || previousCost === undefined || (cost !== null && cost !== undefined && cost >= previousCost)) {
+			byFromLine.set(fromLine, entry);
+		}
+	}
+	for (const [fromLine, entry] of [...byFromLine.entries()].sort(([a], [b]) => a - b)) {
+		let usage = entry.usage ?? unknownUsage(`run ${entry.index + 1}: no persisted usage; accounting incomplete`);
+		usage = addWarning(usage, `run ${entry.index + 1}: shared transcript unavailable; baseline at line ${fromLine + 1} retained`);
+		total = mergeUsage(total, usage);
+	}
+	return total ?? zeroUsage();
+}
+
+function subagentResult(
+	usage: RunUsage,
+	runCount: number,
+	hasLiveRuns: boolean,
+	onWarning?: (warning: string) => void,
+	degraded: readonly string[] = [],
+): SubagentSessionCostResult {
+	const result: SubagentSessionCostResult = {
+		...usage,
+		runCount,
+		hasLiveRuns,
+		...(degraded.length > 0 ? { degraded: [...degraded] } : {}),
+	};
+	if (onWarning) {
+		for (const warning of result.warnings ?? []) onWarning(warning);
+	}
+	return result;
 }
 
 /**
- * Read per-session subagent cost from `<agentDir>/subagents/<sessionId>/runs.json`,
- * falling back to legacy `<agentDir>/tmux-subagents/<sessionId>/runs.json` only when
- * canonical `runs.json` does not exist (`ENOENT`).
- * Never throws; returns zeros when files are missing, empty, or malformed.
+ * Read per-session worker usage from canonical `<agentDir>/subagents` runs,
+ * falling back to legacy `tmux-subagents` only when canonical runs.json is absent.
+ * Shared transcript ranges are read as a deduplicated union; persisted
+ * half-open ranges use the shared attribution contract as a fallback.
+ * Missing data never becomes 0.
  */
 export async function readSubagentSessionCost(
 	agentDir: string,
 	sessionId: string,
 	cache?: TranscriptCostCache,
+	onWarning?: (warning: string) => void,
 ): Promise<SubagentSessionCostResult> {
-	if (!agentDir || !sessionId) {
-		return { cost: 0, runCount: 0, hasLiveRuns: false };
-	}
+	if (!agentDir || !sessionId) return subagentResult(zeroUsage(), 0, false, onWarning);
+
+	const degraded: string[] = [];
+	const effectiveCache = safeTranscriptCache(cache, (message) => noteDegradation(degraded, message));
 
 	const primaryRuns = await readRunsFile(path.join(agentDir, RUNS_DIR, sessionId, "runs.json"));
 	const root = primaryRuns !== undefined ? RUNS_DIR : LEGACY_RUNS_DIR;
 	const runs = primaryRuns ?? (await readRunsFile(path.join(agentDir, LEGACY_RUNS_DIR, sessionId, "runs.json"))) ?? [];
+	if (runs.length === 0) return subagentResult(zeroUsage(), 0, false, onWarning, degraded);
 
-	if (runs.length === 0) {
-		return { cost: 0, runCount: 0, hasLiveRuns: false };
-	}
+	const entries: RunUsageEntry[] = runs.map((run, index) => {
+		const entry: RunUsageEntry = { run, index, usage: undefined };
+		entry.usage = recordedRunUsage(entry);
+		return entry;
+	});
+	const hasLiveRuns = entries.some((entry) => LIVE_RUN_STATUSES.has(typeof entry.run.status === "string" ? entry.run.status : ""));
+	const bySessionFile = new Map<string, { sessionFile: string; entries: RunUsageEntry[] }>();
+	const withoutSessionFile: RunUsageEntry[] = [];
 
-	let hasLiveRuns = false;
-	const bySessionFile = new Map<string, Record<string, unknown>[]>();
-	const standaloneRuns: Record<string, unknown>[] = [];
-
-	for (const run of runs) {
+	for (const entry of entries) {
+		const { run } = entry;
 		const status = typeof run.status === "string" ? run.status : "";
 		const isLive = LIVE_RUN_STATUSES.has(status);
-		if (isLive) {
-			hasLiveRuns = true;
-		}
 		let sessionFile =
 			typeof run.sessionFile === "string" && run.sessionFile.trim().length > 0 ? run.sessionFile : undefined;
 		const isStandalone = !run.mode || run.mode === "standalone";
-		if (!sessionFile && (isLive || settledRunCost(run) === undefined) && isStandalone) {
+		if (!sessionFile && (isLive || entry.usage?.cost === null || entry.usage === undefined) && isStandalone) {
 			sessionFile = await discoverStandaloneSessionFile(run, agentDir, sessionId, root);
 		}
-		if (sessionFile) {
-			const group = bySessionFile.get(sessionFile);
-			if (group) group.push(run);
-			else bySessionFile.set(sessionFile, [run]);
-		} else {
-			standaloneRuns.push(run);
+		if (!sessionFile) {
+			withoutSessionFile.push(entry);
+			continue;
 		}
+		const key = path.resolve(sessionFile);
+		const group = bySessionFile.get(key);
+		if (group) group.entries.push(entry);
+		else bySessionFile.set(key, { sessionFile, entries: [entry] });
 	}
 
-	let totalCost = 0;
-
-	for (const run of standaloneRuns) {
-		totalCost += settledRunCost(run) ?? 0;
+	let total: RunUsage | undefined;
+	for (const entry of withoutSessionFile) {
+		// A queued run has not performed work yet; a running/settled run with no
+		// telemetry is unknown rather than a fabricated zero.
+		const usage = entry.usage ?? (entry.run.status === "queued"
+			? zeroUsage()
+			: unknownUsage(`run ${entry.index + 1}: transcript unavailable; accounting incomplete`));
+		total = mergeUsage(total, usage);
 	}
 
-	for (const [sessionFile, group] of bySessionFile.entries()) {
+	for (const { sessionFile, entries: group } of bySessionFile.values()) {
+		const hasRangeEvidence = group.some((entry) => entry.usage && hasUsageRange(entry.usage));
 		if (group.length === 1) {
-			const run = group[0]!;
-			const status = typeof run.status === "string" ? run.status : "";
+			const entry = group[0]!;
+			const status = typeof entry.run.status === "string" ? entry.run.status : "";
 			const isLive = LIVE_RUN_STATUSES.has(status);
-			const recorded = settledRunCost(run);
-			if (!isLive && recorded !== undefined) {
-				totalCost += recorded;
+			if (!isLive && entry.usage && entry.usage.cost !== null) {
+				total = mergeUsage(total, entry.usage);
 				continue;
 			}
-			const fromLine = toNonNegInt(run.usageFromLine);
-			const transcriptCost = await readTranscriptCost(sessionFile, fromLine, cache);
-			if (transcriptCost !== undefined) {
-				totalCost += transcriptCost;
-			} else if (recorded !== undefined) {
-				totalCost += recorded;
+			if (!hasRangeEvidence) {
+				const read = await readTranscriptUsage(sessionFile, runFromLine(entry.run), effectiveCache);
+				total = mergeUsage(total, usageAfterTranscriptRead(read, entry.usage));
+				continue;
+			}
+		}
+
+		if (hasRangeEvidence) {
+			const plan = planSharedFileRanges(group);
+			const groupHasLive = group.some((entry) =>
+				LIVE_RUN_STATUSES.has(typeof entry.run.status === "string" ? entry.run.status : ""),
+			);
+			const persisted = sumUsageAttributions(group.flatMap((entry) =>
+				entry.usage ? [{ sessionFile, usage: entry.usage }] : [],
+			));
+			if (!groupHasLive && !plan.overlap && plan.missing.length === 0 && persisted && !persisted.incomplete) {
+				total = mergeUsage(total, persisted);
+				continue;
+			}
+
+			const read = await readTranscriptUsageRanges(sessionFile, plan.ranges);
+			if (read.usage) {
+				const recorded = recordedUsageForReadCoverage(plan, sessionFile, read);
+				let usage = recorded.recorded
+					? reconcileUsageSnapshots(recorded.recorded, read.usage) ?? read.usage
+					: read.usage;
+				if (recorded.lagging) {
+					usage = addWarning(usage, "transcript coverage lags persisted usage; known baseline retained; accounting incomplete");
+				}
+				usage = inheritPersistedDiagnostics(usage, group);
+				if (plan.overlap) usage = addWarning(usage, "ambiguous overlapping transcript ranges; accounting incomplete");
+				for (const entry of plan.missing) {
+					usage = addWarning(usage, `run ${entry.index + 1}: no persisted usage or explicit range; accounting incomplete`);
+				}
+				for (const entry of plan.snapshots) usage = mergeUsage(usage, entry.usage) ?? usage;
+				total = mergeUsage(total, usage);
+			} else {
+				total = mergeUsage(total, persistedPlanFallback(
+					plan,
+					group,
+					sessionFile,
+					read.warning ?? "transcript usage unavailable; accounting incomplete",
+				));
 			}
 			continue;
 		}
 
-		// Multiple runs share the same sessionFile (resume/fork chain).
-		// Read the shared transcript once from the earliest starting offset so
-		// overlapping line ranges are never double-counted.
-		let minFromLine = Number.POSITIVE_INFINITY;
-		for (const run of group) {
-			const fromLine = toNonNegInt(run.usageFromLine);
-			if (fromLine < minFromLine) minFromLine = fromLine;
+		// Wholly legacy records have no explicit range evidence. Retain their
+		// historical suffix/max-baseline contract; mixed groups never use it.
+		const minFromLine = Math.min(...group.map((entry) => runFromLine(entry.run)));
+		const read = await readTranscriptUsage(sessionFile, minFromLine, effectiveCache);
+		if (read.usage) {
+			total = mergeUsage(total, read.usage);
+			continue;
 		}
-		const transcriptCost = await readTranscriptCost(sessionFile, minFromLine, cache);
-		if (transcriptCost !== undefined) {
-			totalCost += transcriptCost;
-		} else {
-			// Transcript is absent on disk; deduplicate settled run costs by fromLine
-			// so overlapping runs with the same offset are not summed twice.
-			const maxByFromLine = new Map<number, number>();
-			for (const run of group) {
-				const recorded = settledRunCost(run);
-				if (recorded === undefined) continue;
-				const fromLine = toNonNegInt(run.usageFromLine);
-				const prev = maxByFromLine.get(fromLine) ?? 0;
-				if (recorded > prev) maxByFromLine.set(fromLine, recorded);
-			}
-			for (const val of maxByFromLine.values()) {
-				totalCost += val;
-			}
-		}
+		let fallback = aggregateLegacyRanges(group);
+		if (read.warning) fallback = addWarning(fallback, read.warning);
+		total = mergeUsage(total, fallback);
 	}
 
-	return {
-		cost: totalCost,
-		runCount: runs.length,
-		hasLiveRuns,
-	};
+	return subagentResult(total ?? zeroUsage(), runs.length, hasLiveRuns, onWarning, degraded);
 }
 
 /**
@@ -469,19 +928,115 @@ function sanitizeSingleLine(text: string): string {
 		.trim();
 }
 
-export function formatSessionCostStatus({ mainCost, subagentCost, runCount }: SessionCostStatusInput): string {
+type DisplayUsage = RunUsage & { latestCacheHitRate?: number; hasUsage?: boolean; degraded?: string[] };
+
+function isKnownMetric(value: number | null | undefined): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function displayMetric(value: number | null | undefined): string {
+	return isKnownMetric(value) ? formatTokens(value) : "unknown";
+}
+
+function displayCost(value: number | null | undefined, digits = 3): string {
+	return isKnownMetric(value) ? `$${value.toFixed(digits)}` : "cost unknown";
+}
+
+function hasExtendedUsage(usage: DisplayUsage): boolean {
+	return (
+		Object.hasOwn(usage, "promptTokens") ||
+		Object.hasOwn(usage, "cacheHitRate") ||
+		Object.hasOwn(usage, "incomplete") ||
+		Object.hasOwn(usage, "warnings")
+	);
+}
+
+function usageHasWork(usage: DisplayUsage): boolean {
+	if (typeof usage.hasUsage === "boolean") return usage.hasUsage;
+	return Boolean(
+		usage.incomplete ||
+		usage.latestCacheHitRate !== undefined ||
+		[usage.input, usage.output, usage.cacheRead, usage.cacheWrite, usage.cost].some(
+			(value) => isKnownMetric(value) && value > 0,
+		),
+	);
+}
+
+function derivedPromptForDisplay(usage: DisplayUsage): number | null {
+	if (Object.hasOwn(usage, "promptTokens")) return usage.promptTokens ?? null;
+	if (!isKnownMetric(usage.input) || !isKnownMetric(usage.cacheRead) || !isKnownMetric(usage.cacheWrite)) return null;
+	return usage.input + usage.cacheRead + usage.cacheWrite;
+}
+
+function hitRatePercentForDisplay(usage: DisplayUsage): number | null {
+	if (!hasExtendedUsage(usage)) return usage.latestCacheHitRate ?? null;
+	const promptTokens = derivedPromptForDisplay(usage);
+	if (!isKnownMetric(usage.cacheRead) || !isKnownMetric(promptTokens) || promptTokens <= 0) return null;
+	return (usage.cacheRead / promptTokens) * 100;
+}
+
+function appendCompactUsage(parts: string[], usage: DisplayUsage): void {
+	const extended = hasExtendedUsage(usage);
+	const metric = (value: number | null | undefined, prefix: string): void => {
+		if (isKnownMetric(value) && value === 0 && !extended) return;
+		if (!isKnownMetric(value) && !extended) return;
+		parts.push(`${prefix}${displayMetric(value)}`);
+	};
+	metric(usage.input, "↑");
+	metric(usage.output, "↓");
+	metric(usage.cacheRead, "R");
+	metric(usage.cacheWrite, "W");
+	const hitRate = hitRatePercentForDisplay(usage);
+	if (extended) {
+		parts.push(`CH${hitRate === null ? "unknown" : `${hitRate.toFixed(1)}%`}`);
+	} else if ((isKnownMetric(usage.cacheRead) && usage.cacheRead > 0) || (isKnownMetric(usage.cacheWrite) && usage.cacheWrite > 0)) {
+		if (hitRate !== null) parts.push(`CH${hitRate.toFixed(1)}%`);
+	}
+}
+
+function formatDetailedUsage(usage: DisplayUsage): string {
+	const hitRate = hitRatePercentForDisplay(usage);
+	const parts = [
+		`↑${displayMetric(usage.input)}`,
+		`↓${displayMetric(usage.output)}`,
+		`R${displayMetric(usage.cacheRead)}`,
+		`W${displayMetric(usage.cacheWrite)}`,
+		`prompt ${displayMetric(derivedPromptForDisplay(usage))}`,
+		`CH${hitRate === null ? "unknown" : `${hitRate.toFixed(1)}%`}`,
+		displayCost(usage.cost, 6).replace("$", "cost $"),
+	];
+	if (usage.incomplete) {
+		const warningCount = usage.warnings?.length ?? 0;
+		const firstWarning = usage.warnings?.[0];
+		parts.push(`incomplete (${warningCount} warnings${firstWarning ? `: ${firstWarning}` : ""})`);
+	}
+	if (usage.degraded?.length) parts.push(`degraded (${usage.degraded.join("; ")})`);
+	return parts.join(" ");
+}
+
+export function formatSessionCostStatus(params: SessionCostStatusInput): string {
+	const { mainCost, subagentCost, runCount, mainUsage, subagentUsage } = params;
+	const mainUnknown = mainCost === null || mainCost === undefined;
+	const subUnknown = subagentCost === null || subagentCost === undefined;
 	const safeMain = toFiniteNonNegative(mainCost) ?? 0;
 	const safeSub = toFiniteNonNegative(subagentCost) ?? 0;
 	const safeRunCount = toNonNegInt(runCount);
-	const total = safeMain + safeSub;
-
-	if (safeRunCount === 0) {
-		return sanitizeSingleLine(`Total ${formatCurrency(total)}`);
+	const total = mainUnknown || subUnknown ? "cost unknown" : formatCurrency(safeMain + safeSub);
+	const main = mainUnknown ? "cost unknown" : formatCurrency(safeMain);
+	const sub = subUnknown ? "cost unknown" : formatCurrency(safeSub);
+	let text = `Total ${total}`;
+	if (safeRunCount > 0) {
+		const runLabel = safeRunCount === 1 ? "1 run" : `${safeRunCount} runs`;
+		text += ` (main ${main} + sub ${sub} · ${runLabel})`;
 	}
-	const runLabel = safeRunCount === 1 ? "1 run" : `${safeRunCount} runs`;
-	return sanitizeSingleLine(
-		`Total ${formatCurrency(total)} (main ${formatCurrency(safeMain)} + sub ${formatCurrency(safeSub)} · ${runLabel})`,
-	);
+	const details: string[] = [];
+	if (mainUsage && (usageHasWork(mainUsage) || (mainUsage.degraded?.length ?? 0) > 0)) {
+		details.push(`main ${formatDetailedUsage(mainUsage)}`);
+	}
+	if (subagentUsage && (safeRunCount > 0 || (subagentUsage.degraded?.length ?? 0) > 0 || subagentUsage.incomplete)) {
+		details.push(`sub ${formatDetailedUsage(subagentUsage)}`);
+	}
+	return sanitizeSingleLine([text, ...details].join(" · "));
 }
 
 /**
@@ -530,21 +1085,45 @@ export function renderSessionCostFooterLines(params: SessionCostFooterParams, wi
 	const pwdLine = truncateToWidth(theme.fg("dim", pwd), safeWidth, theme.fg("dim", "..."));
 
 	const usage = params.usage;
+	const subagentUsage = params.subagentUsage;
 	const safeMainCost = toFiniteNonNegative(usage.cost) ?? 0;
 	const safeSubCost = toFiniteNonNegative(params.subagentCost) ?? 0;
 	const safeRunCount = toNonNegInt(params.runCount);
+	const mainHasUsage = usageHasWork(usage) || (usage.degraded?.length ?? 0) > 0;
+	const subHasUsage = Boolean(
+		subagentUsage && (safeRunCount > 0 || (subagentUsage.degraded?.length ?? 0) > 0),
+	);
+	const mainCostUnknown = usage.cost === null || usage.cost === undefined;
+	const subCostUnknown = params.subagentCost === null || params.subagentCost === undefined;
 
 	const statsParts: string[] = [];
-	if (usage.input) statsParts.push(`↑${formatTokens(usage.input)}`);
-	if (usage.output) statsParts.push(`↓${formatTokens(usage.output)}`);
-	if (usage.cacheRead) statsParts.push(`R${formatTokens(usage.cacheRead)}`);
-	if (usage.cacheWrite) statsParts.push(`W${formatTokens(usage.cacheWrite)}`);
-	if ((usage.cacheRead > 0 || usage.cacheWrite > 0) && usage.latestCacheHitRate !== undefined) {
-		statsParts.push(`CH${usage.latestCacheHitRate.toFixed(1)}%`);
+	if (mainHasUsage) appendCompactUsage(statsParts, usage);
+	const showCosts =
+		(mainHasUsage && hasExtendedUsage(usage)) ||
+		subHasUsage ||
+		safeMainCost > 0 ||
+		safeSubCost > 0 ||
+		safeRunCount > 0 ||
+		mainCostUnknown ||
+		subCostUnknown;
+	if (showCosts) {
+		statsParts.push(mainCostUnknown ? "cost unknown" : `$${safeMainCost.toFixed(3)}`);
+		const total = mainCostUnknown || subCostUnknown ? "unknown" : formatCurrency(safeMainCost + safeSubCost);
+		statsParts.push(`Σ${total}`);
 	}
-	if (safeMainCost > 0 || safeSubCost > 0 || safeRunCount > 0) {
-		statsParts.push(`$${safeMainCost.toFixed(3)}`);
-		statsParts.push(`Σ${formatCurrency(safeMainCost + safeSubCost)}`);
+	if (subagentUsage && subHasUsage) {
+		const subParts: string[] = [];
+		appendCompactUsage(subParts, subagentUsage);
+		subParts.push(displayCost(subagentUsage.cost, 6));
+		if (subagentUsage.incomplete) subParts.push(`incomplete (${subagentUsage.warnings?.length ?? 0} warnings)`);
+		if (subagentUsage.degraded?.length) subParts.push(`degraded (${subagentUsage.degraded.join("; ")})`);
+		statsParts.push(`sub ${subParts.join(" ")}`);
+	}
+	if (mainHasUsage && usage.incomplete) {
+		statsParts.push(`incomplete (${usage.warnings?.length ?? 0} warnings)`);
+	}
+	if (mainHasUsage && usage.degraded?.length) {
+		statsParts.push(`degraded (${usage.degraded.join("; ")})`);
 	}
 
 	const contextUsage = params.contextUsage;
@@ -586,6 +1165,16 @@ export function renderSessionCostFooterLines(params: SessionCostFooterParams, wi
 		rightSide = `(${params.model.provider}) ${rightSideWithoutProvider}`;
 		if (statsLeftWidth + minPadding + visibleWidth(rightSide) > safeWidth) {
 			rightSide = rightSideWithoutProvider;
+		}
+	}
+
+	// Extended accounting can be verbose. At narrow widths, preserve the model
+	// selector and truncate the drill-down instead of truncating the model name.
+	if ((hasExtendedUsage(usage) || subagentUsage) && statsLeftWidth + minPadding + visibleWidth(rightSide) > safeWidth) {
+		const availableForStats = safeWidth - minPadding - visibleWidth(rightSide);
+		if (availableForStats > 0) {
+			statsLeft = truncateToWidth(statsLeft, availableForStats, "...");
+			statsLeftWidth = visibleWidth(statsLeft);
 		}
 	}
 

@@ -4159,7 +4159,7 @@ export function evaluateSubagentCall(
 		.map(([name]) => name)
 		.sort()
 		.join(", ");
-	const forkReason = `handoff: "fork" is blocked in ${config.mode} mode because transplanting the parent transcript into a cold-cache worker adds heavy prompt overhead. Use handoff: "standalone" (default) or "lineage", or prefix the prompt with ${directPrefix}.`;
+	const forkReason = `handoff: "fork" is blocked in ${config.mode} mode because transplanting the parent transcript into a cold-cache worker adds heavy prompt overhead. Use handoff: "standalone" (default) or "lineage", or prefix the prompt with ${directPrefix} where supported, or run /delegation direct for the next turn.`;
 
 	const patches: SubagentPatch[] = [];
 	const fallbackWarnings: string[] = [];
@@ -4205,8 +4205,8 @@ export function evaluateSubagentCall(
 		if (!hasNonEmptyString(entry.role)) {
 			if (!state.directBypass) {
 				const missingReason = validRoles
-					? `Subagent call requires an explicit "role" in ${config.mode} mode (or prefix the prompt with ${directPrefix}). Valid roles: ${validRoles}.`
-					: `Subagent call requires an explicit "role" in ${config.mode} mode (or prefix the prompt with ${directPrefix}). No roles are currently enabled; enable one with /delegation enable <role>.`;
+					? `Subagent call requires an explicit "role" in ${config.mode} mode (or prefix the prompt with ${directPrefix} where supported, or run /delegation direct for the next turn). Valid roles: ${validRoles}.`
+					: `Subagent call requires an explicit "role" in ${config.mode} mode (or prefix the prompt with ${directPrefix} where supported, or run /delegation direct for the next turn). No roles are currently enabled; enable one with /delegation enable <role>.`;
 				if (isEnforcing) {
 					return {
 						allowed: false,
@@ -4251,7 +4251,7 @@ export function evaluateSubagentCall(
 		const { canonicalName: roleName, spec } = resolved;
 
 		if (spec.enabled === false && !state.directBypass) {
-			const disabledReason = `Subagent role "${roleName}" is disabled. Re-enable it with /delegation enable ${roleName}.`;
+			const disabledReason = `Subagent role "${roleName}" is disabled. Re-enable it with /delegation enable ${roleName}, or run /delegation direct for the next turn.`;
 			if (isEnforcing) {
 				return {
 					allowed: false,
@@ -4605,7 +4605,7 @@ export function evaluateSubagentResume(
 	if (!resolved || resolved.spec.enabled !== false) {
 		return { allowed: true };
 	}
-	const reason = `Subagent role "${resolved.canonicalName}" is disabled and cannot be resumed. Re-enable it with /delegation enable ${resolved.canonicalName}.`;
+	const reason = `Subagent role "${resolved.canonicalName}" is disabled and cannot be resumed. Re-enable it with /delegation enable ${resolved.canonicalName}, or run /delegation direct for the next turn.`;
 	if (config.mode === "enforce") {
 		return {
 			allowed: false,
@@ -6074,6 +6074,39 @@ export interface CompletionGateEvaluation {
 	blockedByDisabledRoles: boolean;
 }
 
+/** Generated review context is bounded independently of the original user task. */
+export const REVIEW_PROMPT_GENERATED_MAX_CHARS = 4_000;
+const MAX_GENERATED_REVIEW_TASK_CHARS = 3_600;
+const MAX_GENERATED_REVIEW_FILES = 8;
+const MAX_GENERATED_REVIEW_PATH_CHARS = 220;
+const MAX_REVIEW_EVIDENCE_FILES = 12;
+const MAX_REVIEW_EVIDENCE_COMMANDS = 6;
+const MAX_REVIEW_EVIDENCE_ITEM_CHARS = 200;
+const MAX_REVIEW_EVIDENCE_DIFF_STAT_CHARS = 1_000;
+
+function clampGeneratedText(value: string, maxChars: number, label: string): string {
+	if (value.length <= maxChars) return value;
+	const suffix = `\n... (${label} truncated to ${maxChars} characters)`;
+	if (maxChars <= suffix.length) return value.slice(0, Math.max(0, maxChars));
+	return `${value.slice(0, maxChars - suffix.length).trimEnd()}${suffix}`;
+}
+
+function boundGeneratedPath(value: string, maxChars = MAX_GENERATED_REVIEW_PATH_CHARS): string {
+	const clean = value.trim().replace(/\s+/g, " ");
+	if (clean.length <= maxChars) return clean;
+	return `${clean.slice(0, Math.max(0, maxChars - 3))}...`;
+}
+
+function boundGeneratedPathList(files: readonly string[]): string {
+	const shown = files.slice(0, MAX_GENERATED_REVIEW_FILES).map((file) => boundGeneratedPath(file));
+	const extra = files.length - shown.length;
+	return extra > 0 ? `${shown.join(", ")} (+${extra} more)` : shown.join(", ");
+}
+
+function boundGeneratedReviewTask(task: string): string {
+	return clampGeneratedText(task, MAX_GENERATED_REVIEW_TASK_CHARS, "generated review task");
+}
+
 export function evaluateCompletionGate(
 	state: DelegationState,
 	config: DelegationConfig,
@@ -6135,33 +6168,31 @@ export function evaluateCompletionGate(
 				state.dirtyReviewLines <= config.selfReviewMaxLines;
 			const postStartFilesSet = postStartDirtyFilesByState.get(state);
 			const postStartFiles = postStartFilesSet ? Array.from(postStartFilesSet) : [];
-			const postStartList =
-				postStartFiles.length <= 8
-					? postStartFiles.join(", ")
-					: `${postStartFiles.slice(0, 8).join(", ")} (+${postStartFiles.length - 8} more)`;
+			const postStartList = boundGeneratedPathList(postStartFiles);
 			const postStartNote =
 				postStartFiles.length > 0
 					? `source edits occurred after reviewer started: ${postStartList}`
 					: "";
 			const deltaFiles = Array.from(state.postReviewDirtyFiles);
-			const deltaList =
-				deltaFiles.length <= 8
-					? deltaFiles.join(", ")
-					: `${deltaFiles.slice(0, 8).join(", ")} (+${deltaFiles.length - 8} more)`;
+			const deltaList = boundGeneratedPathList(deltaFiles);
 			const blockingNote =
 				state.reviewFindingsBlocking && state.lastReviewFindingsSummary
 					? ` (${state.lastReviewFindingsSummary})`
 					: "";
-			const securityTask = postStartNote
-				? postStartNote
-				: deltaFiles.length > 0
-					? `Verify prior${state.reviewFindingsBlocking ? " blocking" : ""} review findings${blockingNote} are resolved in the delta files: ${deltaList}`
-					: "Review the diff for security, correctness, acceptance-criteria-to-file/test mapping, external contract consumers, and verification commands (treat changed files failing lint/test as failing); include spec/ticket paths and pre-existing baseline failures";
-			const reviewTask = postStartNote
-				? postStartNote
-				: deltaFiles.length > 0
-					? `Verify prior${state.reviewFindingsBlocking ? " blocking" : ""} review findings${blockingNote} are resolved in the delta files: ${deltaList}`
-					: "Review the diff for bugs, regressions, acceptance-criteria-to-file/test mapping, external contract consumers, and verification commands (treat changed files failing lint/test as failing); include spec/ticket paths and pre-existing baseline failures";
+			const securityTask = boundGeneratedReviewTask(
+				postStartNote
+					? postStartNote
+					: deltaFiles.length > 0
+						? `Verify prior${state.reviewFindingsBlocking ? " blocking" : ""} review findings${blockingNote} are resolved in the delta files: ${deltaList}`
+						: "Review the diff for security, correctness, acceptance-criteria-to-file/test mapping, external contract consumers, and verification commands (treat changed files failing lint/test as failing); include spec/ticket paths and pre-existing baseline failures",
+			);
+			const reviewTask = boundGeneratedReviewTask(
+				postStartNote
+					? postStartNote
+					: deltaFiles.length > 0
+						? `Verify prior${state.reviewFindingsBlocking ? " blocking" : ""} review findings${blockingNote} are resolved in the delta files: ${deltaList}`
+						: "Review the diff for bugs, regressions, acceptance-criteria-to-file/test mapping, external contract consumers, and verification commands (treat changed files failing lint/test as failing); include spec/ticket paths and pre-existing baseline failures",
+			);
 			if (requiresSecurityReviewer) {
 				if (isRoleEnabled(config, "security-reviewer")) {
 					satisfiablePending.push("code-review");
@@ -6317,9 +6348,10 @@ export function formatDelegationSection(config: DelegationConfig): string {
 	const verifySecurityInstruction = securityReviewerEnabled
 		? "route high-risk diffs to `security-reviewer`"
 		: "high-risk diffs require `security-reviewer`, which is currently disabled (`/delegation enable security-reviewer` or `orchestrator_override`)";
+	const delegationUsage = "/delegation [enforce|warn|off|direct|enable <role>|disable <role>|reset|--json]";
 	const skillOverrideLine = coderEnabled
-		? `Override: route edit/build via \`subagent({ role: "coder" })\`. Escape: \`${config.directPrefix}\` or \`/delegation [enforce|warn|off|enable <role>|disable <role>|reset|--json]\`.`
-		: `Override: \`coder\` disabled—\`/delegation enable coder\`, \`${config.directPrefix}\`, or \`orchestrator_override\`. Escape: \`${config.directPrefix}\` or \`/delegation [enforce|warn|off|enable <role>|disable <role>|reset|--json]\`.`;
+		? `Override: route edit/build via \`subagent({ role: "coder" })\`. Escape: \`${config.directPrefix}\` where supported (SDK/RPC) or \`/delegation direct\` next turn in Pi interactive (\`!\` runs bash first); \`${delegationUsage}\`.`
+		: `Override: \`coder\` disabled—\`/delegation enable coder\`, \`${config.directPrefix}\`, or \`orchestrator_override\`. Escape: \`${config.directPrefix}\` where supported (SDK/RPC) or \`/delegation direct\` next turn in Pi interactive (\`!\` runs bash first); \`${delegationUsage}\`.`;
 
 	return [
 		`## Pragmatic Orchestrator Delegation (${config.mode})`,
@@ -6337,7 +6369,7 @@ export function formatDelegationSection(config: DelegationConfig): string {
 			: []),
 		"",
 		"**Delegation rules:**",
-		`1. Pass \`role\` on \`subagent\`; omit \`provider\`/\`model\` unless named or \`${config.directPrefix}\`.`,
+		`1. Pass \`role\` on \`subagent\`; omit \`provider\`/\`model\` unless named or using \`/delegation direct\` (or \`${config.directPrefix}\` where supported).`,
 		`2. Self-contained briefs (load \`delegation-playbook\` for wave/review tips). Role baselines already mount core skills (\`coder\`: \`tdd\`/\`commit\`/\`prove-it-works\`, \`reviewer\`: \`review-change\`, \`security-reviewer\`: \`interrogate\`); pass \`skills: [...]\` (e.g., \`idempotent-operations\`).`,
 		"3. Parallelize `tasks[]` or use worktrees (`.worktrees/`); `orchestrator_workspace`/`orchestrator_reserve` only for cross-session peers.",
 		`4. Steer at most ${config.steerUnlockThreshold} times before \`oracle\`; after ${config.steerUnlockThreshold} steers, direct parent editing unlocks.`,
@@ -6404,6 +6436,8 @@ export interface ReviewEvidenceBundleInput {
 		passedChecks: string[];
 		passedStages: string[];
 	};
+	/** Optional smaller budget when the generated context is appended to an original task. */
+	maxChars?: number;
 }
 
 export function formatReviewEvidenceBundle(input: ReviewEvidenceBundleInput): string {
@@ -6427,22 +6461,39 @@ export function formatReviewEvidenceBundle(input: ReviewEvidenceBundleInput): st
 			typeof input.changedLines === "number" && input.changedLines > 0
 				? `, ~${input.changedLines} changed lines`
 				: "";
-		sections.push(
-			`### Session-edited files (${files.length}${linesNote})`,
-			files.map((f) => `- \`${f}\``).join("\n"),
+		const shownFiles = files.slice(0, MAX_REVIEW_EVIDENCE_FILES);
+		const fileLines = shownFiles.map(
+			(f) => `- \`${boundGeneratedPath(f, MAX_REVIEW_EVIDENCE_ITEM_CHARS)}\``,
 		);
+		if (files.length > shownFiles.length) {
+			fileLines.push(`- ... (+${files.length - shownFiles.length} more files)`);
+		}
+		sections.push(`### Session-edited files (${files.length}${linesNote})`, fileLines.join("\n"));
 	}
 
 	if (commands.length > 0 || hasReceipts || skippedWarnings.length > 0) {
-		const cmdLines = commands.map((c) => `- \`${c}\``);
+		const shownCommands = commands.slice(0, MAX_REVIEW_EVIDENCE_COMMANDS);
+		const cmdLines = shownCommands.map(
+			(c) => `- \`${boundGeneratedPath(c, MAX_REVIEW_EVIDENCE_ITEM_CHARS)}\``,
+		);
+		if (commands.length > shownCommands.length) {
+			cmdLines.push(`- ... (+${commands.length - shownCommands.length} more commands)`);
+		}
 		if (hasReceipts) {
 			cmdLines.push(
 				`- quality receipts (tree ${receipts!.shortHash}): stages=[${receipts!.passedStages.join(", ")}] checks=[${receipts!.passedChecks.join(", ")}] (already passed on this tree; do not re-run)`,
 			);
 		}
 		if (skippedWarnings.length > 0) {
+			const boundedWarnings = clampGeneratedText(
+				`${skippedWarnings.slice(0, 8).join("; ")}${
+					skippedWarnings.length > 8 ? `; (+${skippedWarnings.length - 8} more warnings)` : ""
+				}`,
+				600,
+				"skipped-test warnings",
+			);
 			cmdLines.push(
-				`- Skipped-test warnings: ${skippedWarnings.join("; ")} (inspect whether newly added tests are silently skipping)`,
+				`- Skipped-test warnings: ${boundedWarnings} (inspect whether newly added tests are silently skipping)`,
 			);
 		}
 		sections.push(
@@ -6460,12 +6511,13 @@ export function formatReviewEvidenceBundle(input: ReviewEvidenceBundleInput): st
 		sections.push(
 			"### git diff --stat",
 			"```",
-			diffStat,
+			clampGeneratedText(diffStat, MAX_REVIEW_EVIDENCE_DIFF_STAT_CHARS, "diff stat"),
 			"```",
 			"Note: Inspect specific hunks on demand with `git diff <path>` or `read` using the stat map above.",
 		);
 	}
 
-	return sections.join("\n\n");
+	const maxChars = input.maxChars ?? REVIEW_PROMPT_GENERATED_MAX_CHARS;
+	return clampGeneratedText(sections.join("\n\n"), maxChars, "review context");
 }
 

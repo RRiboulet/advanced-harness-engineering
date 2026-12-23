@@ -44,6 +44,13 @@ import { randomUUID } from "node:crypto";
 import { open, rename, rm, stat, writeFile } from "node:fs/promises";
 
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-works/pi-coding-agent";
+import { redactSecrets } from "../orchestrator/events.ts";
+import { sanitizeWorkerContext, type WorkerBrief } from "./worker-brief.ts";
+
+function sanitizeReportText(value: string): string {
+	const sanitized = sanitizeWorkerContext(value);
+	return typeof sanitized === "string" ? sanitized : redactSecrets(value);
+}
 
 /** The report contract version this build understands. */
 export const CHILD_REPORT_VERSION = 1;
@@ -247,13 +254,13 @@ export function resolveChildReport(report: unknown, text: string): ChildReportVa
 
 /** Bound a report's own fields with pi's truncation limits. */
 export function boundChildReport(report: ChildReport): BoundedReport {
-	const summary = truncateHead(report.summary, { maxBytes: DEFAULT_MAX_BYTES, maxLines: DEFAULT_MAX_LINES });
+	const summary = truncateHead(sanitizeReportText(report.summary), { maxBytes: DEFAULT_MAX_BYTES, maxLines: DEFAULT_MAX_LINES });
 	const boundList = (values: string[] | undefined): { values?: string[]; truncated: boolean } => {
 		if (values === undefined) return { truncated: false };
 		// Joined and re-split because pi's helpers bound text, not arrays. Report
 		// list entries are single-line paths and commands in practice, so this is
 		// the same window a text field would get.
-		const bound = truncateHead(values.join("\n"), { maxBytes: DEFAULT_MAX_BYTES, maxLines: DEFAULT_MAX_LINES });
+		const bound = truncateHead(values.map(sanitizeReportText).join("\n"), { maxBytes: DEFAULT_MAX_BYTES, maxLines: DEFAULT_MAX_LINES });
 		return { values: bound.content ? bound.content.split("\n") : [], truncated: bound.truncated };
 	};
 	const files = boundList(report.files);
@@ -285,11 +292,11 @@ export function buildRunReport(options: {
 	const base: RunReport = {
 		artifactPath: options.artifactPath,
 		artifactBytes: options.head.bytes,
-		head: options.head.head,
+		head: sanitizeReportText(options.head.head),
 		truncated: options.head.truncated,
 	};
 	if (!options.parsed.ok) {
-		return { ...base, degradation: options.degradation ?? options.parsed.error };
+		return { ...base, degradation: sanitizeReportText(options.degradation ?? options.parsed.error) };
 	}
 	const bounded = boundChildReport(options.parsed.report);
 	return {
@@ -301,7 +308,7 @@ export function buildRunReport(options: {
 		...(bounded.commands === undefined ? {} : { commands: bounded.commands }),
 		...(bounded.unresolved === undefined ? {} : { unresolved: bounded.unresolved }),
 		truncated: base.truncated || bounded.truncated,
-		...(options.degradation === undefined ? {} : { degradation: options.degradation }),
+		...(options.degradation === undefined ? {} : { degradation: sanitizeReportText(options.degradation) }),
 		...(options.parsed.skew === undefined ? {} : { skew: options.parsed.skew }),
 	};
 }
@@ -314,7 +321,7 @@ export function buildRunReport(options: {
  */
 export async function writeReportArtifact(filePath: string, text: string): Promise<void> {
 	const temporaryPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-	await writeFile(temporaryPath, text, { encoding: "utf8", mode: 0o600 });
+	await writeFile(temporaryPath, sanitizeReportText(text), { encoding: "utf8", mode: 0o600 });
 	try {
 		await rename(temporaryPath, filePath);
 	} catch (error) {
@@ -383,7 +390,9 @@ Rules:
   question the parent must answer. Do not invent entries: leave a list out when
   it does not apply.`;
 
-/** The task prompt every child receives: the task, then the report contract. */
-export function buildChildTaskPrompt(task: string): string {
-	return `# Delegated task\n\n${task}\n\n${CHILD_REPORT_INSTRUCTION}\n`;
+/** The task prompt every child receives: the sanitized brief, then the report contract. */
+export function buildChildTaskPrompt(task: string | WorkerBrief): string {
+	const sanitized = sanitizeWorkerContext(task);
+	const body = typeof sanitized === "string" ? sanitized : JSON.stringify(sanitized, null, 2);
+	return `# Delegated task\n\n${body}\n\n${CHILD_REPORT_INSTRUCTION}\n`;
 }

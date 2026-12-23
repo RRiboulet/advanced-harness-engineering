@@ -174,6 +174,7 @@ test("agent_end flush removes notified settled runs from the widget", async () =
 		assert.equal((h.renderWidget() ?? []).length, 1, "still visible while deferred mid-turn");
 
 		await h.fire("agent_end");
+		await waitFor(() => h.renderWidget() === undefined, 1_000);
 		assert.equal(h.renderWidget(), undefined, "agent_end notification delivery marks run consumed and clears widget");
 	});
 });

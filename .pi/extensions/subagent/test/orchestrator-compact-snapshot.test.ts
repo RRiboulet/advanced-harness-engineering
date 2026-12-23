@@ -4,8 +4,8 @@
 // The gate's and the advisor's state is branch-derived, so compaction cannot
 // lose it — the tests at the end pin that this change leaves reconstruction
 // alone. What the model loses is its own context, and the snapshot is the only
-// repair: one `orchestrator:compact-snapshot` custom message after a successful
-// compaction, no message when there is nothing to report, none after a failure,
+// repair: one bounded progress context delta after a successful compaction,
+// no message when there is nothing to report, none after a failure,
 // and no custom compaction without an explicit pair — compaction itself stays
 // Pi's by default.
 //
@@ -24,6 +24,11 @@ import {
 	buildCompactSnapshot,
 	MAX_COMPACT_SNAPSHOT_BYTES,
 } from "../../orchestrator/compact-snapshot.ts";
+import {
+	CONTEXT_DELTA_ENTRY_TYPE,
+	CONTEXT_DELTA_MESSAGE_TYPE,
+	type ContextDelta,
+} from "../../orchestrator/context-delta.ts";
 import { ORCHESTRATION_EVENTS, ORCHESTRATOR_CUSTOM_TYPES } from "../../orchestrator/events.ts";
 import { GATE_ENTRY_TYPE, reconstructGateState } from "../../orchestrator/gate.ts";
 import { todoDirectory } from "../../orchestrator/todo-state.ts";
@@ -33,6 +38,17 @@ import { createFakeHost } from "./fake-pi.ts";
 import { withEnv, withTempAgentDir } from "./helpers.ts";
 
 type Entry = Record<string, unknown>;
+
+function compactionDeliveries(host: ReturnType<typeof createFakeHost>) {
+	return host.messages.flatMap((entry) => {
+		if (entry.message.customType !== CONTEXT_DELTA_MESSAGE_TYPE) return [];
+		const delta = (entry.message.details as { delta?: ContextDelta } | undefined)?.delta;
+		if (delta?.kind !== "progress") return [];
+		const payload = delta.payload as { source?: unknown; text?: unknown };
+		if (payload.source !== "compaction") return [];
+		return [{ entry, delta, text: String(payload.text ?? "") }];
+	});
+}
 
 function custom(customType: string, data: unknown): Entry {
 	return { type: "custom", id: `entry-${Math.random()}`, customType, data };
@@ -166,13 +182,19 @@ test("a successful compaction emits exactly one snapshot naming todos, gate, liv
 			await host.fire("session_compact", compactionEvent());
 
 			assert.equal(host.messages.length, 1, "exactly one message per successful compaction");
-			const sent = host.messages[0]!;
-			assert.equal(sent.message.customType, ORCHESTRATOR_CUSTOM_TYPES.compactSnapshot);
-			assert.equal(sent.message.customType, "orchestrator:compact-snapshot");
+			const deliveries = compactionDeliveries(host);
+			assert.equal(deliveries.length, 1);
+			const sent = deliveries[0]!.entry;
+			assert.equal(sent.message.customType, CONTEXT_DELTA_MESSAGE_TYPE);
+			assert.equal(deliveries[0]!.delta.kind, "progress");
 			assert.equal(sent.message.display, false, "bookkeeping, not a transcript message");
 			assert.equal(sent.options?.triggerTurn, false, "the snapshot never starts a turn");
+			const rebuilds = host.appended.filter(
+				(entry) => entry.customType === CONTEXT_DELTA_ENTRY_TYPE && (entry.data as { action?: string }).action === "rebuild",
+			);
+			assert.deepEqual(rebuilds.map((entry) => (entry.data as { reason?: string }).reason), ["sdk-compaction"]);
 
-			const content = String(sent.message.content);
+			const content = deliveries[0]!.text;
 			assert.doesNotMatch(content, /Active goal:/);
 			assert.match(content, /aaaaaaaa/);
 			assert.match(content, /finish the gate/);
@@ -316,6 +338,139 @@ test("session_before_compact invokes only the explicit compaction model with com
 			assert.equal(host.usageEntries[0]!.model, "fast-model");
 			assert.deepEqual(host.usageEntries[0]!.usage, fakeUsage);
 		});
+	}));
+});
+
+test("review 2: session_before_compact redacts every credential source in the request and returned summary", async () => {
+	await withTempAgentDir(() => withTempDir(async (cwd) => {
+		await writeAdvisorConfig(cwd);
+		const credentialExamples = [
+			'password="SYNTHETIC_COMPACTION_PASSWORD"',
+			"export GH_TOKEN=SYNTHETIC_COMPACTION_TOKEN",
+			String.raw`{"password":"SYNTHETIC_COMPACTION_JSON","safe":"keep"}`,
+			"Authorization: token SYNTHETIC_COMPACTION_AUTH",
+		];
+		const credentialText = credentialExamples.join("\n");
+		const completeCalls: Array<{ context: unknown }> = [];
+		const host = await startHost({
+			cwd,
+			modelRegistry: {
+				find: () => ({ provider: "example", id: "fast-model" }),
+				async complete(_model: unknown, context: unknown) {
+					completeCalls.push({ context });
+					return {
+						role: "assistant",
+						stopReason: "stop",
+						content: [{ type: "text", text: credentialText }],
+						usage: {
+							input: 1,
+							output: 1,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 2,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+					};
+				},
+			},
+		});
+		await host.fire("session_start", {});
+
+		const result = (await host.fire("session_before_compact", {
+			type: "session_before_compact",
+			preparation: {
+				firstKeptEntryId: "entry-redaction-review",
+				messagesToSummarize: [
+					{ role: "user", content: [{ type: "text", text: credentialText }], timestamp: 1 },
+				],
+				turnPrefixMessages: [
+					{ role: "user", content: [{ type: "text", text: credentialText }], timestamp: 2 },
+				],
+				isSplitTurn: false,
+				tokensBefore: 1000,
+				previousSummary: credentialText,
+			},
+			branchEntries: [],
+			reason: "threshold",
+			willRetry: false,
+			customInstructions: credentialText,
+			signal: new AbortController().signal,
+		})) as { compaction?: { summary?: string } } | undefined;
+
+		assert.equal(completeCalls.length, 1);
+		const promptText = String(
+			(completeCalls[0]!.context as { messages: Array<{ content: Array<{ text: string }> }> }).messages[0]!.content[0]!.text,
+		);
+		assert.doesNotMatch(promptText, /SYNTHETIC_COMPACTION_/u);
+		assert.match(promptText, /\[redacted\]/u);
+		assert.match(promptText, /safe/u, "non-sensitive sibling evidence survives");
+		assert.doesNotMatch(JSON.stringify(result), /SYNTHETIC_COMPACTION_/u, "the persisted compaction summary is redacted too");
+	}));
+});
+
+test("review 3: structured tool results are sanitized before compaction serialization", async () => {
+	await withTempAgentDir(() => withTempDir(async (cwd) => {
+		await writeAdvisorConfig(cwd);
+		const original = String.raw`curl --data "{\"pass\\u0077ord\":\"SYNTHETIC_UNICODE\",\"safe\":\"keep\"}"`;
+		const credentialText = JSON.stringify({ command: original });
+		const completeCalls: Array<{ context: unknown }> = [];
+		const host = await startHost({
+			cwd,
+			modelRegistry: {
+				find: () => ({ provider: "example", id: "fast-model" }),
+				async complete(_model: unknown, context: unknown) {
+					completeCalls.push({ context });
+					return {
+						role: "assistant",
+						stopReason: "stop",
+						content: [{ type: "text", text: credentialText }],
+						usage: {
+							input: 1,
+							output: 1,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 2,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+					};
+				},
+			},
+		});
+		await host.fire("session_start", {});
+
+		const result = (await host.fire("session_before_compact", {
+			type: "session_before_compact",
+			preparation: {
+				firstKeptEntryId: "entry-structured-redaction-review",
+				messagesToSummarize: [
+					{
+						role: "toolResult",
+						toolCallId: "call-1",
+						toolName: "bash",
+						content: [{ type: "text", text: credentialText }],
+						isError: false,
+						timestamp: 1,
+					},
+				],
+				turnPrefixMessages: [],
+				isSplitTurn: false,
+				tokensBefore: 1000,
+				previousSummary: credentialText,
+			},
+			branchEntries: [],
+			reason: "threshold",
+			willRetry: false,
+			customInstructions: credentialText,
+			signal: new AbortController().signal,
+		})) as { compaction?: { summary?: string } } | undefined;
+
+		assert.equal(completeCalls.length, 1);
+		const promptText = String(
+			(completeCalls[0]!.context as { messages: Array<{ content: Array<{ text: string }> }> }).messages[0]!.content[0]!.text,
+		);
+		assert.doesNotMatch(promptText, /SYNTHETIC_UNICODE/u);
+		assert.match(promptText, /\[redacted\]/u);
+		assert.doesNotMatch(JSON.stringify(result), /SYNTHETIC_UNICODE/u);
 	}));
 });
 
@@ -472,9 +627,25 @@ test("a compaction changes neither the attempt count nor the blocked evidence", 
 			assert.deepEqual(after.blockedEvidence, before.blockedEvidence);
 			assert.equal(after.lastVerdict?.reason, before.lastVerdict?.reason);
 			assert.deepEqual(advisorAfter, advisorBefore);
-			assert.equal(host.appended.length, appendedBefore, "nothing reads the snapshot back: no entry is appended");
+			const nonContextEntries = host.appended.filter((entry) => entry.customType !== CONTEXT_DELTA_ENTRY_TYPE);
+			assert.equal(nonContextEntries.length, appendedBefore, "snapshot delivery adds only context audit entries, never gate/advisor state");
 		});
 	});
+});
+
+test("review 3: snapshot fields are redacted before per-item and whole-snapshot truncation", () => {
+	const original = String.raw`curl --data "{\"pass\\u0077ord\":\"SYNTHETIC_UNICODE\",\"safe\":\"keep\"}"`;
+	const snapshot = buildCompactSnapshot({
+		goal: null,
+		openTodos: [{ id: "aaaaaaaa", title: original.replace("keep", `keep${"x".repeat(180)}`) }],
+		gate: { attempts: 0, attemptCap: 3, blocked: [], lastReason: null },
+		liveRuns: [],
+		advisor: null,
+		maxBytes: 512,
+	});
+	assert.doesNotMatch(snapshot.text, /SYNTHETIC_UNICODE/u);
+	assert.match(snapshot.text, /\[redacted\]/u);
+	assert.ok(snapshot.bytes <= 512);
 });
 
 test("the snapshot is bounded, with a truncation note", () => {
@@ -517,7 +688,7 @@ test("a project whose state overflows the bound still sends one bounded message"
 			await host.fire("session_start", {});
 			await host.fire("session_compact", compactionEvent());
 			assert.equal(host.messages.length, 1);
-			const content = String(host.messages[0]!.message.content);
+			const content = compactionDeliveries(host)[0]?.text ?? "";
 			assert.ok(Buffer.byteLength(content, "utf8") <= MAX_COMPACT_SNAPSHOT_BYTES);
 			assert.match(content, /\[compact snapshot truncated\]/);
 		});
@@ -534,9 +705,11 @@ test("a second successful compaction emits its own single message", async () => 
 			await host.fire("session_compact", { ...compactionEvent(), reason: "threshold" });
 
 			assert.equal(host.messages.length, 2, "one message per successful compaction");
-			for (const sent of host.messages) {
-				assert.equal(sent.message.customType, ORCHESTRATOR_CUSTOM_TYPES.compactSnapshot);
-				assert.match(String(sent.message.content), /ship the snapshot/);
+			const deliveries = compactionDeliveries(host);
+			assert.equal(deliveries.length, 2);
+			for (const sent of deliveries) {
+				assert.equal(sent.entry.message.customType, CONTEXT_DELTA_MESSAGE_TYPE);
+				assert.match(sent.text, /ship the snapshot/);
 			}
 		});
 	});
@@ -585,7 +758,7 @@ test("session_compact includes active worklog runId and todoTag when a worklog r
 			await host.fire("session_compact", compactionEvent());
 
 			assert.equal(host.messages.length, 1);
-			const content = String(host.messages[0]!.message.content);
+			const content = compactionDeliveries(host)[0]?.text ?? "";
 			assert.match(content, /run-wl-compact/);
 			assert.match(content, /worklog:wl-compact/);
 			assert.ok(Buffer.byteLength(content, "utf8") <= MAX_COMPACT_SNAPSHOT_BYTES);

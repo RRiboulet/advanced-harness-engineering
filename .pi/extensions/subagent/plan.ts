@@ -65,6 +65,28 @@
 // edges, where one child failing must not abandon unrelated children. A caller
 // that wants fail-fast plan semantics asks for `stop` explicitly.
 
+import { isCanonicalExactId, redactSecrets } from "../orchestrator/events.ts";
+import {
+	classifyWorkerFailure,
+	type RecoveryRecord,
+	type WorkerFailureClassification,
+} from "./recovery.ts";
+import { canonicalUsage, normalizeRunUsage, sumUsageAttributions, type RunUsage } from "./usage.ts";
+import { sanitizeWorkerContext } from "./worker-brief.ts";
+
+function sanitizePlanText(value: string): string {
+	const sanitized = sanitizeWorkerContext(value);
+	return typeof sanitized === "string" ? sanitized : redactSecrets(value);
+}
+
+function safePlanStepId(raw: string | undefined, index: number): string {
+	const trimmed = raw?.trim() ?? "";
+	if (!trimmed) return `step-${index + 1}`;
+	if (isCanonicalExactId(trimmed)) return trimmed;
+	const redacted = sanitizePlanText(trimmed);
+	return isCanonicalExactId(redacted) ? redacted : `step-${index + 1}`;
+}
+
 export type FailurePolicy = "stop" | "continue";
 export type PlanStatus = "running" | "completed" | "failed" | "cancelled";
 export type PlanStepStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
@@ -90,6 +112,8 @@ export interface PlanStepSpec {
 	role?: string;
 	tools?: string[];
 	skills?: string[];
+	eligibleSkills?: string[];
+	executionMode?: "auto" | "plan" | "implement" | "review";
 	capabilities?: string[];
 	maxTurns?: number;
 	dependsOn?: string[];
@@ -116,6 +140,8 @@ export interface PlanStepState {
 	role?: string;
 	tools?: string[];
 	skills?: string[];
+	eligibleSkills?: string[];
+	executionMode?: "auto" | "plan" | "implement" | "review";
 	capabilities?: string[];
 	maxTurns?: number;
 	dependsOn: string[];
@@ -129,6 +155,10 @@ export interface PlanStepState {
 	error?: string;
 	startedAt?: number;
 	finishedAt?: number;
+	/** Derived from this task's attempt runs; unknown fields remain null. */
+	usage?: RunUsage;
+	/** Failure classification and parent-takeover consent state for recovery. */
+	recovery?: RecoveryRecord;
 }
 
 export interface PlanRecord {
@@ -147,6 +177,89 @@ export interface PlanRecord {
 	reason?: string;
 	/** In the order the caller requested, which is the order results are returned in. */
 	steps: PlanStepState[];
+	/** Derived from all attempt runs, with shared transcript ranges deduplicated. */
+	usage?: RunUsage;
+}
+
+export interface PlanUsageAttempt {
+	runId: string;
+	stepId?: string;
+	sessionFile?: string;
+	usage?: RunUsage;
+}
+
+const PLAN_USAGE_METRICS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "cost"] as const;
+const MAX_PLAN_USAGE_WARNINGS = 50;
+
+function sameUsage(a: RunUsage | undefined, b: RunUsage | undefined): boolean {
+	return JSON.stringify(canonicalUsage(a)) === JSON.stringify(canonicalUsage(b));
+}
+
+/** Keep an earlier known baseline visible while the new cumulative view is incomplete. */
+function preserveIncompleteBaseline(previousRaw: RunUsage, nextRaw: RunUsage): RunUsage {
+	const previous = normalizeRunUsage(previousRaw)!;
+	const next = normalizeRunUsage(nextRaw)!;
+	if (!next.incomplete) return next;
+	const merged: RunUsage = {
+		...next,
+		turns: Math.max(previous.turns, next.turns),
+		incomplete: true,
+		warnings: [...new Set([...(previous.warnings ?? []), ...(next.warnings ?? [])])].slice(0, MAX_PLAN_USAGE_WARNINGS),
+	};
+	for (const name of PLAN_USAGE_METRICS) {
+		const before = previous[name];
+		const current = next[name];
+		if (before !== null && (current === null || before > current)) merged[name] = before;
+	}
+	return normalizeRunUsage(merged) ?? merged;
+}
+
+function assignDerivedUsage(owner: { usage?: RunUsage }, usage: RunUsage | undefined): boolean {
+	// Pruned attempt records must not erase a previously persisted known baseline.
+	if (!usage) return false;
+	const next = owner.usage ? preserveIncompleteBaseline(owner.usage, usage) : usage;
+	if (sameUsage(owner.usage, next)) return false;
+	owner.usage = next;
+	return true;
+}
+
+function deriveAttemptUsage(
+	attempts: readonly PlanUsageAttempt[],
+	expectedRunIds: readonly string[],
+): RunUsage | undefined {
+	const byRunId = new Map(attempts.map((attempt) => [attempt.runId, attempt]));
+	const expected = [...new Set([...expectedRunIds, ...attempts.map((attempt) => attempt.runId)])];
+	const missing = expected.filter((runId) => !byRunId.get(runId)?.usage).length;
+	const usage = sumUsageAttributions(attempts.map((attempt) => ({
+		sessionFile: attempt.sessionFile,
+		usage: attempt.usage,
+	})));
+	if (missing === 0) return usage;
+	const warning = missing === 1
+		? "expected plan attempt is missing usage; accounting incomplete"
+		: `${missing} expected plan attempts are missing usage; accounting incomplete`;
+	if (!usage) return normalizeRunUsage({ incomplete: true, warnings: [warning] });
+	const normalized = normalizeRunUsage(usage)!;
+	normalized.incomplete = true;
+	normalized.warnings = [...new Set([...(normalized.warnings ?? []), warning])].slice(0, MAX_PLAN_USAGE_WARNINGS);
+	return normalized;
+}
+
+/** Attach derived usage to the existing plan/task records, not a parallel store. */
+export function syncPlanUsage(plan: PlanRecord, attempts: Iterable<PlanUsageAttempt>): boolean {
+	const all = [...attempts];
+	let changed = assignDerivedUsage(
+		plan,
+		deriveAttemptUsage(all, plan.steps.flatMap((step) => step.runIds)),
+	);
+	for (const step of plan.steps) {
+		const taskAttempts = all.filter((attempt) => attempt.stepId === step.id || step.runIds.includes(attempt.runId));
+		changed = assignDerivedUsage(
+			step,
+			deriveAttemptUsage(taskAttempts, step.runIds),
+		) || changed;
+	}
+	return changed;
 }
 
 export type PlanBuild = { ok: true; plan: PlanRecord } | { ok: false; error: string };
@@ -161,12 +274,20 @@ export type PlanBuild = { ok: true; plan: PlanRecord } | { ok: false; error: str
  * `running`. Doing the run-side work in `index.ts` keeps this module unable to
  * start or cancel anything by itself.
  */
+export interface PlanTakeoverCandidate {
+	stepId: string;
+	runId?: string;
+	classification: WorkerFailureClassification;
+}
+
 export interface PlanAdvance {
 	changed: boolean;
 	launch: string[];
 	stop: boolean;
 	cancelled: string[];
 	terminal?: PlanStatus;
+	/** Retryable recovery was exhausted; the caller must ask consent before parent takeover. */
+	takeover?: PlanTakeoverCandidate[];
 }
 
 export interface PlanSettlement {
@@ -175,6 +296,8 @@ export interface PlanSettlement {
 	outcome: "completed" | "failed";
 	error?: string;
 	at?: number;
+	/** Explicit failure classification; absent defaults to a nonretryable settled failure. */
+	failure?: WorkerFailureClassification;
 }
 
 /**
@@ -189,6 +312,7 @@ export interface PlanStepRun {
 	status: string;
 	error?: string;
 	createdAt?: number;
+	failure?: WorkerFailureClassification;
 }
 
 /** What load-time reconciliation did, and why. */
@@ -223,8 +347,11 @@ export function buildPlan(id: string, specs: PlanStepSpec[], options: PlanOption
 		return { ok: false, error: "retryLimit must be a non-negative whole number." };
 	}
 
+	const rawIds = specs.map((spec, index) => spec.id?.trim() || `step-${index + 1}`);
+	const safeIds = rawIds.map((raw, index) => safePlanStepId(raw, index));
+	const idMap = new Map(rawIds.map((raw, index) => [raw, safeIds[index]!]));
 	const steps: PlanStepState[] = specs.map((spec, index) => {
-		const id = spec.id?.trim() || `step-${index + 1}`;
+		const id = safeIds[index]!;
 		const role = spec.role?.trim() || undefined;
 		const tools = spec.tools
 			?.filter((tool): tool is string => typeof tool === "string")
@@ -237,7 +364,7 @@ export function buildPlan(id: string, specs: PlanStepSpec[], options: PlanOption
 		const skills = rawSkills && rawSkills.length > 0 ? [...new Set(rawSkills)] : undefined;
 		return {
 			id,
-			task: spec.task,
+			task: sanitizePlanText(spec.task),
 			cwd: spec.cwd,
 			provider: spec.provider,
 			model: spec.model,
@@ -245,11 +372,16 @@ export function buildPlan(id: string, specs: PlanStepSpec[], options: PlanOption
 			handoff: spec.handoff,
 			trusted: spec.trusted,
 			...(role ? { role } : {}),
-			...(tools && tools.length > 0 ? { tools } : {}),
+			...(tools ? { tools } : {}),
 			...(skills ? { skills } : {}),
+			eligibleSkills: [...(spec.eligibleSkills ?? [])],
+			executionMode: spec.executionMode,
 			...(spec.capabilities && spec.capabilities.length > 0 ? { capabilities: [...spec.capabilities] } : {}),
 			...(spec.maxTurns !== undefined ? { maxTurns: spec.maxTurns } : {}),
-			dependsOn: [...new Set((spec.dependsOn ?? []).map((dep) => dep.trim()))],
+			dependsOn: [...new Set((spec.dependsOn ?? []).map((dep) => {
+				const raw = dep.trim();
+				return idMap.get(raw) ?? sanitizePlanText(raw);
+			}))],
 			retries: spec.retries ?? retryLimit,
 			attempts: 0,
 			status: "pending",
@@ -343,7 +475,7 @@ export function settlePlanStep(plan: PlanRecord, settlement: PlanSettlement): Pl
 		step.finishedAt = at;
 		return resolvePlan(plan, at);
 	}
-	return failPlanStep(plan, step.id, settlement.error ?? "The step failed.", at);
+	return failPlanStep(plan, step.id, settlement.error ?? "The step failed.", at, settlement.failure);
 }
 
 /**
@@ -354,10 +486,16 @@ export function settlePlanStep(plan: PlanRecord, settlement: PlanSettlement): Pl
  * attempt was already counted by `markStepLaunched`, so the retry cap still
  * bounds how many times a broken launch may be retried.
  */
-export function failPlanStep(plan: PlanRecord, stepId: string, error: string, now = Date.now()): PlanAdvance {
+export function failPlanStep(
+	plan: PlanRecord,
+	stepId: string,
+	error: string,
+	now = Date.now(),
+	failure?: WorkerFailureClassification,
+): PlanAdvance {
 	const step = plan.steps.find((candidate) => candidate.id === stepId);
 	if (!step || step.status !== "running") return noAdvance();
-	return failPlanStepRecord(plan, step, error, now);
+	return failPlanStepRecord(plan, step, error, now, true, failure);
 }
 
 /**
@@ -376,11 +514,32 @@ function failPlanStepRecord(
 	error: string,
 	now: number,
 	allowRetry = true,
+	failure?: WorkerFailureClassification,
 ): PlanAdvance {
-	step.error = error;
+	const safeError = sanitizePlanText(error);
+	step.error = safeError;
+	const classification =
+		failure ??
+		classifyWorkerFailure({
+			status: "failed",
+			error: safeError,
+			failure: { phase: "settled" },
+		});
+	step.recovery = {
+		...(step.recovery ?? {}),
+		classification,
+	};
 	// A plan already stopped by policy has no budget left to spend: a late
 	// failure from a child that was already running is recorded, not retried.
-	const retryable = allowRetry && plan.status === "running" && step.attempts > 0 && step.attempts <= step.retries;
+	// Only explicitly retryable launch/unavailability failures consume retry
+	// budget; denials, hard-host, cancelled, ambiguous, and ordinary failures
+	// never retry or reroute.
+	const retryable =
+		allowRetry &&
+		plan.status === "running" &&
+		step.attempts > 0 &&
+		step.attempts <= step.retries &&
+		classification.retryable === true;
 
 	if (retryable) {
 		// Retry is a NEW run (see the header): put the step back to pending and
@@ -390,12 +549,29 @@ function failPlanStepRecord(
 		return { changed: true, launch: [step.id], stop: false, cancelled: [] };
 	}
 
+	const exhaustedRetryable =
+		allowRetry &&
+		plan.status === "running" &&
+		step.attempts > 0 &&
+		step.attempts > step.retries &&
+		classification.retryable === true &&
+		classification.takeoverAllowed === true;
+	const takeoverCandidate: PlanTakeoverCandidate | undefined = exhaustedRetryable
+		? {
+				stepId: step.id,
+				...(step.runIds.at(-1) ? { runId: step.runIds.at(-1) } : {}),
+				classification,
+			}
+		: undefined;
+	const withTakeover = (advance: PlanAdvance): PlanAdvance =>
+		takeoverCandidate ? { ...advance, takeover: [takeoverCandidate] } : advance;
+
 	step.status = "failed";
 	step.finishedAt = now;
 	// Recorded for BOTH policies, and even while the plan keeps running: the error
 	// lives on a run this module never sees, so the plan's reason is the only
 	// place a caller can read why a branch is dead (finding 4 from ticket 05).
-	plan.reason ??= `Step "${step.id}" failed: ${firstLine(error)}`;
+	plan.reason ??= `Step "${step.id}" failed: ${firstLine(safeError)}`;
 
 	if (plan.status !== "running") {
 		// Late settlement after a terminal plan: record the step, change nothing
@@ -407,7 +583,7 @@ function failPlanStepRecord(
 		const cancelled = cancelPending(plan, now);
 		plan.status = "failed";
 		plan.finishedAt = now;
-		return { changed: true, launch: [], stop: true, cancelled, terminal: "failed" };
+		return withTakeover({ changed: true, launch: [], stop: true, cancelled, terminal: "failed" });
 	}
 
 	// `continue`: a dependent can never run once a dependency has failed, so
@@ -416,7 +592,7 @@ function failPlanStepRecord(
 	const cancelled = cancelDependents(plan, step.id, now);
 	const advance = resolvePlan(plan, now);
 	advance.cancelled = [...cancelled, ...advance.cancelled];
-	return advance;
+	return withTakeover(advance);
 }
 
 /**
@@ -437,7 +613,7 @@ export function cancelPlanStep(plan: PlanRecord, stepId: string, reason: string,
 	const step = plan.steps.find((candidate) => candidate.id === stepId);
 	if (!step || step.status !== "running") return noAdvance();
 	step.status = "cancelled";
-	step.error = reason;
+	step.error = sanitizePlanText(reason);
 	step.finishedAt = now;
 	// Like a failure, the reason is recorded whether or not this ends the plan: a
 	// cancelled branch of a `continue` plan still has to say why it stopped.
@@ -473,13 +649,14 @@ export function cancelPlanStep(plan: PlanRecord, stepId: string, reason: string,
 export function cancelPlan(plan: PlanRecord, reason: string, now = Date.now()): PlanCancel {
 	const live: string[] = [];
 	const cancelled: string[] = [];
+	const safeReason = sanitizePlanText(reason);
 	for (const step of plan.steps) {
 		if (step.status === "running") live.push(step.id);
 		if (step.status === "running" || step.status === "pending") {
 			step.status = "cancelled";
 			// Overwritten, not defaulted: a step retried after an earlier failure still
 			// carries that attempt's error, and the cancellation is the reason it ended.
-			step.error = reason;
+			step.error = safeReason;
 			step.finishedAt = now;
 			cancelled.push(step.id);
 		}
@@ -488,7 +665,7 @@ export function cancelPlan(plan: PlanRecord, reason: string, now = Date.now()): 
 	if (wasRunning) {
 		plan.status = "cancelled";
 		plan.finishedAt = now;
-		plan.reason ??= reason;
+		plan.reason ??= safeReason;
 	}
 	return { changed: wasRunning || cancelled.length > 0, live, cancelled };
 }
@@ -533,12 +710,14 @@ export function reconcilePlan(
 	const absorb = (next: PlanAdvance): void => {
 		if (!next.changed) return;
 		const terminal = next.terminal ?? advance.terminal;
+		const takeover = [...(advance.takeover ?? []), ...(next.takeover ?? [])];
 		advance = {
 			changed: true,
 			launch: [...new Set([...advance.launch, ...next.launch])],
 			stop: advance.stop || next.stop,
 			cancelled: [...new Set([...advance.cancelled, ...next.cancelled])],
 			...(terminal ? { terminal } : {}),
+			...(takeover.length > 0 ? { takeover } : {}),
 		};
 	};
 
@@ -583,7 +762,16 @@ export function reconcilePlan(
 			continue;
 		}
 		if (latest.status === "failed") {
-			absorb(settlePlanStep(plan, { stepId: step.id, runId: latest.runId, outcome: "failed", error: latest.error, at: now }));
+			absorb(
+				settlePlanStep(plan, {
+					stepId: step.id,
+					runId: latest.runId,
+					outcome: "failed",
+					error: latest.error,
+					at: now,
+					...(latest.failure ? { failure: latest.failure } : {}),
+				}),
+			);
 			recovered.push(`step ${step.id}: failed run ${latest.runId} folded in`);
 			continue;
 		}

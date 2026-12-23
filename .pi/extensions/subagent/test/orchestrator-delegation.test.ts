@@ -78,6 +78,7 @@ import { DEFAULT_GATE_CONFIG, readGateConfig } from "../../orchestrator/config.t
 import { ORCHESTRATION_EVENTS } from "../../orchestrator/events.ts";
 import { GATE_OVERRIDE_TOOL } from "../../orchestrator/gate.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
+import { CONTEXT_DELTA_MESSAGE_TYPE, type ContextDelta } from "../../orchestrator/context-delta.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
 import { withEnv } from "./helpers.ts";
 
@@ -157,6 +158,16 @@ async function runPrompt(host: FakeHost, prompt: string, sections: Record<string
 	const res = await host.fire("before_agent_start", event);
 	await host.fire("turn_start", { turnIndex: 0 });
 	return { event, res, sections };
+}
+
+function lastModeDelivery(host: FakeHost) {
+	const delivery = host.messages.flatMap((entry) => {
+		if (entry.message.customType !== CONTEXT_DELTA_MESSAGE_TYPE) return [];
+		const delta = (entry.message.details as { delta?: ContextDelta } | undefined)?.delta;
+		return delta?.kind === "mode" ? [{ entry, delta }] : [];
+	}).at(-1);
+	assert.ok(delivery, "expected a mode context delta");
+	return { ...delivery, payload: delivery.delta.payload as { section: string | null; directive: string | null } };
 }
 
 /**
@@ -1421,7 +1432,8 @@ test("RB-7: classifyCommitOrPrCommand and delegation-runtime gate gh pr merge th
 	recordFileMutation(state, cfg, "src/a.ts", 80, 100);
 	assert.deepEqual(evaluateCompletionGate(state, cfg).pending, ["tests", "code-review"]);
 
-	// Runtime integration: gh pr merge blocked when tests/review pending, allowed once verified
+	// Runtime integration: gh pr merge is blocked while tests/review are pending;
+	// clearing those soft gates does not replace central authorization.
 	await withTempDir(async (cwd) => {
 		const host = await startOrchestrator(cwd);
 		await runPrompt(host, "Merge PR after verifying");
@@ -1473,11 +1485,14 @@ test("RB-7: classifyCommitOrPrCommand and delegation-runtime gate gh pr merge th
 		});
 
 		await withEnv({ PI_ALLOW_CAPABILITIES: "gh:write" }, async () => {
-			const allowedMerge = await host.fire("tool_call", {
+			const mergeAfterVerified = (await host.fire("tool_call", {
 				toolName: "bash",
 				input: { command: "gh pr merge 42 --merge" },
-			});
-			assert.equal(allowedMerge, undefined);
+			})) as { block?: boolean; reason?: string } | undefined;
+			assert.equal(mergeAfterVerified?.block, true, "legacy exact entries cannot authorize a headless merge");
+			assert.match(mergeAfterVerified?.reason ?? "", /gh:write/);
+			assert.match(mergeAfterVerified?.reason ?? "", /no ambient environment grant|approval-required/i);
+			assert.doesNotMatch(mergeAfterVerified?.reason ?? "", /tests|code-review/i);
 		});
 	});
 });
@@ -1808,7 +1823,7 @@ test("multi-file or large edit arms tests + review gates, requires fresh reviewe
 		);
 
 		// orchestrator_override clears the overridden gate state so this settle and a subsequent read-only settle pass
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "testing override" });
+		await host.fire("input", { text: "/gate override testing override", source: "interactive" });
 		const overriddenSettle = await fireBoundary(host);
 		assert.notEqual(overriddenSettle.continue, true);
 		const readOnlySettle = await fireBoundary(host);
@@ -1904,22 +1919,24 @@ test("delegated worker sessions are completely inert to parent delegation guardr
 
 // --- 9. before_agent_start section injection without systemPrompt ----------
 
-test("before_agent_start injects sections.delegation on user prompts without setting systemPrompt", async () => {
+test("before_agent_start appends delegation persona and directive without setting systemPrompt or rewriting sections", async () => {
 	await withTempDir(async (cwd) => {
 		const host = await startOrchestrator(cwd);
 		const { event, res, sections } = await runPrompt(host, "Implement a new module");
-		const returned = res as { systemPrompt?: unknown; message?: { customType?: string; content?: string; display?: boolean } } | undefined;
+		const returned = res as { systemPrompt?: unknown } | undefined;
 		assert.equal(returned?.systemPrompt, undefined);
-		assert.equal(returned?.message?.customType, "orchestrator-delegation-turn");
-		assert.equal(returned?.message?.display, false);
-		assert.match(returned?.message?.content ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
+		const delivery = lastModeDelivery(host);
+		assert.equal(delivery.entry.message.customType, CONTEXT_DELTA_MESSAGE_TYPE);
+		assert.equal(delivery.entry.message.display, false);
+		assert.match(delivery.payload.directive ?? "", /Mode: implement \(direct discovery budget: 6\)\./);
 		assert.equal(event.systemPrompt, "base system prompt");
-		assert.equal(typeof sections[DELEGATION_SECTION], "string");
-		assert.match(sections[DELEGATION_SECTION]!, /explore/);
-		assert.match(sections[DELEGATION_SECTION]!, /coder/);
-		assert.match(sections[DELEGATION_SECTION]!, /reviewer/);
-		assert.match(sections[DELEGATION_SECTION]!, /Override:.*subagent/);
-		assert.ok(sections[DELEGATION_SECTION]!.length <= 2350, `delegation section must be <= 2350 chars, got ${sections[DELEGATION_SECTION]!.length}`);
+		assert.deepEqual(sections, {});
+		const section = delivery.payload.section ?? "";
+		assert.match(section, /explore/);
+		assert.match(section, /coder/);
+		assert.match(section, /reviewer/);
+		assert.match(section, /Override:.*subagent/);
+		assert.ok(section.length <= 4096, `delegation section must be <= 4096 chars, got ${section.length}`);
 	});
 });
 
@@ -2284,7 +2301,7 @@ test("Fix 5a: trusted project without .pi/orchestrator.json registers orchestrat
 		});
 
 		// Grant override -> allows blocked git commit and clears the overridden gate state
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "skip commit gate once" });
+		await host.fire("input", { text: "/gate override skip commit gate once", source: "interactive" });
 		assert.equal(
 			await host.fire("tool_call", { toolName: "bash", input: { command: "git commit -m 'wip'" } }),
 			undefined,
@@ -2312,7 +2329,7 @@ test("Fix 5a: trusted project without .pi/orchestrator.json registers orchestrat
 		assert.equal(reArmedCommit?.block, true);
 
 		// Grant override -> allows blocked agent_before_settle and clears the overridden gate state
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "skip settle gate once" });
+		await host.fire("input", { text: "/gate override skip settle gate once", source: "interactive" });
 		const settled = await fireBoundary(host);
 		assert.notEqual(settled.continue, true);
 		const nextSettled = await fireBoundary(host);
@@ -2353,7 +2370,7 @@ test("Fix 5b: consuming orchestrator_override on a loop-breaker block does not s
 		})) as { block?: boolean } | undefined;
 		assert.equal(loopBlocked?.block, true);
 
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "retry git status once" });
+		await host.fire("input", { text: "/gate override retry git status once", source: "interactive" });
 		const loopOverridden = await host.fire("tool_call", {
 			toolName: "bash",
 			toolCallId: "loop-4",
@@ -5013,12 +5030,12 @@ test("Ticket 03: /delegation disable and enable toggle built-in and custom roles
 		await host.runCommand("delegation", "bogus");
 		assert.equal(
 			String(host.messages.at(-1)?.message.content ?? ""),
-			"Usage: /delegation [enforce | warn | off | enable <role> | disable <role> | reset | --json]",
+			"Usage: /delegation [enforce | warn | off | direct | enable <role> | disable <role> | reset | --json]",
 		);
 		await host.runCommand("delegation", "autonomous-frontier");
 		assert.equal(
 			String(host.messages.at(-1)?.message.content ?? ""),
-			"Usage: /delegation [enforce | warn | off | enable <role> | disable <role> | reset | --json]",
+			"Usage: /delegation [enforce | warn | off | direct | enable <role> | disable <role> | reset | --json]",
 		);
 
 		// Disable built-in role
@@ -5089,7 +5106,7 @@ test("Ticket 03: /delegation enable/disable rejects unknown or missing role name
 	});
 });
 
-test("Ticket 03: /delegation role toggles immediately affect before_agent_start prompt section and subagent tool_call", async () => {
+test("Ticket 03: /delegation role toggles immediately affect the mode delta and subagent tool_call", async () => {
 	await withTempDir(async (cwd) => {
 		const host = await startOrchestrator(cwd);
 
@@ -5097,8 +5114,10 @@ test("Ticket 03: /delegation role toggles immediately affect before_agent_start 
 
 		const sectionsDisabled: Record<string, string> = {};
 		await runPrompt(host, "Design architecture", sectionsDisabled);
-		assert.doesNotMatch(sectionsDisabled.delegation ?? "", /^- oracle \(/m);
-		assert.match(sectionsDisabled.delegation ?? "", /^Disabled roles: oracle$/m);
+		const disabledSection = lastModeDelivery(host).payload.section ?? "";
+		assert.doesNotMatch(disabledSection, /^- oracle \(/m);
+		assert.match(disabledSection, /^Disabled roles: oracle$/m);
+		assert.deepEqual(sectionsDisabled, {});
 
 		const blocked = await host.fire("tool_call", {
 			toolName: "subagent",
@@ -5111,8 +5130,10 @@ test("Ticket 03: /delegation role toggles immediately affect before_agent_start 
 
 		const sectionsEnabled: Record<string, string> = {};
 		await runPrompt(host, "Design architecture", sectionsEnabled);
-		assert.match(sectionsEnabled.delegation ?? "", /^- oracle \(/m);
-		assert.doesNotMatch(sectionsEnabled.delegation ?? "", /^Disabled roles:/m);
+		const enabledSection = lastModeDelivery(host).payload.section ?? "";
+		assert.match(enabledSection, /^- oracle \(/m);
+		assert.doesNotMatch(enabledSection, /^Disabled roles:/m);
+		assert.deepEqual(sectionsEnabled, {});
 
 		const allowed = await host.fire("tool_call", {
 			toolName: "subagent",
@@ -6224,7 +6245,7 @@ test("PR #22 Ticket 05 (RB-9c): same-layer case-insensitive role key collision e
 
 test("PR #22 Ticket 05 (RB-9d & RB-10): disabled reviewer/security-reviewer prompt formatting and updated /delegation escape-hatch syntax", () => {
 	const escapeHatchPattern =
-		/\/delegation \[enforce\|warn\|off\|enable <role>\|disable <role>\|reset\|--json\]/;
+		/\/delegation \[enforce\|warn\|off\|direct\|enable <role>\|disable <role>\|reset\|--json\]/;
 
 	// Enabled coder section advertises full /delegation syntax
 	const defaultSection = formatDelegationSection(enforceConfig());

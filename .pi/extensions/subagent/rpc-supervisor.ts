@@ -7,9 +7,37 @@ import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { redactSecrets, isCanonicalExactId, sanitizeStructuredValue } from "../orchestrator/events.ts";
+import {
+	WORKER_POLICY_SYNC_PREFIX,
+	buildUnavailableWorkerPolicyRejection,
+	parseWorkerPolicySyncTitle,
+	serializeWorkerPolicySyncResponse,
+	validateWorkerPolicySyncRequest,
+	workerPolicyRejection,
+	type WorkerPolicyDecision,
+	type WorkerPolicySyncHandler,
+} from "../orchestrator/events.ts";
 import type { ChildActivitySummary, ChildPassedCommandSummary } from "../orchestrator/events.ts";
 import { extractNonZeroSkippedTestCount, extractTextFromContent } from "../orchestrator/skipped-tests.ts";
-import type { RunUsage } from "./usage.ts";
+import type { ExternalMutationEvidence, RunFailureMetadata } from "./recovery.ts";
+import { createUsageAccumulator, sumUsage as addRunUsage, usageFromProvider, type RunUsage } from "./usage.ts";
+import {
+	WORKER_AUTHORIZATION_OPTIONS,
+	WORKER_AUTHORIZATION_PREFIX,
+	bindRequestToLaunch,
+	createExactWorkerGrant,
+	formatWorkerAuthorizationPrompt,
+	normalizeWorkerLaunchRecord,
+	parseWorkerAuthorizationTitle,
+	serializeWorkerAuthorizationResponse,
+	validateExactWorkerGrant,
+	validateWorkerAuthorizationRequest,
+	type WorkerAuthorizationDecision,
+	type WorkerAuthorizationHandler,
+	type WorkerAuthorizationResponse,
+	type WorkerLaunchRecord,
+} from "./worker-authorization.ts";
 
 export type SubagentActivityPhase = "starting" | "active" | "waiting" | "done";
 export type SubagentActivityScope = "agent" | "provider" | "streaming" | "tool";
@@ -79,6 +107,8 @@ export interface RpcSettledPayload {
 	usage?: RunUsage;
 	activitySummary?: ChildActivitySummary;
 	sessionFile?: string;
+	/** Trusted supervisor evidence for UCE-08 recovery classification. */
+	failure?: RunFailureMetadata;
 }
 
 export interface RpcWorkerUiHooks {
@@ -106,6 +136,16 @@ export interface RpcSupervisorOptions {
 	initialPrompt: string;
 	maxTurns?: number;
 	spawnRpc?: SpawnRpcFn;
+	/** Trusted parent launch identity for this worker; never derived from worker input. */
+	launchRecord?: WorkerLaunchRecord;
+	/**
+	 * Connected parent policy/UI authorization channel for worker grants.
+	 * Absence fails protected worker authorization closed without forwarding a
+	 * generic prompt (see worker-authorization.ts for parent integration notes).
+	 */
+	authorizeWorker?: WorkerAuthorizationHandler;
+	/** Connected parent policy channel for live worker policy version sync. */
+	syncWorkerPolicy?: WorkerPolicySyncHandler;
 	getCtx?: () => ExtensionContext | undefined;
 	isShuttingDown?: () => boolean;
 	uiHooks?: RpcWorkerUiHooks;
@@ -121,6 +161,8 @@ export interface RpcSupervisorOptions {
 		stderrTail: string;
 		usage?: RunUsage;
 		activitySummary?: ChildActivitySummary;
+		/** Trusted supervisor evidence for UCE-08 recovery classification. */
+		failure?: RunFailureMetadata;
 	}) => void | Promise<void>;
 }
 
@@ -645,15 +687,8 @@ async function diffGitSnapshots(
 }
 
 function addUsage(base: RunUsage | undefined, delta: RunUsage, totalTurns: number): RunUsage {
-	return {
-		input: (base?.input ?? 0) + delta.input,
-		output: (base?.output ?? 0) + delta.output,
-		cacheRead: (base?.cacheRead ?? 0) + delta.cacheRead,
-		cacheWrite: (base?.cacheWrite ?? 0) + delta.cacheWrite,
-		totalTokens: (base?.totalTokens ?? 0) + delta.totalTokens,
-		cost: (base?.cost ?? 0) + delta.cost,
-		turns: totalTurns,
-	};
+	// Both inputs came from usageFromProvider, so the result is defined.
+	return addRunUsage(base, delta, totalTurns)!;
 }
 
 function countTextLines(text: unknown): number {
@@ -717,7 +752,7 @@ export function createChildActivityTracker(now: () => number = Date.now, cwd?: s
 				const outputText = extractToolResultText(event.result);
 				const skippedCount = outputText ? extractNonZeroSkippedTestCount(outputText) : null;
 				passedCommands.push({
-					command: rawCommand.slice(0, MAX_PASSED_COMMAND_CHARS),
+					command: redactSecrets(rawCommand).slice(0, MAX_PASSED_COMMAND_CHARS),
 					at: completedAt,
 					...(skippedCount !== null ? { skippedCount } : {}),
 				});
@@ -810,23 +845,8 @@ function extractToolResultText(result: unknown): string {
 	return extractTextFromContent(result.content);
 }
 
-function toUsageNumber(value: unknown): number {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
-}
-
 function parseRpcUsage(raw: unknown, turns: number): RunUsage | undefined {
-	if (!isRecord(raw)) return undefined;
-	const costObj = isRecord(raw.cost) ? raw.cost : undefined;
-	const cost = costObj ? toUsageNumber(costObj.total) : toUsageNumber(raw.cost);
-	return {
-		input: toUsageNumber(raw.input),
-		output: toUsageNumber(raw.output),
-		cacheRead: toUsageNumber(raw.cacheRead),
-		cacheWrite: toUsageNumber(raw.cacheWrite),
-		totalTokens: toUsageNumber(raw.totalTokens),
-		cost,
-		turns,
-	};
+	return usageFromProvider(raw, turns);
 }
 
 function extractToolScope(args: unknown): string | undefined {
@@ -834,7 +854,7 @@ function extractToolScope(args: unknown): string | undefined {
 	for (const key of ["path", "command", "query", "pattern"]) {
 		const value = args[key];
 		if (typeof value === "string" && value.trim()) {
-			return value.trim().slice(0, 120);
+			return redactSecrets(value.trim()).slice(0, 120);
 		}
 	}
 	return undefined;
@@ -880,14 +900,63 @@ export function clampUiPromptText(
 
 export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 	const spawnFn = options.spawnRpc ?? defaultSpawnRpc;
+	let trustedLaunch: WorkerLaunchRecord | undefined;
+	let launchRecordFailure: string | undefined;
+	const forwardedOnceGrantIds = new Set<string>();
+	let promptAccepted = false;
+	let sawToolExecution = false;
+	let externalMutation: ExternalMutationEvidence | undefined;
+	let policyRejection: RunFailureMetadata["policyRejection"];
+	let authorizationDenied = false;
+	const isExternalMutationTool = (toolName: string | undefined): boolean => {
+		const normalized = toolName?.trim().toLowerCase() ?? "";
+		return (
+			normalized === "jira_add_comment" ||
+			normalized === "jira_transition_issue" ||
+			normalized === "jira_create_issue" ||
+			normalized === "jira_update_issue" ||
+			normalized.startsWith("mcp__")
+		);
+	};
+	const integrationForTool = (toolName: string | undefined): string | undefined => {
+		const normalized = toolName?.trim().toLowerCase() ?? "";
+		if (normalized.startsWith("jira_")) return "jira";
+		if (normalized.startsWith("mcp__")) {
+			const server = normalized.split("__")[1];
+			if (server) return `mcp:${server === "chrome_devtools" ? "chrome-devtools" : server}`;
+		}
+		return "local";
+	};
+	const failureMetadata = (overrides: Partial<RunFailureMetadata> = {}): RunFailureMetadata => ({
+		phase: promptAccepted ? "running" : "startup",
+		sawToolExecution,
+		...(externalMutation ? { externalMutation: { ...externalMutation } } : {}),
+		...(policyRejection !== undefined ? { policyRejection } : {}),
+		...(authorizationDenied ? { authorizationDenied: true } : {}),
+		...overrides,
+	});
+	if (options.launchRecord !== undefined) {
+		try {
+			trustedLaunch = normalizeWorkerLaunchRecord(options.launchRecord);
+		} catch (error) {
+			launchRecordFailure = error instanceof Error ? error.message : String(error);
+		}
+	}
 	const spawnedDetached = process.platform !== "win32" && spawnFn === defaultSpawnRpc;
 	const streamPath = path.join(options.runDir, STREAM_FILE_NAME);
-	const child = spawnFn({
-		command: options.command,
-		args: options.args,
-		cwd: options.cwd,
-		env: options.env,
-	});
+	let child: RpcChildProcess;
+	try {
+		child = spawnFn({
+			command: options.command,
+			args: options.args,
+			cwd: options.cwd,
+			env: options.env,
+		});
+	} catch (error) {
+		const wrapped = error instanceof Error ? error : new Error(String(error));
+		(wrapped as Error & { workerLaunchUnavailable?: boolean }).workerLaunchUnavailable = true;
+		throw wrapped;
+	}
 	child.stdin?.on("error", () => {
 		/* ignore EPIPE on fast-exiting child */
 	});
@@ -898,13 +967,21 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 	let settled = false;
 	let cancelled = false;
 	let interruptPending = false;
+	let interruptSettlement: Promise<void> = Promise.resolve();
 	let turns = 0;
 	let maxTurnsExceeded = false;
 	let phase: SubagentActivityPhase = "starting";
 	let activeToolName: string | undefined;
 	let activeScope: string | undefined;
+	const assistantUsageContributions: Array<{ raw: unknown; label: string }> = [];
 	let completedUsage: RunUsage | undefined;
 	let latestUsage: RunUsage | undefined;
+	const nestedUsageContributions = new Map<
+		string,
+		{ parentCallId: string; raw: unknown; label: string; missingObservation: boolean }
+	>();
+	const nestedAggregateCallIds = new Set<string>();
+	let anonymousNestedUsageSeq = 0;
 	let sessionFile: string | undefined;
 	let sessionId: string | undefined;
 	let lastAssistant: Record<string, unknown> | undefined;
@@ -956,9 +1033,66 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		const ts = Date.now();
 		const seq = ++streamSeq;
 		const stamped = { ts, seq, ...record };
-		options.onStreamEvent?.({ runId: options.runId, ts, seq, record: stamped });
-		pendingStreamLines.push(`${JSON.stringify(stamped)}\n`);
+		const sanitized = sanitizeStructuredValue(stamped);
+		const safeRecord = isRecord(sanitized) ? sanitized : { ts, seq };
+		options.onStreamEvent?.({ runId: options.runId, ts, seq, record: safeRecord });
+		pendingStreamLines.push(`${JSON.stringify(safeRecord)}\n`);
 		void scheduleStreamDrain();
+	};
+
+	const recomputeCompletedUsage = (): void => {
+		const accumulator = createUsageAccumulator();
+		for (const contribution of assistantUsageContributions) {
+			accumulator.add(contribution.raw, false, contribution.label);
+		}
+		for (const contribution of nestedUsageContributions.values()) {
+			accumulator.add(contribution.raw, false, contribution.label);
+			if (contribution.missingObservation && isRecord(contribution.raw)) {
+				// Keep a replayed missing observation as a diagnostic without
+				// replacing the known usage already associated with this identity.
+				accumulator.add(undefined, false, contribution.label);
+			}
+		}
+		completedUsage = accumulator.sawUsage || accumulator.hasWarnings ? accumulator.finish() : undefined;
+		if (completedUsage) completedUsage.turns = turns;
+		latestUsage = completedUsage ? { ...completedUsage } : undefined;
+	};
+
+	const recordNestedUsage = (
+		raw: unknown,
+		key?: unknown,
+		parentToolCallId?: unknown,
+		aggregate = false,
+		label = "provider usage",
+		includeMissing = false,
+	): void => {
+		if (!includeMissing && !isRecord(raw)) return;
+		const suppliedKey = typeof key === "string" && key.length > 0 ? key : undefined;
+		const suppliedParent = typeof parentToolCallId === "string" && parentToolCallId.length > 0
+			? parentToolCallId
+			: suppliedKey;
+		const parentCallId = suppliedParent ?? `anonymous-${++anonymousNestedUsageSeq}`;
+		const contributionKey = suppliedKey ?? `anonymous-${anonymousNestedUsageSeq}`;
+		if (!aggregate && nestedAggregateCallIds.has(parentCallId)) return;
+		if (aggregate && suppliedKey) {
+			// A top-level toolResult contains the sum of all nested calls beneath
+			// it. Replace their live estimates with that aggregate; adding both
+			// would bill the same nested model work twice.
+			for (const [candidateKey, contribution] of nestedUsageContributions) {
+				if (contribution.parentCallId === suppliedKey) nestedUsageContributions.delete(candidateKey);
+			}
+			nestedAggregateCallIds.add(suppliedKey);
+		}
+		const previous = nestedUsageContributions.get(contributionKey);
+		const missingObservation = includeMissing && !isRecord(raw);
+		nestedUsageContributions.set(contributionKey, {
+			parentCallId,
+			raw: missingObservation && previous && isRecord(previous.raw) ? previous.raw : raw,
+			label,
+			missingObservation: Boolean(previous?.missingObservation || missingObservation),
+		});
+		recomputeCompletedUsage();
+		notifySnapshot();
 	};
 
 	const buildActivitySummary = (): ChildActivitySummary | undefined => activityTracker.getSummary();
@@ -1141,10 +1275,270 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		armKillGraceTimer();
 	};
 
+	const writeWorkerAuthorizationResponse = (id: string, response: WorkerAuthorizationResponse): void => {
+		if (!id) return;
+		authorizationDenied = response.allowed !== true;
+		writeStdin({ type: "extension_ui_response", id, value: serializeWorkerAuthorizationResponse(response) });
+	};
+
+	const writeWorkerPolicySyncResponse = (id: string, response: WorkerPolicyDecision): void => {
+		if (!id) return;
+		policyRejection = response.ok === true ? undefined : response.rejection;
+		writeStdin({ type: "extension_ui_response", id, value: serializeWorkerPolicySyncResponse(response) });
+	};
+
+	const denyWorkerAuthorization = (id: string, reason: string): void => {
+		writeWorkerAuthorizationResponse(id, {
+			allowed: false,
+			reason: redactSecrets(reason).slice(0, 512),
+		});
+	};
+
+	const handleProtectedWorkerAuthorization = async (
+		id: string,
+		method: string,
+		rawTitle: string,
+	): Promise<void> => {
+		if (method !== "select") {
+			denyWorkerAuthorization(id, "Worker authorization channel rejected an unsupported request method.");
+			return;
+		}
+		if (cancelled || (options.isShuttingDown?.() ?? false)) {
+			denyWorkerAuthorization(id, "Worker authorization channel unavailable: connection closed.");
+			return;
+		}
+		if (!trustedLaunch) {
+			denyWorkerAuthorization(
+				id,
+				launchRecordFailure
+					? "Worker authorization channel unavailable: trusted launch record is invalid."
+					: "Worker authorization channel unavailable: no trusted launch record is connected.",
+			);
+			return;
+		}
+		if (typeof options.authorizeWorker !== "function") {
+			denyWorkerAuthorization(
+				id,
+				"Worker authorization channel unavailable: no parent authorization channel is connected.",
+			);
+			return;
+		}
+		const parsed = parseWorkerAuthorizationTitle(rawTitle);
+		if (!parsed.ok) {
+			denyWorkerAuthorization(id, `Worker authorization request rejected: ${parsed.reason}`);
+			return;
+		}
+		const validation = validateWorkerAuthorizationRequest(parsed.request, trustedLaunch);
+		if (!validation.ok || !validation.request || !validation.requestedCapabilities) {
+			denyWorkerAuthorization(id, `Worker grant denied: ${validation.reason ?? "scope validation failed"}.`);
+			return;
+		}
+		const request = bindRequestToLaunch(validation.request, trustedLaunch);
+		const requestedCapabilities = validation.requestedCapabilities;
+		const prompt = formatWorkerAuthorizationPrompt(request, trustedLaunch, requestedCapabilities);
+		let decision: WorkerAuthorizationDecision;
+		try {
+			decision = await options.authorizeWorker(
+				{
+					request,
+					launch: trustedLaunch,
+					requestedCapabilities,
+					prompt,
+					options: [...WORKER_AUTHORIZATION_OPTIONS],
+				},
+				options.getCtx?.(),
+			);
+		} catch {
+			denyWorkerAuthorization(id, "Worker grant denied: parent authorization channel failed closed.");
+			return;
+		}
+		if (!decision || typeof decision !== "object" || decision.allowed !== true) {
+			const reason =
+				decision && typeof decision === "object" && typeof decision.reason === "string"
+					? decision.reason
+					: "Worker grant denied by parent authorization channel.";
+			denyWorkerAuthorization(id, reason);
+			return;
+		}
+		const duration = decision.duration;
+		if (duration !== "once" && duration !== "session") {
+			denyWorkerAuthorization(id, "Worker grant denied: missing exact approval duration.");
+			return;
+		}
+		let ruleId: string | undefined;
+		if (decision.ruleId !== undefined) {
+			if (!isCanonicalExactId(decision.ruleId)) {
+				denyWorkerAuthorization(id, "Worker grant denied: approval rule ID is not canonical.");
+				return;
+			}
+			ruleId = decision.ruleId;
+		}
+		let grant;
+		if (decision.grant !== undefined) {
+			const checked = validateExactWorkerGrant(
+				decision.grant,
+				request,
+				trustedLaunch,
+				requestedCapabilities,
+				duration,
+			);
+			if (!checked.ok) {
+				denyWorkerAuthorization(id, `Worker grant denied: ${checked.reason}`);
+				return;
+			}
+			grant = checked.grant;
+		} else {
+			if (decision.grantId !== undefined && !isCanonicalExactId(decision.grantId)) {
+				denyWorkerAuthorization(id, "Worker grant denied: grant ID is not canonical.");
+				return;
+			}
+			grant = createExactWorkerGrant(
+				request,
+				trustedLaunch,
+				requestedCapabilities,
+				duration,
+				decision.grantId,
+			);
+		}
+		if (grant.duration === "once") {
+			if (forwardedOnceGrantIds.has(grant.grantId)) {
+				denyWorkerAuthorization(id, "Worker grant denied: this once grant was already issued and consumed.");
+				return;
+			}
+			forwardedOnceGrantIds.add(grant.grantId);
+		}
+		writeWorkerAuthorizationResponse(id, {
+			allowed: true,
+			duration,
+			grant,
+			...(ruleId ? { ruleId } : {}),
+		});
+	};
+
+	const handleProtectedWorkerPolicySync = async (
+		id: string,
+		method: string,
+		rawTitle: string,
+	): Promise<void> => {
+		if (method !== "select") {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: workerPolicyRejection(
+					"worker-policy-invalid",
+					"Worker policy sync rejected an unsupported request method.",
+				),
+			});
+			return;
+		}
+		if (cancelled || (options.isShuttingDown?.() ?? false)) {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: buildUnavailableWorkerPolicyRejection(),
+			});
+			return;
+		}
+		if (!trustedLaunch) {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: workerPolicyRejection(
+					"worker-policy-unavailable",
+					launchRecordFailure
+						? "Worker policy channel unavailable: trusted launch record is invalid; relaunch before retrying capability execution."
+						: "Worker policy channel unavailable: no trusted launch record is connected; relaunch before retrying capability execution.",
+				),
+			});
+			return;
+		}
+		if (typeof options.syncWorkerPolicy !== "function") {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: buildUnavailableWorkerPolicyRejection(),
+			});
+			return;
+		}
+		const parsed = parseWorkerPolicySyncTitle(rawTitle);
+		if (!parsed.ok) {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: workerPolicyRejection(
+					"worker-policy-invalid",
+					`Worker policy sync request rejected: ${redactSecrets(parsed.reason)}.`,
+				),
+			});
+			return;
+		}
+		const validation = validateWorkerPolicySyncRequest(parsed.request, trustedLaunch);
+		if (!validation.ok) {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: workerPolicyRejection(
+					"worker-policy-invalid",
+					`Worker policy sync request rejected: ${validation.reason}. Reconnect the worker to its trusted parent policy channel.`,
+				),
+			});
+			return;
+		}
+		let decision: WorkerPolicyDecision;
+		try {
+			decision = await options.syncWorkerPolicy(
+				{ request: validation.request, launch: trustedLaunch },
+				options.getCtx?.(),
+			);
+		} catch {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: buildUnavailableWorkerPolicyRejection(),
+			});
+			return;
+		}
+		if (!decision || typeof decision !== "object" || typeof decision.ok !== "boolean") {
+			writeWorkerPolicySyncResponse(id, {
+				ok: false,
+				rejection: workerPolicyRejection(
+					"worker-policy-invalid",
+					"Worker policy sync received a malformed parent decision; resynchronize with a valid update.",
+				),
+			});
+			return;
+		}
+		if (
+			decision.ok &&
+			decision.update &&
+			(decision.update.mode === "auto" ||
+				decision.update.mode === "plan" ||
+				decision.update.mode === "implement" ||
+				decision.update.mode === "review")
+		) {
+			const nextModeSource =
+				decision.update.modeSource === "explicit" ||
+				decision.update.modeSource === "inferred" ||
+				decision.update.modeSource === "none"
+					? decision.update.modeSource
+					: trustedLaunch.modeSource;
+			trustedLaunch = {
+				...trustedLaunch,
+				mode: decision.update.mode,
+				...(nextModeSource !== undefined ? { modeSource: nextModeSource } : {}),
+			};
+		}
+		writeWorkerPolicySyncResponse(id, decision);
+	};
+
 	const handleUiRequest = async (record: Record<string, unknown>): Promise<void> => {
 		const id = typeof record.id === "string" ? record.id : "";
 		const method = typeof record.method === "string" ? record.method : "";
 		if (!method) return;
+		const rawTitle = typeof record.title === "string" ? record.title : "";
+		if (rawTitle.startsWith(WORKER_AUTHORIZATION_PREFIX)) {
+			if (!id) return;
+			await handleProtectedWorkerAuthorization(id, method, rawTitle);
+			return;
+		}
+		if (rawTitle.startsWith(WORKER_POLICY_SYNC_PREFIX)) {
+			if (!id) return;
+			await handleProtectedWorkerPolicySync(id, method, rawTitle);
+			return;
+		}
 
 		const ctx = options.getCtx?.();
 		const hasUI = Boolean(ctx?.hasUI && ctx.ui) && !cancelled && !(options.isShuttingDown?.() ?? false);
@@ -1323,19 +1717,46 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 			const message = isRecord(record.message) ? record.message : undefined;
 			if (message && message.role === "assistant") {
 				lastAssistant = message;
-				const parsedUsage = parseRpcUsage(message.usage, turns);
-				if (parsedUsage) {
-					completedUsage = addUsage(completedUsage, parsedUsage, turns);
-					latestUsage = { ...completedUsage };
-				}
+				assistantUsageContributions.push({ raw: message.usage, label: "assistant usage" });
+				recomputeCompletedUsage();
+			} else if (message?.role === "toolResult") {
+				recordNestedUsage(
+					message.usage,
+					message.toolCallId ?? record.toolCallId,
+					message.toolCallId ?? record.toolCallId,
+					true,
+				);
 			}
 			notifySnapshot();
 			return;
 		}
 
+		if (type === "usage" && record.kind === "advisor") {
+			const advisorId = record.id ?? record.usageId;
+			recordNestedUsage(
+				record.usage,
+				typeof advisorId === "string" && advisorId ? `advisor:${advisorId}` : undefined,
+				undefined,
+				false,
+				"advisor usage",
+				true,
+			);
+			return;
+		}
+
 		if (type === "tool_execution_start") {
 			phase = "active";
+			sawToolExecution = true;
 			activeToolName = typeof record.toolName === "string" ? record.toolName : undefined;
+			if (isExternalMutationTool(activeToolName)) {
+				externalMutation = {
+					...(activeToolName ? { toolId: activeToolName } : {}),
+					...(integrationForTool(activeToolName) ? { integrationId: integrationForTool(activeToolName) } : {}),
+					operation: typeof activeToolName === "string" && activeToolName.startsWith("jira_")
+						? "external:mutate"
+						: "external",
+				};
+			}
 			activeScope = extractToolScope(record.args);
 			activityTracker.onStart({
 				toolCallId: record.toolCallId,
@@ -1347,6 +1768,18 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		}
 
 		if (type === "tool_execution_end") {
+			const toolName = typeof record.toolName === "string" ? record.toolName : activeToolName;
+			if (isExternalMutationTool(toolName)) {
+				externalMutation = {
+					...(externalMutation ?? {}),
+					...(toolName ? { toolId: toolName } : {}),
+					...(integrationForTool(toolName) ? { integrationId: integrationForTool(toolName) } : {}),
+					operation: typeof toolName === "string" && toolName.startsWith("jira_") ? "external:mutate" : "external",
+					...(record.isError === true ? { failed: true } : { succeeded: true }),
+				};
+			}
+			const resultUsage = isRecord(record.result) ? record.result.usage : undefined;
+			recordNestedUsage(record.usage ?? resultUsage, record.toolCallId, record.parentToolCallId);
 			activityTracker.onEnd({
 				toolCallId: record.toolCallId,
 				toolName: record.toolName,
@@ -1390,13 +1823,15 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 				lastAssistant = undefined;
 				lastAgentError = undefined;
 				notifySnapshot();
-				void flushStreamWrites().then(() =>
-					options.onInterrupted?.({
-						stopReason,
-						usage: latestUsage,
-						activitySummary: buildActivitySummary(),
-					}),
-				);
+				interruptSettlement = flushStreamWrites()
+					.then(async () => {
+						await options.onInterrupted?.({
+							stopReason,
+							usage: latestUsage,
+							activitySummary: buildActivitySummary(),
+						});
+					})
+					.catch(() => undefined);
 				return;
 			}
 
@@ -1432,6 +1867,12 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 											: !lastAssistant
 												? "Subagent exited without an assistant response."
 												: "Subagent run failed."),
+									failure: failureMetadata({
+										phase: "settled",
+										...(stopReason ? { stopReason } : {}),
+										aborted,
+										...(maxTurnsExceeded ? { maxTurnsExceeded: true } : {}),
+									}),
 								}
 							: {}),
 						...(stopReason ? { stopReason } : {}),
@@ -1558,6 +1999,12 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 					stderrTail: stderrTail.trim(),
 					usage: latestUsage,
 					activitySummary,
+					failure: failureMetadata({
+						phase: promptAccepted ? "running" : "startup",
+						exitCode: code,
+						signal,
+						...(!promptAccepted && !sawToolExecution ? { launchError: true } : {}),
+					}),
 				}),
 			);
 		}
@@ -1575,6 +2022,13 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 					stderrTail: err.message,
 					usage: latestUsage,
 					activitySummary,
+					failure: failureMetadata({
+						phase: promptAccepted ? "running" : "startup",
+						launchError: true,
+						spawnError: true,
+						exitCode: null,
+						signal: null,
+					}),
 				}),
 			);
 		}
@@ -1601,6 +2055,9 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		if (!alive || settled || cancelled) return;
 		try {
 			const promptRes = await sendCommand({ type: "prompt", message: options.initialPrompt });
+			if (promptRes.success && !settled && !cancelled) {
+				promptAccepted = true;
+			}
 			if (!promptRes.success) {
 				if (!settled && !cancelled) {
 					settled = true;
@@ -1613,6 +2070,10 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 							usage: latestUsage,
 							...(activitySummary ? { activitySummary } : {}),
 							sessionFile,
+							failure: failureMetadata({
+								phase: promptAccepted ? "running" : "startup",
+								launchError: !promptAccepted && !sawToolExecution,
+							}),
 						}),
 					);
 					closeAndTerminate();
@@ -1645,6 +2106,10 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 						usage: latestUsage,
 						...(activitySummary ? { activitySummary } : {}),
 						sessionFile,
+						failure: failureMetadata({
+							phase: promptAccepted ? "running" : "startup",
+							launchError: !promptAccepted && !sawToolExecution,
+						}),
 					}),
 				);
 				closeAndTerminate();
@@ -1658,12 +2123,13 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 			return alive;
 		},
 		steer(message: string) {
-			return sendCommand({ type: "steer", message });
+			return interruptSettlement.then(() => sendCommand({ type: "steer", message }));
 		},
 		followUp(message: string) {
-			return sendCommand({ type: "follow_up", message });
+			return interruptSettlement.then(() => sendCommand({ type: "follow_up", message }));
 		},
-		prompt(message: string) {
+		async prompt(message: string) {
+			await interruptSettlement;
 			lastAssistant = undefined;
 			lastAgentError = undefined;
 			return sendCommand({ type: "prompt", message });
