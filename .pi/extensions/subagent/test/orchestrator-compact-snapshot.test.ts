@@ -557,6 +557,41 @@ test("session_before_compact ignores an explicit explore role when no compaction
 	}));
 });
 
+test("session_before_compact leaves compaction to pi when no model is configured", async () => {
+	await withTempAgentDir(() => withTempDir(async (cwd) => {
+		let findCalled = false;
+		const host = await startHost({
+			cwd,
+			modelRegistry: {
+				find: () => {
+					findCalled = true;
+					return { provider: "example", id: "fast-model" };
+				},
+				complete: async () => {
+					throw new Error("should not be called");
+				},
+			},
+		});
+		await host.fire("session_start", {});
+		const result = await host.fire("session_before_compact", {
+			type: "session_before_compact",
+			preparation: {
+				firstKeptEntryId: "entry-unconfigured",
+				messagesToSummarize: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }],
+				turnPrefixMessages: [],
+				isSplitTurn: false,
+				tokensBefore: 10000,
+			},
+			branchEntries: [],
+			reason: "manual",
+			willRetry: false,
+			signal: new AbortController().signal,
+		});
+		assert.equal(result, undefined);
+		assert.equal(findCalled, false, "no provider-specific fallback may be selected implicitly");
+	}));
+});
+
 test("session_before_compact returns undefined when the cheap model is missing or completion throws", async () => {
 	await withTempDir(async (cwd) => {
 		await writeAdvisorConfig(cwd);
