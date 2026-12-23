@@ -363,6 +363,7 @@ import {
 	createCapabilityRegistry,
 	createSkillRegistry,
 	ORCHESTRATION_EVENTS,
+	PARENT_TAKEOVER_MESSAGE_TYPE,
 	createLoopState,
 	createPolicySession,
 	createStructuralCatalog,
@@ -396,6 +397,7 @@ import {
 	type Capability,
 	type CapabilityRegistry,
 	type ChildActivitySummary,
+	type ParentTakeoverCompletionPayload,
 	type ContextDeltaEmitter,
 	type ContextDeltaInput,
 	type ExecutionModeInfo,
@@ -403,9 +405,11 @@ import {
 	type RoleEnabledCheckPayload,
 	type RoleEnabledCheckResult,
 	type SkillDescriptor,
+	type SkillEligibility,
 	type SkillRegistry,
 	type SkillSelectionContext,
 	type SkillSelectionResult,
+	type SkillTrigger,
 	type StructuralCatalog,
 	type StructuralCatalogInput,
 	type SubagentDispatchPayload,
@@ -482,7 +486,6 @@ const HANDOFF_MODES = ["standalone", "lineage", "fork"] as const;
 const EXTENSION_PATH = fileURLToPath(import.meta.url);
 const RESULT_MESSAGE_TYPE = "subagent-result";
 const REVIEW_RESULT_ENTRY_TYPE = "subagent-review-result";
-const PARENT_TAKEOVER_MESSAGE_TYPE = "subagent-parent-takeover";
 const PARENT_TAKEOVER_OPTIONS = ["Allow parent takeover", "Deny"] as const;
 
 type RunStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
@@ -966,6 +969,13 @@ function attachToSubagentAndExit(rawTarget: string): never {
 	process.exit(result.status ?? (result.signal ? 1 : 0));
 }
 
+/** Mark inheritance setup/provenance failures as nonretryable, not launch-unavailable. */
+function inheritanceError(message: string): Error {
+	const error = new Error(message);
+	Object.defineProperty(error, "workerNonRetryable", { value: true });
+	return error;
+}
+
 /** Record explicit user approval for the exact inheritance scope. */
 async function requireInheritanceJustification(
 	run: RunRecord,
@@ -976,15 +986,15 @@ async function requireInheritanceJustification(
 	if (run.inheritanceJustification) {
 		const existing = run.inheritanceJustification;
 		if (existing.recordedBy !== "user" || !existing.justificationId.trim() || !existing.reason.trim()) {
-			throw new Error("Inheritance justification must be non-empty and recorded by the user.");
+			throw inheritanceError("Inheritance justification must be non-empty and recorded by the user.");
 		}
 		for (const field of ["parentSessionId", "workerId", "runId", "taskId", "repoId"] as const) {
-			if (existing[field] !== launch[field]) throw new Error(`Inheritance justification scope mismatch: ${field}`);
+			if (existing[field] !== launch[field]) throw inheritanceError(`Inheritance justification scope mismatch: ${field}`);
 		}
 		return existing;
 	}
 	if (!ctx.hasUI || typeof ctx.ui?.confirm !== "function") {
-		throw new Error(`${mode} inheritance requires a structured justification recorded by the user through an interactive UI.`);
+		throw inheritanceError(`${mode} inheritance requires a structured justification recorded by the user through an interactive UI.`);
 	}
 	const approved = await ctx.ui.confirm(
 		"Approve worker transcript inheritance",
@@ -992,7 +1002,7 @@ async function requireInheritanceJustification(
 			"The complete standalone brief is still required. Transcript content never supplies grants or widens authority.",
 	);
 	if (!approved) {
-		throw new Error(`${mode} inheritance requires a structured justification recorded by the user.`);
+		throw inheritanceError(`${mode} inheritance requires a structured justification recorded by the user.`);
 	}
 	const justification: InheritanceJustification = {
 		justificationId: `justification:${randomUUID()}`,
@@ -1238,6 +1248,21 @@ function resolveExplicitSkillFile(entry: string, cwd: string): string | undefine
 	return name ? resolveSkillFileSync(name, cwd) : undefined;
 }
 
+/** Reviewed production trigger/eligibility metadata for canonical agent-loadable skills. */
+const PRODUCTION_SKILL_SELECTION: Readonly<
+	Record<string, { triggers: readonly SkillTrigger[]; eligibility: SkillEligibility }>
+> = {
+	tdd: { triggers: [{ on: "implementation", roles: ["coder"] }], eligibility: {} },
+	commit: { triggers: [{ on: "implementation", roles: ["coder"] }], eligibility: {} },
+	"prove-it-works": { triggers: [{ on: "implementation", roles: ["coder"] }], eligibility: {} },
+	"review-change": { triggers: [{ on: "review", roles: ["reviewer"] }], eligibility: {} },
+	interrogate: { triggers: [{ on: "review", roles: ["security-reviewer"] }], eligibility: {} },
+	"diagnosing-bugs": {
+		triggers: [{ on: "implementation", roles: ["coder"], modes: ["auto", "implement"] }],
+		eligibility: { modes: ["auto", "implement"], roles: ["coder"] },
+	},
+};
+
 /** Build descriptors only for actual files; explicit unknown IDs remain unknown to the selector. */
 function createDefaultWorkerSkillRegistry(
 	role: string | undefined,
@@ -1261,6 +1286,10 @@ function createDefaultWorkerSkillRegistry(
 		candidates.set(id, { file, mountPath });
 	};
 	for (const name of baseline) {
+		const file = resolveSkillFileSync(name, cwd);
+		if (file) add(name, file);
+	}
+	for (const name of Object.keys(PRODUCTION_SKILL_SELECTION)) {
 		const file = resolveSkillFileSync(name, cwd);
 		if (file) add(name, file);
 	}
@@ -1306,12 +1335,13 @@ function createDefaultWorkerSkillRegistry(
 		}
 		const invocation: SkillDescriptor["invocation"] =
 			userOnly.has(id.toLowerCase()) || actual.disableModelInvocation ? "user-only" : "agent-loadable";
+		const metadata = invocation === "agent-loadable" ? PRODUCTION_SKILL_SELECTION[id.toLowerCase()] : undefined;
 		registry.registerSkill({
 			id,
 			path: mountPath,
 			invocation,
-			triggers: [],
-			eligibility: {},
+			triggers: metadata?.triggers ?? [],
+			eligibility: metadata?.eligibility ?? {},
 			roleDefaultFor: role && baseline.includes(id) ? [role] : [],
 			body: "",
 		});
@@ -2414,7 +2444,11 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 				if (!authorizationContextMatchesLaunch(latestAuthorizationDecision.context, trustedLaunch)) {
 					return "Deny";
 				}
-				const request = buildWorkerAuthorizationRequest(latestAuthorizationDecision, trustedLaunch);
+				const baseRequest = buildWorkerAuthorizationRequest(latestAuthorizationDecision, trustedLaunch);
+				const request =
+					dialogOpts?.revalidationOnly === true
+						? { ...baseRequest, revalidationOnly: true as const }
+						: baseRequest;
 				const validation = validateWorkerAuthorizationRequest(request, trustedLaunch);
 				if (!validation.ok || !validation.requestedCapabilities) return "Deny";
 				if (typeof baseSelect !== "function") return "Deny";
@@ -3735,6 +3769,7 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 			parentSessionId,
 			operationId: target.operationId,
 			equivalenceKey: target.classification.equivalenceKey,
+			...(target.plan ? { planId: target.plan.id } : {}),
 		});
 		const tools = [...(run.tools ?? run.workerBrief?.grantedTools ?? [])];
 		return buildParentTakeoverRequest({
@@ -3821,8 +3856,9 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 				{ triggerTurn: true, deliverAs: "followUp" },
 			);
 			return {
-				executed: true,
-				output: "Parent takeover delivered with the original operation scope.",
+				executed: false,
+				delivered: true,
+				output: "Parent takeover delivered with the original operation scope; execution confirmation is pending.",
 			};
 		} catch (error) {
 			return {
@@ -3919,12 +3955,19 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 							at: Date.now(),
 							...(result.output ? { output: sanitizeRunText(result.output).slice(0, 1024) } : {}),
 						}
-					: {
-							status: "failed",
-							idempotencyKey: request.idempotencyKey,
-							at: Date.now(),
-							reason: sanitizeRunText(result?.error ?? "Parent takeover did not execute."),
-						};
+					: result && result.delivered === true
+						? {
+								status: "approved",
+								idempotencyKey: request.idempotencyKey,
+								at: Date.now(),
+								...(result.output ? { output: sanitizeRunText(result.output).slice(0, 1024) } : {}),
+							}
+						: {
+								status: "failed",
+								idempotencyKey: request.idempotencyKey,
+								at: Date.now(),
+								reason: sanitizeRunText(result?.error ?? "Parent takeover did not execute."),
+							};
 			setTakeoverState(target, finalState);
 			await persist();
 			refreshStatusWidget();
@@ -3935,6 +3978,35 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 		takeoverClaims.set(key, promise);
 		return promise;
 	};
+
+	subscribeOrchestrationEvent(pi, ORCHESTRATION_EVENTS.parentTakeoverCompleted, (payload: ParentTakeoverCompletionPayload) => {
+		if (!payload || typeof payload !== "object") return;
+		const currentParentSessionId = sessionContext?.sessionManager.getSessionId() ?? sessionId;
+		if (payload.parentSessionId !== currentParentSessionId) return;
+		for (const run of runs.values()) {
+			const current = run.recovery?.takeover;
+			if (!current || current.idempotencyKey !== payload.idempotencyKey) continue;
+			if (current.status === "executed" || current.status === "failed") continue;
+			const next: ParentTakeoverState = payload.executed
+				? {
+						status: "executed",
+						idempotencyKey: current.idempotencyKey,
+						at: Date.now(),
+						...(current.output ? { output: current.output } : {}),
+					}
+				: {
+						status: "failed",
+						idempotencyKey: current.idempotencyKey,
+						at: Date.now(),
+						reason: sanitizeRunText(payload.error ?? "Parent takeover did not execute inside the approved scope."),
+					};
+			const plan = run.planId ? plans.get(run.planId) : undefined;
+			const step = run.stepId ? plan?.steps.find((candidate) => candidate.id === run.stepId) : undefined;
+			setTakeoverState({ run, ...(plan ? { plan } : {}), ...(step ? { step } : {}) }, next);
+			void persist();
+			refreshStatusWidget();
+		}
+	});
 
 	const markRunFailedOnRecoverySetup = (run: RunRecord, message: string): void => {
 		run.status = "failed";
@@ -4815,12 +4887,20 @@ const installWidget = (): void => {
 								updatedAt: Date.now(),
 							};
 						}
-						await captureRunUsage(run);
+						// Enter interrupted synchronously before async usage capture so an
+						// interrupt confirmation or resume cannot race a late status write.
 						run.status = "interrupted";
 						run.interruptedAt = Date.now();
 						run.interrupts = (run.interrupts ?? 0) + 1;
 						run.interruptRequestedAt = undefined;
 						statusStates.delete(run.id);
+						try {
+							await captureRunUsage(run);
+						} catch (error) {
+							notifyOperationalWarning(
+								`Subagent usage capture degraded during interrupt: ${error instanceof Error ? error.message : String(error)}`,
+							);
+						}
 						await persist();
 						publishRunSettled(run);
 						notifyWaiters(run);
@@ -4860,12 +4940,21 @@ const installWidget = (): void => {
 					rpcHandles.delete(run.id);
 					await handle.cancel().catch(() => undefined);
 				}
+				const nonRetryable = Boolean(
+					error && typeof error === "object" && (error as { workerNonRetryable?: unknown }).workerNonRetryable === true,
+				);
 				const launchUnavailable =
 					Boolean(error && typeof error === "object" && (error as { workerLaunchUnavailable?: unknown }).workerLaunchUnavailable === true);
-				await markRunFailed(run, message, {
-					phase: "launch",
-					...(launchUnavailable ? { launchError: true, spawnError: true } : {}),
-				});
+				await markRunFailed(
+					run,
+					message,
+					nonRetryable
+						? { phase: "settled", authorizationDenied: true }
+						: {
+								phase: "launch",
+								...(launchUnavailable ? { launchError: true, spawnError: true } : {}),
+							},
+				);
 			}
 	};
 
@@ -5220,15 +5309,21 @@ const installWidget = (): void => {
 			await startRun(run);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
+			const nonRetryable = Boolean(
+				error && typeof error === "object" && (error as { workerNonRetryable?: unknown }).workerNonRetryable === true,
+			);
 			const launchUnavailable =
 				Boolean(error && typeof error === "object" && (error as { workerLaunchUnavailable?: unknown }).workerLaunchUnavailable === true);
+			const failureMessage = nonRetryable ? message : `Failed to launch step ${step.id}: ${message}`;
 			const classification = classifyWorkerFailure({
 				status: "failed",
-				error: `Failed to launch step ${step.id}: ${message}`,
-				failure: {
-					phase: "launch",
-					...(launchUnavailable ? { launchError: true, spawnError: true } : {}),
-				},
+				error: failureMessage,
+				failure: nonRetryable
+					? { phase: "settled", authorizationDenied: true }
+					: {
+							phase: "launch",
+							...(launchUnavailable ? { launchError: true, spawnError: true } : {}),
+						},
 			});
 			await persist();
 			await applyPlanAdvance(
@@ -5236,7 +5331,7 @@ const installWidget = (): void => {
 				failPlanStep(
 					plan,
 					step.id,
-					`Failed to launch step ${step.id}: ${message}`,
+					failureMessage,
 					Date.now(),
 					classification,
 				),

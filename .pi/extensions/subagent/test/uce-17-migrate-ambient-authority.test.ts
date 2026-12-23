@@ -436,7 +436,7 @@ test("UCE-17 historical override and skill-unlock entries grant no authority wit
 					data: { skill: "implement", at: 11 },
 				},
 			];
-			const host = await startParentHost(cwd, sessionFile, { branch });
+			const host = await startParentHost(cwd, sessionFile, { branch, confirm: async () => true });
 			const warnings = host.notifications.filter((entry) => entry.type === "warning").map((entry) => entry.message);
 			assert.ok(
 				warnings.some(
@@ -859,4 +859,34 @@ test("UCE-17 disconnected worker policy channel pauses capability execution and 
 		assert.equal(recovered, undefined, "valid policy update clears the pause");
 		await worker.fire("session_shutdown", {});
 	});
+});
+
+test("PR8 R20 migration report uses the effective parent configuration accessor", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "pr8-r20-migration-"));
+	const cwd = path.join(root, "repo");
+	const agentDir = path.join(root, "agent");
+	try {
+		await mkdir(cwd, { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir, PI_ALLOW_CAPABILITIES: undefined }, async () => {
+			const policy = createPolicySession({
+				actor: "parent",
+				getAllowCapabilitiesEnv: () => "git:push",
+			});
+			policy.reconstruct({
+				cwd,
+				sessionManager: {
+					getSessionId: () => "session:pr8-r20",
+					getSessionFile: () => path.join(agentDir, "session.jsonl"),
+					getBranch: () => [],
+				},
+			} as never);
+			const report = await policy.permissionsCommand("migration", { hasUI: false, ui: {} } as never);
+			assert.match(report, /Parent environment PI_ALLOW_CAPABILITIES: present/);
+			assert.match(report, /exact capability "git:push"/);
+			assert.doesNotMatch(report, /PI_ALLOW_CAPABILITIES: absent/);
+		});
+	} finally {
+		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
 });

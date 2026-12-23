@@ -29,6 +29,7 @@ import {
 	type WorkerLaunchRecord,
 } from "../../orchestrator/events.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
+import webSearchExtension from "../../web-search.ts";
 import { createSubagentExtension } from "../index.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
 import { withEnv } from "./helpers.ts";
@@ -790,4 +791,70 @@ test("UCE-14 public builder is exported through the documented events boundary a
 	assert.equal(result.published, true);
 	runtime.flush();
 	assert.deepEqual(readDeltaIds(host), ["delta:uce14:grant"]);
+});
+
+test("PR8 R12 late session_start tool registration is present before the first model start", async () => {
+	const host = createFakeHost({ sessionId: "pr8-r12-manifest", cwd: process.cwd(), hasUI: true, trusted: true });
+	Object.assign(host.pi, {
+		getAllTools: () => [...host.tools.values()].map((tool) => ({ name: tool.name, description: tool.description ?? "", parameters: tool.parameters })),
+		getActiveTools: () => [...host.tools.keys()],
+		setActiveTools: () => undefined,
+		getMcpServers: () => [],
+		getFlag: () => undefined,
+		getThinkingLevel: () => "medium",
+		registerMessageRenderer: () => undefined,
+		registerEntryRenderer: () => undefined,
+	});
+	orchestratorExtension(host.pi, { role: "parent" });
+	webSearchExtension(host.pi);
+	await host.fire("session_start", {});
+	const selected = { selectedTools: [...host.tools.keys()], hiddenTools: [] };
+	await host.fire("before_agent_start", {
+		type: "before_agent_start",
+		messageType: "user",
+		prompt: "hello",
+		systemPrompt: "",
+		systemPromptOptions: selected,
+	});
+	assert.ok(host.tools.has("web_search"), "web_search registered by the later extension");
+	assert.ok(host.tools.has("web_fetch"), "web_fetch registered by the later extension");
+	assert.equal(selected.selectedTools.includes("web_search"), true);
+	assert.equal(selected.selectedTools.includes("web_fetch"), true);
+});
+
+test("PR8 R13 structurally unavailable tools are hidden from the model-facing catalog", async () => {
+	const disabledTool = "mcp__playwright__browser_click";
+	const all = [
+		{ name: "read", description: "read", parameters: { type: "object", properties: {} } },
+		{ name: "bash", description: "bash", parameters: { type: "object", properties: {} } },
+		{ name: disabledTool, description: "disabled playwright click", parameters: { type: "object", properties: {} } },
+	];
+	const host = createFakeHost({ sessionId: "pr8-r13-filter", cwd: process.cwd(), hasUI: true, trusted: true });
+	Object.assign(host.pi, {
+		getAllTools: () => all,
+		getActiveTools: () => all.map((tool) => tool.name),
+		setActiveTools: () => undefined,
+		getMcpServers: () => [{ name: "playwright", config: { enabled: false } }],
+		getFlag: () => undefined,
+		getThinkingLevel: () => "medium",
+		registerMessageRenderer: () => undefined,
+		registerEntryRenderer: () => undefined,
+	});
+	host.ctx.ui.notify = () => undefined;
+	orchestratorExtension(host.pi, { role: "parent" });
+	await host.fire("session_start", {});
+	const selected = { selectedTools: all.map((tool) => tool.name), hiddenTools: [] };
+	await host.fire("before_agent_start", {
+		type: "before_agent_start",
+		messageType: "user",
+		prompt: "hello",
+		systemPrompt: "",
+		systemPromptOptions: selected,
+	});
+	assert.equal(selected.selectedTools.includes(disabledTool), false, "disabled integration tool is absent from model tools");
+	assert.equal(selected.selectedTools.includes("read"), true);
+	assert.equal(selected.selectedTools.includes("bash"), true);
+	const runtimeBlocked = await productToolHook(host, { toolName: disabledTool, toolCallId: "call:pr8-r13", input: {} });
+	assert.equal((runtimeBlocked as { block?: boolean } | undefined)?.block, true);
+	assert.match((runtimeBlocked as { reason?: string } | undefined)?.reason ?? "", /integration-unavailable|integration-disabled/);
 });

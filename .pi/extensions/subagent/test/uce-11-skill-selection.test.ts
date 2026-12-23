@@ -207,6 +207,18 @@ test("UCE-11 production mounting uses typed eligibility and mounts only selected
 	});
 });
 
+test("PR8 R17 production registry populates triggers and auto-selects eligible coder skill", async () => {
+	await withHarness({}, async (harness) => {
+		const started = await harness.call("subagent", {
+			task: "diagnose and implement the bug",
+			role: "coder",
+		});
+		const run = started.details as RunRecord;
+		assert.deepEqual(run.eligibleSkills, ["commit", "diagnosing-bugs", "prove-it-works", "tdd"]);
+		assert.equal(run.workerBrief?.eligibleSkills.includes("diagnosing-bugs"), true);
+	});
+});
+
 test("UCE-11 production references reject role, mode, and user-only ineligibility before spawn", async () => {
 	const { cwd, extensionDeps } = productionSkillFixture();
 	await withHarness({ cwd, extensionDeps }, async (harness) => {

@@ -967,6 +967,7 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 	let settled = false;
 	let cancelled = false;
 	let interruptPending = false;
+	let interruptSettlement: Promise<void> = Promise.resolve();
 	let turns = 0;
 	let maxTurnsExceeded = false;
 	let phase: SubagentActivityPhase = "starting";
@@ -1822,13 +1823,15 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 				lastAssistant = undefined;
 				lastAgentError = undefined;
 				notifySnapshot();
-				void flushStreamWrites().then(() =>
-					options.onInterrupted?.({
-						stopReason,
-						usage: latestUsage,
-						activitySummary: buildActivitySummary(),
-					}),
-				);
+				interruptSettlement = flushStreamWrites()
+					.then(async () => {
+						await options.onInterrupted?.({
+							stopReason,
+							usage: latestUsage,
+							activitySummary: buildActivitySummary(),
+						});
+					})
+					.catch(() => undefined);
 				return;
 			}
 
@@ -2120,12 +2123,13 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 			return alive;
 		},
 		steer(message: string) {
-			return sendCommand({ type: "steer", message });
+			return interruptSettlement.then(() => sendCommand({ type: "steer", message }));
 		},
 		followUp(message: string) {
-			return sendCommand({ type: "follow_up", message });
+			return interruptSettlement.then(() => sendCommand({ type: "follow_up", message }));
 		},
-		prompt(message: string) {
+		async prompt(message: string) {
+			await interruptSettlement;
 			lastAssistant = undefined;
 			lastAgentError = undefined;
 			return sendCommand({ type: "prompt", message });

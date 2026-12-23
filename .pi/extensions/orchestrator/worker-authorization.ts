@@ -87,6 +87,8 @@ export interface WorkerAuthorizationRequest {
 	invocationScopeKey: ExactId;
 	/** Fresh per-prompt binding; a replayed response from another request must not validate. */
 	requestNonce?: ExactId;
+	/** Parent-side check of an existing session grant without prompting for new authority. */
+	revalidationOnly?: true;
 	policyFingerprint: ExactId;
 	policyVersion: number;
 	context: WorkerAuthorizationContextSnapshot;
@@ -431,6 +433,9 @@ export function parseWorkerAuthorizationRequest(rawPayload: unknown): ParsedWork
 	if (payload.requestNonce !== undefined && !isCanonicalExactId(payload.requestNonce)) {
 		return { ok: false, reason: "Worker authorization requestNonce must be a canonical exact ID." };
 	}
+	if (payload.revalidationOnly !== undefined && payload.revalidationOnly !== true) {
+		return { ok: false, reason: "Worker authorization revalidationOnly must be true when present." };
+	}
 	const context = parseContextSnapshot(payload.context);
 	if (!context) return { ok: false, reason: "Worker authorization context is missing exact run/task/repo binding." };
 	let capabilities: ExactId[];
@@ -452,6 +457,7 @@ export function parseWorkerAuthorizationRequest(rawPayload: unknown): ParsedWork
 			...(payload.requestNonce !== undefined
 				? { requestNonce: payload.requestNonce as string }
 				: {}),
+			...(payload.revalidationOnly === true ? { revalidationOnly: true as const } : {}),
 			policyFingerprint: payload.policyFingerprint as string,
 			policyVersion: payload.policyVersion as number,
 			context,

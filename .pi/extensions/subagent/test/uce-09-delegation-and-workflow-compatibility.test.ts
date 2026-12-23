@@ -40,6 +40,7 @@ async function fireToolCall(host: FakeHost, payload: Record<string, unknown>): P
 }
 
 async function startPrompt(host: FakeHost, prompt: string): Promise<void> {
+	await host.fire("input", { text: prompt, source: "interactive" });
 	await host.fire("before_agent_start", {
 		type: "before_agent_start",
 		messageType: "user",
@@ -492,6 +493,16 @@ test("UCE-09 /delegation direct safely arms the next single turn without persist
 			};
 			assert.equal(armed.directNextTurn, true, "armed direct state is observable through /delegation --json");
 
+			await host.fire("input", { text: "extension generated prompt", source: "extension" });
+			await host.fire("before_agent_start", {
+				type: "before_agent_start",
+				messageType: "user",
+				prompt: "extension generated prompt",
+				systemPrompt: "base system prompt",
+				systemPromptOptions: { sections: {} },
+			});
+			assert.equal(lastDirectBypass(host), false, "extension prompt cannot consume the user direct bypass");
+
 			await startPrompt(host, "Implement the next turn without a prefix");
 			assert.equal(lastDirectBypass(host), true, "/delegation direct applies to the next turn");
 			const capped = await fireToolCall(host, {
@@ -641,6 +652,7 @@ test("UCE-09 Q6 commands, user skills, worklog, and cost status remain available
 					"/review dispatches a reviewer run",
 				);
 
+				host.ctx.ui.confirm = async () => true;
 				const invoked = await host.fire("input", {
 					text: "/skill:to-spec verify workflow fixture",
 					source: "interactive",

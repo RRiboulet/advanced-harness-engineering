@@ -30,9 +30,10 @@ async function startParent(cwd: string, branch: Record<string, unknown>[] = []):
 		sessionFile: path.join(cwd, "session.jsonl"),
 		cwd,
 		branch,
-		hasUI: false,
+		hasUI: true,
 		trusted: true,
 	});
+	host.ctx.ui.confirm = async () => true;
 	const append = host.pi.appendEntry.bind(host.pi);
 	host.pi.appendEntry = (customType: string, data?: unknown) => {
 		append(customType, data);
@@ -184,7 +185,7 @@ test("UCE-12 actual user hook keeps one named workflow active across turns and c
 				input: { command: "git push origin main" },
 			});
 			assert.equal((push as { block?: unknown } | undefined)?.block, true);
-			assert.match((push as { reason?: string } | undefined)?.reason ?? "", /approval-required/);
+			assert.match((push as { reason?: string } | undefined)?.reason ?? "", /approval-(?:required|denied)/);
 
 			const completed = await host.fire("input", {
 				text: `/skill-workflow complete to-spec ${workflowId}`,
@@ -321,6 +322,75 @@ test("UCE-12 restart and cross-workflow replay grant nothing without explicit us
 	}
 });
 
+test("PR8 R16 locked-skill denial is structured and suppresses equivalent retries", async () => {
+	const records: Record<string, unknown>[] = [];
+	const policy = createPolicySession({
+		actor: "parent",
+		onRejectionRecord: (record) => records.push(record as unknown as Record<string, unknown>),
+	});
+	policy.reconstruct({
+		cwd: process.cwd(),
+		sessionManager: { getSessionId: () => "session:r16-locked", getBranch: () => [] },
+	} as never);
+	const ctx = { hasUI: false, ui: {} } as never;
+	const first = await policy.evaluateToolCall(
+		{ type: "tool_call", toolName: "read", toolCallId: "call:r16-1", input: { path: "skills/implement/SKILL.md" } },
+		ctx,
+	);
+	const second = await policy.evaluateToolCall(
+		{ type: "tool_call", toolName: "read", toolCallId: "call:r16-2", input: { path: "skills/implement/SKILL.md" } },
+		ctx,
+	);
+	assert.match(first?.reason ?? "", /source=workflow/);
+	assert.match(first?.reason ?? "", /equivalenceKey=workflow:user-only-skill:implement:v1/);
+	assert.match(second?.reason ?? "", /duplicate nonretryable rejection suppressed/);
+	assert.match(second?.reason ?? "", /suppressionCount=1/);
+	assert.equal(records.length, 2);
+	assert.equal(records[0]?.source, "workflow");
+	assert.equal(records[0]?.decidedBy, "default");
+	assert.equal(records[0]?.retryable, false);
+	assert.equal(records[0]?.equivalenceKey, "workflow:user-only-skill:implement:v1");
+	assert.equal(records[1]?.action, "suppressed");
+	assert.equal(records[1]?.suppressionCount, 1);
+});
+
+test("PR8 R9 transformed user-only activation requires explicit confirmation", async () => {
+	const cwd = await tempDir();
+	try {
+		await withEnv({ PI_CODING_AGENT_DIR: path.join(cwd, "agent") }, async () => {
+			const policy = createPolicySession({ actor: "parent" });
+			const appended: { customType: string; data: unknown }[] = [];
+			const pi = {
+				appendEntry: (customType: string, data?: unknown) => appended.push({ customType, data }),
+				sendMessage: () => undefined,
+			} as never;
+			policy.reconstruct({
+				cwd,
+				sessionManager: { getSessionId: () => "session:r9-confirmation", getBranch: () => [] },
+			} as never);
+			let confirmCalls = 0;
+			const declined = await policy.handleInput(
+				{ text: "/skill:to-spec transformed text", source: "interactive" },
+				{ hasUI: true, ui: { confirm: async () => { confirmCalls += 1; return false; } } } as never,
+				pi,
+			);
+			assert.deepEqual(declined, { action: "handled" });
+			assert.equal(confirmCalls, 1);
+			assert.deepEqual(policy.getUnlockedSkills(), new Set());
+			const accepted = await policy.handleInput(
+				{ text: "/skill:to-spec explicit text", source: "interactive" },
+				{ hasUI: true, ui: { confirm: async () => { confirmCalls += 1; return true; } } } as never,
+				pi,
+			);
+			assert.equal(accepted, undefined);
+			assert.equal(confirmCalls, 2);
+			assert.deepEqual(policy.getUnlockedSkills(), new Set(["to-spec"]));
+		});
+	} finally {
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("UCE-12 policy session exposes current workflow state and handled invalid commands without authority changes", async () => {
 	const cwd = await tempDir();
 	try {
@@ -341,15 +411,23 @@ test("UCE-12 policy session exposes current workflow state and handled invalid c
 				cwd,
 				sessionManager: { getSessionId: () => "session:workflow-test", getBranch: () => [] },
 			} as never);
-			const invalid = policy.handleInput({ text: "/skill-workflow complete to-spec", source: "interactive" }, pi);
+			const ctx = { hasUI: true, ui: { confirm: async () => true, notify: () => undefined } } as never;
+			const invalid = await policy.handleInput({ text: "/skill-workflow complete to-spec", source: "interactive" }, ctx, pi);
 			assert.deepEqual(invalid, { action: "handled" });
 			assert.deepEqual(policy.getUnlockedSkills(), new Set());
 			assert.equal(appended.length, 0);
-			policy.handleInput({ text: "/skill:to-spec fixture", source: "interactive" }, pi);
+			const headless = await policy.handleInput(
+				{ text: "/skill:to-spec fixture", source: "interactive" },
+				{ hasUI: false, ui: {} } as never,
+				pi,
+			);
+			assert.deepEqual(headless, { action: "handled" });
+			assert.deepEqual(policy.getUnlockedSkills(), new Set());
+			await policy.handleInput({ text: "/skill:to-spec fixture", source: "interactive" }, ctx, pi);
 			assert.deepEqual(policy.getUnlockedSkills(), new Set(["to-spec"]));
 			assert.equal(policy.getCurrentSkillWorkflow()?.workflowId, "workflow:test-1");
 			assert.equal(policy.getSkillWorkflows().length, 1);
-			const status = policy.handleInput({ text: "/skill-workflow status", source: "interactive" }, pi);
+			const status = await policy.handleInput({ text: "/skill-workflow status", source: "interactive" }, ctx, pi);
 			assert.deepEqual(status, { action: "handled" });
 			assert.deepEqual(policy.getUnlockedSkills(), new Set(["to-spec"]));
 		});

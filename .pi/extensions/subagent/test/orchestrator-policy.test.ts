@@ -167,7 +167,8 @@ test("policy: detectRequiredCapabilities classifies git:push, gh:write, env:depl
 
 test("R6/AC6: blocks direct and nested codemode reads/searches until explicit user workflow activation", async () => {
 	await withIsolatedPolicyEnv({}, async (cwd) => {
-		const host = await startParentHost(cwd, { hasUI: false });
+		const host = await startParentHost(cwd, { hasUI: true });
+		host.ctx.ui.confirm = async () => true;
 
 		// Direct read of locked skill is blocked
 		const directRead = (await host.fire("tool_call", {
@@ -237,7 +238,8 @@ test("R6/AC6: blocks direct and nested codemode reads/searches until explicit us
 test("R6/AC6: workflow state relocks on reconstruction and legacy history requires explicit resumption", async () => {
 	await withIsolatedPolicyEnv({}, async (cwd) => {
 		const branch: Record<string, unknown>[] = [];
-		const host = await startParentHost(cwd, { branch });
+		const host = await startParentHost(cwd, { branch, hasUI: true });
+		host.ctx.ui.confirm = async () => true;
 
 		await host.fire("input", { text: "/implement", source: "interactive" });
 		assert.equal(

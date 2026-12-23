@@ -239,8 +239,11 @@ test("parent and transcript accounting preserve known metrics for every missing 
 			const items = [...known, boundary];
 			const entries = order.map((index) => items[index]!);
 			const description = `${label}: ${order.join(",")}`;
+			const expectedForBoundary = label === "corrupt fields"
+				? { ...expected, promptTokens: null, cacheHitRate: null }
+				: expected;
 			const parent = summarizeMainSessionUsage(entries);
-			assert.deepEqual(metrics(parent), expected, `parent ${description}`);
+			assert.deepEqual(metrics(parent), expectedForBoundary, `parent ${description}`);
 
 			await writeFile(sessionFile, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`, "utf8");
 			const transcript = await readSessionUsage(sessionFile);

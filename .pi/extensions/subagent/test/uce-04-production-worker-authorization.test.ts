@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createEventBus, createExtensionRuntime } from "@earendil-works/pi-coding-agent";
 
 import orchestratorExtension from "../../orchestrator/index.ts";
-import { resolveRepoPolicyContext, sessionPolicyFile } from "../../orchestrator/events.ts";
+import { createPolicySession, resolveRepoPolicyContext, sessionPolicyFile, WORKER_POLICY_SYNC_PREFIX } from "../../orchestrator/events.ts";
 import { createSubagentExtension, WORKER_AUTHORIZATION_PREFIX, WORKER_LAUNCH_ENV, type WorkerLaunchRecord } from "../index.ts";
 import { startRpcWorker } from "../rpc-supervisor.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
@@ -530,6 +530,178 @@ test("UCE-04 parent revocation of a worker session grant reaches an existing wor
 			const revoked = await call("call:revoke-after");
 			assert.ok(blocked(revoked), "existing worker must revalidate after parent revocation");
 			assert.equal(parent.selectTitles.length, 2, "revoked grant is not reused silently");
+			child.emitRecord({ type: "agent_settled", aborted: false });
+			await parent.host.fire("session_shutdown", {});
+		});
+	} finally {
+		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
+});
+
+test("PR8 R1 worker session-file allow cannot authorize a remote worker", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "pr8-r1-worker-file-allow-"));
+	const cwd = path.join(root, "repo");
+	const agentDir = path.join(root, "agent");
+	try {
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			await mkdir(cwd, { recursive: true });
+			await mkdir(agentDir, { recursive: true });
+			const parent = await createParentHost(cwd, agentDir, async () => "Deny", { hasUI: true });
+			const { child, launch } = await launchProductionWorker(parent, {
+				role: "coder",
+				capabilities: ["git:push"],
+			});
+			const workerSessionFile = path.join(cwd, `worker-${launch.runId}.jsonl`);
+			await writeFile(
+				sessionPolicyFile(workerSessionFile),
+				JSON.stringify({
+					version: 1,
+					rules: [
+						{
+							id: "rule:worker-file-allow",
+							effect: "allow",
+							duration: "session",
+							capabilityId: "git:push",
+							repoId: launch.repoId,
+							createdBy: "user",
+						},
+					],
+				}),
+				"utf8",
+			);
+			const worker = await createWorkerHost(cwd, launch, child);
+			const push = await fireToolHook(worker, {
+				toolName: "bash",
+				toolCallId: "call:pr8-r1",
+				input: { command: "git push origin main" },
+			});
+			assert.ok(blocked(push), "worker session-file allow must not authorize a remote worker");
+			assert.equal(parent.selectTitles.length, 1, "worker file allow cannot bypass explicit parent worker approval");
+			const response = JSON.parse(String(child.uiResponses.at(-1)!.value)) as { allowed?: boolean };
+			assert.equal(response.allowed, false);
+			child.emitRecord({ type: "agent_settled", aborted: false });
+			await parent.host.fire("session_shutdown", {});
+		});
+	} finally {
+		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
+});
+
+test("PR8 R2 compound worker approval revalidates a revoked parent session grant", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "pr8-r2-compound-revalidation-"));
+	const cwd = path.join(root, "repo");
+	const agentDir = path.join(root, "agent");
+	try {
+		await mkdir(cwd, { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		const repoId = resolveRepoPolicyContext(cwd).id;
+		const launch: WorkerLaunchRecord = {
+			parentSessionId: "parent",
+			workerId: "worker",
+			runId: "run",
+			taskId: "task",
+			repoId,
+			role: "coder",
+			mode: "implement",
+			modeSource: "explicit",
+			tools: ["bash", "read"],
+			integrations: ["local", "git", "gh"],
+			capabilityCeiling: ["git:push", "gh:write"],
+			policyVersion: 1,
+			livePolicyChannel: true,
+		};
+		const parent = createPolicySession({ actor: "parent" });
+		parent.reconstruct({ cwd, sessionManager: { getSessionId: () => "parent" } });
+		await withEnv(
+			{
+				PI_CODING_AGENT_DIR: agentDir,
+				PI_SUBAGENT_CHILD: "1",
+				PI_SUBAGENT_RPC: "1",
+				PI_SUBAGENT_ROLE: launch.role,
+				[WORKER_LAUNCH_ENV]: JSON.stringify(launch),
+			},
+			async () => {
+				const host = createFakeHost({ sessionId: launch.runId, cwd, hasUI: true, trusted: true, mode: "rpc" });
+				let grants = 0;
+				let ruleId: string | undefined;
+				Object.assign(host.pi, {
+					getFlag: () => undefined,
+					getActiveTools: () => launch.tools,
+					getThinkingLevel: () => "medium",
+					registerMessageRenderer: () => undefined,
+					registerEntryRenderer: () => undefined,
+				});
+				host.ctx.ui.select = async (title: string) => {
+					if (title.startsWith(WORKER_POLICY_SYNC_PREFIX)) {
+						return JSON.stringify(
+							await parent.syncWorkerPolicy({
+								launch,
+								request: JSON.parse(title.slice(WORKER_POLICY_SYNC_PREFIX.length)),
+							}),
+						);
+					}
+					if (!title.startsWith(WORKER_AUTHORIZATION_PREFIX)) return "Deny";
+					const request = JSON.parse(title.slice(WORKER_AUTHORIZATION_PREFIX.length));
+					const decision = await parent.authorizeWorkerGrant(
+						{ launch, request },
+						{
+							hasUI: true,
+							ui: {
+								select: async () => {
+									grants += 1;
+									if (grants === 1) return "Allow for session";
+									if (grants === 2) {
+										await parent.permissionsCommand(`reset session ${ruleId}`, {
+											hasUI: true,
+											ui: { confirm: async () => true },
+										});
+										return "Allow once";
+									}
+									return "Deny";
+								},
+							},
+						},
+					);
+					if (decision.ruleId) ruleId = decision.ruleId;
+					return JSON.stringify(decision);
+				};
+				createSubagentExtension()(host.pi);
+				await host.fire("session_start", {});
+				const compound = await fireToolHook(host, {
+					toolName: "bash",
+					toolCallId: "call:pr8-r2-compound",
+					input: { command: "git push origin main && gh pr create" },
+				});
+				assert.ok(blocked(compound), "revoked parent session grant must cancel the compound invocation");
+				assert.match(compound.reason ?? "", /revalidation failed|revoked/i);
+			});
+	} finally {
+		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
+});
+
+test("PR8 R4 ordinary role cannot receive a sensitive worker grant", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "pr8-r4-ordinary-role-"));
+	const cwd = path.join(root, "repo");
+	const agentDir = path.join(root, "agent");
+	try {
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			await mkdir(cwd, { recursive: true });
+			await mkdir(agentDir, { recursive: true });
+			const parent = await createParentHost(cwd, agentDir, async () => "Allow for session", { hasUI: true });
+			const { child, launch } = await launchProductionWorker(parent, {
+				role: "tester",
+				capabilities: ["git:push"],
+			});
+			const worker = await createWorkerHost(cwd, launch, child);
+			const push = await fireToolHook(worker, {
+				toolName: "bash",
+				toolCallId: "call:pr8-r4",
+				input: { command: "git push origin main" },
+			});
+			assert.ok(blocked(push), "ordinary role must be denied sensitive worker authority");
+			assert.match(push.reason ?? "", /role-denied/);
+			assert.equal(parent.selectTitles.length, 0, "ordinary ceiling denies before prompt");
 			child.emitRecord({ type: "agent_settled", aborted: false });
 			await parent.host.fire("session_shutdown", {});
 		});

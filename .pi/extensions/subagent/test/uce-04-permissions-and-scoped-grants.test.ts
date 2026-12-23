@@ -10,6 +10,7 @@ import orchestratorExtension from "../../orchestrator/index.ts";
 import {
 	createAuthorizationEngine,
 	createCapabilityRegistry,
+	createPolicySession,
 	type AuthorizationContext,
 	type CapabilityRegistry,
 	type PermissionRule,
@@ -706,6 +707,44 @@ test("UCE-04 session and restart boundaries do not replay completed once grants 
 		});
 		assert.ok(blocked(afterRestart));
 		assert.match(afterRestart.reason ?? "", /approval-required|non-interactive/i);
+	} finally {
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("PR8 R15 permission restrict-reset-restrict emits distinct transition delta ids", async () => {
+	const cwd = await mkdtemp(path.join(tmpdir(), "pr8-r15-transition-"));
+	const agentDir = path.join(cwd, "agent");
+	const sessionFile = path.join(agentDir, "parent.jsonl");
+	try {
+		await mkdir(agentDir, { recursive: true });
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			const emitted: Array<{ kind: string; deltaId?: string; payload?: unknown }> = [];
+			const policy = createPolicySession({
+				actor: "parent",
+				emitDelta: (input) => {
+					emitted.push(input as { kind: string; deltaId?: string; payload?: unknown });
+					return null;
+				},
+			});
+			policy.reconstruct({
+				cwd,
+				sessionManager: {
+					getSessionId: () => "session:pr8-r15",
+					getSessionFile: () => sessionFile,
+					getBranch: () => [],
+				},
+			} as never);
+			const ctx = { hasUI: true, ui: { confirm: async () => true, notify: () => undefined } } as never;
+			await policy.permissionsCommand("restrict session rule:r15-same tool bash", ctx);
+			await policy.permissionsCommand("reset session rule:r15-same", ctx);
+			await policy.permissionsCommand("restrict session rule:r15-same tool bash", ctx);
+			const permissionEvents = emitted.filter((event) => event.kind === "permission");
+			const ids = permissionEvents.map((event) => event.deltaId ?? "");
+			assert.equal(ids.length, 3);
+			assert.equal(new Set(ids).size, 3, "each restriction/reset transition has a unique delta id");
+			assert.ok(ids.every((id) => id.startsWith("permission:rule:r15-same:")));
+		});
 	} finally {
 		await rm(cwd, { recursive: true, force: true });
 	}

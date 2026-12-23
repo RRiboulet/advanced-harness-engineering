@@ -9,6 +9,7 @@ import {
 	REJECTION_LOG_ENTRY_TYPE,
 	WORKER_LAUNCH_ENV,
 	WORKER_POLICY_SYNC_PREFIX,
+	buildWorkerPolicySyncRequest,
 	createCapabilityRegistry,
 	createPolicySession,
 	resolveRepoPolicyContext,
@@ -786,6 +787,47 @@ test("UCE-05 production parent wires live policy sync into the existing RPC work
 			);
 			child.emitRecord({ type: "agent_settled", aborted: false });
 			await parent.fire("session_shutdown", {});
+		});
+	} finally {
+		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
+});
+
+test("PR8 R5 policy revisions stay monotonic across same-session reconstruction", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "pr8-r5-policy-version-"));
+	const cwd = path.join(root, "repo");
+	const agentDir = path.join(root, "agent");
+	try {
+		await mkdir(cwd, { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			const parentPolicy = await createParentPolicy(cwd, agentDir);
+			const launch = fixtureLaunch(cwd);
+			let state: { policyVersion: number } = { policyVersion: 1 };
+			const sync = async (): Promise<number> => {
+				const result = await parentPolicy.syncWorkerPolicy({
+					launch,
+					request: buildWorkerPolicySyncRequest(launch, state),
+				});
+				assert.equal(result.ok, true);
+				if (result.ok) state = result.update;
+				return result.ok ? result.update.policyVersion : -1;
+			};
+			assert.equal(await sync(), 1);
+			await parentPolicy.permissionsCommand("restrict session rule:r5-deny-edit tool edit", confirmCtx());
+			assert.equal(await sync(), 2);
+			parentPolicy.reconstruct({
+				cwd,
+				sessionManager: {
+					getSessionId: () => "session:parent-uce05",
+					getSessionFile: () => path.join(agentDir, "parent-session.jsonl"),
+					getBranch: () => [],
+				},
+			} as never);
+			assert.ok(parentPolicy.getWorkerPolicyState().policyVersion >= 2);
+			assert.equal(await sync(), 2);
+			await parentPolicy.permissionsCommand("restrict session rule:r5-deny-write tool write", confirmCtx());
+			assert.equal(await sync(), 3);
 		});
 	} finally {
 		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

@@ -463,6 +463,22 @@ test("explicit implement mode does not weaken a read-only worker role shell ceil
 			assert.ok(blocked(shellDenied), "explicit implement mode must not let a read-only role mutate via shell");
 			assert.match(shellDenied.reason ?? "", /role-denied/);
 			assert.match(shellDenied.reason ?? "", /source=role/);
+			const outputDenied = await fireToolHook(worker, {
+				toolName: "bash",
+				toolCallId: "call:implement-role-git-output",
+				input: { command: "git diff --output=fixture.txt" },
+			});
+			assert.ok(blocked(outputDenied), "read-only role must reject write-capable Git options");
+			assert.match(outputDenied.reason ?? "", /role-denied/);
+			assert.equal(
+				await fireToolHook(worker, {
+					toolName: "bash",
+					toolCallId: "call:implement-role-git-stat",
+					input: { command: "git diff --stat" },
+				}),
+				undefined,
+				"read-only Git inspection remains allowed",
+			);
 			const writeDenied = await fireToolHook(worker, {
 				toolName: "write",
 				toolCallId: "call:implement-role-write",

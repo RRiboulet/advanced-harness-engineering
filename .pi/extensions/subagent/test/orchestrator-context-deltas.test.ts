@@ -513,3 +513,26 @@ test("review 7: tree navigation reconciles replay state to the newly active bran
 	assert.equal(runtime.getState().sequence, 0);
 	assert.equal(runtime.getState().structureVersion, 1, "an empty active branch must not inherit the old branch structure");
 });
+
+test("PR8 R14 a non-compaction catalog rebuild rebases pending updates instead of dropping them", () => {
+	const { host, runtime } = startRuntime("pr8-r14-rebuild");
+	runtime.build({ prefix: "PREFIX-V1", structureVersion: 1 });
+	const pending = runtime.publish({
+		kind: "skill",
+		deltaId: "pr8-r14-skill",
+		payload: { skill: "to-spec", state: "active" },
+	});
+	assert.ok(pending);
+	const rebuild = runtime.rebuild({
+		reason: "catalog-structure-version-change",
+		prefix: "PREFIX-V2",
+		structureVersion: 2,
+	});
+	assert.ok(rebuild);
+	assert.equal(runtime.flush(), 1, "pending update is delivered against the new structure version");
+	const deliveredDeltas = delivered(host);
+	assert.equal(deliveredDeltas.length, 1);
+	assert.equal(deliveredDeltas[0]!.deltaId, "pr8-r14-skill");
+	assert.equal(deliveredDeltas[0]!.baseStructureVersion, 2);
+	assert.equal(runtime.getState().pending.length, 0);
+});

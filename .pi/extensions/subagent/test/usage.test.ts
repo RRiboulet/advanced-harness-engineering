@@ -11,7 +11,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 
 import * as usageApi from "../usage.ts";
-import { formatUsage, readSessionUsage, reconcileUsageSnapshots, usageFromProvider, type RunUsage } from "../usage.ts";
+import { createUsageAccumulator, formatUsage, readSessionUsage, reconcileUsageSnapshots, sumUsageAttributions, usageFromProvider, type RunUsage } from "../usage.ts";
 
 async function writeSession(t: { after: (fn: () => unknown) => void }, lines: string[]): Promise<string> {
 	const dir = await mkdtemp(path.join(tmpdir(), "subagent-usage-"));
@@ -335,4 +335,52 @@ test("canonical usage output is repeatable and contains no volatile entry ids", 
 	assert.deepEqual(second, first);
 	assert.equal(formatUsage(second), formatUsage(first));
 	assert.doesNotMatch(JSON.stringify(second), /e\d+/);
+});
+
+test("PR8 R18 reconciliation preserves a dominating snapshot's transcript range", () => {
+	const transcript: RunUsage = {
+		...usageFromProvider({ input: 10, output: 2, cacheRead: 1, cacheWrite: 0, totalTokens: 13 })!,
+		turns: 2,
+		fromLine: 5,
+		toLine: 9,
+	};
+	const current: RunUsage = {
+		...transcript,
+		input: 20,
+		output: 4,
+		cacheRead: 2,
+		turns: 3,
+		cost: 0.2,
+		incomplete: false,
+		warnings: [],
+		fromLine: undefined,
+		toLine: undefined,
+	};
+	delete current.fromLine;
+	delete current.toLine;
+	const merged = reconcileUsageSnapshots(current, transcript);
+	assert.ok(merged);
+	assert.equal(merged.fromLine, 5);
+	assert.equal(merged.toLine, 9);
+	const total = sumUsageAttributions([
+		{ sessionFile: "/same.jsonl", usage: merged },
+		{ sessionFile: "/same.jsonl", usage: merged },
+	]);
+	assert.ok(total);
+	assert.equal(total.cost, 0.2, "the same transcript range is charged once");
+	assert.equal(total.input, 20);
+});
+
+test("PR8 R19 invalid prompt buckets keep derived prompt metrics unknown", () => {
+	const accumulator = createUsageAccumulator();
+	accumulator.add({ input: 10, output: 2, cacheRead: 3, cacheWrite: 1, totalTokens: 16, cost: { total: 0.1 } }, true, "turn 1");
+	accumulator.add({ input: 10, output: 2, cacheRead: -1, cacheWrite: 1, totalTokens: 16, cost: { total: 0.1 } }, true, "turn 2");
+	const usage = accumulator.finish();
+	assert.equal(usage.promptTokens, null);
+	assert.equal(usage.cacheHitRate, null);
+	assert.equal(usage.cacheRead, 3, "known baseline from the valid turn remains visible");
+	assert.equal(usage.output, 4);
+	assert.equal(usage.cost, 0.2);
+	assert.equal(usage.incomplete, true);
+	assert.ok(usage.warnings?.some((warning) => /corrupt usage\.cacheRead/.test(warning)));
 });

@@ -98,7 +98,7 @@ import {
 	type GateVerdict,
 	type LoopVerdict,
 } from "./gate.ts";
-import { ORCHESTRATION_EVENTS, ORCHESTRATOR_CUSTOM_TYPES, publishOrchestrationEvent, subscribeOrchestrationEvent, type LiveRunStatus } from "./events.ts";
+import { ORCHESTRATION_EVENTS, ORCHESTRATOR_CUSTOM_TYPES, PARENT_TAKEOVER_MESSAGE_TYPE, publishOrchestrationEvent, subscribeOrchestrationEvent, type LiveRunStatus } from "./events.ts";
 import { buildCompactSnapshot } from "./compact-snapshot.ts";
 import { createCapabilityRegistry, type CapabilityRegistry } from "./capability-registry.ts";
 import {
@@ -107,7 +107,7 @@ import {
 	type ContextDeltaRuntime,
 	type ContextDeltaRuntimeOptions,
 } from "./context-delta.ts";
-import { createPolicySession } from "./policy.ts";
+import { createPolicySession, type ParentTakeoverScope } from "./policy.ts";
 import { registerExecutionModeProvider } from "./execution-mode.ts";
 import {
 	createStructuralCatalog,
@@ -387,6 +387,7 @@ export default function orchestratorExtension(
 	pi.on("input", async (event, ctx) => handleGateInput(event, ctx));
 	if (!worker) {
 		pi.on("input", async (event, ctx) => {
+			initializeParentStructuralCatalog();
 			// `/permissions` and `/mode` are dispatched here, not as registered extension
 			// commands: Pi executes registered commands before input hooks, so a
 			// command handler would not see the trusted user input source.
@@ -394,7 +395,7 @@ export default function orchestratorExtension(
 			if (modeResult) return modeResult;
 			const permissionsResult = await policy.handlePermissionsInput(event, ctx, pi);
 			if (permissionsResult) return permissionsResult;
-			return policy.handleInput(event, pi);
+			return await policy.handleInput(event, ctx, pi);
 		});
 		// R6 skill locks and central R7 hard denies run FIRST so they always block
 		// immediately before delegation-runtime or the loop breaker.
@@ -432,7 +433,10 @@ export default function orchestratorExtension(
 		// the legacy shell-only hook, this adapter classifies every tool/integration.
 		pi.on("tool_call", async (event, ctx) => {
 			if (policy.wasBlocked(event) || delegation.wasBlocked(event)) return;
-			return await policy.evaluateCapabilities(event, ctx);
+			initializeParentStructuralCatalog();
+			const result = await policy.evaluateCapabilities(event, ctx);
+			if (!result && !policy.wasBlocked(event)) policy.noteParentTakeoverExecution();
+			return result;
 		});
 	}
 	const worklog = registerWorklogRuntime(pi, {
@@ -493,6 +497,10 @@ export default function orchestratorExtension(
 	// a child that finishes later does not pull the user back into a run they chose
 	// to stop.
 	pi.on("agent_settled", (event) => {
+		const takeoverCompletion = !worker ? policy.finishParentTakeoverScope() : undefined;
+		if (takeoverCompletion) {
+			publishOrchestrationEvent(pi, ORCHESTRATION_EVENTS.parentTakeoverCompleted, takeoverCompletion);
+		}
 		overrideConsumedInSettle = false;
 		if (!event.aborted) return;
 		parked = false;
@@ -1081,6 +1089,29 @@ ${conversationText}
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (!worker) {
+			initializeParentStructuralCatalog();
+			const custom = event as {
+				messageType?: string;
+				message?: { customType?: string; details?: { takeover?: ParentTakeoverScope } };
+				systemPromptOptions?: { selectedTools?: string[] };
+			};
+			const takeover =
+				custom.messageType === "custom" && custom.message?.customType === PARENT_TAKEOVER_MESSAGE_TYPE
+					? custom.message.details?.takeover
+					: undefined;
+			policy.beginParentTakeoverScope(takeover);
+			if (custom.systemPromptOptions && Array.isArray(custom.systemPromptOptions.selectedTools) && structuralCatalog) {
+				const hiddenTools = new Set(
+					structuralCatalog.hidden
+						.filter((entry) => entry.kind === "tool")
+						.map((entry) => entry.id),
+				);
+				if (hiddenTools.size > 0) {
+					custom.systemPromptOptions.selectedTools = custom.systemPromptOptions.selectedTools.filter(
+						(name) => !hiddenTools.has(name),
+					);
+				}
+			}
 			policy.syncExecutionModeDelta();
 			const trusted = ctx.isProjectTrusted();
 			try {
@@ -1593,9 +1624,6 @@ ${conversationText}
 		}
 	};
 
-	pi.on("session_start", async () => {
-		initializeParentStructuralCatalog();
-	});
 	pi.on("session_tree", async () => {
 		initializeParentStructuralCatalog();
 	});

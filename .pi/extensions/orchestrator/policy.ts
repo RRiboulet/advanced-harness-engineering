@@ -13,6 +13,7 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext, InputEventResult } from "@earendil-works/pi-coding-agent";
 
 import {
+	AUTHORIZATION_CONTRACT_VERSION,
 	createAuthorizationEngine,
 	freezeInvocationInput,
 	type AuthorizationContext,
@@ -201,10 +202,13 @@ function legacyEnvRaw(env: Readonly<Record<string, string | undefined>>, name: s
 export function buildLegacyMigrationReport(options: {
 	env?: Readonly<Record<string, string | undefined>>;
 	branch?: readonly unknown[];
+	getAllowCapabilitiesEnv?: () => string | undefined;
 } = {}): LegacyMigrationReport {
 	const env = options.env ?? process.env;
 	const branch = Array.isArray(options.branch) ? options.branch : [];
-	const parentRaw = legacyEnvRaw(env, ALLOW_CAPABILITIES_ENV);
+	const parentRaw = options.getAllowCapabilitiesEnv
+		? options.getAllowCapabilitiesEnv()
+		: legacyEnvRaw(env, ALLOW_CAPABILITIES_ENV);
 	const workerRaw = legacyEnvRaw(env, LEGACY_WORKER_CAPABILITIES_ENV);
 	const historicalOverrides: HistoricalOverrideEvidence[] = [];
 	const historicalSkillUnlocks: HistoricalSkillUnlockEvidence[] = [];
@@ -382,14 +386,36 @@ export interface PolicySessionOptions {
 type PermissionsCommandContext = Pick<ExtensionContext, "hasUI" | "ui"> &
 	Partial<Pick<ExtensionContext, "sessionManager">>;
 
+export interface ParentTakeoverScope {
+	parentSessionId: string;
+	idempotencyKey: string;
+	operationId: string;
+	runId: string;
+	taskId: string;
+	repoId: string;
+	role?: string;
+	mode: AuthorizationContext["mode"];
+	modeSource?: AuthorizationContext["modeSource"];
+	tools: readonly string[];
+	capabilities: readonly string[];
+}
+
+export interface ParentTakeoverCompletion {
+	parentSessionId: string;
+	idempotencyKey: string;
+	executed: boolean;
+	error?: string;
+}
+
 export interface PolicySession {
 	reconstruct(
 		ctx: Pick<ExtensionContext, "cwd" | "sessionManager"> & Partial<Pick<ExtensionContext, "ui">>,
 	): void;
 	handleInput(
 		event: { text?: unknown; source?: unknown },
+		ctx: Pick<ExtensionContext, "hasUI" | "ui"> | undefined,
 		pi: Pick<ExtensionAPI, "appendEntry" | "sendMessage">,
-	): InputEventResult | undefined;
+	): Promise<InputEventResult | undefined>;
 	/** R6 (user-only skill locks) + R7 (host-integrity invariants). */
 	evaluateInvariants(event: Record<string, unknown>): PolicyToolCallResult | undefined;
 	/** User-only /permissions dispatch from a trusted input source. */
@@ -456,6 +482,12 @@ export interface PolicySession {
 		info: WorkerAuthorizationChannelInfo,
 		ctx?: Pick<ExtensionContext, "hasUI" | "ui">,
 	): Promise<WorkerAuthorizationDecision>;
+	/** Bind an approved parent takeover request to the current parent run. */
+	beginParentTakeoverScope(scope: ParentTakeoverScope | undefined): void;
+	/** Record that an allowed parent operation occurred inside the active takeover scope. */
+	noteParentTakeoverExecution(): void;
+	/** Clear the active parent takeover scope and report whether execution occurred. */
+	finishParentTakeoverScope(): ParentTakeoverCompletion | undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -2162,6 +2194,22 @@ function isReadOnlyRoleShellCommandAllowed(command: string, toolId: string): boo
 			if (subcommand === "worktree") {
 				if (rest[0] !== undefined && rest[0] !== "list" && !rest[0].startsWith("-")) return false;
 			}
+			// Nominal read subcommands can still write output or launch helper
+			// programs. Reject those option forms instead of trusting the subcommand.
+			const unsafeGitOption = rest.some(
+				(arg) =>
+					/^--output(?:=|$)/u.test(arg) ||
+					arg === "--ext-diff" ||
+					arg === "--textconv" ||
+					arg === "--filters" ||
+					arg === "--paginate" ||
+					arg === "--exec" ||
+					arg.startsWith("--exec=") ||
+					arg === "--open-files-in-pager" ||
+					arg.startsWith("--open-files-in-pager=") ||
+					/^-O(?:=|$)/u.test(arg),
+			);
+			if (unsafeGitOption) return false;
 		}
 		if (base === "gh") {
 			if (isGhWrite(tokens)) return false;
@@ -2189,6 +2237,8 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	let runId = policyId("run", options.trustedIdentity?.runId ?? trustedLaunch?.runId ?? `run:${actor}`);
 	let taskId = policyId("task", options.trustedIdentity?.taskId ?? trustedLaunch?.taskId ?? `task:${actor}`);
 	let parentSessionId = options.trustedIdentity?.parentSessionId ?? trustedLaunch?.parentSessionId;
+	let parentTakeoverScope: ParentTakeoverScope | undefined;
+	let parentTakeoverAttempted = false;
 	let userOnlySkills = discoverUserOnlySkills();
 	const workflows = new SkillWorkflowStore({
 		...(options.createSkillWorkflowId ? { createWorkflowId: options.createSkillWorkflowId } : {}),
@@ -2200,6 +2250,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	let executionCounter = 0;
 	let reconstructionGeneration = 0;
 	let fallbackPolicyVersion = 1;
+	let loaderVersionOffset = 0;
 	let policyLoader: PolicyFileLoader | undefined;
 	let loadedFileRules: PermissionRule[] = [];
 	let policyFilePaths: string[] = [];
@@ -2231,6 +2282,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		...(options.onRejectionRecord ? { onRecord: options.onRejectionRecord } : {}),
 	});
 	let livePolicyVersion: number | undefined;
+	let permissionTransitionSequence = 0;
 	let livePolicyFingerprint: ExactId | undefined;
 	let liveRestrictions: PermissionRule[] = [];
 	let workerPolicyPause: StructuredRejection | undefined;
@@ -2311,11 +2363,18 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	const currentPolicyVersion = (): number => {
 		if (livePolicyVersion !== undefined) return livePolicyVersion;
 		refreshPolicyStateRevision();
-		const base = options.policyVersion ?? policyLoader?.snapshot.version ?? fallbackPolicyVersion;
+		const fileVersion = policyLoader
+			? policyLoader.snapshot.version + loaderVersionOffset
+			: fallbackPolicyVersion;
+		const base = options.policyVersion ?? fileVersion;
 		return base + (options.policyVersion === undefined ? policyStateRevision : 0);
 	};
 	const currentCatalogVersion = (): number =>
 		options.getStructuralCatalog?.()?.structureVersion ?? registry.catalogVersion;
+	const nextPermissionTransitionDeltaId = (ruleId: string, action: "restricted" | "reset"): string => {
+		permissionTransitionSequence += 1;
+		return `permission:${ruleId}:${action}:${currentPolicyVersion()}:${permissionTransitionSequence}`;
+	};
 
 	const register = (
 		operation: string,
@@ -2408,12 +2467,18 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	const engine: AuthorizationEngine = createAuthorizationEngine(registry, {
 		onDecision: options.onAuthorizationDecision,
 		getTrustedRules: (context) => {
-			const rules = [...loadedFileRules, ...liveRestrictions, ...sessionRules];
+			const fileRules = [...loadedFileRules];
 			if (context.repoId !== repoId) {
 				const extra = extraRepoLoaders.get(context.repoId);
-				if (extra) rules.push(...extra.snapshot.rules);
+				if (extra) fileRules.push(...extra.snapshot.rules);
 			}
-			return rules;
+			// File allows are parent/user authority, never implicit remote-worker
+			// authority. Worker files may still contribute denies.
+			const trustedFileRules =
+				options.remoteWorkerAuthority && actor === "worker"
+					? fileRules.filter((rule) => rule.effect === "deny")
+					: fileRules;
+			return [...trustedFileRules, ...liveRestrictions, ...sessionRules];
 		},
 		getTrustedIntegrations: () =>
 			(policyLoader?.snapshot.trustedIntegrations ?? []).map((entry) => ({
@@ -2462,6 +2527,22 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 						retryable: false,
 						remedy: `Role ${normalized} has a read-only ceiling and cannot execute ${details.operationClass} operation ${redactSecrets(details.operation)} with tool ${context.toolId}. Choose a role whose ceiling permits the exact operation.`,
 						equivalenceKey: `role:read-only:${normalized}:v1`,
+					});
+				}
+			} else if (roleProfileCeilingName(context.role) === "ordinary") {
+				const normalized = normalizedRoleName(context.role);
+				const sensitiveCapability = details.capabilities.some((capability) =>
+					(ALL_CAPABILITIES as readonly string[]).includes(capability),
+				);
+				if (details.operationClass === "sensitive" || sensitiveCapability) {
+					ceilings.push({
+						ruleId: `role:ordinary:${normalized}`,
+						code: "role-denied",
+						source: "role",
+						decidedBy: "default",
+						retryable: false,
+						remedy: `Role ${normalized} has an ordinary ceiling and cannot execute sensitive operation ${redactSecrets(details.operation)} with tool ${context.toolId}. Choose a role whose ceiling permits the exact operation.`,
+						equivalenceKey: `role:ordinary:${normalized}:v1`,
 					});
 				}
 			}
@@ -2614,6 +2695,57 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 						retryable: false,
 						remedy: `Worker policy restricts catalog entry ${matched}; apply a valid updated worker policy that names the exact permitted scope before retrying.`,
 						equivalenceKey: `worker:catalog-restriction:${matched}:v1`,
+					});
+				}
+			}
+			if (context.actor === "parent" && parentTakeoverScope) {
+				const scope = parentTakeoverScope;
+				const violations: string[] = [];
+				if (context.repoId !== scope.repoId) {
+					violations.push(`repo ${context.repoId} differs from approved repo ${scope.repoId}`);
+				}
+				if (!scope.tools.includes(context.toolId)) {
+					violations.push(`tool ${context.toolId} is outside approved tools [${scope.tools.join(", ") || "none"}]`);
+				}
+				const outsideCapabilities = details.capabilities.filter(
+					(capability) => !scope.capabilities.includes(capability),
+				);
+				if (outsideCapabilities.length > 0) {
+					violations.push(
+						`capability ${outsideCapabilities.join(", ")} is outside approved capabilities [${scope.capabilities.join(", ") || "none"}]`,
+					);
+				}
+				if (scope.role) {
+					const scopeCeiling = roleProfileCeilingName(scope.role);
+					const sensitiveRequest =
+						details.operationClass === "sensitive" ||
+						details.capabilities.some((capability) =>
+							(ALL_CAPABILITIES as readonly string[]).includes(capability),
+						);
+					if (
+						scopeCeiling === "read-only" &&
+						(details.operationClass !== "ordinary" || READ_ONLY_OPERATION_TOOLS.has(context.toolId))
+					) {
+						violations.push(`approved role ${scope.role} is read-only`);
+					} else if (scopeCeiling === "ordinary" && sensitiveRequest) {
+						violations.push(`approved role ${scope.role} has an ordinary ceiling`);
+					}
+				}
+				if (
+					(scope.mode === "review" || scope.mode === "plan") &&
+					(details.operationClass !== "ordinary" || READ_ONLY_OPERATION_TOOLS.has(context.toolId))
+				) {
+					violations.push(`approved mode ${scope.mode} excludes this operation`);
+				}
+				if (violations.length > 0) {
+					ceilings.push({
+						ruleId: "parent-takeover:scope",
+						code: "parent-takeover-scope-denied",
+						source: "workflow",
+						decidedBy: "default",
+						retryable: false,
+						remedy: `Parent takeover is limited to the approved original operation scope: ${violations.join("; ")}.`,
+						equivalenceKey: "parent-takeover:scope:v1",
 					});
 				}
 			}
@@ -2788,8 +2920,10 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	const reconstruct = (
 		ctx: Pick<ExtensionContext, "cwd" | "sessionManager"> & Partial<Pick<ExtensionContext, "ui">>,
 	): void => {
+		const preservedPolicyVersion = currentPolicyVersion();
 		reconstructionGeneration += 1;
-		fallbackPolicyVersion += 1;
+		parentTakeoverScope = undefined;
+		parentTakeoverAttempted = false;
 		const previousSessionId = sessionId;
 		const cwd =
 			typeof ctx.cwd === "string" && ctx.cwd.trim().length > 0 ? ctx.cwd : process.cwd();
@@ -2911,6 +3045,15 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			if (sessionRules[index]?.duration === "once") sessionRules.splice(index, 1);
 		}
 		rebuildSessionCapabilities();
+		if (options.policyVersion === undefined) {
+			if (policyLoader) {
+				loaderVersionOffset = Math.max(loaderVersionOffset, preservedPolicyVersion - 1);
+			} else {
+				fallbackPolicyVersion = Math.max(fallbackPolicyVersion, preservedPolicyVersion);
+			}
+			policyStateRevision = 0;
+			lastPolicyStateSignature = policyStateSignature();
+		}
 	};
 
 	const sendWorkflowMessage = (
@@ -2977,10 +3120,24 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		return lines.join("\n");
 	};
 
-	const handleInput = (
+	const confirmUserOnlyWorkflow = async (
+		ctx: Pick<ExtensionContext, "hasUI" | "ui"> | undefined,
+		title: string,
+		message: string,
+	): Promise<boolean> => {
+		if (!ctx?.hasUI || typeof ctx.ui?.confirm !== "function") return false;
+		try {
+			return await ctx.ui.confirm(title, message);
+		} catch {
+			return false;
+		}
+	};
+
+	const handleInput = async (
 		event: { text?: unknown; source?: unknown },
+		ctx: Pick<ExtensionContext, "hasUI" | "ui"> | undefined,
 		pi: Pick<ExtensionAPI, "appendEntry" | "sendMessage">,
-	): InputEventResult | undefined => {
+	): Promise<InputEventResult | undefined> => {
 		const text = typeof event.text === "string" ? event.text : "";
 		if (/^\/mode(?=\s|$)/u.test(text.trim())) {
 			if (!isExplicitSkillUserSource(event.source)) {
@@ -3011,6 +3168,20 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 				sendWorkflowMessage(pi, workflowStatus());
 				return { action: "handled" };
 			}
+			if (command.type === "resume") {
+				const confirmed = await confirmUserOnlyWorkflow(
+					ctx,
+					"Resume user-only workflow?",
+					`Resume workflow ${command.workflowId} for user-only skill "${command.skillId}"? Explicit user confirmation is required; transformed or extension-generated input cannot activate workflow authority.`,
+				);
+				if (!confirmed) {
+					sendWorkflowMessage(
+						pi,
+						`Workflow resume for user-only skill "${command.skillId}" was not confirmed; the skill remains locked.`,
+					);
+					return { action: "handled" };
+				}
+			}
 			const commit = workflowCommit(pi);
 			const transition =
 				command.type === "resume"
@@ -3026,6 +3197,18 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		const skill = parseUserSkillSlashCommand(text);
 		if (!skill || !userOnlySkills.has(skill)) return undefined;
 		if (!isExplicitSkillUserSource(event.source)) return { action: "handled" };
+		const confirmed = await confirmUserOnlyWorkflow(
+			ctx,
+			"Activate user-only skill?",
+			`Activate a workflow for user-only skill "${skill}"? Explicit user confirmation is required; transformed or extension-generated input cannot activate workflow authority.`,
+		);
+		if (!confirmed) {
+			sendWorkflowMessage(
+				pi,
+				`Activation of user-only skill "${skill}" was not confirmed; the skill remains locked.`,
+			);
+			return { action: "handled" };
+		}
 		const transition = workflows.activate(skill, event.source, workflowCommit(pi));
 		emitWorkflowTransition(transition);
 		if (transition.rejection) {
@@ -3273,10 +3456,28 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		const currentUnlockedSkills = workflows.getUnlockedSkills();
 		const lockedSkill = detectLockedSkillAccess(toolName, event.input, userOnlySkills, currentUnlockedSkills, sessionCwd);
 		if (lockedSkill) {
-			return block(
-				event,
-				`Skill "${lockedSkill}" is user-only (disable-model-invocation: true) and locked outside its current workflow. Do not read or invoke it directly; ask the user to run \`/skill:${lockedSkill}\` or check \`/skill-workflow status\`.`,
-			);
+			const lockedContext = contextFor(event);
+			const lockedDecision: AuthorizationDecision = {
+				contractVersion: AUTHORIZATION_CONTRACT_VERSION,
+				allowed: false,
+				operationClass: "ordinary",
+				approvalScopeKey: policyId("approval", `workflow-user-only:${lockedSkill}:${lockedContext.toolId}:${lockedContext.repoId}`),
+				grantScopeKey: policyId("grant", `workflow-user-only:${lockedSkill}:${lockedContext.repoId}`),
+				invocationScopeKey: policyId("invocation", `workflow-user-only:${lockedSkill}:${lockedContext.executionId}`),
+				context: lockedContext,
+				classifications: [],
+				matchedRuleIds: [],
+				rejection: normalizeStructuredRejection({
+					contractVersion: AUTHORIZATION_CONTRACT_VERSION,
+					code: "workflow-denied",
+					source: "workflow",
+					decidedBy: "default",
+					retryable: false,
+					remedy: `Skill "${lockedSkill}" is user-only (disable-model-invocation: true) and locked outside its current workflow. Ask the user to run /skill:${lockedSkill} or check /skill-workflow status.`,
+					equivalenceKey: `workflow:user-only-skill:${lockedSkill}:v1`,
+				}),
+			};
+			return blockDecision(event, lockedDecision);
 		}
 
 		if (toolName !== "bash" && toolName !== "powershell") return undefined;
@@ -3300,6 +3501,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		input: unknown;
 		inputValid: boolean;
 		createdOnceRuleId?: string;
+		remoteParentDuration?: "once" | "session";
 	};
 
 	const authorizeOperationDetailed = async (
@@ -3329,6 +3531,14 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 				: `unknown:${createHash("sha256").update(requestedOperation).digest("hex")}`);
 		const unknownOperationFloor = operation === undefined && boundClassifications.length === 0;
 		const defer = config.deferConsumption === true;
+		const remoteParentDuration = (choice: string | undefined): "once" | "session" | undefined =>
+			options.remoteWorkerAuthority
+				? choice === "Allow for session"
+					? "session"
+					: choice === "Allow once"
+						? "once"
+						: undefined
+				: undefined;
 		const authorizationOptions = (consume: boolean) => ({
 			input: invocation.input,
 			inputValid: invocation.valid,
@@ -3543,8 +3753,17 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 					: authorizationOptions(true),
 			);
 			if (!latest.allowed) return { result: blockDecision(event, latest, prefix) };
+			const pendingDuration = remoteParentDuration(outcome.choice);
 			return {
-				...(defer ? { stage: { ...stage, context: refreshedContext } } : { stage }),
+				...(defer
+					? {
+							stage: {
+								...stage,
+								context: refreshedContext,
+								...(pendingDuration ? { remoteParentDuration: pendingDuration } : {}),
+							},
+						}
+					: { stage }),
 			};
 		}
 		const promise = performApproval();
@@ -3552,11 +3771,15 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		try {
 			const outcome = await promise;
 			const stageContext = outcome.context ?? stage.context;
+			const approvedDuration = remoteParentDuration(outcome.choice);
 			return {
 				...(outcome.result ? { result: outcome.result } : {}),
-				...(outcome.createdOnceRuleId
-					? { stage: { ...stage, context: stageContext, createdOnceRuleId: outcome.createdOnceRuleId } }
-					: { stage: { ...stage, context: stageContext } }),
+				stage: {
+					...stage,
+					context: stageContext,
+					...(outcome.createdOnceRuleId ? { createdOnceRuleId: outcome.createdOnceRuleId } : {}),
+					...(approvedDuration ? { remoteParentDuration: approvedDuration } : {}),
+				},
 			};
 		} finally {
 			if (pendingApprovals.get(pendingKey)?.promise === promise) pendingApprovals.delete(pendingKey);
@@ -3694,7 +3917,13 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		];
 		if ((action === "migration" || action === "migrate") && parts.length === 1) {
 			const branch = ctx.sessionManager?.getBranch?.() ?? [];
-			return formatLegacyMigrationReport(buildLegacyMigrationReport({ env: process.env, branch }));
+			return formatLegacyMigrationReport(
+				buildLegacyMigrationReport({
+					env: process.env,
+					branch,
+					...(options.getAllowCapabilitiesEnv ? { getAllowCapabilitiesEnv: options.getAllowCapabilitiesEnv } : {}),
+				}),
+			);
 		}
 		if (action === "convert" && parts.length === 4) {
 			const source = parts[1]!;
@@ -3949,7 +4178,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			reloadPolicy();
 			const stored = policyLoader?.snapshot.rules.some((rule) => rule.id === id && rule.effect === "deny") === true;
 			if (!stored) throw new Error(`The exact deny ${id} did not reload; capability execution remains closed. Repair ${file}.`);
-			options.emitDelta?.({ kind: "permission", deltaId: `permission:${id}:restricted`, payload: { ruleId: id, scope, state: "denied" } });
+			options.emitDelta?.({ kind: "permission", deltaId: nextPermissionTransitionDeltaId(id, "restricted"), payload: { ruleId: id, scope, state: "denied" } });
 			return redactSecrets(`Added exact ${scope} deny ${id} (${kind}=${value}) atomically in ${file}.\n${intersectionLabel()}`);
 		}
 		if (action === "reset" && parts.length === 3) {
@@ -4028,7 +4257,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 				rebuildSessionCapabilities();
 			}
 			reloadPolicy();
-			options.emitDelta?.({ kind: "permission", deltaId: `permission:${id}:reset`, payload: { ruleId: id, scope, state: "reset" } });
+			options.emitDelta?.({ kind: "permission", deltaId: nextPermissionTransitionDeltaId(id, "reset"), payload: { ruleId: id, scope, state: "reset" } });
 			return redactSecrets(`Reset only ${scope} rule ${id} after confirmation. Higher-scope and other exact denies were not removed.\n${intersectionLabel()}`);
 		}
 		return "Usage: /permissions list | explain [tool] [operation] [integration] | restrict <global|session|repo> <rule:ID> <capability|tool|integration|repo> <exact-ID> | reset <global|session|repo> <rule:ID> | migration | convert parent-env <exact-capability> <rule:ID>.";
@@ -4202,10 +4431,23 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			const roleNames = roleNamesForCeiling();
 			const modeNames = modeNamesForCeiling();
 			const readOnlyRole = [...roleNames].some((roleName) => READ_ONLY_WORKER_ROLES.has(roleName));
+			const ordinaryRole = [...roleNames].find(
+				(roleName) => roleProfileCeilingName(roleName) === "ordinary",
+			);
 			const mutatingTool = READ_ONLY_OPERATION_TOOLS.has(request.toolId);
 			if (readOnlyRole && (decision.operationClass !== "ordinary" || mutatingTool)) {
 				reasons.push(
 					`role-denied: read-only role ${launch.role} cannot approve ${decision.operationClass} operation ${request.operation} with tool ${request.toolId}`,
+				);
+			}
+			const sensitiveRequest =
+				decision.operationClass === "sensitive" ||
+				requestedCapabilities.some((capability) =>
+					(ALL_CAPABILITIES as readonly string[]).includes(capability),
+				);
+			if (ordinaryRole && sensitiveRequest) {
+				reasons.push(
+					`role-denied: ordinary role ${ordinaryRole} cannot approve sensitive operation ${request.operation} with tool ${request.toolId}`,
 				);
 			}
 			const restrictedMode = modeNames.has("plan") ? "plan" : modeNames.has("review") ? "review" : undefined;
@@ -4231,6 +4473,19 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		const existingWorkerRuleId = base.allowed
 			? explicitWorkerGrantRuleId(base, request, launch, context, requestedCapabilities)
 			: undefined;
+		if (request.revalidationOnly) {
+			if (base.allowed && existingWorkerRuleId) {
+				const grant = createExactWorkerGrant(request, launch, requestedCapabilities, "session");
+				return {
+					allowed: true,
+					duration: "session",
+					grant,
+					grantId: grant.grantId,
+					ruleId: existingWorkerRuleId,
+				};
+			}
+			return deny(`Worker grant revalidation failed: ${base.rejection?.code ?? "permission-denied"}.`);
+		}
 		if (base.allowed && existingWorkerRuleId) {
 			const grant = createExactWorkerGrant(request, launch, requestedCapabilities, "session");
 			return {
@@ -4429,6 +4684,49 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			removeCreatedOnceRules();
 			return finalInvariant;
 		}
+		if (options.remoteWorkerAuthority && actor === "worker") {
+			for (const stage of stages) {
+				if (stage.remoteParentDuration !== "session" || !stage.createdOnceRuleId) continue;
+				const ruleIndex = sessionRules.findIndex((rule) => rule.id === stage.createdOnceRuleId);
+				const stagedRule = ruleIndex >= 0 ? sessionRules[ruleIndex] : undefined;
+				if (!stagedRule) {
+					removeCreatedOnceRules();
+					return block(event, "Worker grant revalidation failed: staged local rule disappeared before commit.");
+				}
+				sessionRules.splice(ruleIndex, 1);
+				const parentCheck = engine.authorize(stage.context, stage.operation, {
+					input: stage.input,
+					inputValid: stage.inputValid,
+					consumeApproval: false,
+					unknownOperationFloor: stage.unknownOperationFloor,
+					requestStillCurrent: stage.generation === reconstructionGeneration,
+				});
+				let revalidationChoice: string | undefined;
+				if (
+					parentCheck.rejection?.code === "approval-required" &&
+					ctx.hasUI &&
+					typeof ctx.ui?.select === "function"
+				) {
+					try {
+						revalidationChoice = await ctx.ui.select(
+							`Revalidate worker grant for ${redactSecrets(stage.operation)}`,
+							["Allow once", "Allow for session", "Deny"],
+							{ blockedKind: "permission", revalidationOnly: true },
+						);
+					} catch {
+						revalidationChoice = undefined;
+					}
+				}
+				if (revalidationChoice !== "Allow for session") {
+					removeCreatedOnceRules();
+					return block(
+						event,
+						`Worker grant revalidation failed: parent authority for ${stage.capability ? `capability "${stage.capability}" ` : `operation "${stage.operation}" `}was revoked or changed while the compound invocation was pending.`,
+					);
+				}
+				sessionRules.push(stagedRule);
+			}
+		}
 		for (const stage of stages) {
 			const check = engine.authorize(stage.context, stage.operation, {
 				input: stage.input,
@@ -4464,7 +4762,9 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	): Promise<PolicyToolCallResult | undefined> => {
 		const invariantBlock = evaluateInvariants(event);
 		if (invariantBlock) return invariantBlock;
-		return await evaluateCapabilities(event, ctx);
+		const result = await evaluateCapabilities(event, ctx);
+		if (!result && parentTakeoverScope) parentTakeoverAttempted = true;
+		return result;
 	};
 
 	const getWorkerPolicyState = (): {
@@ -4701,6 +5001,64 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		];
 	};
 
+	const beginParentTakeoverScope = (scope: ParentTakeoverScope | undefined): void => {
+		parentTakeoverAttempted = false;
+		if (!scope || typeof scope !== "object") {
+			parentTakeoverScope = undefined;
+			return;
+		}
+		const validParent = isCanonicalExactId(scope.parentSessionId) && scope.parentSessionId === sessionId;
+		const validIdentity =
+			isCanonicalExactId(scope.idempotencyKey) &&
+			isCanonicalExactId(scope.operationId) &&
+			isCanonicalExactId(scope.runId) &&
+			isCanonicalExactId(scope.taskId) &&
+			isCanonicalExactId(scope.repoId) &&
+			["auto", "plan", "implement", "review"].includes(scope.mode) &&
+			Array.isArray(scope.tools) &&
+			Array.isArray(scope.capabilities) &&
+			scope.tools.every(isCanonicalExactId) &&
+			scope.capabilities.every(isCanonicalExactId) &&
+			(scope.role === undefined || isCanonicalExactId(scope.role));
+		if (!validParent || !validIdentity) {
+			parentTakeoverScope = undefined;
+			return;
+		}
+		parentTakeoverScope = {
+			parentSessionId: scope.parentSessionId,
+			idempotencyKey: scope.idempotencyKey,
+			operationId: scope.operationId,
+			runId: scope.runId,
+			taskId: scope.taskId,
+			repoId: scope.repoId,
+			...(scope.role ? { role: scope.role } : {}),
+			mode: scope.mode,
+			...(scope.modeSource ? { modeSource: scope.modeSource } : {}),
+			tools: [...new Set(scope.tools)],
+			capabilities: [...new Set(scope.capabilities)],
+		};
+	};
+
+	const noteParentTakeoverExecution = (): void => {
+		if (parentTakeoverScope) parentTakeoverAttempted = true;
+	};
+
+	const finishParentTakeoverScope = (): ParentTakeoverCompletion | undefined => {
+		const scope = parentTakeoverScope;
+		if (!scope) return undefined;
+		const executed = parentTakeoverAttempted;
+		parentTakeoverScope = undefined;
+		parentTakeoverAttempted = false;
+		return {
+			parentSessionId: scope.parentSessionId,
+			idempotencyKey: scope.idempotencyKey,
+			executed,
+			...(executed
+				? {}
+				: { error: "Parent takeover run ended without executing an operation inside the approved scope." }),
+		};
+	};
+
 	return {
 		reconstruct,
 		handleInput,
@@ -4726,5 +5084,8 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		permissionsCommand,
 		authorizeWorkerGrant,
 		syncWorkerPolicy,
+		beginParentTakeoverScope,
+		noteParentTakeoverExecution,
+		finishParentTakeoverScope,
 	};
 }

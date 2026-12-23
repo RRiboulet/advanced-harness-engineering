@@ -1627,7 +1627,7 @@ test("UCE-18 actual installed Pi parent offline serialization preserves real pro
 		const deltaOccurrences = (request: { messages: Record<string, unknown>[] }, id: string): number =>
 			(JSON.stringify(request.messages).match(new RegExp(id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gu")) ?? [])
 				.length;
-		const permissionDeltaId = "permission:rule:uce18-real-parent-deny:restricted";
+		const permissionDeltaId = "permission:rule:uce18-real-parent-deny:restricted:";
 		try {
 			await session.prompt("UCE-18 actual parent prompt before temporary restriction");
 			assert.equal(requests.length, 1, "the real parent made exactly one model request");
@@ -1680,7 +1680,7 @@ test("UCE-18 actual installed Pi parent offline serialization preserves real pro
 					entry.type === "custom" &&
 					entry.customType === "orchestrator-context-delta" &&
 					(entry.data as { action?: string; delta?: { deltaId?: string; kind?: string } }).action === "emitted" &&
-					(entry.data as { delta?: { deltaId?: string; kind?: string } }).delta?.deltaId === permissionDeltaId,
+					(entry.data as { delta?: { deltaId?: string; kind?: string } }).delta?.deltaId?.startsWith(permissionDeltaId),
 			);
 			assert.ok(permissionAudit, "the actual session branch records the emitted permission delta");
 			assert.equal(

@@ -37,7 +37,11 @@ export const ORCHESTRATION_EVENTS = {
 	gateDecided: "orchestrator:gate-decided",
 	subagentDispatch: "orchestrator:subagent-dispatch",
 	checkRoleEnabled: "orchestrator:check-role-enabled",
+	parentTakeoverCompleted: "orchestrator:parent-takeover-completed",
 } as const;
+
+/** Custom message type sent by subagent when a user approves parent takeover. */
+export const PARENT_TAKEOVER_MESSAGE_TYPE = "subagent-parent-takeover";
 
 export type OrchestrationChannel = (typeof ORCHESTRATION_EVENTS)[keyof typeof ORCHESTRATION_EVENTS];
 
@@ -206,6 +210,13 @@ export interface RoleEnabledCheckPayload {
 	result?: RoleEnabledCheckResult;
 }
 
+export interface ParentTakeoverCompletionPayload {
+	parentSessionId: string;
+	idempotencyKey: string;
+	executed: boolean;
+	error?: string;
+}
+
 export interface OrchestrationEventMap {
 	"orchestrator:run-started": RunStartedPayload;
 	"orchestrator:runs-snapshot": RunsSnapshotPayload;
@@ -215,6 +226,7 @@ export interface OrchestrationEventMap {
 	"orchestrator:gate-decided": GateDecidedPayload;
 	"orchestrator:subagent-dispatch": SubagentDispatchPayload;
 	"orchestrator:check-role-enabled": RoleEnabledCheckPayload;
+	"orchestrator:parent-takeover-completed": ParentTakeoverCompletionPayload;
 }
 
 export interface PublishResult {

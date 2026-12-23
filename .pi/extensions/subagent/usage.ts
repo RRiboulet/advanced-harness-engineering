@@ -38,6 +38,8 @@ export interface RunUsage {
 	promptTokens?: UsageMetric;
 	/** Derived ratio cacheRead / promptTokens, not a percentage. */
 	cacheHitRate?: UsageMetric;
+	/** True when a contributing prompt bucket was corrupt, making derived prompt metrics unknown. */
+	promptMetricsUnknown?: boolean;
 	/** True when any provider field or transcript line is missing/corrupt. */
 	incomplete?: boolean;
 	/** Stable, bounded diagnostics; volatile session and entry ids are excluded. */
@@ -190,13 +192,19 @@ function metricValue(baseline: MetricBaseline, incomplete: boolean): UsageMetric
 	return baseline.invalid || incomplete ? null : 0;
 }
 
-function derivedPromptTokens(usage: Pick<RunUsage, "input" | "cacheRead" | "cacheWrite">): UsageMetric {
+function derivedPromptTokens(
+	usage: Pick<RunUsage, "input" | "cacheRead" | "cacheWrite"> & { promptMetricsUnknown?: boolean },
+): UsageMetric {
+	if (usage.promptMetricsUnknown === true) return null;
 	if (usage.input === null || usage.cacheRead === null || usage.cacheWrite === null) return null;
 	if (usage.input === undefined || usage.cacheRead === undefined || usage.cacheWrite === undefined) return null;
 	return usage.input + usage.cacheRead + usage.cacheWrite;
 }
 
-function derivedCacheHitRate(usage: Pick<RunUsage, "cacheRead" | "promptTokens">): UsageMetric {
+function derivedCacheHitRate(
+	usage: Pick<RunUsage, "cacheRead" | "promptTokens"> & { promptMetricsUnknown?: boolean },
+): UsageMetric {
+	if (usage.promptMetricsUnknown === true) return null;
 	const promptTokens = usage.promptTokens;
 	if (usage.cacheRead === null || usage.cacheRead === undefined || promptTokens === null || promptTokens === undefined) {
 		return null;
@@ -206,6 +214,9 @@ function derivedCacheHitRate(usage: Pick<RunUsage, "cacheRead" | "promptTokens">
 
 function finishAccumulator(accumulator: Accumulator, range?: { fromLine: number; toLine: number }): RunUsage {
 	const incomplete = accumulator.incomplete || METRICS.some((name) => accumulator.metrics[name].missing);
+	const promptMetricsUnknown = (["input", "cacheRead", "cacheWrite"] as const).some(
+		(name) => accumulator.metrics[name].invalid,
+	);
 	const usage: RunUsage = {
 		input: metricValue(accumulator.metrics.input, incomplete),
 		output: metricValue(accumulator.metrics.output, incomplete),
@@ -215,6 +226,7 @@ function finishAccumulator(accumulator: Accumulator, range?: { fromLine: number;
 		cost: metricValue(accumulator.metrics.cost, incomplete),
 		turns: accumulator.turns,
 		incomplete,
+		...(promptMetricsUnknown ? { promptMetricsUnknown: true } : {}),
 		warnings: [...accumulator.warnings],
 		...(range ? range : {}),
 	};
@@ -272,6 +284,7 @@ export function normalizeRunUsage(raw: unknown): RunUsage | undefined {
 		cost: finiteNonNegative(raw.cost) ? raw.cost : null,
 		turns: finiteNonNegative(raw.turns) ? Math.floor(raw.turns) : 0,
 		incomplete: raw.incomplete === true,
+		...(raw.promptMetricsUnknown === true ? { promptMetricsUnknown: true } : {}),
 		warnings: Array.isArray(raw.warnings)
 			? raw.warnings
 				.filter((warning): warning is string => typeof warning === "string")
@@ -283,7 +296,7 @@ export function normalizeRunUsage(raw: unknown): RunUsage | undefined {
 		...(finiteNonNegative(raw.toLine) ? { toLine: Math.floor(raw.toLine) } : {}),
 	};
 	const missingMetric = METRICS.some((name) => usage[name] === null);
-	usage.incomplete = Boolean(usage.incomplete || missingMetric);
+	usage.incomplete = Boolean(usage.incomplete || missingMetric || usage.promptMetricsUnknown === true);
 	usage.promptTokens = derivedPromptTokens(usage);
 	usage.cacheHitRate = derivedCacheHitRate(usage);
 	return usage;
@@ -361,6 +374,7 @@ export function sumUsage(a: RunUsage | undefined, b: RunUsage | undefined, total
 		cost: left.cost === null || right.cost === null ? null : (left.cost ?? 0) + (right.cost ?? 0),
 		turns: totalTurns ?? left.turns + right.turns,
 		incomplete: Boolean(left.incomplete || right.incomplete),
+		...(left.promptMetricsUnknown === true || right.promptMetricsUnknown === true ? { promptMetricsUnknown: true } : {}),
 		warnings: [...new Set([...(left.warnings ?? []), ...(right.warnings ?? [])])].slice(0, MAX_WARNINGS),
 	};
 	for (const name of METRICS) {
@@ -374,6 +388,9 @@ export function sumUsage(a: RunUsage | undefined, b: RunUsage | undefined, total
 function inheritSnapshotDiagnostics(preferred: RunUsage, other: RunUsage): RunUsage {
 	const merged = normalizeRunUsage(preferred)!;
 	merged.incomplete = Boolean(merged.incomplete || other.incomplete);
+	if (preferred.promptMetricsUnknown === true || other.promptMetricsUnknown === true) {
+		merged.promptMetricsUnknown = true;
+	}
 	merged.warnings = [...new Set([...(merged.warnings ?? []), ...(other.warnings ?? [])])].slice(0, MAX_WARNINGS);
 	return merged;
 }
@@ -401,12 +418,22 @@ export function reconcileUsageSnapshots(
 		});
 	const leftDominates = dominates(left, right);
 	const rightDominates = dominates(right, left);
-	if (leftDominates && !rightDominates) return inheritSnapshotDiagnostics(left, right);
-	if (rightDominates && !leftDominates) return inheritSnapshotDiagnostics(right, left);
+	const preserveTranscriptRange = (usage: RunUsage, transcript: RunUsage): RunUsage => {
+		const range = transcriptRange(transcript);
+		if (!range) return usage;
+		return normalizeRunUsage({ ...usage, ...range })!;
+	};
+	if (leftDominates && !rightDominates) return preserveTranscriptRange(inheritSnapshotDiagnostics(left, right), right);
+	if (rightDominates && !leftDominates) return preserveTranscriptRange(inheritSnapshotDiagnostics(right, left), right);
 	const rightRange = transcriptRange(right);
 	const leftRange = transcriptRange(left);
 	const preferRight = Boolean(rightRange && (!leftRange || rightRange.toLine >= leftRange.toLine));
 	const merged = mergeDuplicateRange(preferRight ? right : left, preferRight ? left : right);
+	const mergedRange = rightRange ?? leftRange;
+	if (mergedRange) {
+		merged.fromLine = mergedRange.fromLine;
+		merged.toLine = mergedRange.toLine;
+	}
 	// Range preference must not discard a larger known cumulative metric just
 	// because another field is null or the snapshots disagree elsewhere.
 	for (const name of METRICS) {
@@ -444,6 +471,14 @@ function mergeDuplicateRange(leftRaw: RunUsage, rightRaw: RunUsage): RunUsage {
 	const left = normalizeRunUsage(leftRaw)!;
 	const right = normalizeRunUsage(rightRaw)!;
 	const merged: RunUsage = { ...left, warnings: [...(left.warnings ?? [])] };
+	if (left.promptMetricsUnknown === true || right.promptMetricsUnknown === true) {
+		merged.promptMetricsUnknown = true;
+	}
+	const range = transcriptRange(left) ?? transcriptRange(right);
+	if (range) {
+		merged.fromLine = range.fromLine;
+		merged.toLine = range.toLine;
+	}
 	let conflict = left.turns !== right.turns;
 	for (const name of METRICS) {
 		const a = left[name];

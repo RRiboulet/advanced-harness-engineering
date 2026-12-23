@@ -485,7 +485,10 @@ export function registerContextDeltaRuntime(
 		// A compaction removes model context, not authoritative producer state. Keep
 		// updates which were emitted but not delivered, and restore the latest mode
 		// because Pi's automatic continuation does not fire before_agent_start again.
-		const retainedPending = compaction ? pending : [];
+		const retainedPending = pending.map((delta) => ({
+			...delta,
+			baseStructureVersion: nextVersion,
+		}));
 		const currentMode =
 			compaction && !pending.some((delta) => delta.kind === "mode")
 				? [...delivered].reverse().find((delta) => delta.kind === "mode")
@@ -506,8 +509,10 @@ export function registerContextDeltaRuntime(
 		prefixInitialized = true;
 		structureVersion = nextVersion;
 		// Historical deltas are not replayed into a compacted/forked context.
-		// IDs remain remembered so a duplicate delivery still has no effect.
+		// Pending state is retained and rebased so a structure-version rebuild
+		// cannot silently lose an undelivered update.
 		pending = retainedPending;
+		for (const delta of pending) emitted.set(delta.deltaId, canonicalJson(delta));
 		lastFingerprints.clear();
 		authorizedPrefixChange = typeof input.prefix !== "string";
 		rebuilds.push(record);

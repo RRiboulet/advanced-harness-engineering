@@ -555,6 +555,7 @@ export function registerDelegationRuntime(
 	let cachedBaseConfig: DelegationConfig | null = null;
 	let sessionModeOverride: DelegationMode | null = null;
 	let pendingDirectTurn = false;
+let pendingInputSource: "user" | "extension" | undefined;
 	const sessionRoleEnabledOverrides = new Map<string, boolean>();
 	let lastCwd: string | undefined;
 	let settleGateRegistered = false;
@@ -688,6 +689,7 @@ export function registerDelegationRuntime(
 		}
 		sessionModeOverride = null;
 		pendingDirectTurn = false;
+		pendingInputSource = undefined;
 		sessionRoleEnabledOverrides.clear();
 		warnedFallbacks.clear();
 		warnedConfigWarnings.clear();
@@ -823,16 +825,23 @@ export function registerDelegationRuntime(
 		resetSessionState(ctx);
 	});
 
+	pi.on("input", (event) => {
+		pendingInputSource =
+			event.source === "interactive" || event.source === "rpc" ? "user" : "extension";
+	});
+
 	pi.on("before_agent_start", async (event, ctx) => {
 		registerRecordReviewTool();
 		reloadBaseConfig(ctx);
 		const config = effectiveConfig(ctx);
 
 		const isPromptStart = typeof event.prompt === "string";
+		const verifiedUserTurn = pendingInputSource === "user";
+		pendingInputSource = undefined;
 		let reclassified = false;
 		if (isPromptStart) {
 			const classification = classifyTurn(event.prompt, config);
-			if (pendingDirectTurn) {
+			if (pendingDirectTurn && verifiedUserTurn) {
 				pendingDirectTurn = false;
 				classification.directBypass = true;
 			}

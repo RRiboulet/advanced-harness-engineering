@@ -358,7 +358,7 @@ test("subagent auto-mounts cache-stable role baseline skills and rejects disable
 		await mkdir(path.dirname(customSkill), { recursive: true });
 		await writeFile(customSkill, "---\nname: custom-skill\ndescription: test\n---\n", "utf8");
 
-		// Coder mounts tdd, commit, prove-it-works FIRST, deduplicating explicit skills
+		// Coder mounts baseline skills, auto-selects the eligible implementation skill, and deduplicates explicit skills
 		const res = await host.call("subagent", {
 			task: "build feature",
 			role: "coder",
@@ -366,7 +366,7 @@ test("subagent auto-mounts cache-stable role baseline skills and rejects disable
 		});
 		const run = res.details as RunRecord & { skills?: string[] };
 		const skillNames = (run.skills ?? []).map((s) => path.basename(path.dirname(s)));
-		assert.deepEqual(skillNames, ["tdd", "commit", "prove-it-works", "custom-skill"]);
+		assert.deepEqual(skillNames, ["tdd", "commit", "prove-it-works", "diagnosing-bugs", "custom-skill"]);
 
 		// Reviewer mounts review-change; security-reviewer mounts interrogate only (excludes review-change)
 		const rev = (await host.call("subagent", { task: "rev", role: "reviewer" })).details as RunRecord;

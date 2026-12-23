@@ -13,16 +13,22 @@ import {
 	buildWorkerPolicySyncRequest,
 	createCapabilityRegistry,
 	createAuthorizationEngine,
+	PARENT_TAKEOVER_MESSAGE_TYPE,
 	parseWorkerLaunchRecordEnv,
 	resolveRepoPolicyContext,
+	ORCHESTRATION_EVENTS,
+	subscribeOrchestrationEvent,
 	WORKER_AUTHORIZATION_PREFIX,
 	WORKER_LAUNCH_ENV,
 	WORKER_POLICY_SYNC_PREFIX,
 	type AuthorizationContext,
 	type PermissionRule,
 } from "../../orchestrator/events.ts";
+import orchestratorExtension from "../../orchestrator/index.ts";
 import type { RunRecord, SubagentTestHooks } from "../index.ts";
+import { workerRecoveryIdempotencyKey } from "../recovery.ts";
 import type { PlanRecord } from "../plan.ts";
+import { createFakeHost } from "./fake-pi.ts";
 import { withHarness, type Harness } from "./lifecycle-harness.ts";
 import { waitFor } from "./helpers.ts";
 
@@ -759,4 +765,88 @@ test("standalone run recovery uses the configured bound and preserves scope", as
 			assert.equal(parentCalls[0]!.failure.maxAttempts, 2);
 		},
 	);
+});
+
+test("PR8 R6 default parent takeover binds the approved run scope and blocks outside operations", async () => {
+	const repoId = resolveRepoPolicyContext(process.cwd()).id;
+	const host = createFakeHost({ sessionId: "parent", hasUI: false, trusted: true, cwd: process.cwd() });
+	const tool = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } });
+	Object.assign(host.pi, {
+		getFlag: () => undefined,
+		getThinkingLevel: () => "medium",
+		getAllTools: () => [tool("read"), tool("write"), tool("bash")],
+		getActiveTools: () => ["read", "write", "bash"],
+		setActiveTools: () => undefined,
+		getMcpServers: () => [],
+		registerMessageRenderer: () => undefined,
+		registerEntryRenderer: () => undefined,
+	});
+	const completions: unknown[] = [];
+	subscribeOrchestrationEvent(host.pi, ORCHESTRATION_EVENTS.parentTakeoverCompleted, (payload) => completions.push(payload));
+	orchestratorExtension(host.pi, { role: "parent" });
+	await host.fire("session_start", {});
+	const scope = {
+		parentSessionId: "parent",
+		idempotencyKey: "takeover:pr8-r6",
+		operationId: "run:pr8-r6",
+		runId: "run:pr8-r6",
+		taskId: "task:pr8-r6",
+		repoId,
+		role: "coder",
+		mode: "implement",
+		modeSource: "explicit",
+		tools: ["read"],
+		capabilities: [],
+	};
+	await host.fire("before_agent_start", {
+		type: "before_agent_start",
+		messageType: "custom",
+		message: { customType: PARENT_TAKEOVER_MESSAGE_TYPE, details: { takeover: scope } },
+		systemPromptOptions: { selectedTools: [] },
+	});
+	const fire = async (toolName: string, input: Record<string, unknown>) => {
+		for (const handler of host.handlers.get("tool_call") ?? []) {
+			const result = await handler({ type: "tool_call", toolName, toolCallId: `call:${toolName}`, input }, host.ctx);
+			if (result) return result as { block?: boolean; reason?: string };
+		}
+		return undefined;
+	};
+	assert.equal(await fire("read", { path: "README.md" }), undefined, "approved scoped read is allowed");
+	const outside = await fire("write", { path: "outside.txt", content: "x" });
+	assert.equal(outside?.block, true);
+	assert.match(outside?.reason ?? "", /parent-takeover-scope-denied/);
+	await host.fire("agent_settled", { aborted: false });
+	assert.deepEqual(completions.at(-1), {
+		parentSessionId: "parent",
+		idempotencyKey: scope.idempotencyKey,
+		executed: true,
+	});
+});
+
+test("PR8 R8 plan-scoped takeover idempotency keys do not collide", () => {
+	const base = { parentSessionId: "parent", operationId: "run:step-1", equivalenceKey: "launch-unavailable:v1" };
+	const planA = workerRecoveryIdempotencyKey({ ...base, planId: "plan:a" });
+	const planB = workerRecoveryIdempotencyKey({ ...base, planId: "plan:b" });
+	const planARetry = workerRecoveryIdempotencyKey({ ...base, planId: "plan:a" });
+	assert.notEqual(planA, planB);
+	assert.equal(planA, planARetry);
+});
+
+test("PR8 R7 declined transcript inheritance is nonretryable and never retried", async () => {
+	await withHarness({ confirmAnswer: false }, async (h) => {
+		const { plan } = await callPlan(h, [
+			{ id: "inherit", task: "declined inheritance", handoff: "lineage", retries: 2 },
+		]);
+		await waitForStepFailure(h, "inherit");
+		const failed = await readPlan(h);
+		assert.ok(failed);
+		const step = failed.steps[0]!;
+		assert.equal(step.status, "failed");
+		assert.equal(step.attempts, 1);
+		assert.equal(step.retries, 2);
+		assert.equal(step.recovery?.classification?.kind, "authorization-denied");
+		assert.equal(h.confirmCalls.length, 1);
+		assert.equal(h.spawnedRpc.filter((entry) => entry.runId).length, 0, "declined inheritance never launches a worker");
+		assert.ok(plan);
+	});
 });

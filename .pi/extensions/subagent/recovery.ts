@@ -148,6 +148,8 @@ export interface ParentTakeoverRequest {
 
 export interface ParentTakeoverResult {
 	executed: boolean;
+	/** The approved request was handed to the parent run; completion is still pending. */
+	delivered?: boolean;
 	output?: string;
 	error?: string;
 }
@@ -410,12 +412,14 @@ export function workerRecoveryIdempotencyKey(input: {
 	parentSessionId: string;
 	operationId: string;
 	equivalenceKey: string;
+	planId?: string;
 }): string {
 	const safeOperation = input.operationId.replace(/[^A-Za-z0-9._:/-]/g, "_").slice(0, 120) || "operation";
 	return `takeover:${safeOperation}:${digest(
 		JSON.stringify({
 			parentSessionId: input.parentSessionId,
 			operationId: input.operationId,
+			...(input.planId ? { planId: input.planId } : {}),
 			equivalenceKey: input.equivalenceKey,
 		}),
 	).slice(0, 24)}`;
