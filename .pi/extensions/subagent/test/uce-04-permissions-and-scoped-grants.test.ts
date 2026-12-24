@@ -432,10 +432,27 @@ test("UCE-04 policy guard resolves SDK aliases, file URLs, symlinks, and shell c
 				{ toolName: "bash", input: { command: "sh -c 'rm .pi/permissions.json'" } },
 				{ toolName: "bash", input: { command: "cd .pi && rm permissions.json" } },
 				{ toolName: "bash", input: { command: "cd -- .pi && rm permissions.json" } },
+				{ toolName: "bash", input: { command: "rm .pi/perm*.json" } },
+				{ toolName: "bash", input: { command: "find .pi -name permissions.json -delete" } },
+				{ toolName: "bash", input: { command: "find .pi -iname PERMISSIONS.JSON -exec rm {} \\;" } },
+				{ toolName: "bash", input: { command: "find .pi -name permissions.json -execdir rm {} +" } },
+				{ toolName: "bash", input: { command: "rm .pi" } },
+				{ toolName: "bash", input: { command: "rm -rf .pi" } },
 			] as const) {
 				const result = await fireToolHook(host, { toolCallId: `call:alias:${Math.random()}`, ...event });
 				assert.ok(blocked(result), JSON.stringify(event));
 				assert.match(result.reason ?? "", /Policy file|policy-file|hard-denied/i, JSON.stringify(event));
+			}
+			for (const command of ["rm .pi/other*.json", "find .pi -name other.json -delete"]) {
+				assert.equal(
+					await fireToolHook(host, {
+						toolName: "bash",
+						toolCallId: `call:alias-allow:${command}`,
+						input: { command },
+					}),
+					undefined,
+					command,
+				);
 			}
 			assert.deepEqual(JSON.parse(await readFile(repoFile, "utf8")), { version: 1, rules: [] });
 		});
@@ -482,13 +499,87 @@ test("UCE-04 cross-repository git operations use target repo denies and distinct
 			assert.ok(blocked(denied));
 			assert.match(denied.reason ?? "", /permission-denied/);
 			assert.equal(prompts, 1, "target repo deny must block before prompting");
-			await rm(otherPolicy);
+			await writeFile(otherPolicy, JSON.stringify({ version: 1, rules: [] }), "utf8");
 			const crossPrompt = await command(`git -C ${JSON.stringify(other)} push origin main`, "call:other-prompt");
 			assert.ok(blocked(crossPrompt));
 			assert.match(crossPrompt.reason ?? "", /approval-denied/);
 			assert.equal(prompts, 2, "main-repo session grant must not authorize another repo");
 			assert.equal(await command("git push origin main", "call:main-still"), undefined);
 			assert.equal(prompts, 2);
+		});
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("UCE-04 exported GIT_DIR and GIT_WORK_TREE scope git segments and block unresolvable targets", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "uce-04-git-env-"));
+	const main = path.join(root, "main");
+	const other = path.join(root, "other");
+	const agentDir = path.join(root, "agent");
+	try {
+		await mkdir(main, { recursive: true });
+		await mkdir(other, { recursive: true });
+		for (const repo of [main, other]) execFileSync("git", ["init", "-q"], { cwd: repo });
+		const otherReal = await realpath(other);
+		const otherGitDir = path.join(otherReal, ".git");
+		const otherPolicy = path.join(otherReal, ".pi", "permissions.json");
+		await mkdir(path.dirname(otherPolicy), { recursive: true });
+		await writeFile(
+			otherPolicy,
+			JSON.stringify({
+				version: 1,
+				rules: [{ id: "rule:other-push-deny", effect: "deny", duration: "persistent", capabilityId: "git:push" }],
+			}),
+			"utf8",
+		);
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			let prompts = 0;
+			const host = createFakeHost({
+				sessionId: "session:uce-04-git-env",
+				sessionFile: path.join(agentDir, "parent.jsonl"),
+				cwd: main,
+				hasUI: true,
+			});
+			host.ctx.ui.select = async () => {
+				prompts += 1;
+				return prompts === 1 ? "Allow for session" : "Deny";
+			};
+			orchestratorExtension(host.pi, { role: "parent" });
+			await host.fire("session_start", {});
+			await host.fire("before_agent_start", { prompt: "UCE-04 git env scope" });
+			const command = (cmd: string, id: string) =>
+				fireToolHook(host, { toolName: "bash", toolCallId: id, input: { command: cmd } });
+			assert.equal(await command("git push origin main", "call:env-main-grant"), undefined);
+			assert.equal(prompts, 1);
+			for (const [cmd, id] of [
+				[`GIT_DIR=${JSON.stringify(otherGitDir)} git push origin main`, "call:inline-git-dir"],
+				[`git -C ${JSON.stringify(otherReal)} push origin main`, "call:git-c"],
+				[`export GIT_DIR=${JSON.stringify(otherGitDir)}; git push origin main`, "call:export-git-dir-semi"],
+				[`export GIT_DIR=${JSON.stringify(otherGitDir)} && git push origin main`, "call:export-git-dir-and"],
+				[`export GIT_DIR+=${JSON.stringify(otherGitDir)}; git push origin main`, "call:export-append-git-dir-semi"],
+				[`builtin export GIT_DIR=${JSON.stringify(otherGitDir)}; git push origin main`, "call:builtin-export-git-dir"],
+				[`declare -x GIT_DIR=${JSON.stringify(otherGitDir)}; git push origin main`, "call:declare-git-dir"],
+				[`typeset -x GIT_DIR=${JSON.stringify(otherGitDir)}; git push origin main`, "call:typeset-git-dir"],
+			] as const) {
+				const result = await command(cmd, id);
+				assert.ok(blocked(result), cmd);
+				assert.match(result.reason ?? "", /permission-denied/, cmd);
+				assert.equal(prompts, 1, cmd);
+			}
+			for (const [cmd, id] of [
+				[`export GIT_DIR=${JSON.stringify(path.join(root, "does-not-exist"))}; git push origin main`, "call:missing-git-dir"],
+				[
+					`export GIT_WORK_TREE=${JSON.stringify(path.join(root, "missing-worktree"))}; git push origin main`,
+					"call:missing-work-tree",
+				],
+			] as const) {
+				const result = await command(cmd, id);
+				assert.ok(blocked(result), cmd);
+				assert.equal(prompts, 1, cmd);
+			}
+			assert.equal(await command("git push origin main", "call:env-main-still"), undefined);
+			assert.equal(prompts, 1);
 		});
 	} finally {
 		await rm(root, { recursive: true, force: true });

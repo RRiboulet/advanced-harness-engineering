@@ -276,6 +276,68 @@ test("UCE-02 ordinary calls do not prompt while shell classes, credential reads,
 	}
 });
 
+test("UCE-02 credential environment dump classification includes env, export -p, set, and compgen -e without flagging assignments or interpreters", async () => {
+	const cwd = await tempDir("uce-02-env-dumps-");
+	try {
+		await withEnv({ PI_CODING_AGENT_DIR: path.join(cwd, "agent") }, async () => {
+			const policy = createPolicySession({ actor: "parent" });
+			reconstructPolicy(policy, cwd);
+			const prompts: string[] = [];
+			const deny = selectContext("Deny", prompts);
+			for (const command of [
+				"printenv",
+				"env",
+				"command env",
+				"sudo env",
+				"FOO=1 env",
+				"env > /tmp/out",
+				"env>/tmp/out",
+				"env &>/tmp/out",
+				"env >& /tmp/out",
+				"eval env",
+				"export -p",
+				"set",
+				"compgen -e",
+				"compgen -e OPEN",
+			]) {
+				const before = prompts.length;
+				const result = await policy.evaluateCapabilities(
+					{ toolName: "bash", toolCallId: `call:dump:${command}`, input: { command } },
+					deny,
+				);
+				assert.ok(blocked(result), command);
+				assert.equal(prompts.length, before + 1, command);
+				const decision = policy.getAuthorizationDecisions().at(-1);
+				assert.ok(
+					decision?.classifications.some(
+						(classification) =>
+							classification.capabilities.includes("credential-store:read") &&
+							classification.class === "sensitive",
+					),
+					command,
+				);
+			}
+			for (const command of [
+				"env FOO=1 git status",
+				"export FOO=bar",
+				"set -e",
+				"python3 -c 'print(open(\".env\").read())'",
+				"node -e 'console.log(process.env.GH_TOKEN)'",
+			]) {
+				const before = prompts.length;
+				const result = await policy.evaluateCapabilities(
+					{ toolName: "bash", toolCallId: `call:not-dump:${command}`, input: { command } },
+					deny,
+				);
+				assert.equal(result, undefined, command);
+				assert.equal(prompts.length, before, command);
+			}
+		});
+	} finally {
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("UCE-02 host-integrity denials win over allows, approvals, wildcard env, and override", async () => {
 	const registry = createCapabilityRegistry();
 	registry.registerRepo({ id: "repo:uce-02", activation: "Select repo:uce-02." });

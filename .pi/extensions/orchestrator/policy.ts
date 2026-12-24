@@ -404,9 +404,6 @@ function isSkillsAncestorPath(rawPath: string, cwd?: string): boolean {
 		if (resolved === normCwd || normCwd.startsWith(`${resolved}/`)) return true;
 	}
 	if (normalized.startsWith("../")) return true;
-	if (path.posix.isAbsolute(normalized) && !normalized.includes("/skills/") && !normalized.endsWith("/skills")) {
-		return true;
-	}
 	return false;
 }
 
@@ -468,6 +465,143 @@ function firstLockedSkill(
 	return null;
 }
 
+const LOCKED_SKILL_READERS = new Set([
+	"grep",
+	"rg",
+	"ag",
+	"ack",
+	"find",
+	"fd",
+	"ls",
+	"cat",
+	"head",
+	"tail",
+]);
+
+const READER_PATTERN_FLAGS = new Set(["-e", "-f", "--regexp", "--file"]);
+
+const READER_VALUE_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
+	grep: new Set([
+		"-e", "-f", "-m", "-A", "-B", "-C", "-d", "-D",
+		"--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context",
+		"--directories", "--devices", "--include", "--exclude", "--exclude-dir", "--label",
+		"--binary-files", "--color", "--colour",
+	]),
+	rg: new Set([
+		"-e", "-f", "-m", "-A", "-B", "-C", "-g", "-t", "-T", "-j", "-E", "-r",
+		"--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context",
+		"--glob", "--type", "--type-not", "--type-add", "--max-depth", "--threads", "--encoding",
+		"--engine", "--pre", "--pre-glob", "--replace", "--color", "--colors", "--sort", "--sortr",
+		"--path-separator", "--field-match-separator", "--context-separator", "--field-context-separator",
+	]),
+	ag: new Set([
+		"-e", "-m", "-A", "-B", "-C", "-G", "-g",
+		"--ignore", "--ignore-dir", "--depth", "--max-count", "--after", "--before", "--context",
+		"--color", "--color-path", "--color-match", "--pager", "--workers",
+	]),
+	ack: new Set([
+		"-e", "-m", "-A", "-B", "-C", "--match", "--max-count", "--after-context",
+		"--before-context", "--context", "--type", "--type-set", "--ignore-dir", "--ignore-file",
+		"--color", "--colour", "--pager",
+	]),
+	fd: new Set([
+		"-e", "-E", "-t", "-T", "-d", "-x", "-X", "-S", "-j", "-c",
+		"--extension", "--exclude", "--type", "--type-not", "--max-depth", "--maxdepth", "--exec",
+		"--exec-batch", "--threads", "--color", "--search-path", "--base-directory", "--path-separator",
+		"--ignore-file", "--changed-within", "--changed-before", "--size", "--owner",
+	]),
+	ls: new Set([
+		"-I", "--ignore", "-w", "--width", "-T", "--tabsize", "--format", "--hide", "--color",
+		"--quoting-style", "--time", "--block-size",
+	]),
+	cat: new Set(),
+	head: new Set(["-n", "-c", "--lines", "--bytes"]),
+	tail: new Set(["-n", "-c", "-s", "--lines", "--bytes", "--sleep-interval", "--pid"]),
+};
+
+function readerPathOperands(cmdName: string, tokens: readonly string[]): { paths: string[]; omitted: boolean } {
+	const args = tokens.slice(1);
+	if (cmdName === "find") {
+		let index = 0;
+		while (index < args.length) {
+			const tok = args[index]!;
+			if (tok === "-D") {
+				index += 2;
+				continue;
+			}
+			if (/^-(?:H|L|P|O[0-9]*)$/u.test(tok)) {
+				index += 1;
+				continue;
+			}
+			break;
+		}
+		const paths: string[] = [];
+		for (; index < args.length; index += 1) {
+			const tok = args[index]!;
+			if (tok === "(" || tok === ")" || tok === "!" || tok === "," || tok.startsWith("-")) break;
+			paths.push(tok);
+		}
+		return { paths, omitted: paths.length === 0 };
+	}
+
+	const valueFlags = READER_VALUE_FLAGS[cmdName] ?? new Set<string>();
+	const positionals: string[] = [];
+	let patternFromFlag = false;
+	let afterDashDash = false;
+	for (let index = 0; index < args.length; index += 1) {
+		const tok = args[index]!;
+		if (!afterDashDash && tok === "--") {
+			afterDashDash = true;
+			continue;
+		}
+		if (!afterDashDash && tok.startsWith("-") && tok !== "-") {
+			const eq = tok.indexOf("=");
+			const flag = eq === -1 ? tok : tok.slice(0, eq);
+			if (!tok.startsWith("--") && /^-[A-Za-z]+$/u.test(tok) && tok.length > 2) {
+				for (const ch of tok.slice(1)) {
+					if (READER_PATTERN_FLAGS.has(`-${ch}`)) patternFromFlag = true;
+				}
+				const lastFlag = `-${tok[tok.length - 1]}`;
+				if (valueFlags.has(lastFlag)) index += 1;
+				continue;
+			}
+			if (READER_PATTERN_FLAGS.has(flag)) patternFromFlag = true;
+			if (eq === -1 && valueFlags.has(flag)) index += 1;
+			continue;
+		}
+		positionals.push(tok);
+	}
+
+	if (cmdName === "ls" || cmdName === "cat" || cmdName === "head" || cmdName === "tail") {
+		return { paths: positionals, omitted: positionals.length === 0 };
+	}
+	if (patternFromFlag) {
+		return { paths: positionals, omitted: positionals.length === 0 };
+	}
+	const paths = positionals.slice(1);
+	return { paths, omitted: paths.length === 0 };
+}
+
+function readerPathTargetsSkillsRoot(
+	rawPath: string,
+	cwdHint: string | null,
+	cwd?: string,
+): boolean {
+	const unixPath = rawPath.replace(/\\/g, "/");
+	const effective = cwdHint && !unixPath.startsWith("/")
+		? path.posix.normalize(path.posix.join(cwdHint, unixPath))
+		: unixPath;
+	if (targetsSkillsRoot(effective)) return true;
+	return isSkillsAncestorPath(effective, cwd);
+}
+
+function isPlausibleBashPathToken(token: string): boolean {
+	if (!token) return false;
+	if (/[()'"`;|&$=]/u.test(token)) return false;
+	if (/\s/u.test(token)) return false;
+	return true;
+}
+
 /**
  * Detect whether a tool call reads or searches a locked `disable-model-invocation: true` skill.
  */
@@ -508,6 +642,7 @@ export function detectLockedSkillAccess(
 						if (afterColon) colonParts.push(afterColon);
 					}
 					for (const part of colonParts) {
+						if (!LOCKED_SKILL_READERS.has(cmdName) && !isPlausibleBashPathToken(part)) continue;
 						const { values: expandedParts, truncated } = expandSimpleBraces(part);
 						for (const expanded of expandedParts) {
 							const candidate = cwdHint && !expanded.startsWith("/") && !expanded.startsWith("skills/") && expanded !== "skills"
@@ -533,6 +668,23 @@ export function detectLockedSkillAccess(
 							const fallbackLocked = firstLockedSkill(userOnlySkills, unlockedSkills);
 							if (fallbackLocked) return fallbackLocked;
 						}
+					}
+				}
+			}
+
+			if (LOCKED_SKILL_READERS.has(cmdName)) {
+				const lockedSkill = firstLockedSkill(userOnlySkills, unlockedSkills);
+				if (lockedSkill) {
+					const { paths, omitted } = readerPathOperands(cmdName, stripped.tokens);
+					if (omitted) return lockedSkill;
+					for (const operand of paths) {
+						const { values: expandedPaths, truncated } = expandSimpleBraces(operand);
+						for (const expanded of expandedPaths) {
+							const clean = stripShellTokenDelimiters(expanded);
+							if (!clean) continue;
+							if (readerPathTargetsSkillsRoot(clean, cwdHint, cwd)) return lockedSkill;
+						}
+						if (truncated) return lockedSkill;
 					}
 				}
 			}
@@ -1148,6 +1300,15 @@ function stripCommandWrappers(rawTokens: string[]): {
 			}
 			continue;
 		}
+		if (base === "builtin") {
+			i += 1;
+			while (i < tokens.length && tokens[i].startsWith("-")) {
+				const flag = tokens[i];
+				i += 1;
+				if (flag === "--") break;
+			}
+			continue;
+		}
 		if (base === "command") {
 			i += 1;
 			while (i < tokens.length && (tokens[i] === "-p" || tokens[i] === "-v" || tokens[i] === "-V" || tokens[i] === "--")) {
@@ -1559,13 +1720,17 @@ function analyzeShellCommand(
 		if (tokens.length === 0) continue;
 		const cmdName = path.posix.basename((tokens[0] ?? "").replace(/\\/g, "/"));
 		const commandEnv = { ...carriedEnv, ...env };
-		if (cmdName === "export") {
+		if (cmdName === "export" || cmdName === "declare" || cmdName === "typeset") {
 			for (const token of tokens.slice(1)) {
 				if (token.startsWith("-")) continue;
 				const eq = token.indexOf("=");
 				if (eq <= 0) continue;
-				const name = token.slice(0, eq);
-				if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) carriedEnv[name] = token.slice(eq + 1);
+				let name = token.slice(0, eq);
+				const append = name.endsWith("+");
+				if (append) name = name.slice(0, -1);
+				if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
+				const value = token.slice(eq + 1);
+				carriedEnv[name] = append && carriedEnv[name] !== undefined ? `${carriedEnv[name]}${value}` : value;
 			}
 		} else if (cmdName === "unset") {
 			for (const token of tokens.slice(1)) {
@@ -1581,8 +1746,8 @@ function analyzeShellCommand(
 		let gitSubcommand: string | null = null;
 		if (cmdName === "git") {
 			const parsed = parseGitSelection(tokens, cwd);
-			const envGitDir = env.GIT_DIR ? resolveShellPathToken(env.GIT_DIR, cwd) : undefined;
-			const envWorkTree = env.GIT_WORK_TREE ? resolveShellPathToken(env.GIT_WORK_TREE, cwd) : undefined;
+			const envGitDir = commandEnv.GIT_DIR ? resolveShellPathToken(commandEnv.GIT_DIR, cwd) : undefined;
+			const envWorkTree = commandEnv.GIT_WORK_TREE ? resolveShellPathToken(commandEnv.GIT_WORK_TREE, cwd) : undefined;
 			const gitDir = parsed.gitDir ?? envGitDir;
 			const workTree = parsed.workTree ?? envWorkTree;
 			const selection = {
@@ -1625,6 +1790,121 @@ function policyTokenPathCandidates(token: string): string[] {
 	return candidates;
 }
 
+function shellGlobMatches(pattern: string, value: string, caseInsensitive = false): boolean {
+	let source = "";
+	for (let index = 0; index < pattern.length; index += 1) {
+		const ch = pattern[index]!;
+		if (ch === "*") {
+			source += ".*";
+			continue;
+		}
+		if (ch === "?") {
+			source += ".";
+			continue;
+		}
+		if (ch === "[") {
+			const end = pattern.indexOf("]", index + 1);
+			if (end === -1) {
+				source += "\\[";
+				continue;
+			}
+			let content = pattern.slice(index + 1, end);
+			if (content.startsWith("!") || content.startsWith("^")) content = `^${content.slice(1)}`;
+			source += `[${content}]`;
+			index = end;
+			continue;
+		}
+		source += ch.replace(/[.+^${}()|\\]/g, "\\$&");
+	}
+	try {
+		return new RegExp(`^${source}$`, caseInsensitive ? "iu" : "u").test(value);
+	} catch {
+		return false;
+	}
+}
+
+function pathIsEqualOrAncestor(candidate: string, target: string): boolean {
+	const resolvedCandidate = path.resolve(candidate);
+	const resolvedTarget = path.resolve(target);
+	if (resolvedCandidate === resolvedTarget) return true;
+	const prefix = resolvedCandidate.endsWith(path.sep) ? resolvedCandidate : `${resolvedCandidate}${path.sep}`;
+	return resolvedTarget.startsWith(prefix);
+}
+
+function rmPolicyMutationTarget(
+	tokens: readonly string[],
+	currentCwd: string,
+	policyFiles: readonly string[],
+): string | null {
+	const operands: string[] = [];
+	let afterDashDash = false;
+	for (let index = 1; index < tokens.length; index += 1) {
+		const token = tokens[index]!;
+		if (!afterDashDash && token === "--") {
+			afterDashDash = true;
+			continue;
+		}
+		if (!afterDashDash && token.startsWith("-")) continue;
+		operands.push(token);
+	}
+	for (const operand of operands) {
+		const { values } = expandSimpleBraces(operand);
+		for (const expanded of values) {
+			const targetAbs = expandShellPathToken(expanded, currentCwd);
+			const exactHit = policyFiles.find((file) => isPolicyFilePath(targetAbs, [file], currentCwd));
+			if (exactHit) return exactHit;
+			const basePattern = path.basename(targetAbs);
+			if (/[*?[\]]/.test(basePattern)) {
+				const policyDirs = policyFiles.map((file) => path.dirname(path.resolve(file)));
+				if (isPolicyFilePath(path.dirname(targetAbs), policyDirs, currentCwd)) {
+					for (const file of policyFiles) {
+						if (shellGlobMatches(basePattern, path.basename(path.resolve(file)))) return file;
+					}
+				}
+				continue;
+			}
+			for (const file of policyFiles) {
+				if (pathIsEqualOrAncestor(targetAbs, file)) return file;
+			}
+		}
+	}
+	return null;
+}
+
+function findPolicyMutationTarget(
+	tokens: readonly string[],
+	policyFiles: readonly string[],
+): string | null {
+	let namePattern: string | null = null;
+	let caseInsensitive = false;
+	let deletesTarget = false;
+	for (let index = 1; index < tokens.length; index += 1) {
+		const token = tokens[index]!;
+		if (token === "-delete") {
+			deletesTarget = true;
+			continue;
+		}
+		if (token === "-name" || token === "-iname") {
+			const value = tokens[index + 1];
+			if (value !== undefined) {
+				namePattern = value;
+				caseInsensitive = token === "-iname";
+				index += 1;
+			}
+			continue;
+		}
+		if (token === "-exec" || token === "-execdir") {
+			const executable = tokens[index + 1];
+			if (executable && path.posix.basename(executable.replace(/\\/g, "/")) === "rm") deletesTarget = true;
+		}
+	}
+	if (!namePattern || !deletesTarget) return null;
+	for (const file of policyFiles) {
+		if (shellGlobMatches(namePattern, path.basename(path.resolve(file)), caseInsensitive)) return file;
+	}
+	return null;
+}
+
 function findPolicyMutationInCommand(
 	command: string,
 	cwd: string,
@@ -1663,6 +1943,14 @@ function findPolicyMutationInCommand(
 					);
 				}
 			}
+		}
+		if (cmdName === "rm") {
+			const hit = rmPolicyMutationTarget(tokens, currentCwd, policyFiles);
+			if (hit) return hit;
+		}
+		if (cmdName === "find") {
+			const hit = findPolicyMutationTarget(tokens, policyFiles);
+			if (hit) return hit;
 		}
 		const inner = extractShellWrapperInnerCommand(tokens);
 		if (inner) {
@@ -1709,13 +1997,65 @@ function isCredentialEnvName(name: string): boolean {
 	return /(?:^|_)(?:api_?key|key|token|secret|password|passwd|auth(?:_token)?|credentials?)(?:_|$)/iu.test(name.trim());
 }
 
+function shellRedirectionOperator(tok: string): { needsTarget: boolean } | null {
+	if (!/^(?:[0-9]*)(?:&>>?|>>?|<&?|<>|>\|)(?:&-|&[0-9]*|-)?$/u.test(tok)) return null;
+	return { needsTarget: !/(?:&[0-9]+|&-)$/u.test(tok) };
+}
+
+function shellTokensWithoutRedirections(tokens: readonly string[]): string[] {
+	const out: string[] = [];
+	const attached = /^([\s\S]*?)((?:&>>?|>>?|<&?|<>|>\|)(?:&-|&[0-9]*|-)?)([\s\S]*)$/u;
+	for (let index = 0; index < tokens.length; index += 1) {
+		const tok = tokens[index]!;
+		const standalone = shellRedirectionOperator(tok);
+		if (standalone) {
+			if (standalone.needsTarget && index + 1 < tokens.length) index += 1;
+			continue;
+		}
+		const match = attached.exec(tok);
+		if (!match) {
+			out.push(tok);
+			continue;
+		}
+		const prefix = match[1] ?? "";
+		const operator = match[2] ?? "";
+		const suffix = match[3] ?? "";
+		if (prefix && !/^[0-9]+$/u.test(prefix)) out.push(prefix);
+		if (!suffix && !/(?:&[0-9]+|&-)$/u.test(operator) && index + 1 < tokens.length) {
+			index += 1;
+		}
+	}
+	return out;
+}
+
+function isBareEnvInvocation(tokens: readonly string[]): boolean {
+	if (stripCommandWrappers([...tokens]).tokens.length > 0) return false;
+	const envIndex = tokens.findIndex((tok) => path.posix.basename(tok.replace(/\\/g, "/")) === "env");
+	if (envIndex === -1) return false;
+	for (let index = envIndex + 1; index < tokens.length; index += 1) {
+		const arg = tokens[index]!;
+		if (ENV_ARG_FLAGS.has(arg)) {
+			index += 1;
+			continue;
+		}
+		if (arg === "--" || arg.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) continue;
+		return false;
+	}
+	return true;
+}
+
 function detectShellCredentialAccess(command: string, depth = 0): string | undefined {
 	if (!command || depth > 5) return undefined;
 	for (const segment of splitCommandSegments(command)) {
 		const rawTokens = tokenizeShellSegment(segment);
 		if (rawTokens.length === 0) continue;
+		if (isBareEnvInvocation(shellTokensWithoutRedirections(rawTokens))) {
+			return "credential-store:environment";
+		}
 		const { tokens } = stripCommandWrappers(rawTokens);
-		if (tokens.length === 0) continue;
+		if (tokens.length === 0) {
+			continue;
+		}
 		for (const token of [...rawTokens, ...tokens]) {
 			for (const piece of token.split(/[<>]+/u)) {
 				const cleaned = stripShellTokenDelimiters(piece);
@@ -1723,9 +2063,25 @@ function detectShellCredentialAccess(command: string, depth = 0): string | undef
 			}
 		}
 		const cmdName = path.posix.basename((tokens[0] ?? "").replace(/\\/g, "/"));
+		if (cmdName === "eval" && tokens.length > 1) {
+			const nested = detectShellCredentialAccess(tokens.slice(1).join(" "), depth + 1);
+			if (nested) return nested;
+		}
 		if (cmdName === "printenv") {
 			const vars = tokens.slice(1).filter((token) => !token.startsWith("-"));
 			if (vars.length === 0 || vars.some(isCredentialEnvName)) return "credential-store:environment";
+		}
+		if (cmdName === "export" && tokens.slice(1).some((token) => /^-[A-Za-z]*p[A-Za-z]*$/u.test(token))) {
+			return "credential-store:environment";
+		}
+		if (cmdName === "set" && tokens.length === 1) {
+			return "credential-store:environment";
+		}
+		if (
+			cmdName === "compgen" &&
+			tokens.slice(1).some((token) => /^-[A-Za-z]*e[A-Za-z]*$/u.test(token))
+		) {
+			return "credential-store:environment";
 		}
 		if (
 			(cmdName === "echo" || cmdName === "printf") &&

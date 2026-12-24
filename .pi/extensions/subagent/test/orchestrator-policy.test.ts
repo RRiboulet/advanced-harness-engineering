@@ -726,6 +726,110 @@ test("R6 adversarial: locked skill path normalization, grep/find globs, skills r
 	assert.equal(detectLockedSkillAccess("grep", { path: "../repo-dir", pattern: "foo", glob: "*implement*.ts" }, arenaLocked, unlocked, "/home/example/work/repo-dir"), null);
 });
 
+test("R4: bash reader commands targeting skills root or ancestors hit locked skills", async () => {
+	const locked = new Set<string>(DEFAULT_USER_ONLY_SKILLS);
+	const unlocked = new Set<string>();
+
+	for (const command of [
+		"grep -r secret skills",
+		"grep -r secret .",
+		"rg secret .",
+		"rg secret",
+		"ag secret skills",
+		"ack secret ..",
+		"find . -name permissions.json",
+		"fd secret skills",
+		"ls skills",
+		"ls",
+		"cat skills",
+		"cat",
+		"head -n 5 ..",
+		"tail -n 5 skills",
+	]) {
+		assert.ok(detectLockedSkillAccess("bash", { command }, locked, unlocked), `expected block for: ${command}`);
+	}
+
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "cat skills/to-spec/SKILL.md" }, locked, unlocked),
+		"to-spec",
+	);
+	assert.ok(detectLockedSkillAccess("grep", { path: "skills", pattern: "secret" }, locked, unlocked));
+	assert.equal(detectLockedSkillAccess("bash", { command: "npm test" }, locked, unlocked), null);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "cat /absolute/path/auth.json" }, locked, unlocked),
+		null,
+	);
+
+	for (const command of [
+		"grep -r secret src",
+		"rg secret src",
+		"ag secret src",
+		"ack secret src",
+		"find src -name '*.ts'",
+		"fd secret src",
+		"ls src",
+		"cat README.md",
+		"head -n 5 README.md",
+		"tail -n 5 README.md",
+	]) {
+		assert.equal(
+			detectLockedSkillAccess("bash", { command }, locked, unlocked),
+			null,
+			`expected allow for: ${command}`,
+		);
+	}
+
+	// Non-goal: interpreters naming a locked skill only inside a quoted string
+	assert.equal(
+		detectLockedSkillAccess(
+			"bash",
+			{ command: `python -c 'print(open("skills/to-spec/SKILL.md").read())'` },
+			locked,
+			unlocked,
+		),
+		null,
+	);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: `node -e 'console.log("skills/to-spec/SKILL.md")'` }, locked, unlocked),
+		null,
+	);
+	// Embedded skill paths inside non-path tokens of non-readers are not hits
+	assert.equal(
+		detectLockedSkillAccess(
+			"bash",
+			{ command: `python3 -c 'print(open("./skills/arena/SKILL.md").read())'` },
+			locked,
+			unlocked,
+		),
+		null,
+	);
+	assert.equal(
+		detectLockedSkillAccess(
+			"bash",
+			{ command: `node -e 'require("fs").readFileSync("./skills/arena/SKILL.md")'` },
+			locked,
+			unlocked,
+		),
+		null,
+	);
+});
+
+test("R4 production host hook blocks bash skills search and allows npm test", async () => {
+	await withIsolatedPolicyEnv({}, async (cwd) => {
+		const host = await startParentHost(cwd, { hasUI: false });
+		const blocked = (await host.fire("tool_call", {
+			toolName: "bash",
+			input: { command: "grep -r secret skills" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(blocked?.block, true);
+		assert.match(blocked?.reason ?? "", /user-only/i);
+		assert.equal(
+			await host.fire("tool_call", { toolName: "bash", input: { command: "npm test" } }),
+			undefined,
+		);
+	});
+});
+
 test("R8/AC8 adversarial: legacy environment inputs cannot bypass central UI authorization", async () => {
 	await withEnv({ PI_ALLOW_CAPABILITIES: "*", PI_SUBAGENT_CAPABILITIES: "git:push" }, async () => {
 		let selectCalls = 0;

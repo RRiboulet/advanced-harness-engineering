@@ -482,6 +482,85 @@ test("UCE-03 malformed and unreadable files fail closed and a valid atomic reloa
 	}
 });
 
+test("UCE-03 a policy file observed present fails closed when it disappears or becomes unreadable and recovers with a valid file", async () => {
+	const cwd = await tempDir("uce-03-disappear-");
+	try {
+		const { createPolicyFileLoader } = await policyFiles();
+		const registry = fixtureRegistry();
+		const repoFile = path.join(cwd, ".pi", "permissions.json");
+		const freshLoader = createPolicyFileLoader({
+			registry,
+			repo: { id: "repo:fixture", filePath: repoFile },
+		});
+		const fresh = freshLoader.reload();
+		assert.equal(fresh.failures.length, 0);
+		assert.deepEqual(fresh.rules, []);
+		const freshEngine = createAuthorizationEngine(registry, {
+			getTrustedRules: () => freshLoader.snapshot.rules,
+			getPolicyFailures: () => freshLoader.snapshot.failures,
+		});
+		assert.equal(
+			freshEngine.authorize(context(registry), "fixture.write").rejection?.code,
+			"approval-required",
+			"a never-created policy file must not fail closed",
+		);
+
+		await writeJson(repoFile, {
+			version: 1,
+			rules: [
+				{
+					id: "rule:deny-fixture-write",
+					effect: "deny",
+					duration: "persistent",
+					capabilityId: "fixture:write",
+				},
+			],
+		});
+		const loader = createPolicyFileLoader({
+			registry,
+			repo: { id: "repo:fixture", filePath: repoFile },
+		});
+		const observed = loader.reload();
+		assert.equal(observed.failures.length, 0);
+		const engine = createAuthorizationEngine(registry, {
+			getTrustedRules: () => loader.snapshot.rules,
+			getPolicyFailures: () => loader.snapshot.failures,
+		});
+		assert.equal(engine.authorize(context(registry), "fixture.write").rejection?.code, "permission-denied");
+
+		await rm(repoFile);
+		const missing = loader.reload();
+		assert.equal(missing.failures.length, 1);
+		const closed = engine.authorize(context(registry), "fixture.write");
+		assert.equal(closed.allowed, false);
+		assert.equal(closed.rejection?.code, "policy-invalid");
+
+		await writeJson(repoFile, { version: 1, rules: [] });
+		const restored = loader.reload();
+		assert.equal(restored.failures.length, 0);
+		assert.equal(engine.authorize(context(registry), "fixture.write").rejection?.code, "approval-required");
+
+		await rm(repoFile, { recursive: true, force: true });
+		await mkdir(repoFile, { recursive: true });
+		const unreadable = loader.reload();
+		assert.equal(unreadable.failures.length, 1);
+		assert.equal(engine.authorize(context(registry), "fixture.write").rejection?.code, "policy-invalid");
+
+		const sessionFile = path.join(cwd, "session.jsonl.permissions.json");
+		await writeJson(sessionFile, { version: 1, rules: [] });
+		const sessionLoader = createPolicyFileLoader({
+			registry,
+			repo: { id: "repo:fixture", filePath: path.join(cwd, "missing-repo", ".pi", "permissions.json") },
+			sessionFile,
+		});
+		assert.equal(sessionLoader.reload().failures.length, 0);
+		await rm(sessionFile);
+		assert.equal(sessionLoader.reload().failures.length, 1);
+	} finally {
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("UCE-03 canonical repo identity is shared by linked worktrees and canonical for non-git directories", async () => {
 	const cwd = await tempDir("uce-03-repo-identity-");
 	try {
@@ -590,6 +669,10 @@ test("UCE-03 production policy hooks load exact files, reload denies, recover, a
 			assert.match(malformed?.reason ?? "", /policy-invalid/);
 			await writeJson(sessionPolicy, { version: 1, rules: [allow] });
 			await rm(repoPolicy, { recursive: true, force: true });
+			const disappeared = await policy.evaluateCapabilities(push("call:disappeared"), headless);
+			assert.equal(disappeared?.block, true);
+			assert.match(disappeared?.reason ?? "", /policy-invalid/);
+			await writeJson(repoPolicy, { version: 1, rules: [] });
 			assert.equal(await policy.evaluateCapabilities(push("call:recovered"), headless), undefined);
 		});
 	} finally {
