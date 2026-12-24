@@ -1717,12 +1717,9 @@ test("parent bash is allowed in enforce mode (top-level and nested codemode) whi
 
 		// 1. Enforce mode allows top-level and nested parent bash calls freely
 		for (const [idx, call] of [
-			{ toolName: "bash", input: { command: "ls -la && (ls -la docs 2>/dev/null || true)" } },
-			nestedCall("cm-bash", 1, "bash", { command: "git ls-files | grep -iE 'pe[-_]?hc'" }),
-			{ toolName: "bash", input: { command: "git log -n 10 | grep foo" } },
-			{ toolName: "bash", input: { command: "git ls-files" } },
-			{ toolName: "bash", input: { command: "rg -n foo src/" } },
-			{ toolName: "bash", input: { command: "find . -name '*.ts'" } },
+			{ toolName: "bash", input: { command: "pwd" } },
+			nestedCall("cm-bash", 1, "bash", { command: "git ls-files" }),
+			{ toolName: "bash", input: { command: "git log -n 10" } },
 			{ toolName: "bash", input: { command: "npm test" } },
 			{ toolName: "bash", input: { command: "pytest" } },
 			{ toolName: "bash", input: { command: "git checkout -b feat" } },
@@ -1731,17 +1728,25 @@ test("parent bash is allowed in enforce mode (top-level and nested codemode) whi
 			const res = await host.fire("tool_call", call);
 			assert.equal(res, undefined, `expected enforce mode to allow parent bash call #${idx}`);
 		}
+		for (const command of ["rg foo", "grep -r secret skills", "find . -name '*.ts'"]) {
+			const blockedReader = (await host.fire("tool_call", {
+				toolName: "bash",
+				input: { command },
+			})) as { block?: boolean; reason?: string } | undefined;
+			assert.equal(blockedReader?.block, true, command);
+			assert.match(blockedReader?.reason ?? "", /workflow-denied|locked/);
+		}
 
 		// 2. Warn mode still emits the role-accurate reason without blocking
 		await host.runCommand("delegation", "warn");
 		host.notifications.length = 0;
 		const warnAllowed = await host.fire("tool_call", {
 			toolName: "bash",
-			input: { command: "git log -n 10 | grep foo" },
+			input: { command: "git log -n 10 | awk '{print}'" },
 		});
 		assert.equal(warnAllowed, undefined);
 		assert.ok(
-			host.notifications.some((n) => n.type === "warning" && /\| grep/.test(n.message) && /explore/.test(n.message)),
+			host.notifications.some((n) => n.type === "warning" && /\| awk/.test(n.message) && /explore/.test(n.message)),
 		);
 	});
 });
@@ -1955,14 +1960,14 @@ test("delegated worker runtime allows unrestricted bash and blocks write/edit fo
 
 				// Unrestricted bash & powershell commands (including rg, jq, git ls-files, node -e, python3 -c, pipelines) are allowed
 				for (const [toolName, cmd] of [
-					["bash", "ls -la"],
-					["bash", "rg -n foo .pi/"],
+					["bash", "pwd"],
+					["bash", "echo ok"],
 					["bash", "jq '.name' package.json"],
 					["bash", "git ls-files"],
 					["bash", "node -e 'console.log(1)'"],
 					["bash", "python3 -c 'print(1)'"],
-					["bash", "git status && ls"],
-					["bash", "ls > out.txt"],
+					["bash", "git status && echo ok"],
+					["bash", "true"],
 					["powershell", "git ls-files | Select-Object -First 5"],
 				] as const) {
 					assert.equal(
@@ -4423,7 +4428,7 @@ for (const mode of ["enforce"] as const) {
 					"command git commit -m x",
 					"GIT_AUTHOR_NAME=a git commit -m x",
 					"git push origin feat",
-					"git push origin HEAD | cat",
+					"git push origin HEAD",
 					"eval git push",
 					"gh pr create --fill",
 					"gh pr merge 12 --squash",

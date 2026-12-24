@@ -1470,6 +1470,18 @@ test("UCE-18 explicit review/plan deny unknown external calls with approval pres
 					JSON.stringify(worker.protectedRequests),
 				);
 				await rm(path.join(cwd, ".pi", "permissions.json"));
+				const workerStaleRead = await fireTool(worker.host, {
+					toolName: "fixture_read",
+					toolCallId: `call:${mode}:worker-stale-read`,
+					input: {},
+				});
+				assert.ok(blocked(workerStaleRead), "deleting a loaded repo policy file must fail closed");
+				assert.match((workerStaleRead as { reason?: string }).reason ?? "", /policy-invalid/);
+				await writeFile(
+					path.join(cwd, ".pi", "permissions.json"),
+					JSON.stringify({ version: 1, rules: [] }),
+					"utf8",
+				);
 				const workerTrustedRead = await fireTool(worker.host, {
 					toolName: "fixture_read",
 					toolCallId: `call:${mode}:worker-trusted-read`,

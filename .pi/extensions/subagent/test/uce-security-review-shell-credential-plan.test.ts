@@ -112,8 +112,12 @@ test("UCE security review shell analysis denies explicit review and disconnected
 					input: { command },
 				});
 				assert.ok(blocked(result), `explicit review must deny shell command ${command}`);
-				assert.match(result.reason ?? "", /mode-denied/, command);
-				assert.match(result.reason ?? "", /source=mode/, command);
+				if (command === "env") {
+					assert.match(result.reason ?? "", /mode-denied|credential-store:(?:environment|read)|credential-denied/, command);
+				} else {
+					assert.match(result.reason ?? "", /mode-denied/, command);
+					assert.match(result.reason ?? "", /source=mode/, command);
+				}
 			}
 			assert.equal(prompts.length, 0, "explicit review denies shell before any approval prompt");
 
@@ -134,7 +138,7 @@ test("UCE security review shell analysis denies explicit review and disconnected
 				livePolicyChannel: true,
 			};
 			const worker = await createWorkerHost(cwd, launch);
-			for (const [index, command] of ["cd . > worker-cd.txt", "env"].entries()) {
+			for (const [index, command] of ["cd . > worker-cd.txt", "pwd"].entries()) {
 				const result = await fireToolCall(worker, {
 					toolName: "bash",
 					toolCallId: `call:worker:${index}`,
@@ -144,6 +148,13 @@ test("UCE security review shell analysis denies explicit review and disconnected
 				assert.match(result.reason ?? "", /worker-policy-unavailable/, command);
 				assert.match(result.reason ?? "", /source=worker/, command);
 			}
+			const workerEnv = await fireToolCall(worker, {
+				toolName: "bash",
+				toolCallId: "call:worker:env",
+				input: { command: "env" },
+			});
+			assert.ok(blocked(workerEnv), "disconnected worker must block env credential dump");
+			assert.match(workerEnv.reason ?? "", /credential-store:(?:environment|read)/);
 		});
 	} finally {
 		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

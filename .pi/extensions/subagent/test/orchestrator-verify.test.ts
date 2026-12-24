@@ -568,7 +568,7 @@ test("a verification command that exceeds its timeout is reported as failed-open
 			// The session is still usable: the next boundary evaluates again, `/gate`
 			// answers, and a tool call is not blocked by anything left behind.
 			await host.fire("turn_start", { turnIndex: 1 });
-			assert.equal(await host.fire("tool_call", { toolName: "bash", input: { command: "ls" } }), undefined);
+			assert.equal(await host.fire("tool_call", { toolName: "bash", input: { command: "pwd" } }), undefined);
 			const again = (await host.fire("agent_before_settle", boundaryEvent())) as BoundaryProposal;
 			assert.equal(verdictOf(again).decision, "report");
 			await host.fire("input", { text: "/gate", source: "interactive" });
