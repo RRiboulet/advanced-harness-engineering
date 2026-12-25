@@ -1997,19 +1997,40 @@ function isCredentialEnvName(name: string): boolean {
 	return /(?:^|_)(?:api_?key|key|token|secret|password|passwd|auth(?:_token)?|credentials?)(?:_|$)/iu.test(name.trim());
 }
 
+const SHELL_FD_PREFIX_RE = /^(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})$/u;
+const SHELL_REDIRECTION_OPERATOR_RE =
+	/^(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:&>>?|<<<|>>?|<&?|<>|>\|)(?:&-|&[0-9]*|-)?$/u;
+
 function shellRedirectionOperator(tok: string): { needsTarget: boolean } | null {
-	if (!/^(?:[0-9]*)(?:&>>?|>>?|<&?|<>|>\|)(?:&-|&[0-9]*|-)?$/u.test(tok)) return null;
+	if (!SHELL_REDIRECTION_OPERATOR_RE.test(tok)) return null;
 	return { needsTarget: !/(?:&[0-9]+|&-)$/u.test(tok) };
+}
+
+function shellRedirectionTargetEnd(tokens: readonly string[], start: number): number {
+	let balance = 0;
+	let index = start;
+	for (; index < tokens.length; index += 1) {
+		for (const ch of tokens[index]!) {
+			if (ch === "(") balance += 1;
+			else if (ch === ")") balance -= 1;
+		}
+		if (balance <= 0) return index + 1;
+	}
+	return index;
 }
 
 function shellTokensWithoutRedirections(tokens: readonly string[]): string[] {
 	const out: string[] = [];
-	const attached = /^([\s\S]*?)((?:&>>?|>>?|<&?|<>|>\|)(?:&-|&[0-9]*|-)?)([\s\S]*)$/u;
-	for (let index = 0; index < tokens.length; index += 1) {
-		const tok = tokens[index]!;
+	const attached = /^([\s\S]*?)((?:&>>?|<<<|>>?|<&?|<>|>\|)(?:&-|&[0-9]*|-)?)([\s\S]*)$/u;
+	const commentIndex = tokens.findIndex((tok) => tok.startsWith("#"));
+	const active = commentIndex === -1 ? tokens : tokens.slice(0, commentIndex);
+	for (let index = 0; index < active.length; index += 1) {
+		const tok = active[index]!;
 		const standalone = shellRedirectionOperator(tok);
 		if (standalone) {
-			if (standalone.needsTarget && index + 1 < tokens.length) index += 1;
+			if (standalone.needsTarget && index + 1 < active.length) {
+				index = shellRedirectionTargetEnd(active, index + 1) - 1;
+			}
 			continue;
 		}
 		const match = attached.exec(tok);
@@ -2020,9 +2041,9 @@ function shellTokensWithoutRedirections(tokens: readonly string[]): string[] {
 		const prefix = match[1] ?? "";
 		const operator = match[2] ?? "";
 		const suffix = match[3] ?? "";
-		if (prefix && !/^[0-9]+$/u.test(prefix)) out.push(prefix);
-		if (!suffix && !/(?:&[0-9]+|&-)$/u.test(operator) && index + 1 < tokens.length) {
-			index += 1;
+		if (prefix && !SHELL_FD_PREFIX_RE.test(prefix)) out.push(prefix);
+		if (!suffix && !/(?:&[0-9]+|&-)$/u.test(operator) && index + 1 < active.length) {
+			index = shellRedirectionTargetEnd(active, index + 1) - 1;
 		}
 	}
 	return out;
