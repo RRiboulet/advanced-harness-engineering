@@ -177,11 +177,29 @@ export async function captureShadowSnapshot(options: {
 	}
 }
 
+function parseNullDelimitedPaths(stdout: string): string[] {
+	return stdout.split("\0").filter((entry) => entry.length > 0);
+}
+
+function isPathInsideRoot(root: string, target: string): boolean {
+	const relative = path.relative(root, target);
+	return (
+		relative.length > 0 &&
+		relative !== ".." &&
+		!relative.startsWith(`..${path.sep}`) &&
+		!path.isAbsolute(relative)
+	);
+}
+
 /**
  * Restores the working tree to the given checkpoint commit using `git checkout <sha> -- :/`
- * against a temporary `GIT_INDEX_FILE` so the user's real `.git/index` is never overwritten
- * and restores work from any repo subdirectory. Unrelated untracked files created after the
- * checkpoint are intentionally left untouched.
+ * against a temporary `GIT_INDEX_FILE` so the user's real `.git/index` is never overwritten and
+ * restore works from any repo subdirectory. Only after checkout succeeds are tracked paths that
+ * the checkpoint omitted deleted from the working tree; an empty checkpoint tree skips checkout,
+ * so deletions are the whole restore. If checkout fails, nothing is deleted. Unrelated untracked
+ * files created after the checkpoint are intentionally left untouched. A plain `mv` of an
+ * untracked file is also left in place, because its destination is indistinguishable from a new
+ * untracked file.
  */
 export async function restoreSnapshot(cwd: string, sha: string): Promise<RestoreResult> {
 	const tmpIndexPath = path.join(
@@ -189,10 +207,96 @@ export async function restoreSnapshot(cwd: string, sha: string): Promise<Restore
 		`pi-git-checkpoint-restore-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`,
 	);
 	try {
-		const res = await runGit(cwd, ["checkout", sha, "--", ":/"], { GIT_INDEX_FILE: tmpIndexPath });
-		if (res.code !== 0) {
-			return { ok: false, error: res.stderr.trim() || `git checkout exited with code ${res.code}` };
+		const rootRes = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
+		if (rootRes.code !== 0) {
+			return { ok: false, error: rootRes.stderr.trim() || "Failed to resolve git repository root" };
 		}
+		let repoRoot: string;
+		try {
+			repoRoot = await fs.realpath(path.resolve(rootRes.stdout.trim()));
+		} catch (error) {
+			return {
+				ok: false,
+				error: error instanceof Error ? error.message : "Failed to resolve git repository root",
+			};
+		}
+
+		// Validate the checkpoint first so an invalid sha never deletes working-tree files.
+		const checkpointRes = await runGit(repoRoot, ["ls-tree", "--full-tree", "-r", "-z", "--name-only", sha]);
+		if (checkpointRes.code !== 0) {
+			return {
+				ok: false,
+				error: checkpointRes.stderr.trim() || `git ls-tree exited with code ${checkpointRes.code}`,
+			};
+		}
+		const checkpointPaths = parseNullDelimitedPaths(checkpointRes.stdout);
+		const checkpointSet = new Set(checkpointPaths);
+
+		const headRes = await runGit(repoRoot, ["ls-tree", "--full-tree", "-r", "-z", "--name-only", "HEAD"]);
+		if (headRes.code !== 0) {
+			return { ok: false, error: headRes.stderr.trim() || "Failed to list tracked paths from HEAD" };
+		}
+		// Run from the repo root so paths outside a nested cwd are included.
+		const indexRes = await runGit(repoRoot, ["ls-files", "-z"]);
+		if (indexRes.code !== 0) {
+			return { ok: false, error: indexRes.stderr.trim() || "Failed to list tracked paths from index" };
+		}
+		const trackedPaths = new Set([
+			...parseNullDelimitedPaths(headRes.stdout),
+			...parseNullDelimitedPaths(indexRes.stdout),
+		]);
+
+		if (checkpointPaths.length > 0) {
+			const res = await runGit(repoRoot, ["checkout", sha, "--", ":/"], { GIT_INDEX_FILE: tmpIndexPath });
+			if (res.code !== 0) {
+				return { ok: false, error: res.stderr.trim() || `git checkout exited with code ${res.code}` };
+			}
+		}
+
+		for (const relPath of trackedPaths) {
+			if (checkpointSet.has(relPath)) continue;
+
+			const candidate = path.resolve(repoRoot, relPath);
+			if (!isPathInsideRoot(repoRoot, candidate)) {
+				return { ok: false, error: `Refusing to delete path outside repository: ${relPath}` };
+			}
+
+			let stat;
+			try {
+				stat = await fs.lstat(candidate);
+			} catch (error) {
+				// ENOTDIR is absence, not a failed restore.
+				const code = (error as NodeJS.ErrnoException).code;
+				if (code === "ENOENT" || code === "ENOTDIR") continue;
+				return {
+					ok: false,
+					error: error instanceof Error ? error.message : `Failed to inspect ${relPath}`,
+				};
+			}
+
+			// Never remove directories: they may contain files the checkpoint or untracked set keeps.
+			if (stat.isDirectory()) continue;
+
+			const parentReal = await fs.realpath(path.dirname(candidate)).catch(() => null);
+			if (!parentReal || !isPathInsideRoot(repoRoot, path.join(parentReal, path.basename(candidate)))) {
+				return { ok: false, error: `Refusing to delete path outside repository: ${relPath}` };
+			}
+
+			try {
+				if (stat.isSymbolicLink()) {
+					// Remove the symlink itself without following its target.
+					await fs.unlink(candidate);
+				} else if (stat.isFile()) {
+					await fs.rm(candidate, { force: true });
+				}
+			} catch (error) {
+				return {
+					ok: false,
+					error: error instanceof Error ? error.message : `Failed to delete ${relPath}`,
+				};
+			}
+		}
+
 		return { ok: true };
 	} finally {
 		await fs.rm(tmpIndexPath, { force: true }).catch(() => {});
