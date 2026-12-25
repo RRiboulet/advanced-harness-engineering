@@ -1150,6 +1150,20 @@ test("readOpenTodos mirrors the todo file format and skips closed todos", async 
 	});
 });
 
+test("a torn leading brace is not an open todo, and a body-only file still is", async () => {
+	await withTempDir(async (dir) => {
+		await writeFile(path.join(dir, "aaaa1111.md"), '{ "title": "torn"');
+		await writeFile(path.join(dir, "bbbb2222.md"), "notes only");
+		await withEnv({ PI_TODO_PATH: dir }, async () => {
+			const read = await readOpenTodos(dir);
+			assert.equal(read.error, undefined);
+			assert.deepEqual(read.todos, [
+				{ id: "bbbb2222", title: "", status: "open", tags: [] },
+			]);
+		});
+	});
+});
+
 test("a hand-edited todo with leading whitespace is open, as the todo list reads it", async () => {
 	// `todos.ts`'s `splitFrontMatter` tests the raw first byte, so leading whitespace
 	// means "no front matter" there: the todo list shows the file open and untitled.

@@ -254,7 +254,7 @@ test("session_before_fork restores on UI confirm and skips when !ctx.hasUI or no
 	assert.equal(readFileSync(path.join(repo, "tracked.txt"), "utf8"), "fork-point-content\n");
 });
 
-test("gracefully no-ops in non-git dir, repo without HEAD, and clean working tree", async (t) => {
+test("gracefully no-ops in non-git dir and repo without HEAD", async (t) => {
 	const nonGitDir = mkdtempSync(path.join(tmpdir(), "pi-non-git-"));
 	t.after(() => rmSync(nonGitDir, { recursive: true, force: true }));
 
@@ -276,12 +276,13 @@ test("gracefully no-ops in non-git dir, repo without HEAD, and clean working tre
 	await harness.runCommand("checkpoint", "save test", emptyGitCtx.ctx);
 	assert.match(emptyGitCtx.notifications[0].message, /Not in a git repository with a HEAD commit/);
 
-	// Clean working tree
+	// Clean working tree records one baseline; a following manual save is a duplicate, not a clean no-op.
 	const cleanRepo = createTempGitRepo(t);
 	const cleanCtx = createMockCtx({ cwd: cleanRepo, hasUI: true });
 	await harness.emit("turn_start", { type: "turn_start", turnIndex: 0 }, cleanCtx.ctx);
 	await harness.runCommand("checkpoint", "save test", cleanCtx.ctx);
-	assert.match(cleanCtx.notifications[0].message, /Working tree is clean/);
+	assert.match(cleanCtx.notifications[0].message, /Working tree matches latest checkpoint \[cp-1\]/);
+	assert.doesNotMatch(cleanCtx.notifications[0].message, /Working tree is clean/);
 });
 
 test("bounded ring caps at 20 checkpoints and session_start/session_shutdown clear state", async (t) => {
@@ -630,4 +631,188 @@ test("restoreSnapshot preserves .git/index and restores root files from a subdir
 	assert.equal(readFileSync(path.join(subDir, "sub.txt"), "utf8"), "checkpoint-sub\n");
 	assert.equal(sha256File(path.join(repo, ".git", "index")), indexHashBefore);
 	assert.equal(git(repo, "diff", "--cached", "--name-only"), "");
+});
+
+function looseObjectCount(cwd: string): number {
+	const summary = git(cwd, "count-objects");
+	const match = /^(\d+) objects/.exec(summary);
+	assert.ok(match, `Unexpected count-objects output: ${summary}`);
+	return Number(match[1]);
+}
+
+test("clean tree with an empty ring records one commit-tree baseline and a second clean capture is a duplicate", async (t) => {
+	const repo = createTempGitRepo(t);
+	const headSha = git(repo, "rev-parse", "HEAD");
+	const headTree = git(repo, "rev-parse", "HEAD^{tree}");
+
+	const direct = await __test__.captureShadowSnapshot({
+		cwd: repo,
+		label: "clean-direct",
+		nextId: () => "cp-direct",
+	});
+	assert.equal(direct.status, "created");
+	assert.equal(direct.checkpoint.treeSha, headTree);
+	assert.notEqual(direct.checkpoint.sha, headSha);
+	assert.equal(git(repo, "cat-file", "-t", direct.checkpoint.sha), "commit");
+	assert.equal(git(repo, "rev-parse", `${direct.checkpoint.sha}^{tree}`), headTree);
+
+	const objectsAfterBaseline = looseObjectCount(repo);
+	const duplicate = await __test__.captureShadowSnapshot({
+		cwd: repo,
+		label: "clean-again",
+		lastTreeSha: direct.checkpoint.treeSha,
+		lastCheckpoint: direct.checkpoint,
+		nextId: () => "cp-should-not-exist",
+	});
+	assert.equal(duplicate.status, "duplicate");
+	assert.equal(duplicate.checkpoint.id, direct.checkpoint.id);
+	assert.equal(duplicate.checkpoint.sha, direct.checkpoint.sha);
+	assert.equal(looseObjectCount(repo), objectsAfterBaseline);
+
+	writeFileSync(path.join(repo, "tracked.txt"), "edited-after-clean\n");
+	const restored = await __test__.restoreSnapshot(repo, direct.checkpoint.sha);
+	assert.equal(restored.ok, true, restored.error);
+	assert.equal(readFileSync(path.join(repo, "tracked.txt"), "utf8"), "initial\n");
+});
+
+test("turn_start on a clean empty ring records one baseline, does not append a second, and /undo restores the clean bytes", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi);
+	const { ctx, notifications } = createMockCtx({
+		cwd: repo,
+		hasUI: true,
+		confirmResult: true,
+		leafId: "clean-entry",
+	});
+
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: 0 }, ctx);
+	assert.equal(notifications.length, 0);
+
+	writeFileSync(path.join(repo, "tracked.txt"), "edited-after-clean-start\n");
+	await harness.runCommand("undo", "", ctx);
+	assert.ok(
+		!notifications.some((note) => note.message.includes("No checkpoints available")),
+		`expected a clean baseline checkpoint, got: ${notifications.map((note) => note.message).join(" | ")}`,
+	);
+	assert.equal(readFileSync(path.join(repo, "tracked.txt"), "utf8"), "initial\n");
+
+	await harness.runCommand("checkpoint", "list", ctx);
+	assert.match(notifications[1].message, /\[cp-1\] turn-0/);
+	assert.doesNotMatch(notifications[1].message, /cp-2/);
+
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: 1 }, ctx);
+	await harness.runCommand("checkpoint", "list", ctx);
+	assert.match(notifications[2].message, /\[cp-1\] turn-0/);
+	assert.doesNotMatch(notifications[2].message, /cp-2/);
+});
+
+test("manual /checkpoint on a clean empty ring reports the saved checkpoint", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi);
+	const { ctx, notifications } = createMockCtx({ cwd: repo, hasUI: true });
+
+	await harness.runCommand("checkpoint", "save baseline", ctx);
+	assert.equal(notifications.length, 1);
+	assert.match(notifications[0].message, /Checkpoint \[cp-1\] saved: baseline/);
+	assert.doesNotMatch(notifications[0].message, /Working tree is clean/);
+	assert.equal(notifications[0].level, "info");
+});
+
+test("a dirty baseline restores the dirty bytes, not HEAD", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi);
+	writeFileSync(path.join(repo, "tracked.txt"), "dirty-baseline\n");
+	const { ctx } = createMockCtx({ cwd: repo, hasUI: true, confirmResult: true });
+
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: 0 }, ctx);
+	writeFileSync(path.join(repo, "tracked.txt"), "later-edit\n");
+	await harness.runCommand("undo", "", ctx);
+	assert.equal(readFileSync(path.join(repo, "tracked.txt"), "utf8"), "dirty-baseline\n");
+});
+
+function createEmbeddedRepoFault(t: test.TestContext): string {
+	const repo = createTempGitRepo(t);
+	const nested = path.join(repo, "nested");
+	mkdirSync(nested);
+	git(nested, "init");
+	return repo;
+}
+
+test("turn_start on an embedded repo with no commit notifies capture failure, pushes nothing, and fulfills", async (t) => {
+	const repo = createEmbeddedRepoFault(t);
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi);
+	const { ctx, notifications } = createMockCtx({ cwd: repo, hasUI: true });
+
+	await assert.doesNotReject(() => harness.emit("turn_start", { type: "turn_start", turnIndex: 0 }, ctx));
+	assert.ok(
+		notifications.some((note) => note.message.startsWith("Checkpoint capture failed: ")),
+		`expected capture-failure notify, got: ${JSON.stringify(notifications)}`,
+	);
+	assert.equal(notifications.length, 1);
+	assert.equal(notifications[0].level, "error");
+	assert.match(notifications[0].message, /does not have a commit checked out/);
+
+	await harness.runCommand("checkpoint", "list", ctx);
+	assert.match(notifications[1].message, /No checkpoints recorded/);
+});
+
+test("turn_start does not notify for a non-git directory or a repo without HEAD", async (t) => {
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi);
+
+	const nonGitDir = mkdtempSync(path.join(tmpdir(), "pi-non-git-turn-"));
+	t.after(() => rmSync(nonGitDir, { recursive: true, force: true }));
+	const nonGitCtx = createMockCtx({ cwd: nonGitDir, hasUI: true });
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: 0 }, nonGitCtx.ctx);
+	assert.equal(nonGitCtx.notifications.length, 0);
+
+	const emptyGitDir = mkdtempSync(path.join(tmpdir(), "pi-empty-git-turn-"));
+	t.after(() => rmSync(emptyGitDir, { recursive: true, force: true }));
+	git(emptyGitDir, "init");
+	const emptyCtx = createMockCtx({ cwd: emptyGitDir, hasUI: true });
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: 0 }, emptyCtx.ctx);
+	assert.equal(emptyCtx.notifications.length, 0);
+});
+
+test("turn_start reports a thrown capture with the capture-failure prefix, pushes nothing, and fulfills", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi, async () => {
+		throw new Error("EIO: filesystem failure");
+	});
+	const { ctx, notifications } = createMockCtx({ cwd: repo, hasUI: true });
+
+	await assert.doesNotReject(() => harness.emit("turn_start", { type: "turn_start", turnIndex: 0 }, ctx));
+	assert.ok(
+		notifications.some((note) => note.message.startsWith("Checkpoint capture failed: ")),
+		`expected capture-failure notify, got: ${JSON.stringify(notifications)}`,
+	);
+	assert.equal(notifications.length, 1);
+	assert.equal(notifications[0].level, "error");
+	assert.match(notifications[0].message, /EIO: filesystem failure/);
+
+	await harness.runCommand("checkpoint", "list", ctx);
+	assert.match(notifications[1].message, /No checkpoints recorded/);
+});
+
+test("manual /checkpoint reports a thrown capture with the capture-failure prefix and pushes nothing", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi, async () => {
+		throw new Error("EIO: filesystem failure");
+	});
+	const { ctx, notifications } = createMockCtx({ cwd: repo, hasUI: true });
+
+	await assert.doesNotReject(() => harness.runCommand("checkpoint", "save manual", ctx));
+	assert.equal(notifications.length, 1);
+	assert.match(notifications[0].message, /^Checkpoint capture failed: /);
+	assert.match(notifications[0].message, /EIO: filesystem failure/);
+	assert.equal(notifications[0].level, "error");
+
+	await harness.runCommand("checkpoint", "list", ctx);
+	assert.match(notifications[1].message, /No checkpoints recorded/);
 });

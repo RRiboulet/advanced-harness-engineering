@@ -26,6 +26,8 @@ When configured:
 
 - Captures automatic pre-turn temporary-index unreferenced snapshot commits (`git add -A` + `write-tree` + `commit-tree` via a temporary `GIT_INDEX_FILE`), covering tracked and untracked non-ignored files without touching `HEAD`, branches, `.git/index`, or `git stash`.
 - Keeps up to 20 deduplicated checkpoints in an in-memory per-session ring (cleared on `session_start` and `session_shutdown`).
+- A clean tree records one in-memory baseline when the latest checkpoint does not already record that tree.
+- Automatic capture failure notifies instead of succeeding silently.
 - Provides `/checkpoint [list | save <label> | <label>]`, UI-confirmed `/undo [n]` (restoring via `git checkout <sha> -- :/` against a temporary `GIT_INDEX_FILE`, leaving post-checkpoint untracked files untouched), and a `session_before_fork` restore prompt on `/fork`.
 
 ## Pragmatic Orchestrator delegation (`delegation.ts` / `delegation-runtime.ts`)

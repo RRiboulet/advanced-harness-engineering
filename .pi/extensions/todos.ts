@@ -7,6 +7,18 @@
 //       Both the `todo` tool and the `/todos` manager publish; list/get actions
 //       do not, because they change nothing. The directory stays the source of
 //       truth — a subscriber that misses an event can still read it.
+//   (2) A lock file records a random owner token, written through the exclusive
+//       create handle before the lock is held. The releaser, session_shutdown,
+//       and process exit unlink only when that token is still present. A live
+//       pid cannot be stolen. A dead pid can be reclaimed immediately, including
+//       non-interactive, only if the token is unchanged immediately before unlink.
+//       Locks without a token are not given one; they are reclaimed only when the
+//       pid is dead or the existing interactive stale confirm applies.
+//   (3) writeTodoFile replaces the live markdown file atomically: it writes a
+//       sibling temporary whose name does not end in .md, fsyncs that file,
+//       renames it over the live file, then fsyncs the directory. A crash before
+//       the rename leaves the previous bytes. The todo-changed event is published
+//       only after the rename.
 //
 // Provides the `todo` tool (list, list-all, get, create, update, append,
 // delete, claim, release) and the `/todos` interactive manager. Todos are
@@ -50,7 +62,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import path from "node:path";
 import fs from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import crypto from "node:crypto";
 import { ORCHESTRATION_EVENTS, publishOrchestrationEvent } from "./orchestrator/events.ts";
 import {
@@ -99,6 +111,8 @@ interface LockInfo {
 	pid: number;
 	session?: string | null;
 	created_at: string;
+	/** Absent on locks written before the owner-token patch. Never invented. */
+	token?: string;
 }
 
 interface TodoSettings {
@@ -813,9 +827,8 @@ async function garbageCollectTodos(todosDir: string, settings: TodoSettings): Pr
 				const filePath = path.join(todosDir, entry);
 				try {
 					const content = await fs.readFile(filePath, "utf8");
-					const { frontMatter } = splitFrontMatter(content);
-					const parsed = parseFrontMatter(frontMatter, id);
-					if (!isTodoClosed(parsed.status)) return;
+					const parsed = readTodoContent(content, id);
+					if (!parsed || !isTodoClosed(parsed.status)) return;
 					const createdAt = Date.parse(parsed.created_at);
 					if (!Number.isFinite(createdAt)) return;
 					if (createdAt < cutoff) {
@@ -834,39 +847,6 @@ function getTodoPath(todosDir: string, id: string): string {
 
 function getLockPath(todosDir: string, id: string): string {
 	return path.join(todosDir, `${id}.lock`);
-}
-
-function parseFrontMatter(text: string, idFallback: string): TodoFrontMatter {
-	const data: TodoFrontMatter = {
-		id: idFallback,
-		title: "",
-		tags: [],
-		status: "open",
-		created_at: "",
-		assigned_to_session: undefined,
-	};
-
-	const trimmed = text.trim();
-	if (!trimmed) return data;
-
-	try {
-		const parsed = JSON.parse(trimmed) as Partial<TodoFrontMatter> | null;
-		if (!parsed || typeof parsed !== "object") return data;
-		if (typeof parsed.id === "string" && parsed.id) data.id = parsed.id;
-		if (typeof parsed.title === "string") data.title = parsed.title;
-		if (typeof parsed.status === "string" && parsed.status) data.status = parsed.status;
-		if (typeof parsed.created_at === "string") data.created_at = parsed.created_at;
-		if (typeof parsed.assigned_to_session === "string" && parsed.assigned_to_session.trim()) {
-			data.assigned_to_session = parsed.assigned_to_session;
-		}
-		if (Array.isArray(parsed.tags)) {
-			data.tags = parsed.tags.filter((tag): tag is string => typeof tag === "string");
-		}
-	} catch {
-		return data;
-	}
-
-	return data;
 }
 
 function findJsonObjectEnd(content: string): number {
@@ -911,32 +891,45 @@ function findJsonObjectEnd(content: string): number {
 	return -1;
 }
 
-function splitFrontMatter(content: string): { frontMatter: string; body: string } {
+/**
+ * A file that does not start with `{` is a hand-edited body: open and untitled.
+ * A leading `{` that is not a complete JSON object is a torn write, not a todo.
+ */
+function readTodoContent(content: string, idFallback: string): TodoRecord | null {
 	if (!content.startsWith("{")) {
-		return { frontMatter: "", body: content };
+		return {
+			id: idFallback,
+			title: "",
+			tags: [],
+			status: "open",
+			created_at: "",
+			assigned_to_session: undefined,
+			body: content,
+		};
 	}
 
 	const endIndex = findJsonObjectEnd(content);
-	if (endIndex === -1) {
-		return { frontMatter: "", body: content };
-	}
-
+	if (endIndex === -1) return null;
 	const frontMatter = content.slice(0, endIndex + 1);
-	const body = content.slice(endIndex + 1).replace(/^\r?\n+/, "");
-	return { frontMatter, body };
-}
-
-function parseTodoContent(content: string, idFallback: string): TodoRecord {
-	const { frontMatter, body } = splitFrontMatter(content);
-	const parsed = parseFrontMatter(frontMatter, idFallback);
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(frontMatter);
+	} catch {
+		return null;
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+	const data = parsed as Partial<TodoFrontMatter>;
 	return {
 		id: idFallback,
-		title: parsed.title,
-		tags: parsed.tags ?? [],
-		status: parsed.status,
-		created_at: parsed.created_at,
-		assigned_to_session: parsed.assigned_to_session,
-		body: body ?? "",
+		title: typeof data.title === "string" ? data.title : "",
+		tags: Array.isArray(data.tags) ? data.tags.filter((tag): tag is string => typeof tag === "string") : [],
+		status: typeof data.status === "string" && data.status ? data.status : "open",
+		created_at: typeof data.created_at === "string" ? data.created_at : "",
+		assigned_to_session:
+			typeof data.assigned_to_session === "string" && data.assigned_to_session.trim()
+				? data.assigned_to_session
+				: undefined,
+		body: content.slice(endIndex + 1).replace(/^\r?\n+/, ""),
 	};
 }
 
@@ -964,13 +957,45 @@ async function ensureTodosDir(todosDir: string) {
 	await fs.mkdir(todosDir, { recursive: true });
 }
 
-async function readTodoFile(filePath: string, idFallback: string): Promise<TodoRecord> {
+async function readTodoFile(filePath: string, idFallback: string): Promise<TodoRecord | null> {
 	const content = await fs.readFile(filePath, "utf8");
-	return parseTodoContent(content, idFallback);
+	return readTodoContent(content, idFallback);
+}
+
+/** Test seam: runs after the temp file is fsynced and before it is renamed. */
+let beforeTodoRename: ((tempPath: string, filePath: string) => void | Promise<void>) | undefined;
+
+async function fsyncDirectory(dir: string): Promise<void> {
+	const handle = await fs.open(dir, "r");
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
 }
 
 async function writeTodoFile(filePath: string, todo: TodoRecord) {
-	await fs.writeFile(filePath, serializeTodo(todo), "utf8");
+	const dir = path.dirname(filePath);
+	// Sibling of the live file. The suffix must not be `.md` or `list` would show it.
+	const tempPath = path.join(dir, `.${path.basename(filePath)}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+	const handle = await fs.open(tempPath, "wx");
+	try {
+		await handle.writeFile(serializeTodo(todo), "utf8");
+		await handle.sync();
+	} catch (error) {
+		await handle.close().catch(() => undefined);
+		await fs.unlink(tempPath).catch(() => undefined);
+		throw error;
+	}
+	await handle.close();
+	if (beforeTodoRename) await beforeTodoRename(tempPath, filePath);
+	try {
+		await fs.rename(tempPath, filePath);
+	} catch (error) {
+		await fs.unlink(tempPath).catch(() => undefined);
+		throw error;
+	}
+	await fsyncDirectory(dir);
 }
 
 async function generateTodoId(todosDir: string): Promise<string> {
@@ -1081,55 +1106,214 @@ function todoToolError(action: TodoSingleAction, error: string, text: string = e
 	};
 }
 
+interface HeldLock {
+	lockPath: string;
+	token: string;
+}
+
+const heldLocks = new Map<string, HeldLock>();
+
+type PidLiveness = "alive" | "dead" | "unknown";
+
+/** Test seam for EPERM, which this process cannot force for an arbitrary pid. */
+let pidLivenessOverride: ((pid: number) => PidLiveness | undefined) | undefined;
+
+/**
+ * Test seam for the window after a dead-pid (or confirmed stale) decision and
+ * before the unlink. Production leaves it unset.
+ */
+let beforeStaleUnlink: ((info: LockInfo | null) => void | Promise<void>) | undefined;
+
+function lockToken(info: LockInfo | null | undefined): string | undefined {
+	if (!info || typeof info.token !== "string" || info.token.length === 0) return undefined;
+	return info.token;
+}
+
+/**
+ * The token judged reclaimable is unchanged. A missing token stays missing —
+ * this does not invent one — and a tokenless lock must still be the same pid.
+ * Two unreadable reads are the same corrupt file the interactive path may steal.
+ */
+function sameLockToken(before: LockInfo | null, after: LockInfo | null): boolean {
+	const beforeToken = lockToken(before);
+	const afterToken = lockToken(after);
+	if (beforeToken !== afterToken) return false;
+	if (beforeToken !== undefined) return true;
+	if (!before && !after) return true;
+	return before?.pid === after?.pid;
+}
+
+function pidLiveness(pid: unknown): PidLiveness {
+	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return "unknown";
+	const overridden = pidLivenessOverride?.(pid);
+	if (overridden) return overridden;
+	try {
+		process.kill(pid, 0);
+		return "alive";
+	} catch (error: any) {
+		if (error?.code === "ESRCH") return "dead";
+		return "unknown";
+	}
+}
+
+function lockedError(id: string, info: LockInfo | null): ErrorResult {
+	const owner = info?.session ? ` (session ${info.session})` : "";
+	return { error: `Todo ${displayTodoId(id)} is locked${owner}. Try again later.` };
+}
+
+async function releaseLockIfOwner(lockPath: string, token: string): Promise<void> {
+	try {
+		const info = JSON.parse(await fs.readFile(lockPath, "utf8")) as LockInfo;
+		if (info.token !== token) return;
+		await fs.unlink(lockPath);
+	} catch {
+		// A missing file is a successful release. Anything we cannot prove we own stays.
+	}
+}
+
+function releaseLockIfOwnerSync(lockPath: string, token: string): void {
+	try {
+		const info = JSON.parse(readFileSync(lockPath, "utf8")) as LockInfo;
+		if (info.token !== token) return;
+		unlinkSync(lockPath);
+	} catch {
+		// A missing file is a successful release. Anything we cannot prove we own stays.
+	}
+}
+
+async function releaseHeldLock(token: string): Promise<void> {
+	const held = heldLocks.get(token);
+	if (!held) return;
+	heldLocks.delete(token);
+	await releaseLockIfOwner(held.lockPath, token);
+}
+
+async function releaseAllHeldLocks(): Promise<void> {
+	await Promise.all([...heldLocks.keys()].map((token) => releaseHeldLock(token)));
+}
+
+function releaseAllHeldLocksSync(): void {
+	for (const token of [...heldLocks.keys()]) {
+		const held = heldLocks.get(token);
+		heldLocks.delete(token);
+		if (held) releaseLockIfOwnerSync(held.lockPath, token);
+	}
+}
+
+let exitHookInstalled = false;
+function installLockExitHook(): void {
+	if (exitHookInstalled) return;
+	exitHookInstalled = true;
+	process.on("exit", releaseAllHeldLocksSync);
+}
+
+/**
+ * Unlink a stale lock only when a read immediately before the unlink still shows
+ * the token that was judged reclaimable. A changed token is left in place.
+ */
+async function unlinkIfTokenUnchanged(lockPath: string, judged: LockInfo | null): Promise<"retry" | "changed"> {
+	if (beforeStaleUnlink) await beforeStaleUnlink(judged);
+	let again: LockInfo | null = null;
+	try {
+		again = JSON.parse(await fs.readFile(lockPath, "utf8")) as LockInfo;
+	} catch (error: any) {
+		if (error?.code === "ENOENT") return "retry";
+		again = null;
+	}
+	if (!sameLockToken(judged, again)) return "changed";
+	await fs.unlink(lockPath).catch(() => undefined);
+	return "retry";
+}
+
+async function reclaimStaleLock(
+	lockPath: string,
+	id: string,
+	ctx: ExtensionContext,
+): Promise<"retry" | ErrorResult> {
+	let stats: { mtimeMs: number } | null = null;
+	try {
+		stats = await fs.stat(lockPath);
+	} catch (error: any) {
+		if (error?.code === "ENOENT") return "retry";
+		stats = null;
+	}
+	const lockAge = stats ? Date.now() - stats.mtimeMs : LOCK_TTL_MS + 1;
+	const info = await readLockInfo(lockPath);
+	const liveness = pidLiveness(info?.pid);
+
+	// A live pid cannot be stolen at any age, token or not.
+	if (liveness === "alive") return lockedError(id, info);
+
+	let needsConfirm = false;
+	if (liveness !== "dead") {
+		// EPERM, an unreadable lock, or a lock with no pid. Dead is the only
+		// immediate reclaim. Younger than the TTL is refused in both modes.
+		if (lockAge <= LOCK_TTL_MS) return lockedError(id, info);
+		if (!ctx.hasUI) {
+			return { error: `Todo ${displayTodoId(id)} lock is stale; rerun in interactive mode to steal it.` };
+		}
+		needsConfirm = true;
+	}
+
+	if (needsConfirm) {
+		const ok = await ctx.ui.confirm(
+			"Todo locked",
+			`Todo ${displayTodoId(id)} appears locked. Steal the lock?`,
+		);
+		if (!ok) return { error: `Todo ${displayTodoId(id)} remains locked.` };
+	}
+
+	const unlinked = await unlinkIfTokenUnchanged(lockPath, info);
+	if (unlinked === "changed") return lockedError(id, await readLockInfo(lockPath));
+	return "retry";
+}
+
 async function acquireLock(
 	todosDir: string,
 	id: string,
 	ctx: ExtensionContext,
 ): Promise<(() => Promise<void>) | ErrorResult> {
+	installLockExitHook();
 	const lockPath = getLockPath(todosDir, id);
-	const now = Date.now();
 	const session = ctx.sessionManager.getSessionFile();
 
 	for (let attempt = 0; attempt < 2; attempt += 1) {
+		const token = crypto.randomBytes(16).toString("hex");
+		let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
 		try {
-			const handle = await fs.open(lockPath, "wx");
+			handle = await fs.open(lockPath, "wx");
 			const info: LockInfo = {
 				id,
 				pid: process.pid,
 				session,
-				created_at: new Date(now).toISOString(),
+				created_at: new Date().toISOString(),
+				token,
 			};
-			await handle.writeFile(JSON.stringify(info, null, 2), "utf8");
+			try {
+				await handle.writeFile(JSON.stringify(info, null, 2), "utf8");
+			} catch (writeError: any) {
+				await handle.close().catch(() => undefined);
+				handle = undefined;
+				await fs.unlink(lockPath).catch(() => undefined);
+				return { error: `Failed to acquire lock: ${writeError?.message ?? "unknown error"}` };
+			}
 			await handle.close();
+			handle = undefined;
+			heldLocks.set(token, { lockPath, token });
 			return async () => {
-				try {
-					await fs.unlink(lockPath);
-				} catch {
-					// ignore
-				}
+				await releaseHeldLock(token);
 			};
 		} catch (error: any) {
+			if (handle) {
+				await handle.close().catch(() => undefined);
+				await fs.unlink(lockPath).catch(() => undefined);
+			}
 			if (error?.code !== "EEXIST") {
 				return { error: `Failed to acquire lock: ${error?.message ?? "unknown error"}` };
 			}
-			const stats = await fs.stat(lockPath).catch(() => null);
-			const lockAge = stats ? now - stats.mtimeMs : LOCK_TTL_MS + 1;
-			if (lockAge <= LOCK_TTL_MS) {
-				const info = await readLockInfo(lockPath);
-				const owner = info?.session ? ` (session ${info.session})` : "";
-				return { error: `Todo ${displayTodoId(id)} is locked${owner}. Try again later.` };
-			}
-			if (!ctx.hasUI) {
-				return { error: `Todo ${displayTodoId(id)} lock is stale; rerun in interactive mode to steal it.` };
-			}
-			const ok = await ctx.ui.confirm(
-				"Todo locked",
-				`Todo ${displayTodoId(id)} appears locked. Steal the lock?`,
-			);
-			if (!ok) {
-				return { error: `Todo ${displayTodoId(id)} remains locked.` };
-			}
-			await fs.unlink(lockPath).catch(() => undefined);
+			const reclaimed = await reclaimStaleLock(lockPath, id, ctx);
+			if (reclaimed === "retry") continue;
+			return reclaimed;
 		}
 	}
 
@@ -1166,8 +1350,8 @@ async function listTodos(todosDir: string): Promise<TodoFrontMatter[]> {
 		const filePath = path.join(todosDir, entry);
 		try {
 			const content = await fs.readFile(filePath, "utf8");
-			const { frontMatter } = splitFrontMatter(content);
-			const parsed = parseFrontMatter(frontMatter, id);
+			const parsed = readTodoContent(content, id);
+			if (!parsed) continue;
 			todos.push({
 				id,
 				title: parsed.title,
@@ -1521,11 +1705,16 @@ async function deleteTodo(
 }
 
 export default function todosExtension(pi: ExtensionAPI) {
+	installLockExitHook();
 	pi.on("session_start", async (_event, ctx) => {
 		const todosDir = getTodosDir(ctx.cwd);
 		await ensureTodosDir(todosDir);
 		const settings = await readTodoSettings(todosDir);
 		await garbageCollectTodos(todosDir, settings);
+	});
+
+	pi.on("session_shutdown", async () => {
+		await releaseAllHeldLocks();
 	});
 
 	const todosDirLabel = getTodosDirLabel(process.cwd());
@@ -1572,9 +1761,14 @@ export default function todosExtension(pi: ExtensionAPI) {
 					if ("error" in resolved) {
 						return todoToolError("get", resolved.detailsError, resolved.error);
 					}
-					const todo = await ensureTodoExists(resolved.filePath, resolved.id);
+					const content = await fs.readFile(resolved.filePath, "utf8");
+					const todo = readTodoContent(content, resolved.id);
 					if (!todo) {
-						return todoToolError("get", "not found", `Todo ${resolved.displayId} not found`);
+						return todoToolError(
+							"get",
+							"corrupt",
+							`Todo ${resolved.displayId} has incomplete front matter`,
+						);
 					}
 					return todoToolResult("get", todo);
 				}
@@ -2047,3 +2241,23 @@ export default function todosExtension(pi: ExtensionAPI) {
 	});
 
 }
+
+/** Seams the tool surface cannot stage: a held releaser, a token swap, EPERM. */
+export const __test__ = {
+	acquireLock,
+	withTodoLock,
+	releaseAllHeldLocks,
+	releaseAllHeldLocksSync,
+	setPidLivenessOverride(fn: ((pid: number) => PidLiveness | undefined) | undefined) {
+		pidLivenessOverride = fn;
+	},
+	setBeforeStaleUnlink(fn: ((info: LockInfo | null) => void | Promise<void>) | undefined) {
+		beforeStaleUnlink = fn;
+	},
+	setBeforeTodoRename(fn: ((tempPath: string, filePath: string) => void | Promise<void>) | undefined) {
+		beforeTodoRename = fn;
+	},
+	heldTokens(): string[] {
+		return [...heldLocks.keys()];
+	},
+};

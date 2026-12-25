@@ -107,7 +107,6 @@ export async function captureShadowSnapshot(options: {
 	if (headTreeRes.code !== 0) {
 		return { status: "no-head" };
 	}
-	const headTreeSha = headTreeRes.stdout.trim();
 
 	const gitIndexRes = await runGit(cwd, ["rev-parse", "--git-path", "index"]);
 	if (gitIndexRes.code !== 0) {
@@ -142,10 +141,7 @@ export async function captureShadowSnapshot(options: {
 		}
 		const treeSha = writeTreeRes.stdout.trim();
 
-		if (treeSha === headTreeSha) {
-			return { status: "clean" };
-		}
-
+		// A clean tree is a real commit-tree baseline unless the latest checkpoint already records it.
 		if (lastTreeSha && treeSha === lastTreeSha && lastCheckpoint) {
 			return { status: "duplicate", checkpoint: lastCheckpoint };
 		}
@@ -389,7 +385,19 @@ function getLeafEntryId(ctx: ExtensionContext): string | undefined {
 	return ctx.sessionManager?.getLeafEntry?.()?.id;
 }
 
-export default function (pi: ExtensionAPI) {
+const CHECKPOINT_CAPTURE_FAILED_PREFIX = "Checkpoint capture failed: ";
+
+function formatCheckpointCaptureFailure(errorOrMessage: unknown): string {
+	const message =
+		typeof errorOrMessage === "string"
+			? errorOrMessage
+			: errorOrMessage instanceof Error
+				? errorOrMessage.message
+				: String(errorOrMessage);
+	return `${CHECKPOINT_CAPTURE_FAILED_PREFIX}${message}`;
+}
+
+export default function (pi: ExtensionAPI, capture: typeof captureShadowSnapshot = captureShadowSnapshot) {
 	const ring = createCheckpointRing(MAX_CHECKPOINTS);
 	let currentEntryId: string | undefined;
 
@@ -416,20 +424,23 @@ export default function (pi: ExtensionAPI) {
 		if (leafId) currentEntryId = leafId;
 
 		const latest = ring.latest();
-		await captureShadowSnapshot({
-			cwd: ctx.cwd,
-			label: `turn-${event.turnIndex}`,
-			entryId: currentEntryId,
-			lastTreeSha: latest?.treeSha,
-			lastCheckpoint: latest,
-			nextId: () => ring.nextId(),
-		})
-			.then((res) => {
-				if (res.status === "created") {
-					ring.push(res.checkpoint);
-				}
-			})
-			.catch(() => {});
+		try {
+			const res = await capture({
+				cwd: ctx.cwd,
+				label: `turn-${event.turnIndex}`,
+				entryId: currentEntryId,
+				lastTreeSha: latest?.treeSha,
+				lastCheckpoint: latest,
+				nextId: () => ring.nextId(),
+			});
+			if (res.status === "created") {
+				ring.push(res.checkpoint);
+			} else if (res.status === "error") {
+				ctx.ui.notify(formatCheckpointCaptureFailure(res.message), "error");
+			}
+		} catch (error) {
+			ctx.ui.notify(formatCheckpointCaptureFailure(error), "error");
+		}
 	});
 
 	pi.on("session_before_fork", async (event, ctx) => {
@@ -466,14 +477,20 @@ export default function (pi: ExtensionAPI) {
 			if (leafId) currentEntryId = leafId;
 
 			const latest = ring.latest();
-			const res = await captureShadowSnapshot({
-				cwd: ctx.cwd,
-				label: parsed.label,
-				entryId: currentEntryId,
-				lastTreeSha: latest?.treeSha,
-				lastCheckpoint: latest,
-				nextId: () => ring.nextId(),
-			});
+			let res: CaptureResult;
+			try {
+				res = await capture({
+					cwd: ctx.cwd,
+					label: parsed.label,
+					entryId: currentEntryId,
+					lastTreeSha: latest?.treeSha,
+					lastCheckpoint: latest,
+					nextId: () => ring.nextId(),
+				});
+			} catch (error) {
+				ctx.ui.notify(formatCheckpointCaptureFailure(error), "error");
+				return;
+			}
 
 			switch (res.status) {
 				case "created":

@@ -116,6 +116,12 @@ while [ "$#" -gt 0 ]; do
 	shift
 done
 
+# Test seam. Not a user flag: do not mention it in help.
+case "${AGENT_SKILLS_FAILPOINT-}" in
+	"" | before-swap | instructions-replace) ;;
+	*) die "unknown AGENT_SKILLS_FAILPOINT: ${AGENT_SKILLS_FAILPOINT}" ;;
+esac
+
 # Default destination, except when "--instructions-only FILE" is used or "--uninstall --instructions FILE".
 if [ "${#dests[@]}" -eq 0 ] && [ "$instructions_only" -eq 0 ] && { [ "$uninstall" -eq 0 ] || [ "${#instructions[@]}" -eq 0 ]; }; then
 	dests=("$HOME/.agents/skills")
@@ -156,25 +162,91 @@ is_our_copy() {
 backup_root="${XDG_STATE_HOME:-$HOME/.local/state}/agent-skills/backups/$(date +%Y%m%d-%H%M%S)"
 
 backup() {
-	local target="$1" slot
+	local target="$1" slot dest
 	slot="$backup_root/$(printf '%s' "$(dirname "$target")" | tr '/' '_')"
+	dest="$slot/$(basename "$target")"
 	run mkdir -p "$slot"
-	run mv "$target" "$slot/"
-	say "  backed up $target -> $slot/$(basename "$target")"
+	run rm -rf "$dest"
+	# Copy, never move: the live target stays until the staged replacement swaps in.
+	run cp -RP "$target" "$dest"
+	say "  backed up $target -> $dest"
 }
 
 failures=0
 
+# Follow a symlink to the regular file it names, then resolve directory symlinks.
+resolve_real_file() {
+	local f="$1" guard=0 link dir base
+	while [ -L "$f" ]; do
+		guard=$((guard + 1))
+		[ "$guard" -lt 40 ] || die "too many symlinks resolving $1"
+		link="$(readlink "$f")" || die "cannot read symlink $f"
+		case "$link" in
+			/*) f="$link" ;;
+			*) f="$(dirname "$f")/$link" ;;
+		esac
+	done
+	dir="$(dirname "$f")"
+	base="$(basename "$f")"
+	dir="$(cd "$dir" && pwd -P)" || die "cannot resolve $1"
+	printf '%s/%s\n' "$dir" "$base"
+}
+
+file_mode() {
+	stat -c %a "$1" 2>/dev/null || stat -f %OLp "$1"
+}
+
+fsync_file() {
+	local target="$1"
+	if command -v python3 >/dev/null 2>&1; then
+		python3 -c 'import os,sys; fd=os.open(sys.argv[1], os.O_RDONLY); os.fsync(fd); os.close(fd)' "$target"
+		return
+	fi
+	if command -v perl >/dev/null 2>&1; then
+		perl -e 'open(my $fh, "+<", $ARGV[0]) or die $!; $fh->sync or die $!' "$target"
+		return
+	fi
+	sync
+}
+
+# Replace target with a sibling stage. The live name is not removed until the stage is complete.
+# A failed final rename restores the previous name. before-swap exits after the stage exists.
+swap_into_place() {
+	local stage="$1" target="$2" aside=""
+	if [ "${AGENT_SKILLS_FAILPOINT:-}" = "before-swap" ]; then
+		die "failpoint before-swap"
+	fi
+	if [ -e "$target" ] || [ -L "$target" ]; then
+		aside="$(mktemp -u "$(dirname "$target")/.agent-skills-aside.XXXXXX" 2>/dev/null)" ||
+			aside="$(dirname "$target")/.agent-skills-aside.$$.$RANDOM"
+		if ! mv "$target" "$aside"; then
+			rm -rf "$stage"
+			die "failed to move $target aside"
+		fi
+	fi
+	if ! mv "$stage" "$target"; then
+		if [ -n "$aside" ] && ! mv "$aside" "$target"; then
+			die "failed to restore $target after a failed swap"
+		fi
+		rm -rf "$stage"
+		die "failed to replace $target"
+	fi
+	if [ -n "$aside" ]; then
+		rm -rf "$aside"
+	fi
+}
+
 install_skill() {
 	local dest_dir="$1" name="$2"
 	local target="$dest_dir/$name" src="$SKILLS_SRC/$name"
+	local stage="" link_tmp=""
 	if [ "$mode" = "link" ] && is_our_link "$target" && [ "$(readlink "$target")" = "$src" ]; then
 		say "  unchanged $name"
 		return 0
 	fi
 	if [ -e "$target" ] || [ -L "$target" ]; then
 		if is_our_link "$target" || is_our_copy "$target"; then
-			run rm -rf "$target"
+			: # stage the replacement, then swap; do not remove the live target yet
 		elif [ "$force" -eq 1 ]; then
 			backup "$target"
 		else
@@ -183,16 +255,35 @@ install_skill() {
 			return 0
 		fi
 	fi
+	if [ "$dry" -eq 1 ]; then
+		if [ "$mode" = "link" ]; then
+			printf '[dry-run] ln -s %s %s\n' "$src" "$target"
+			say "  linked $name"
+		else
+			printf '[dry-run] cp -R %s %s\n' "$src" "$target"
+			printf '[dry-run] write %s\n' "$target/$COPY_MARKER"
+			say "  copied $name"
+		fi
+		return 0
+	fi
 	if [ "$mode" = "link" ]; then
-		run ln -s "$src" "$target"
+		link_tmp="$(mktemp "$dest_dir/.agent-skills-link.XXXXXX")" || die "could not stage link for $name"
+		rm -f "$link_tmp"
+		if ! ln -s "$src" "$link_tmp"; then
+			rm -f "$link_tmp"
+			die "failed to link $name"
+		fi
+		swap_into_place "$link_tmp" "$target"
 		say "  linked $name"
 	else
-		run cp -R "$src" "$target"
-		if [ "$dry" -eq 1 ]; then
-			printf '[dry-run] write %s\n' "$target/$COPY_MARKER"
-		else
-			printf '%s\n' "$REPO" >"$target/$COPY_MARKER"
+		stage="$(mktemp -d "$dest_dir/.agent-skills-stage.XXXXXX")" || die "could not stage $name"
+		rmdir "$stage"
+		if ! cp -R "$src" "$stage"; then
+			rm -rf "$stage"
+			die "failed to copy $name"
 		fi
+		printf '%s\n' "$REPO" >"$stage/$COPY_MARKER"
+		swap_into_place "$stage" "$target"
 		say "  copied $name"
 	fi
 }
@@ -281,7 +372,18 @@ update_instructions() {
 		fi
 		return 0
 	fi
-	tmp="$(mktemp "${TMPDIR:-/tmp}/agent-skills.XXXXXX")"
+	local input real stage mode_bits
+	if [ -e "$file" ] || [ -L "$file" ]; then
+		real="$(resolve_real_file "$file")"
+		input="$file"
+	else
+		local parent
+		parent="$(dirname "$file")"
+		parent="$(cd "$parent" && pwd -P)" || die "cannot resolve $(dirname "$file")"
+		real="$parent/$(basename "$file")"
+		input="/dev/null"
+	fi
+	stage="$(mktemp "$(dirname "$real")/.agent-skills-instructions.XXXXXX")" || die "could not stage instructions for $file"
 	if [ "$uninstall" -eq 1 ]; then
 		awk -v b="$BEGIN_MARK" -v e="$END_MARK" "$AWK_NORM"'
 			{ l = norm($0) }
@@ -292,7 +394,7 @@ update_instructions() {
 			END {
 				while (n > 0 && norm(lines[n]) == "") n--
 				for (i = 1; i <= n; i++) print lines[i]
-			}' "$file" >"$tmp"
+			}' "$input" >"$stage"
 		say "Instructions: removed the agent-skills block from $file"
 	else
 		# Match the file's line endings so a CRLF file stays CRLF.
@@ -318,11 +420,21 @@ update_instructions() {
 					if (n > 0 && last != "") print "" eol
 					emit()
 				}
-			}' "$file" >"$tmp"
+			}' "$input" >"$stage"
 		say "Instructions: added or refreshed the agent-skills block in $file"
 	fi
-	cat "$tmp" >"$file"
-	rm -f "$tmp"
+	if [ -f "$real" ]; then
+		mode_bits="$(file_mode "$real")"
+		chmod "$mode_bits" "$stage"
+	fi
+	fsync_file "$stage"
+	if [ "${AGENT_SKILLS_FAILPOINT:-}" = "instructions-replace" ]; then
+		die "failpoint instructions-replace"
+	fi
+	if ! mv -f "$stage" "$real"; then
+		rm -f "$stage"
+		die "failed to replace $file"
+	fi
 }
 
 skills_location=""

@@ -258,6 +258,153 @@ quiet "$INSTALL" --uninstall || fail "--uninstall failed"
 [ "$(ls "$dest")" = "other-skill" ] || fail "--uninstall left links or removed a foreign entry"
 ok "--uninstall removes only this repository's links"
 
+# --- atomic skill and instruction replace ---------------------------------------
+quiet "$INSTALL" --copy --target "$WORK/atomic-copies" --skills tdd || fail "atomic copy baseline failed"
+printf 'kept-bytes\n' >"$WORK/atomic-copies/tdd/SKILL.md"
+real_cp="$(command -v cp)"
+real_mv="$(command -v mv)"
+mkdir -p "$WORK/bin"
+cat >"$WORK/bin/cp" <<EOF
+#!/bin/sh
+if [ "\$1" = "-R" ]; then
+  echo "injected cp failure" >&2
+  exit 1
+fi
+exec "$real_cp" "\$@"
+EOF
+chmod +x "$WORK/bin/cp"
+if PATH="$WORK/bin:$PATH" "$INSTALL" --copy --target "$WORK/atomic-copies" --skills tdd; then
+  fail "copy refresh with failing cp exited 0"
+fi
+[ -f "$WORK/atomic-copies/tdd/SKILL.md" ] || fail "failed cp removed the skill path"
+[ "$(cat "$WORK/atomic-copies/tdd/SKILL.md")" = "kept-bytes" ] || fail "failed cp changed SKILL.md bytes"
+ok "failed cp leaves the previous skill bytes in place"
+
+mkdir -p "$WORK/force-copy-fail/tdd"
+printf 'foreign-kept\n' >"$WORK/force-copy-fail/tdd/SKILL.md"
+if PATH="$WORK/bin:$PATH" "$INSTALL" --copy --force --target "$WORK/force-copy-fail" --skills tdd; then
+  fail "--copy --force with failing cp exited 0"
+fi
+[ -d "$WORK/force-copy-fail/tdd" ] || fail "--copy --force with failing cp removed the foreign skill directory"
+[ "$(cat "$WORK/force-copy-fail/tdd/SKILL.md")" = "foreign-kept" ] || fail "--copy --force with failing cp changed the foreign bytes"
+ok "--copy --force with failing cp leaves the foreign entry in place"
+
+quiet "$INSTALL" --copy --target "$WORK/mixed" --skills tdd,handoff || fail "mixed copy baseline failed"
+printf 'stale-tdd\n' >"$WORK/mixed/tdd/stale.txt"
+printf 'keep-handoff\n' >"$WORK/mixed/handoff/SKILL.md"
+cat >"$WORK/bin/cp" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  case "\$arg" in
+    */handoff|*/handoff/) echo "injected handoff cp failure" >&2; exit 1 ;;
+  esac
+done
+exec "$real_cp" "\$@"
+EOF
+chmod +x "$WORK/bin/cp"
+if PATH="$WORK/bin:$PATH" "$INSTALL" --copy --target "$WORK/mixed" --skills tdd,handoff; then
+  fail "later copy failure exited 0"
+fi
+[ ! -e "$WORK/mixed/tdd/stale.txt" ] || fail "earlier swapped skill was rolled back or not refreshed"
+[ -f "$WORK/mixed/handoff/SKILL.md" ] || fail "later failed cp removed the skill path"
+[ "$(cat "$WORK/mixed/handoff/SKILL.md")" = "keep-handoff" ] || fail "later failed cp changed SKILL.md bytes"
+ok "a later copy failure does not roll back an earlier swapped skill"
+
+quiet "$INSTALL" --target "$WORK/atomic-links" --skills tdd || fail "link baseline failed"
+ln -sfn "$REPO/skills/handoff" "$WORK/atomic-links/tdd"
+before_link="$(readlink "$WORK/atomic-links/tdd")"
+if AGENT_SKILLS_FAILPOINT=before-swap "$INSTALL" --target "$WORK/atomic-links" --skills tdd; then
+  fail "before-swap failpoint exited 0"
+fi
+[ -L "$WORK/atomic-links/tdd" ] || fail "before-swap removed the existing symlink"
+[ "$(readlink "$WORK/atomic-links/tdd")" = "$before_link" ] || fail "before-swap replaced the existing symlink"
+find "$WORK/atomic-links" -name '.agent-skills-*' | grep -q . || fail "before-swap did not leave a stage"
+ok "before-swap failpoint leaves the existing symlink in place"
+
+quiet "$INSTALL" --target "$WORK/unchanged-link" --skills tdd || fail "unchanged link baseline failed"
+out="$(AGENT_SKILLS_FAILPOINT=before-swap "$INSTALL" --target "$WORK/unchanged-link" --skills tdd)"
+printf '%s\n' "$out" | grep -q 'unchanged' || fail "correct link re-run did not print unchanged"
+printf '%s\n' "$out" | grep -q 'linked' && fail "correct link re-run replaced the link"
+ok "correct link re-run stays unchanged"
+
+printf 'keep-instructions\n' >"$WORK/atomic-agents.md"
+chmod 640 "$WORK/atomic-agents.md"
+before_bytes="$(cat "$WORK/atomic-agents.md")"
+before_mode="$(stat -c %a "$WORK/atomic-agents.md" 2>/dev/null || stat -f %OLp "$WORK/atomic-agents.md")"
+if AGENT_SKILLS_FAILPOINT=instructions-replace "$INSTALL" --instructions-only "$WORK/atomic-agents.md"; then
+  fail "instructions-replace failpoint exited 0"
+fi
+[ "$(cat "$WORK/atomic-agents.md")" = "$before_bytes" ] || fail "instructions-replace changed instruction bytes"
+[ "$(stat -c %a "$WORK/atomic-agents.md" 2>/dev/null || stat -f %OLp "$WORK/atomic-agents.md")" = "$before_mode" ] ||
+  fail "instructions-replace changed instruction mode"
+find "$WORK" -name '.agent-skills-instructions.*' | grep -q . || fail "instructions-replace did not leave a stage"
+ok "instructions-replace failpoint leaves previous instruction bytes and mode"
+
+printf 'shared-mode\n' >"$WORK/real-mode.md"
+chmod 640 "$WORK/real-mode.md"
+ln -s "$WORK/real-mode.md" "$WORK/linked-mode.md"
+quiet "$INSTALL" --instructions-only "$WORK/linked-mode.md" || fail "symlink instruction update failed"
+[ -L "$WORK/linked-mode.md" ] || fail "instruction update replaced the symlink"
+grep -qF 'agent-skills:end' "$WORK/real-mode.md" || fail "instruction update did not write through the symlink"
+[ "$(stat -c %a "$WORK/real-mode.md" 2>/dev/null || stat -f %OLp "$WORK/real-mode.md")" = "640" ] ||
+  fail "instruction replace did not preserve mode"
+ok "instructions write through a symlink and preserve mode"
+
+if AGENT_SKILLS_FAILPOINT=before-swap "$INSTALL" --target "$WORK/dry-failpoint" --dry-run --skills tdd; then
+  :
+else
+  fail "dry-run with before-swap failpoint exited non-zero"
+fi
+[ ! -e "$WORK/dry-failpoint" ] || fail "dry-run failpoint created a skill stage or destination"
+if AGENT_SKILLS_FAILPOINT=instructions-replace "$INSTALL" --instructions-only "$WORK/dry-failpoint.md" --dry-run; then
+  :
+else
+  fail "dry-run with instructions-replace failpoint exited non-zero"
+fi
+[ ! -e "$WORK/dry-failpoint.md" ] || fail "dry-run failpoint created an instruction file"
+ok "dry-run writes nothing, including under a failpoint"
+
+if AGENT_SKILLS_FAILPOINT=nope "$INSTALL" --target "$WORK/bad-failpoint" --skills tdd; then
+  fail "unknown failpoint was accepted"
+fi
+[ ! -e "$WORK/bad-failpoint" ] || fail "unknown failpoint wrote a destination"
+ok "unknown AGENT_SKILLS_FAILPOINT is an error and writes nothing"
+
+if "$INSTALL" --help | grep -q AGENT_SKILLS_FAILPOINT; then
+  fail "failpoint is documented in help"
+fi
+ok "AGENT_SKILLS_FAILPOINT is not in help text"
+
+quiet "$INSTALL" --copy --target "$WORK/swap-fail" --skills tdd || fail "swap-fail baseline failed"
+printf 'restore-me\n' >"$WORK/swap-fail/tdd/SKILL.md"
+cat >"$WORK/bin/mv" <<EOF
+#!/bin/sh
+src=""
+dest=""
+for arg in "\$@"; do
+  case "\$arg" in
+    -*) ;;
+    *) src="\$dest"; dest="\$arg" ;;
+  esac
+done
+case "\$src" in
+  */.agent-skills-stage.*|*/.agent-skills-link.*)
+    case "\$dest" in
+      */.agent-skills-*) ;;
+      *) echo "injected mv failure" >&2; exit 1 ;;
+    esac
+    ;;
+esac
+exec "$real_mv" "\$@"
+EOF
+chmod +x "$WORK/bin/mv"
+if PATH="$WORK/bin:$PATH" "$INSTALL" --copy --target "$WORK/swap-fail" --skills tdd; then
+  fail "failed swap exited 0"
+fi
+[ -d "$WORK/swap-fail/tdd" ] || fail "failed swap did not restore the skill directory"
+[ "$(cat "$WORK/swap-fail/tdd/SKILL.md")" = "restore-me" ] || fail "failed swap did not restore previous bytes"
+ok "failed swap restores the previous skill name"
+
 # --- show-me-your-work log helper ----------------------------------------------
 log="$WORK/log/decisions.tsv"
 "$REPO/skills/show-me-your-work/scripts/log.sh" "$log" build "=SUM(A1)" "tab	inside" "commit abc" "tests green"
