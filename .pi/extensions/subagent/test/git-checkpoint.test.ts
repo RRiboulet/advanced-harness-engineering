@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
@@ -483,6 +483,69 @@ test("restoreSnapshot from a nested directory removes a root tracked file delete
 	assert.equal(readFileSync(path.join(subDir, "post-checkpoint.txt"), "utf8"), "keep-me\n");
 	assert.equal(readFileSync(path.join(subDir, "sub.txt"), "utf8"), "sub-checkpoint\n");
 	assert.equal(sha256File(indexPath), indexHashBefore);
+});
+
+test("restoreSnapshot from an empty nested directory keeps checkpoint root files and removes git rm'd root files", async (t) => {
+	const repo = createTempGitRepo(t);
+	const subDir = path.join(repo, "nested", "sub");
+	mkdirSync(subDir, { recursive: true });
+	const indexPath = path.join(repo, ".git", "index");
+
+	writeFileSync(path.join(repo, "git-rm-root.txt"), "root-initial\n");
+	git(repo, "add", "git-rm-root.txt");
+	git(repo, "commit", "-m", "add root file");
+
+	git(repo, "rm", "git-rm-root.txt");
+	writeFileSync(path.join(repo, "tracked.txt"), "checkpoint-root\n");
+	const cap = await __test__.captureShadowSnapshot({
+		cwd: repo,
+		label: "nested-empty-listing",
+		nextId: () => "cp-1",
+	});
+	assert.equal(cap.status, "created");
+
+	writeFileSync(path.join(repo, "git-rm-root.txt"), "recreated-root\n");
+	writeFileSync(path.join(repo, "post-checkpoint.txt"), "keep-me\n");
+	const indexHashBefore = sha256File(indexPath);
+
+	const res = await __test__.restoreSnapshot(subDir, cap.checkpoint.sha);
+	assert.equal(res.ok, true);
+	assert.equal(readFileSync(path.join(repo, "tracked.txt"), "utf8"), "checkpoint-root\n");
+	assert.equal(existsSync(path.join(repo, "git-rm-root.txt")), false);
+	assert.equal(readFileSync(path.join(repo, "post-checkpoint.txt"), "utf8"), "keep-me\n");
+	assert.equal(sha256File(indexPath), indexHashBefore);
+});
+
+test("restoreSnapshot deletes nothing when checkout fails", async (t) => {
+	const repo = createTempGitRepo(t);
+
+	writeFileSync(path.join(repo, "extra.txt"), "extra-initial\n");
+	git(repo, "add", "extra.txt");
+	git(repo, "commit", "-m", "add extra");
+
+	git(repo, "rm", "extra.txt");
+	writeFileSync(path.join(repo, "tracked.txt"), "checkpoint-tracked\n");
+	const cap = await __test__.captureShadowSnapshot({
+		cwd: repo,
+		label: "checkout-fails",
+		nextId: () => "cp-1",
+	});
+	assert.equal(cap.status, "created");
+
+	writeFileSync(path.join(repo, "extra.txt"), "recreated-extra\n");
+	rmSync(path.join(repo, "tracked.txt"));
+	mkdirSync(path.join(repo, "tracked.txt"));
+	writeFileSync(path.join(repo, "tracked.txt", "blocker.txt"), "block checkout\n");
+	const blockerDir = path.join(repo, "tracked.txt");
+	chmodSync(blockerDir, 0o555);
+	let res;
+	try {
+		res = await __test__.restoreSnapshot(repo, cap.checkpoint.sha);
+	} finally {
+		chmodSync(blockerDir, 0o755);
+	}
+	assert.equal(res.ok, false);
+	assert.equal(readFileSync(path.join(repo, "extra.txt"), "utf8"), "recreated-extra\n");
 });
 
 test("restoreSnapshot preserves .git/index and restores root files from a subdirectory", async (t) => {
