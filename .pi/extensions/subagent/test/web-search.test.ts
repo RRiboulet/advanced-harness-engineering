@@ -1047,6 +1047,7 @@ for (const url of [
 	"http://169.254.169.254/",
 	"http://[::1]/",
 	"http://[::ffff:127.0.0.1]/",
+	"http://[64:ff9b::a00:1]/",
 ]) {
 	for (const provider of [undefined, "direct", "jina"] as const) {
 		test(`web_fetch rejects blocked literal destination ${url} with provider=${provider}`, async (t) => {
@@ -1057,6 +1058,34 @@ for (const url of [
 			assert.equal(request.mock.callCount(), 0);
 		});
 	}
+}
+
+for (const url of [
+	"http://[64:ff9b:1::a00:1]/",
+	"http://[64:ff9b:1::7f00:1]/",
+	"http://[64:ff9b:1::808:808]/",
+]) {
+	for (const provider of [undefined, "direct", "jina"] as const) {
+		test(`web_fetch rejects local-use NAT64 literal destination ${url} with provider=${provider}`, async (t) => {
+			const request = t.mock.method(globalThis, "fetch", async () => new Response("page body"));
+			const host = await start();
+			const params = provider ? { url, provider } : { url };
+			await assert.rejects(host.callTool("web_fetch", params), { message: "Destination address is not allowed." });
+			assert.equal(request.mock.callCount(), 0);
+		});
+	}
+}
+
+for (const provider of [undefined, "direct", "jina"] as const) {
+	test(`web_fetch still requests well-known NAT64 with a public embedded IPv4 with provider=${provider}`, async (t) => {
+		const url = "http://[64:ff9b::808:808]/";
+		const request = t.mock.method(globalThis, "fetch", async () => new Response("page body"));
+		const host = await start();
+		const params = provider ? { url, provider } : { url };
+		await host.callTool("web_fetch", params);
+		assert.equal(request.mock.callCount(), 1);
+		if (provider === "direct") assert.equal(String(request.mock.calls[0].arguments[0]), url);
+	});
 }
 
 for (const url of [
@@ -1104,6 +1133,20 @@ test("web_fetch refuses to follow a redirect to a blocked destination", async (t
 	assert.equal(request.mock.callCount(), 1);
 	assert.equal(String(request.mock.calls[0].arguments[0]), "https://example.org/start");
 	assert.equal(request.mock.calls[0].arguments[1]?.redirect, "manual");
+});
+
+test("web_fetch refuses to follow a redirect to a local-use NAT64 destination", async (t) => {
+	const location = "http://[64:ff9b:1::a00:1]/";
+	const request = t.mock.method(globalThis, "fetch", async (input) => {
+		if (String(input) === "https://example.org/start") {
+			return new Response(null, { status: 302, headers: { location } });
+		}
+		return new Response("page body");
+	});
+	const host = await start();
+	await assert.rejects(host.callTool("web_fetch", { url: "https://example.org/start", provider: "direct" }),
+		{ message: "Destination address is not allowed." });
+	assert.deepEqual(request.mock.calls.map(({ arguments: [input] }) => String(input)), ["https://example.org/start"]);
 });
 
 test("web_fetch follows a public redirect manually and returns the final body", async (t) => {

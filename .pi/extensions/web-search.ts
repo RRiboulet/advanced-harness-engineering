@@ -116,6 +116,8 @@ function isBlockedIPv6(address: string): boolean {
 	if (zeroPrefix(6)) return true;
 	// IPv4-mapped addresses.
 	if (zeroPrefix(5) && groups[5] === 0xffff) return isBlockedIPv4(ipv4FromLastGroups(groups));
+	// Local-use NAT64 /48 (RFC 8215) is always denied; the well-known /96 is not.
+	if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups[2] === 0x0001) return true;
 	// NAT64 embedded IPv4.
 	if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every((group) => group === 0)) {
 		return isBlockedIPv4(ipv4FromLastGroups(groups));
