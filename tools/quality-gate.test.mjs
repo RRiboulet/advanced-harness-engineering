@@ -67,12 +67,24 @@ function initRepo(prefix = "repo") {
 	return dir;
 }
 
+const CLI_SPAWN_TIMEOUT_MS = 20000;
+
 function runCli(args, cwd = REPO_ROOT) {
-	return spawnSync(process.execPath, [CLI, ...args], { cwd, encoding: "utf8", env: ENV });
+	return spawnSync(process.execPath, [CLI, ...args], {
+		cwd,
+		encoding: "utf8",
+		env: ENV,
+		timeout: CLI_SPAWN_TIMEOUT_MS,
+	});
 }
 
 function runCliWithEnv(args, env, cwd = REPO_ROOT) {
-	return spawnSync(process.execPath, [CLI, ...args], { cwd, encoding: "utf8", env });
+	return spawnSync(process.execPath, [CLI, ...args], {
+		cwd,
+		encoding: "utf8",
+		env,
+		timeout: CLI_SPAWN_TIMEOUT_MS,
+	});
 }
 
 function envWithout(...names) {
@@ -717,6 +729,13 @@ commands:
 		env: ENV,
 		stdio: ["ignore", "pipe", "pipe"],
 	});
+	const childTimeout = setTimeout(() => {
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// ignore kill error
+		}
+	}, CLI_SPAWN_TIMEOUT_MS);
 
 	// Wait for grandchild.pid to appear
 	const deadline = Date.now() + 5000;
@@ -729,7 +748,10 @@ commands:
 
 	child.kill("SIGINT");
 	const exit = await new Promise((resolve) => {
-		child.on("close", (code, signal) => resolve({ code, signal }));
+		child.on("close", (code, signal) => {
+			clearTimeout(childTimeout);
+			resolve({ code, signal });
+		});
 	});
 	assert.notEqual(exit.code, 0);
 
@@ -1066,13 +1088,25 @@ function spawnCli(args, cwd) {
 		});
 		let stdout = "";
 		let stderr = "";
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// ignore kill error
+			}
+		}, CLI_SPAWN_TIMEOUT_MS);
 		child.stdout.on("data", (chunk) => {
 			stdout += chunk;
 		});
 		child.stderr.on("data", (chunk) => {
 			stderr += chunk;
 		});
-		child.on("close", (code) => resolve({ code, stdout, stderr }));
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			resolve({ code, stdout, stderr, timedOut });
+		});
 	});
 }
 
@@ -1432,6 +1466,7 @@ commands:
 	const probe = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
 		encoding: "utf8",
 		env: ENV,
+		timeout: 5000,
 	});
 	assert.equal(probe.status, 0, probe.stderr);
 	const deadPid = Number(probe.stdout);
@@ -1626,6 +1661,7 @@ commands:
 	const probe = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
 		encoding: "utf8",
 		env: ENV,
+		timeout: 5000,
 	});
 	assert.equal(probe.status, 0, probe.stderr);
 	const deadPid = Number(probe.stdout);
@@ -1668,6 +1704,7 @@ test("receipt-04: wider concurrent dead-pid takeover keeps every receipt and rel
 	const probe = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
 		encoding: "utf8",
 		env: ENV,
+		timeout: 5000,
 	});
 	assert.equal(probe.status, 0, probe.stderr);
 	const deadPid = Number(probe.stdout);
@@ -1797,6 +1834,7 @@ commands:
 	const probe = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
 		encoding: "utf8",
 		env: ENV,
+		timeout: 5000,
 	});
 	assert.equal(probe.status, 0, probe.stderr);
 	const deadPid = Number(probe.stdout);
@@ -1935,4 +1973,147 @@ commands:
 	assert.equal(second.timedOut, false, second.stderr);
 	assert.equal(second.code, 0, second.stderr);
 	assert.equal(JSON.parse(second.stdout).results[0].status, "hit");
+});
+
+// ---------------------------------------------------------------------------
+// receipt-07: confined live sockets and symlink lock/claim recovery
+// ---------------------------------------------------------------------------
+
+async function setupOkRepo(prefix) {
+	const repo = initRepo(prefix);
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: ok-check
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add check");
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	return {
+		repo,
+		gitDir,
+		lockPath: path.join(gitDir, "quality-gate-receipts.lock"),
+		receiptsPath: path.join(gitDir, RECEIPTS_FILENAME),
+	};
+}
+
+function getDeadPid() {
+	const probe = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
+		encoding: "utf8",
+		env: ENV,
+		timeout: 5000,
+	});
+	assert.equal(probe.status, 0, probe.stderr);
+	const deadPid = Number(probe.stdout);
+	assert.ok(Number.isInteger(deadPid) && deadPid > 0);
+	assert.throws(() => process.kill(deadPid, 0), (err) => err && err.code === "ESRCH");
+	return deadPid;
+}
+
+test("receipt-07: dead-pid lock with foreign accepting socket is stolen and receipt recorded", { timeout: 12000 }, async () => {
+	const { repo, lockPath, receiptsPath } = await setupOkRepo("r07foresock");
+	const deadPid = getDeadPid();
+	const outsideSocket = path.join(scratchDir("r07-outside"), "s.sock");
+	const server = net.createServer((socket) => socket.end());
+	await new Promise((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(outsideSocket, resolve);
+	});
+	try {
+		fs.writeFileSync(
+			lockPath,
+			`${JSON.stringify({ pid: deadPid, token: "foreign-token", socket: outsideSocket })}\n`,
+			{ mode: 0o600 },
+		);
+		const res = await spawnCliWithTimeout(["--check", "ok-check", "--cwd", repo], repo, 4000);
+		assert.equal(res.timedOut, false, `runner hung on foreign socket lock: ${res.stderr}`);
+		assert.equal(res.code, 0, res.stderr);
+		const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+		assert.ok(
+			stored.receipts.some((r) => r.checkName === "ok-check"),
+			"dead lock with foreign socket must be stolen and receipt recorded",
+		);
+		assert.ok(fs.existsSync(outsideSocket), "foreign socket path must not be removed");
+	} finally {
+		await new Promise((resolve) => server.close(resolve));
+	}
+});
+
+test("receipt-07: .live symlink to accepting socket does not pin dead-pid lock", { timeout: 12000 }, async () => {
+	const { repo, lockPath, receiptsPath } = await setupOkRepo("r07livesym");
+	const deadPid = getDeadPid();
+	const livePath = `${lockPath}.live`;
+	const outsideSocket = path.join(scratchDir("r07-outside-live"), "s.sock");
+	const server = net.createServer((socket) => socket.end());
+	await new Promise((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(outsideSocket, resolve);
+	});
+	try {
+		fs.symlinkSync(outsideSocket, livePath);
+		fs.writeFileSync(
+			lockPath,
+			`${JSON.stringify({ pid: deadPid, token: "symlink-token", socket: livePath })}\n`,
+			{ mode: 0o600 },
+		);
+		const res = await spawnCliWithTimeout(["--check", "ok-check", "--cwd", repo], repo, 4000);
+		assert.equal(res.timedOut, false, `runner hung on live symlink lock: ${res.stderr}`);
+		assert.equal(res.code, 0, res.stderr);
+		const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+		assert.ok(
+			stored.receipts.some((r) => r.checkName === "ok-check"),
+			"symlinked live socket must not pin the dead lock",
+		);
+		assert.throws(() => fs.lstatSync(livePath), (err) => err && err.code === "ENOENT");
+		assert.ok(fs.existsSync(outsideSocket), "outside socket target must not be removed");
+	} finally {
+		await new Promise((resolve) => server.close(resolve));
+	}
+});
+
+test("receipt-07: dangling symlink lock is removed and receipt recorded", { timeout: 12000 }, async () => {
+	const { repo, lockPath, receiptsPath } = await setupOkRepo("r07dangling");
+	fs.symlinkSync("missing-lock-target", lockPath);
+	assert.ok(fs.lstatSync(lockPath).isSymbolicLink());
+
+	const started = Date.now();
+	const res = await spawnCliWithTimeout(["--check", "ok-check", "--cwd", repo], repo, 4000);
+	const elapsed = Date.now() - started;
+	assert.equal(res.timedOut, false, `runner hung on dangling lock symlink: ${res.stderr}`);
+	assert.equal(res.code, 0, res.stderr);
+	assert.ok(elapsed < 4000, `dangling symlink lock should recover promptly: ${elapsed}ms`);
+	assert.throws(() => fs.lstatSync(lockPath), (err) => err && err.code === "ENOENT");
+	const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+	assert.ok(
+		stored.receipts.some((r) => r.checkName === "ok-check"),
+		"dangling symlink lock must be recovered and receipt recorded",
+	);
+});
+
+test("receipt-07: symlink lock to dead-pid file is removed without deleting target and receipt recorded", { timeout: 12000 }, async () => {
+	const { repo, lockPath, receiptsPath } = await setupOkRepo("r07symtarget");
+	const deadPid = getDeadPid();
+	const targetPath = path.join(scratchDir("r07-dead-target"), "dead.lock");
+	const targetBytes = `${deadPid}\n`;
+	fs.writeFileSync(targetPath, targetBytes, { mode: 0o600 });
+	fs.symlinkSync(targetPath, lockPath);
+	assert.ok(fs.lstatSync(lockPath).isSymbolicLink());
+
+	const res = await spawnCliWithTimeout(["--check", "ok-check", "--cwd", repo], repo, 4000);
+	assert.equal(res.timedOut, false, `runner hung on dead-pid target symlink: ${res.stderr}`);
+	assert.equal(res.code, 0, res.stderr);
+	assert.ok(fs.existsSync(targetPath), "symlink target file must survive recovery");
+	assert.equal(fs.readFileSync(targetPath, "utf8"), targetBytes, "symlink target content must be unchanged");
+	assert.throws(() => fs.lstatSync(lockPath), (err) => err && err.code === "ENOENT");
+	const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+	assert.ok(
+		stored.receipts.some((r) => r.checkName === "ok-check"),
+		"symlink lock to dead-pid file must be recovered and receipt recorded",
+	);
 });

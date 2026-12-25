@@ -966,18 +966,53 @@ function listenUnixSocket(socketPath) {
 	});
 }
 
+function unlinkSymlinkOnly(symlinkPath) {
+	try {
+		const stat = fs.lstatSync(symlinkPath);
+		if (stat.isSymbolicLink()) fs.unlinkSync(symlinkPath);
+	} catch {
+		// Symlink already gone or could not be removed.
+	}
+}
+
+async function liveSocketPathIsAlive(socketPath) {
+	if (!socketPath) return false;
+	let stat;
+	try {
+		stat = fs.lstatSync(socketPath);
+	} catch {
+		return false;
+	}
+	if (stat.isSymbolicLink()) {
+		unlinkSymlinkOnly(socketPath);
+		return false;
+	}
+	if (!stat.isSocket()) return false;
+	return await probeLiveSocket(socketPath);
+}
+
 async function acquireLiveSocket(socketPath) {
 	for (let attempt = 0; attempt < 2; attempt++) {
 		const res = await listenUnixSocket(socketPath);
 		if (res.server) return { live: res };
 		if (res.error && (res.error.code === "EADDRINUSE" || res.error.code === "EEXIST")) {
-			if (await probeLiveSocket(socketPath)) return { busy: true };
+			let stat;
 			try {
-				const stat = fs.lstatSync(socketPath);
-				if (stat.isDirectory()) return { unavailable: true };
-				fs.rmSync(socketPath, { force: true });
+				stat = fs.lstatSync(socketPath);
 			} catch {
 				// Socket disappeared or could not be inspected; retry listen.
+				continue;
+			}
+			if (stat.isSymbolicLink()) {
+				unlinkSymlinkOnly(socketPath);
+				continue;
+			}
+			if (stat.isDirectory()) return { unavailable: true };
+			if (stat.isSocket() && (await probeLiveSocket(socketPath))) return { busy: true };
+			try {
+				fs.rmSync(socketPath, { force: true });
+			} catch {
+				// Could not remove stale socket; retry listen.
 			}
 			continue;
 		}
@@ -1022,7 +1057,49 @@ function readLockHolder(filePath) {
 		signature: null,
 		mtimeMs: 0,
 		sourcePath: filePath,
+		symlink: false,
 	};
+	let lst;
+	try {
+		lst = fs.lstatSync(filePath);
+	} catch (err) {
+		if (err && err.code === "ENOENT") return missingRecord;
+		return { ...missingRecord, missing: false };
+	}
+	if (lst.isSymbolicLink()) {
+		let target = "";
+		try {
+			target = fs.readlinkSync(filePath);
+		} catch {
+			// Treat an unreadable link target as an empty target.
+		}
+		return {
+			missing: false,
+			valid: false,
+			pid: null,
+			token: null,
+			socket: null,
+			raw: null,
+			signature: sha256(`symlink:${lst.dev}:${lst.ino}:${lst.mtimeMs}:${target}`),
+			mtimeMs: lst.mtimeMs,
+			sourcePath: filePath,
+			symlink: true,
+		};
+	}
+	if (!lst.isFile()) {
+		return {
+			missing: false,
+			valid: false,
+			pid: null,
+			token: null,
+			socket: null,
+			raw: null,
+			signature: sha256(`nonfile:${lst.dev}:${lst.ino}:${lst.mtimeMs}:${lst.mode}`),
+			mtimeMs: lst.mtimeMs,
+			sourcePath: filePath,
+			symlink: false,
+		};
+	}
 	let fd;
 	try {
 		fd = fs.openSync(filePath, "r");
@@ -1033,7 +1110,14 @@ function readLockHolder(filePath) {
 	try {
 		const stat = fs.fstatSync(fd);
 		const raw = fs.readFileSync(fd, "utf8");
-		const base = { missing: false, raw, signature: sha256(raw), mtimeMs: stat.mtimeMs, sourcePath: filePath };
+		const base = {
+			missing: false,
+			raw,
+			signature: sha256(raw),
+			mtimeMs: stat.mtimeMs,
+			sourcePath: filePath,
+			symlink: false,
+		};
 		const trimmed = raw.trim();
 		if (trimmed.startsWith("{")) {
 			try {
@@ -1077,6 +1161,7 @@ function readLockHolder(filePath) {
 			signature: null,
 			mtimeMs: 0,
 			sourcePath: filePath,
+			symlink: false,
 		};
 	} finally {
 		try {
@@ -1133,11 +1218,21 @@ function ownerRecord(socketPath = null) {
 
 function takeIfSignatureMatches(filePath, expectedSignature) {
 	if (!expectedSignature) return { removed: false };
+	let stat;
 	try {
-		const stat = fs.lstatSync(filePath);
-		if (!stat.isFile()) return { removed: false };
+		stat = fs.lstatSync(filePath);
 	} catch {
 		return { removed: false };
+	}
+	const isSymlink = stat.isSymbolicLink();
+	if (!stat.isFile() && !isSymlink) return { removed: false };
+	let linkTarget = null;
+	if (isSymlink) {
+		try {
+			linkTarget = fs.readlinkSync(filePath);
+		} catch {
+			return { removed: false };
+		}
 	}
 	const tombstone = `${filePath}.reap.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
 	try {
@@ -1150,7 +1245,8 @@ function takeIfSignatureMatches(filePath, expectedSignature) {
 		// A different generation appeared between the check and the move. Put it back and never delete it.
 		let restored = false;
 		try {
-			fs.linkSync(tombstone, filePath);
+			if (linkTarget !== null) fs.symlinkSync(linkTarget, filePath);
+			else fs.linkSync(tombstone, filePath);
 			restored = true;
 		} catch {
 			// Leave the tombstone intact if the path was already re-occupied.
@@ -1199,6 +1295,13 @@ function acquireRecordClaim(filePath, signature, deadline) {
 			sleepSync(Math.min(RECEIPT_LOCK_RETRY_MS, Math.max(1, deadline - Date.now())));
 			continue;
 		}
+		if (holder.symlink) {
+			const result = takeIfSignatureMatches(claimPath, holder.signature);
+			if (result.removed) continue;
+			if (Date.now() >= deadline) return null;
+			sleepSync(Math.min(RECEIPT_LOCK_RETRY_MS, Math.max(1, deadline - Date.now())));
+			continue;
+		}
 		if (holder.valid && holder.pid !== null && isProcessAlive(holder.pid)) {
 			if (Date.now() >= deadline) return null;
 			sleepSync(Math.min(RECEIPT_LOCK_RETRY_MS, Math.max(1, deadline - Date.now())));
@@ -1235,15 +1338,13 @@ async function removeStaleRecord(filePath, observed, deadline, isStale) {
 
 async function isLockHolderStale(holder, now) {
 	if (holder.missing) return false;
+	if (holder.symlink) return true;
 	if (holder.valid && holder.pid !== null) {
 		if (isProcessAlive(holder.pid)) return false;
-		const candidates = [];
-		if (typeof holder.socket === "string" && holder.socket.length > 0) candidates.push(holder.socket);
+		// Never probe a socket path taken from the lock JSON; only the derived
+		// <lockPath>.live path can prove a same-namespace holder is alive.
 		const derived = liveSocketPathFor(holder.sourcePath);
-		if (derived && !candidates.includes(derived)) candidates.push(derived);
-		for (const socketPath of candidates) {
-			if (await probeLiveSocket(socketPath)) return false;
-		}
+		if (derived && (await liveSocketPathIsAlive(derived))) return false;
 		return true;
 	}
 	return now - holder.mtimeMs >= RECEIPT_LOCK_INVALID_GRACE_MS;
