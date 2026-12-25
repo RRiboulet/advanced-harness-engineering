@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -1686,7 +1687,7 @@ test("receipt-04: wider concurrent dead-pid takeover keeps every receipt and rel
 	assert.ok(!fs.existsSync(lockPath), "no lock may remain after all writers release");
 });
 
-test("receipt-05: fresh 0-byte key is kept, old 0-byte key replaced, 32-byte key unchanged", () => {
+test("receipt-05: 0-byte key is replaced whether fresh or old, 32-byte key unchanged", () => {
 	const repo = initRepo("receipt05-key-shapes");
 	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
 	fs.writeFileSync(
@@ -1706,19 +1707,25 @@ commands:
 	const keyPath = path.join(gitDir, "quality-gate-env-key");
 	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
 
-	// A fresh empty key file may belong to a creator still publishing it.
+	// A fresh 0-byte key is corruption from this writer, not an in-progress publish.
 	fs.writeFileSync(keyPath, Buffer.alloc(0), { mode: 0o600 });
 	const fresh = runCli(["--check", "ok-check", "--cwd", repo, "--json"]);
 	assert.equal(fresh.status, 0, fresh.stderr);
-	assert.ok(fs.existsSync(keyPath), "fresh 0-byte key must not be deleted");
-	assert.equal(fs.readFileSync(keyPath).length, 0, "fresh 0-byte key must stay untouched");
+	assert.equal(JSON.parse(fresh.stdout).results[0].status, "passed");
+	assert.equal(fs.readFileSync(keyPath).length, 32, "fresh 0-byte key must be replaced");
+	assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600);
+	assert.ok(
+		JSON.parse(fs.readFileSync(receiptsPath, "utf8")).receipts.some((r) => r.checkName === "ok-check"),
+	);
 
-	// Once old enough, a crashed partial key is replaced with a valid key.
+	// An old 0-byte key is likewise replaced with a valid key.
+	fs.writeFileSync(keyPath, Buffer.alloc(0), { mode: 0o600 });
 	const old = new Date(Date.now() - 10_000);
 	fs.utimesSync(keyPath, old, old);
 	const replaced = runCli(["--check", "ok-check", "--no-cache", "--cwd", repo, "--json"]);
 	assert.equal(replaced.status, 0, replaced.stderr);
-	assert.equal(fs.readFileSync(keyPath).length, 32, "old partial key must be replaced");
+	assert.equal(JSON.parse(replaced.stdout).results[0].status, "passed");
+	assert.equal(fs.readFileSync(keyPath).length, 32, "old 0-byte key must be replaced");
 	assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600);
 	assert.ok(JSON.parse(fs.readFileSync(receiptsPath, "utf8")).receipts.some((r) => r.checkName === "ok-check"));
 
@@ -1765,4 +1772,167 @@ test("receipt-05: concurrent first runs share one key and a later status hits al
 	assert.equal(status.status, 0, status.stderr);
 	const passed = JSON.parse(status.stdout).passedChecks.slice().sort();
 	assert.deepEqual(passed, names.slice().sort(), "later run must hit receipts written by the first runs");
+});
+
+// ---------------------------------------------------------------------------
+// receipt-06: live socket proof, key corruption and unreadable keys
+// ---------------------------------------------------------------------------
+
+test("receipt-06: lock with dead pid plus live socket is not stolen; closing it allows recovery", { timeout: 12000 }, async () => {
+	const repo = initRepo("r06sock");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: ok-check
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add check");
+
+	const probe = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
+		encoding: "utf8",
+		env: ENV,
+	});
+	assert.equal(probe.status, 0, probe.stderr);
+	const deadPid = Number(probe.stdout);
+	assert.throws(() => process.kill(deadPid, 0), (err) => err && err.code === "ESRCH");
+
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const lockPath = path.join(gitDir, "quality-gate-receipts.lock");
+	const socketPath = `${lockPath}.live`;
+	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
+	const previousBytes = `${JSON.stringify(
+		{
+			version: 1,
+			receipts: [
+				{
+					treeHash: "previous-tree",
+					checkName: "previous-check",
+					commandHash: "previous-command",
+				},
+			],
+		},
+		null,
+		2,
+	)}\n`;
+	fs.writeFileSync(receiptsPath, previousBytes, "utf8");
+	const lockBytes = `${deadPid}\n`;
+	fs.writeFileSync(lockPath, lockBytes, { mode: 0o600 });
+
+	const server = net.createServer((socket) => socket.end());
+	await new Promise((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(socketPath, resolve);
+	});
+	try {
+		const started = Date.now();
+		const res = await spawnCliWithTimeout(["--check", "ok-check", "--no-cache", "--cwd", repo], repo, 4000);
+		const elapsed = Date.now() - started;
+		assert.equal(res.timedOut, false, `runner hung on live socket lock: ${res.stderr}`);
+		assert.equal(res.code, 0, `check exit code must be unchanged: ${res.stderr}`);
+		assert.match(res.stderr, /warning/i);
+		assert.match(res.stderr, /lock/i);
+		assert.ok(elapsed >= 1900, `expected about a 2s wait, got ${elapsed}ms`);
+		assert.equal(fs.readFileSync(lockPath, "utf8"), lockBytes, "live lock must remain untouched");
+		assert.equal(fs.readFileSync(receiptsPath, "utf8"), previousBytes, "receipt file must stay unchanged");
+	} finally {
+		await new Promise((resolve) => server.close(resolve));
+	}
+
+	const after = await spawnCliWithTimeout(["--check", "ok-check", "--no-cache", "--cwd", repo], repo, 4000);
+	assert.equal(after.timedOut, false, `runner hung after live socket closed: ${after.stderr}`);
+	assert.equal(after.code, 0, after.stderr);
+	const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+	assert.ok(stored.receipts.some((r) => r.checkName === "ok-check"), "dead pid with no live socket must be recovered");
+});
+
+test("receipt-06: dangling key symlink is replaced or skipped without hanging and a later run hits", { timeout: 12000 }, async () => {
+	const repo = initRepo("r06dangling");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: ok-check
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add check");
+
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const keyPath = path.join(gitDir, "quality-gate-env-key");
+	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
+	fs.symlinkSync("missing-key-target", keyPath);
+	assert.ok(fs.lstatSync(keyPath).isSymbolicLink());
+
+	const started = Date.now();
+	const res = await spawnCliWithTimeout(["--check", "ok-check", "--cwd", repo, "--json"], repo, 4000);
+	const elapsed = Date.now() - started;
+	assert.equal(res.timedOut, false, `runner hung on dangling key symlink: ${res.stderr}`);
+	assert.equal(res.code, 0, res.stderr);
+	assert.ok(elapsed < 3000, `runner should not spin on dangling symlink: ${elapsed}ms`);
+
+	assert.ok(!fs.lstatSync(keyPath).isSymbolicLink(), "dangling symlink must be replaced");
+	assert.equal(fs.readFileSync(keyPath).length, 32);
+	assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600);
+	assert.ok(JSON.parse(fs.readFileSync(receiptsPath, "utf8")).receipts.some((r) => r.checkName === "ok-check"));
+
+	const follow = await spawnCliWithTimeout(["--check", "ok-check", "--cwd", repo, "--json"], repo, 4000);
+	assert.equal(follow.timedOut, false, follow.stderr);
+	assert.equal(follow.code, 0, follow.stderr);
+	assert.equal(JSON.parse(follow.stdout).results[0].status, "hit");
+});
+
+test("receipt-06: unreadable key is replaced when possible and a second run hits without leaking key bytes", { timeout: 12000 }, async () => {
+	if (process.getuid && process.getuid() === 0) return;
+	const repo = initRepo("r06unreadable");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: ok-check
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add check");
+
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const keyPath = path.join(gitDir, "quality-gate-env-key");
+	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
+	const oldKey = Buffer.alloc(32, 0x5a);
+	fs.writeFileSync(keyPath, oldKey, { mode: 0o600 });
+	fs.chmodSync(keyPath, 0o000);
+	assert.throws(() => fs.readFileSync(keyPath), (err) => err && err.code === "EACCES");
+
+	const res = await spawnCliWithTimeout(["--check", "ok-check", "--cwd", repo, "--json"], repo, 4000);
+	assert.equal(res.timedOut, false, `runner hung on unreadable key: ${res.stderr}`);
+	assert.equal(res.code, 0, res.stderr);
+	const newKey = fs.readFileSync(keyPath);
+	assert.equal(newKey.length, 32, "unreadable key must be replaced");
+	assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600);
+	assert.ok(!newKey.equals(oldKey), "replacement key must be new");
+	assert.ok(JSON.parse(fs.readFileSync(receiptsPath, "utf8")).receipts.some((r) => r.checkName === "ok-check"));
+	for (const key of [oldKey, newKey]) {
+		for (const encoded of [key.toString("hex"), key.toString("base64")]) {
+			assert.ok(!res.stdout.includes(encoded), "stdout must not include key bytes");
+			assert.ok(!res.stderr.includes(encoded), "stderr must not include key bytes");
+		}
+	}
+
+	const second = await spawnCliWithTimeout(["--check", "ok-check", "--cwd", repo, "--json"], repo, 4000);
+	assert.equal(second.timedOut, false, second.stderr);
+	assert.equal(second.code, 0, second.stderr);
+	assert.equal(JSON.parse(second.stdout).results[0].status, "hit");
 });
