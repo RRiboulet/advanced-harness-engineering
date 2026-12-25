@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -68,6 +68,36 @@ function initRepo(prefix = "repo") {
 
 function runCli(args, cwd = REPO_ROOT) {
 	return spawnSync(process.execPath, [CLI, ...args], { cwd, encoding: "utf8", env: ENV });
+}
+
+function runCliWithEnv(args, env, cwd = REPO_ROOT) {
+	return spawnSync(process.execPath, [CLI, ...args], { cwd, encoding: "utf8", env });
+}
+
+function envWithout(...names) {
+	const env = { ...ENV };
+	for (const name of names) delete env[name];
+	return env;
+}
+
+function withProcessEnv(env, fn) {
+	const saved = { ...process.env };
+	try {
+		for (const key of Object.keys(process.env)) delete process.env[key];
+		for (const [key, value] of Object.entries(env)) {
+			if (value !== undefined) process.env[key] = value;
+		}
+		return fn();
+	} finally {
+		for (const key of Object.keys(process.env)) delete process.env[key];
+		for (const [key, value] of Object.entries(saved)) {
+			if (value !== undefined) process.env[key] = value;
+		}
+	}
+}
+
+function getReceiptStatusAsCli(cwd, configPath) {
+	return withProcessEnv(ENV, () => getReceiptStatus(cwd, configPath ? { configPath } : undefined));
 }
 
 // ---------------------------------------------------------------------------
@@ -299,7 +329,7 @@ commands:
 
 	// 4. Edit invalidates receipt
 	fs.writeFileSync(path.join(repo, "src.txt"), "v2\n");
-	const statusAfterEdit = getReceiptStatus(repo);
+	const statusAfterEdit = getReceiptStatusAsCli(repo);
 	assert.deepEqual(statusAfterEdit.passedChecks, []);
 	assert.deepEqual(statusAfterEdit.passedStages, []);
 	const run3 = runCli(["--check", "check-a", "--cwd", repo]);
@@ -322,7 +352,7 @@ commands:
 	// 7. Non-zero exit writes no receipt
 	const fail1 = runCli(["--stage", "full_test", "--cwd", repo]);
 	assert.equal(fail1.status, 1);
-	const statusAfterFail = getReceiptStatus(repo);
+	const statusAfterFail = getReceiptStatusAsCli(repo);
 	assert.ok(!statusAfterFail.passedChecks.includes("failing-check"));
 
 	// 8. Receipt cap at MAX_RECEIPTS (64)
@@ -424,7 +454,7 @@ commands:
 
 	// Reverting README.md must NOT hit a receipt from the mutator run
 	git(repo, "checkout", "--", "README.md");
-	const statusAfterRevert = getReceiptStatus(repo);
+	const statusAfterRevert = getReceiptStatusAsCli(repo);
 	assert.deepEqual(statusAfterRevert.passedChecks, []);
 
 	// Unwritable gitDir warns to stderr but does not fail passing check
@@ -639,7 +669,7 @@ commands:
 	assert.equal(parsed.results[2].status, "passed");
 
 	// Optional failed check must NOT have a passing receipt
-	const status = getReceiptStatus(repo);
+	const status = getReceiptStatusAsCli(repo);
 	assert.ok(!status.passedChecks.includes("optional-fail"));
 	assert.ok(status.passedChecks.includes("pkg-check"));
 
@@ -832,12 +862,907 @@ commands:
 
 	const r1 = runCli(["--check", "ok", "--cwd", repo]);
 	assert.equal(r1.status, 0);
-	assert.deepEqual(getReceiptStatus(repo).passedChecks, ["ok"]);
+	assert.deepEqual(getReceiptStatusAsCli(repo).passedChecks, ["ok"]);
 
 	// Corrupt config (use --config pointing to a broken file so treeHash stays identical)
 	const badConfig = path.join(scratchDir("bad-cfg"), "quality.yaml");
 	fs.writeFileSync(badConfig, "not: valid: [yaml\n");
-	const statusWithBadConfig = getReceiptStatus(repo, { configPath: badConfig });
+	const statusWithBadConfig = getReceiptStatusAsCli(repo, badConfig);
 	assert.deepEqual(statusWithBadConfig.passedChecks, []);
 	assert.deepEqual(statusWithBadConfig.passedStages, []);
+});
+
+// ---------------------------------------------------------------------------
+// receipt-01: inherited environment identity
+// ---------------------------------------------------------------------------
+
+test("receipt-01: inherited environment is part of receipt identity", () => {
+	const repo = initRepo("receipt01-inherited-env");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: probe-check
+      command: "if [ -n \\"$QG_PROBE\\" ]; then exit 2; fi; echo ran >> .probe-ran"
+`,
+	);
+	fs.writeFileSync(path.join(repo, ".gitignore"), ".probe-ran\n");
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add probe check");
+
+	const baseEnv = envWithout("QG_PROBE");
+	const probeEnv = { ...baseEnv, QG_PROBE: "1" };
+	const markerPath = path.join(repo, ".probe-ran");
+	const ranCount = () =>
+		fs.existsSync(markerPath)
+			? fs.readFileSync(markerPath, "utf8").trim().split("\n").filter(Boolean).length
+			: 0;
+
+	// Pass once under the original environment.
+	const first = runCliWithEnv(["--check", "probe-check", "--json", "--cwd", repo], baseEnv);
+	assert.equal(first.status, 0, first.stderr);
+	assert.equal(JSON.parse(first.stdout).results[0].status, "passed");
+	assert.equal(ranCount(), 1);
+
+	// --status under the changed environment must not list the check.
+	const statusProbe = runCliWithEnv(["--status", "--json", "--cwd", repo], probeEnv);
+	assert.equal(statusProbe.status, 0, statusProbe.stderr);
+	assert.ok(!JSON.parse(statusProbe.stdout).passedChecks.includes("probe-check"));
+
+	// getReceiptStatus under the original environment lists the check, but not under the changed environment.
+	const statusDirectBase = withProcessEnv(baseEnv, () => getReceiptStatus(repo));
+	assert.ok(statusDirectBase.passedChecks.includes("probe-check"));
+	const statusDirectProbe = withProcessEnv(probeEnv, () => getReceiptStatus(repo));
+	assert.ok(!statusDirectProbe.passedChecks.includes("probe-check"));
+
+	// Changed inherited environment misses and running the failing command fails the gate.
+	const withProbe = runCliWithEnv(["--check", "probe-check", "--json", "--cwd", repo], probeEnv);
+	assert.equal(withProbe.status, 1, withProbe.stderr);
+	const parsedProbe = JSON.parse(withProbe.stdout);
+	assert.equal(parsedProbe.results[0].status, "failed");
+	assert.equal(parsedProbe.results[0].exitCode, 2);
+
+	// Restoring the original environment hits and exits 0 without running the command.
+	const restored = runCliWithEnv(["--check", "probe-check", "--json", "--cwd", repo], baseEnv);
+	assert.equal(restored.status, 0, restored.stderr);
+	assert.equal(JSON.parse(restored.stdout).results[0].status, "hit");
+	assert.equal(ranCount(), 1, "hitting receipt must not run the command");
+});
+
+test("receipt-01: declared environment and timeout changes still miss", () => {
+	const repo = initRepo("receipt01-declared-env");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	const configPath = path.join(scratchDir("receipt01-config"), "quality.yaml");
+	const writeConfig = (envValue, timeoutSeconds) => {
+		fs.writeFileSync(
+			configPath,
+			`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: env-check
+      command: "true"
+      timeout_seconds: ${timeoutSeconds}
+      environment:
+        DECLARED_FLAG: "${envValue}"
+`,
+		);
+	};
+
+	writeConfig("one", 10);
+	const r1 = runCli(["--check", "env-check", "--config", configPath, "--json", "--cwd", repo]);
+	assert.equal(r1.status, 0, r1.stderr);
+	assert.equal(JSON.parse(r1.stdout).results[0].status, "passed");
+
+	const r2 = runCli(["--check", "env-check", "--config", configPath, "--json", "--cwd", repo]);
+	assert.equal(r2.status, 0, r2.stderr);
+	assert.equal(JSON.parse(r2.stdout).results[0].status, "hit");
+
+	// Changing only the declared environment value must miss.
+	writeConfig("two", 10);
+	const r3 = runCli(["--check", "env-check", "--config", configPath, "--json", "--cwd", repo]);
+	assert.equal(r3.status, 0, r3.stderr);
+	assert.equal(JSON.parse(r3.stdout).results[0].status, "passed");
+
+	// Changing only the timeout must still miss.
+	writeConfig("two", 20);
+	const r4 = runCli(["--check", "env-check", "--config", configPath, "--json", "--cwd", repo]);
+	assert.equal(r4.status, 0, r4.stderr);
+	assert.equal(JSON.parse(r4.stdout).results[0].status, "passed");
+});
+
+test("receipt-01: secret parent env is not stored and key lifecycle invalidates receipts", () => {
+	const repo = initRepo("receipt01-secret-key");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: secret-check
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add secret check");
+
+	const sentinel = "receipt01-sentinel-value-7f3a9c";
+	const secretEnv = { ...envWithout("QG_SENTINEL_SECRET"), QG_SENTINEL_SECRET: sentinel };
+
+	const run1 = runCliWithEnv(["--check", "secret-check", "--json", "--cwd", repo], secretEnv);
+	assert.equal(run1.status, 0, run1.stderr);
+	assert.equal(JSON.parse(run1.stdout).results[0].status, "passed");
+	assert.ok(!run1.stdout.includes(sentinel), "gate stdout must not include parent secret");
+	assert.ok(!run1.stderr.includes(sentinel), "gate stderr must not include parent secret");
+
+	const gitDir = git(repo, "rev-parse", "--git-dir");
+	const gitDirAbs = path.isAbsolute(gitDir) ? gitDir : path.join(repo, gitDir);
+	const receiptsPath = path.join(gitDirAbs, RECEIPTS_FILENAME);
+	const keyPath = path.join(gitDirAbs, "quality-gate-env-key");
+	const receiptRaw = fs.readFileSync(receiptsPath, "utf8");
+	assert.ok(!receiptRaw.includes(sentinel), "receipt file must not include parent secret");
+	assert.equal(JSON.parse(receiptRaw).receipts.length, 1);
+
+	const key1 = fs.readFileSync(keyPath);
+	assert.equal(key1.length, 32);
+	assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600);
+	assert.ok(!key1.toString("utf8").includes(sentinel));
+	assert.ok(!receiptRaw.includes(key1.toString("hex")), "receipt must not include key hex");
+	assert.ok(!receiptRaw.includes(key1.toString("base64")), "receipt must not include key base64");
+	assert.ok(!run1.stdout.includes(key1.toString("hex")) && !run1.stderr.includes(key1.toString("hex")));
+	assert.ok(!run1.stdout.includes(key1.toString("base64")) && !run1.stderr.includes(key1.toString("base64")));
+
+	// Same environment hits, leaks nothing, and does not rewrite the key.
+	const run2 = runCliWithEnv(["--check", "secret-check", "--json", "--cwd", repo], secretEnv);
+	assert.equal(run2.status, 0, run2.stderr);
+	assert.equal(JSON.parse(run2.stdout).results[0].status, "hit");
+	assert.ok(!run2.stdout.includes(sentinel));
+	assert.ok(!run2.stderr.includes(sentinel));
+	assert.deepEqual(fs.readFileSync(keyPath), key1, "normal run must not rewrite the key");
+
+	const status = runCliWithEnv(["--status", "--json", "--cwd", repo], secretEnv);
+	assert.equal(status.status, 0, status.stderr);
+	assert.ok(!status.stdout.includes(sentinel));
+	assert.ok(!status.stderr.includes(sentinel));
+
+	// Losing the key makes the old receipt miss and creates a new key.
+	fs.rmSync(keyPath);
+	const statusAfterDelete = runCliWithEnv(["--status", "--json", "--cwd", repo], secretEnv);
+	assert.equal(statusAfterDelete.status, 0, statusAfterDelete.stderr);
+	assert.ok(!JSON.parse(statusAfterDelete.stdout).passedChecks.includes("secret-check"));
+	const afterDelete = runCliWithEnv(["--check", "secret-check", "--json", "--cwd", repo], secretEnv);
+	assert.equal(afterDelete.status, 0, afterDelete.stderr);
+	assert.equal(JSON.parse(afterDelete.stdout).results[0].status, "passed");
+	assert.equal(fs.readFileSync(keyPath).length, 32);
+
+	// Replacing the key makes existing receipts miss rather than turn into hits.
+	const key2 = fs.readFileSync(keyPath);
+	const replacement = Buffer.from(key2);
+	replacement[0] ^= 0xff;
+	fs.writeFileSync(keyPath, replacement, { mode: 0o600 });
+	const statusAfterReplace = runCliWithEnv(["--status", "--json", "--cwd", repo], secretEnv);
+	assert.equal(statusAfterReplace.status, 0, statusAfterReplace.stderr);
+	assert.ok(!JSON.parse(statusAfterReplace.stdout).passedChecks.includes("secret-check"));
+	const afterReplace = runCliWithEnv(["--check", "secret-check", "--json", "--cwd", repo], secretEnv);
+	assert.equal(afterReplace.status, 0, afterReplace.stderr);
+	assert.equal(JSON.parse(afterReplace.stdout).results[0].status, "passed");
+});
+
+// ---------------------------------------------------------------------------
+// receipt-02: locked merge of concurrent receipt writes
+// ---------------------------------------------------------------------------
+
+function spawnCli(args, cwd) {
+	return new Promise((resolve) => {
+		const child = spawn(process.execPath, [CLI, ...args], {
+			cwd,
+			env: ENV,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk;
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk;
+		});
+		child.on("close", (code) => resolve({ code, stdout, stderr }));
+	});
+}
+
+test("receipt-02: 16 concurrent CLI checks on one tree all exit 0 and all receipts survive", async () => {
+	const repo = initRepo("receipt02-concurrent");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	const names = Array.from({ length: 16 }, (_, i) => `c${i}`);
+	const yaml = [
+		'schema: "reusable-coding-quality"',
+		"version: 1",
+		"commands:",
+		"  lint:",
+		...names.map((name) => `    - name: ${name}\n      command: "sleep 0.15"`),
+		"",
+	].join("\n");
+	fs.writeFileSync(path.join(repo, ".agent", "quality.yaml"), yaml);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add concurrent checks");
+
+	const results = await Promise.all(
+		names.map((name) => spawnCli(["--check", name, "--cwd", repo, "--json"], repo)),
+	);
+	for (let i = 0; i < names.length; i++) {
+		assert.equal(results[i].code, 0, `${names[i]} failed: ${results[i].stderr}`);
+	}
+
+	const gitDir = git(repo, "rev-parse", "--git-dir");
+	const receiptsPath = path.join(repo, gitDir, RECEIPTS_FILENAME);
+	const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+	const storedNames = stored.receipts.map((r) => r.checkName).sort();
+	assert.deepEqual(storedNames, [...names].sort());
+});
+
+test("receipt-02: same check replaces its own receipt without removing a different check", () => {
+	const repo = initRepo("receipt02-replace");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: check-a
+      command: "true"
+    - name: check-b
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add checks");
+
+	const first = runCli(["--check", "check-a", "--cwd", repo]);
+	assert.equal(first.status, 0, first.stderr);
+	const other = runCli(["--check", "check-b", "--cwd", repo]);
+	assert.equal(other.status, 0, other.stderr);
+	const again = runCli(["--check", "check-a", "--no-cache", "--cwd", repo]);
+	assert.equal(again.status, 0, again.stderr);
+
+	const gitDir = git(repo, "rev-parse", "--git-dir");
+	const receiptsPath = path.join(repo, gitDir, RECEIPTS_FILENAME);
+	const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+	assert.equal(stored.receipts.filter((r) => r.checkName === "check-a").length, 1);
+	assert.equal(stored.receipts.filter((r) => r.checkName === "check-b").length, 1);
+});
+
+test("receipt-02: passing check racing a failing different check keeps the passing receipt", async () => {
+	const repo = initRepo("receipt02-pass-fail-race");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: passing-check
+      command: "sleep 0.15"
+    - name: failing-check
+      command: "sleep 0.15 && exit 2"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add pass and fail checks");
+
+	const [passRes, failRes] = await Promise.all([
+		spawnCli(["--check", "passing-check", "--cwd", repo, "--json"], repo),
+		spawnCli(["--check", "failing-check", "--cwd", repo, "--json"], repo),
+	]);
+	assert.equal(passRes.code, 0, passRes.stderr);
+	assert.equal(failRes.code, 1, failRes.stderr);
+
+	const gitDir = git(repo, "rev-parse", "--git-dir");
+	const receiptsPath = path.join(repo, gitDir, RECEIPTS_FILENAME);
+	const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+	const names = stored.receipts.map((r) => r.checkName);
+	assert.ok(names.includes("passing-check"), `expected passing-check receipt, got ${names.join(",")}`);
+	assert.ok(!names.includes("failing-check"));
+});
+
+// ---------------------------------------------------------------------------
+// receipt-03: corrupt receipt quarantine
+// ---------------------------------------------------------------------------
+
+test("receipt-03: truncated receipt JSON is quarantined before replace and survives a later pass", () => {
+	const repo = initRepo("receipt03-truncated");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: ok-check
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add check");
+
+	// Seed a valid receipt file first.
+	const seed = runCli(["--check", "ok-check", "--cwd", repo]);
+	assert.equal(seed.status, 0, seed.stderr);
+
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
+	const truncated = '{"version":1,"receipts":[{"treeHash":"abc"';
+	fs.writeFileSync(receiptsPath, truncated, "utf8");
+
+	const sentinel = "receipt03-sentinel-9c2f";
+	const env = { ...envWithout("QG_RECEIPT03_SENTINEL"), QG_RECEIPT03_SENTINEL: sentinel };
+	const res = runCliWithEnv(["--check", "ok-check", "--cwd", repo], env);
+	assert.equal(res.status, 0, res.stderr);
+	assert.match(res.stderr, /corrupt/i);
+	assert.match(res.stderr, /quarantin/i);
+	assert.ok(!res.stderr.includes(sentinel), "warning must not include env values");
+	assert.ok(!res.stdout.includes(sentinel));
+
+	const quarantineNames = fs
+		.readdirSync(gitDir)
+		.filter((name) => name.startsWith(`${RECEIPTS_FILENAME}.corrupt-`));
+	assert.equal(quarantineNames.length, 1, `expected one quarantine file, got ${quarantineNames.join(",")}`);
+	const quarantinePath = path.join(gitDir, quarantineNames[0]);
+	assert.equal(fs.readFileSync(quarantinePath, "utf8"), truncated, "quarantine bytes must match corrupt file");
+	assert.ok(!quarantineNames[0].includes(sentinel));
+	assert.ok(!quarantineNames[0].includes("QG_RECEIPT03_SENTINEL"));
+
+	// New receipt file is valid and contains the check.
+	const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+	assert.ok(stored.receipts.some((r) => r.checkName === "ok-check"));
+
+	// A following pass writes a new receipt file and leaves the quarantine in place.
+	const next = runCliWithEnv(["--check", "ok-check", "--no-cache", "--cwd", repo], env);
+	assert.equal(next.status, 0, next.stderr);
+	assert.ok(fs.existsSync(quarantinePath), "later pass must not delete quarantine");
+	assert.equal(fs.readFileSync(quarantinePath, "utf8"), truncated);
+	const storedAfter = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+	assert.ok(storedAfter.receipts.some((r) => r.checkName === "ok-check"));
+});
+
+test("receipt-03: missing file and empty receipts array are not corrupt; non-array receipts is corrupt; invalid entries skipped", () => {
+	const repo = initRepo("receipt03-empty");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: ok-check
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add check");
+
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
+	const quarantineNames = () =>
+		fs.readdirSync(gitDir).filter((name) => name.startsWith(`${RECEIPTS_FILENAME}.corrupt-`));
+
+	// Missing file: no corrupt warning, no quarantine.
+	const missingRun = runCli(["--check", "ok-check", "--cwd", repo]);
+	assert.equal(missingRun.status, 0, missingRun.stderr);
+	assert.doesNotMatch(missingRun.stderr, /corrupt/i);
+	assert.deepEqual(quarantineNames(), []);
+
+	// Well-formed empty receipts array: not corrupt, not quarantined.
+	fs.writeFileSync(receiptsPath, JSON.stringify({ version: 1, receipts: [] }) + "\n");
+	const emptyRun = runCli(["--check", "ok-check", "--cwd", repo]);
+	assert.equal(emptyRun.status, 0, emptyRun.stderr);
+	assert.doesNotMatch(emptyRun.stderr, /corrupt/i);
+	assert.deepEqual(quarantineNames(), []);
+	assert.ok(JSON.parse(fs.readFileSync(receiptsPath, "utf8")).receipts.some((r) => r.checkName === "ok-check"));
+
+	// Valid file with an entry missing commandHash: entry skipped, not corrupt.
+	fs.writeFileSync(
+		receiptsPath,
+		JSON.stringify({
+			version: 1,
+			receipts: [{ treeHash: "abc", checkName: "ok-check" }],
+		}) + "\n",
+	);
+	const skipRun = runCli(["--check", "ok-check", "--no-cache", "--cwd", repo]);
+	assert.equal(skipRun.status, 0, skipRun.stderr);
+	assert.doesNotMatch(skipRun.stderr, /corrupt/i);
+	assert.deepEqual(quarantineNames(), []);
+	const skipStored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+	assert.equal(skipStored.receipts.length, 1);
+	assert.equal(skipStored.receipts[0].checkName, "ok-check");
+	assert.equal(typeof skipStored.receipts[0].commandHash, "string");
+
+	// receipts field not an array: corrupt, quarantined.
+	const nonArray = JSON.stringify({ version: 1, receipts: {} }) + "\n";
+	fs.writeFileSync(receiptsPath, nonArray);
+	const nonArrayRun = runCli(["--check", "ok-check", "--no-cache", "--cwd", repo]);
+	assert.equal(nonArrayRun.status, 0, nonArrayRun.stderr);
+	assert.match(nonArrayRun.stderr, /corrupt/i);
+	const quarantines = quarantineNames();
+	assert.equal(quarantines.length, 1);
+	assert.equal(fs.readFileSync(path.join(gitDir, quarantines[0]), "utf8"), nonArray);
+});
+
+test("receipt-03: if corrupt receipt file cannot be moved aside, runner does not replace it", async () => {
+	const repo = initRepo("receipt03-quarantine-fail");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: ok-check
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add check");
+
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
+	const corruptBytes = '{"version":1,"receipts":[';
+	fs.writeFileSync(receiptsPath, corruptBytes, "utf8");
+
+	const originalRename = fs.renameSync;
+	fs.renameSync = (src, dest) => {
+		if (String(dest).includes(".corrupt-")) {
+			const err = new Error("simulated quarantine rename failure");
+			err.code = "EACCES";
+			throw err;
+		}
+		return originalRename(src, dest);
+	};
+	try {
+		const res = await runQualityGate({ check: "ok-check", cwd: repo, json: true });
+		assert.equal(res.ok, true);
+	} finally {
+		fs.renameSync = originalRename;
+	}
+
+	assert.equal(fs.readFileSync(receiptsPath, "utf8"), corruptBytes, "corrupt file must not be replaced");
+	const quarantines = fs
+		.readdirSync(gitDir)
+		.filter((name) => name.startsWith(`${RECEIPTS_FILENAME}.corrupt-`));
+	assert.deepEqual(quarantines, []);
+});
+
+test("receipt-03: concurrent writers quarantine corrupt file once and preserve both receipts", async () => {
+	const repo = initRepo("receipt03-concurrent");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: check-a
+      command: "sleep 0.1"
+    - name: check-b
+      command: "sleep 0.1"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add checks");
+
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
+	const corrupt = '{"version":1,"receipts":[';
+	fs.writeFileSync(receiptsPath, corrupt, "utf8");
+
+	const [ra, rb] = await Promise.all([
+		spawnCli(["--check", "check-a", "--cwd", repo, "--json"], repo),
+		spawnCli(["--check", "check-b", "--cwd", repo, "--json"], repo),
+	]);
+	assert.equal(ra.code, 0, ra.stderr);
+	assert.equal(rb.code, 0, rb.stderr);
+
+	const quarantines = fs
+		.readdirSync(gitDir)
+		.filter((name) => name.startsWith(`${RECEIPTS_FILENAME}.corrupt-`));
+	assert.equal(quarantines.length, 1, `expected one quarantine file, got ${quarantines.join(",")}`);
+	assert.equal(fs.readFileSync(path.join(gitDir, quarantines[0]), "utf8"), corrupt);
+	const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+	const names = stored.receipts.map((r) => r.checkName).sort();
+	assert.deepEqual(names, ["check-a", "check-b"]);
+});
+
+// ---------------------------------------------------------------------------
+// receipt-04: dead lock recovery and live holder refusal
+// ---------------------------------------------------------------------------
+
+function spawnCliWithTimeout(args, cwd, timeoutMs) {
+	return new Promise((resolve) => {
+		const child = spawn(process.execPath, [CLI, ...args], {
+			cwd,
+			env: ENV,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		let stdout = "";
+		let stderr = "";
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// ignore kill error
+			}
+		}, timeoutMs);
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk;
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk;
+		});
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			resolve({ code, stdout, stderr, timedOut });
+		});
+	});
+}
+
+test("receipt-04: lock file with dead pid is stolen and check records a receipt", async () => {
+	const repo = initRepo("receipt04-dead-lock");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: ok-check
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add check");
+
+	const probe = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
+		encoding: "utf8",
+		env: ENV,
+	});
+	assert.equal(probe.status, 0, probe.stderr);
+	const deadPid = Number(probe.stdout);
+	assert.ok(Number.isInteger(deadPid) && deadPid > 0);
+	assert.throws(
+		() => process.kill(deadPid, 0),
+		(err) => err && err.code === "ESRCH",
+		"probe process should have exited",
+	);
+
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const lockPath = path.join(gitDir, "quality-gate-receipts.lock");
+	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
+	fs.writeFileSync(lockPath, `${deadPid}\n`, { mode: 0o600 });
+
+	const res = await spawnCliWithTimeout(["--check", "ok-check", "--cwd", repo], repo, 4000);
+	assert.equal(res.timedOut, false, `runner hung on dead lock: ${res.stderr}`);
+	assert.equal(res.code, 0, res.stderr);
+
+	const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+	assert.ok(
+		stored.receipts.some((r) => r.checkName === "ok-check"),
+		"dead lock must be stolen and receipt recorded",
+	);
+});
+
+test("receipt-04: live holder lock warns, skips receipt write, and preserves check exit code", async () => {
+	const repo = initRepo("receipt04-live-lock");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: ok-check
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add check");
+
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const lockPath = path.join(gitDir, "quality-gate-receipts.lock");
+	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
+	const previousBytes = `${JSON.stringify(
+		{
+			version: 1,
+			receipts: [
+				{
+					treeHash: "previous-tree",
+					checkName: "previous-check",
+					commandHash: "previous-command",
+				},
+			],
+		},
+		null,
+		2,
+	)}\n`;
+	fs.writeFileSync(receiptsPath, previousBytes, "utf8");
+
+	const holder = spawn("sleep", ["10"], { stdio: "ignore", env: ENV });
+	const holderClosed = new Promise((resolve) => holder.once("close", resolve));
+	try {
+		process.kill(holder.pid, 0);
+		fs.writeFileSync(lockPath, `${holder.pid}\n`, { mode: 0o600 });
+
+		const started = Date.now();
+		const res = await spawnCliWithTimeout(["--check", "ok-check", "--no-cache", "--cwd", repo], repo, 4000);
+		const elapsed = Date.now() - started;
+		assert.equal(res.timedOut, false, `runner hung on live lock: ${res.stderr}`);
+		assert.equal(res.code, 0, `check exit code must be unchanged: ${res.stderr}`);
+		assert.match(res.stderr, /warning/i);
+		assert.match(res.stderr, /lock/i);
+		assert.ok(elapsed >= 1900, `expected about a 2s wait, got ${elapsed}ms`);
+		assert.ok(elapsed < 3200, `waited too long on live lock: ${elapsed}ms`);
+		assert.equal(fs.readFileSync(receiptsPath, "utf8"), previousBytes, "receipt file must stay unchanged");
+		assert.ok(fs.existsSync(lockPath), "live holder lock file must remain");
+	} finally {
+		try {
+			holder.kill("SIGKILL");
+		} catch {
+			// ignore kill error
+		}
+		await holderClosed;
+	}
+});
+
+test("receipt-04: unreadable lock directory waits for the deadline, warns, and preserves receipts", { timeout: 8000 }, async () => {
+	const repo = initRepo("receipt04-unreadable-lock");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: ok-check
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add check");
+
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const lockPath = path.join(gitDir, "quality-gate-receipts.lock");
+	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
+	const previousBytes = `${JSON.stringify(
+		{
+			version: 1,
+			receipts: [
+				{
+					treeHash: "previous-tree",
+					checkName: "previous-check",
+					commandHash: "previous-command",
+				},
+			],
+		},
+		null,
+		2,
+	)}\n`;
+	fs.writeFileSync(receiptsPath, previousBytes, "utf8");
+	fs.mkdirSync(lockPath);
+
+	const started = Date.now();
+	const res = await spawnCliWithTimeout(["--check", "ok-check", "--no-cache", "--cwd", repo], repo, 5000);
+	const elapsed = Date.now() - started;
+	assert.equal(res.timedOut, false, `runner hung on unreadable lock: ${res.stderr}`);
+	assert.equal(res.code, 0, `check exit code must be unchanged: ${res.stderr}`);
+	assert.match(res.stderr, /warning/i);
+	assert.match(res.stderr, /lock/i);
+	assert.ok(elapsed < 4000, `waited too long on unreadable lock: ${elapsed}ms`);
+	assert.equal(fs.readFileSync(receiptsPath, "utf8"), previousBytes, "receipt file must stay unchanged");
+	assert.ok(fs.lstatSync(lockPath).isDirectory(), "unremovable lock directory must remain");
+});
+
+test("receipt-04: empty lock older than 2 seconds is recovered and check records a receipt", () => {
+	const repo = initRepo("receipt04-empty-lock");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: ok-check
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add check");
+
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const lockPath = path.join(gitDir, "quality-gate-receipts.lock");
+	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
+	fs.writeFileSync(lockPath, "", { mode: 0o600 });
+	const old = new Date(Date.now() - 10_000);
+	fs.utimesSync(lockPath, old, old);
+
+	const res = spawnSync(process.execPath, [CLI, "--check", "ok-check", "--cwd", repo, "--json"], {
+		encoding: "utf8",
+		env: ENV,
+		timeout: 4000,
+	});
+	assert.equal(res.status, 0, res.stderr);
+	const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+	assert.ok(
+		stored.receipts.some((r) => r.checkName === "ok-check"),
+		"empty stale lock must be recovered and receipt recorded",
+	);
+	assert.ok(!fs.existsSync(lockPath), "recovered lock must be released after write");
+});
+
+test("receipt-04: two concurrent CLI checks recovering the same dead-pid lock both keep receipts", async () => {
+	const repo = initRepo("receipt04-concurrent-dead");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: check-a
+      command: "sleep 0.1"
+    - name: check-b
+      command: "sleep 0.1"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add checks");
+
+	const probe = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
+		encoding: "utf8",
+		env: ENV,
+	});
+	assert.equal(probe.status, 0, probe.stderr);
+	const deadPid = Number(probe.stdout);
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const lockPath = path.join(gitDir, "quality-gate-receipts.lock");
+	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
+	fs.writeFileSync(lockPath, `${deadPid}\n`, { mode: 0o600 });
+
+	const [ra, rb] = await Promise.all([
+		spawnCli(["--check", "check-a", "--cwd", repo, "--json"], repo),
+		spawnCli(["--check", "check-b", "--cwd", repo, "--json"], repo),
+	]);
+	assert.equal(ra.code, 0, ra.stderr);
+	assert.equal(rb.code, 0, rb.stderr);
+
+	const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+	const names = stored.receipts.map((r) => r.checkName).sort();
+	assert.deepEqual(names, ["check-a", "check-b"]);
+	assert.ok(!fs.existsSync(lockPath), "final writer must release its own lock");
+});
+
+test("receipt-04: wider concurrent dead-pid takeover keeps every receipt and releases only owned locks", async () => {
+	const repo = initRepo("receipt04-concurrent-dead-wide");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	const names = Array.from({ length: 8 }, (_, i) => `wide-${i}`);
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		[
+			'schema: "reusable-coding-quality"',
+			"version: 1",
+			"commands:",
+			"  lint:",
+			...names.map((name) => `    - name: ${name}\n      command: "sleep 0.05"`),
+			"",
+		].join("\n"),
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add checks");
+
+	const probe = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
+		encoding: "utf8",
+		env: ENV,
+	});
+	assert.equal(probe.status, 0, probe.stderr);
+	const deadPid = Number(probe.stdout);
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const lockPath = path.join(gitDir, "quality-gate-receipts.lock");
+	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
+	fs.writeFileSync(lockPath, `${deadPid}\n`, { mode: 0o600 });
+
+	const runs = await Promise.all(
+		names.map((name) => spawnCli(["--check", name, "--cwd", repo, "--json"], repo)),
+	);
+	for (let i = 0; i < names.length; i++) {
+		assert.equal(runs[i].code, 0, `${names[i]} failed: ${runs[i].stderr}`);
+	}
+	const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+	assert.deepEqual(stored.receipts.map((r) => r.checkName).sort(), names.slice().sort());
+	assert.ok(!fs.existsSync(lockPath), "no lock may remain after all writers release");
+});
+
+test("receipt-05: fresh 0-byte key is kept, old 0-byte key replaced, 32-byte key unchanged", () => {
+	const repo = initRepo("receipt05-key-shapes");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: ok-check
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add check");
+
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const keyPath = path.join(gitDir, "quality-gate-env-key");
+	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
+
+	// A fresh empty key file may belong to a creator still publishing it.
+	fs.writeFileSync(keyPath, Buffer.alloc(0), { mode: 0o600 });
+	const fresh = runCli(["--check", "ok-check", "--cwd", repo, "--json"]);
+	assert.equal(fresh.status, 0, fresh.stderr);
+	assert.ok(fs.existsSync(keyPath), "fresh 0-byte key must not be deleted");
+	assert.equal(fs.readFileSync(keyPath).length, 0, "fresh 0-byte key must stay untouched");
+
+	// Once old enough, a crashed partial key is replaced with a valid key.
+	const old = new Date(Date.now() - 10_000);
+	fs.utimesSync(keyPath, old, old);
+	const replaced = runCli(["--check", "ok-check", "--no-cache", "--cwd", repo, "--json"]);
+	assert.equal(replaced.status, 0, replaced.stderr);
+	assert.equal(fs.readFileSync(keyPath).length, 32, "old partial key must be replaced");
+	assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600);
+	assert.ok(JSON.parse(fs.readFileSync(receiptsPath, "utf8")).receipts.some((r) => r.checkName === "ok-check"));
+
+	// A complete 32-byte key is never rewritten.
+	const fixedKey = Buffer.alloc(32, 7);
+	fs.writeFileSync(keyPath, fixedKey, { mode: 0o600 });
+	const preserved = runCli(["--check", "ok-check", "--no-cache", "--cwd", repo, "--json"]);
+	assert.equal(preserved.status, 0, preserved.stderr);
+	assert.deepEqual(fs.readFileSync(keyPath), fixedKey);
+});
+
+test("receipt-05: concurrent first runs share one key and a later status hits all their receipts", async () => {
+	const repo = initRepo("receipt05-concurrent-first");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	const names = ["first-a", "first-b", "first-c", "first-d"];
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		[
+			'schema: "reusable-coding-quality"',
+			"version: 1",
+			"commands:",
+			"  lint:",
+			...names.map((name) => `    - name: ${name}\n      command: "sleep 0.1"`),
+			"",
+		].join("\n"),
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add checks");
+
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const keyPath = path.join(gitDir, "quality-gate-env-key");
+	assert.ok(!fs.existsSync(keyPath));
+
+	const runs = await Promise.all(
+		names.map((name) => spawnCli(["--check", name, "--cwd", repo, "--json"], repo)),
+	);
+	for (let i = 0; i < names.length; i++) {
+		assert.equal(runs[i].code, 0, `${names[i]} failed: ${runs[i].stderr}`);
+	}
+	assert.equal(fs.readFileSync(keyPath).length, 32, "concurrent first runs must leave one complete key");
+	assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600);
+
+	const status = runCli(["--status", "--json", "--cwd", repo]);
+	assert.equal(status.status, 0, status.stderr);
+	const passed = JSON.parse(status.stdout).passedChecks.slice().sort();
+	assert.deepEqual(passed, names.slice().sort(), "later run must hit receipts written by the first runs");
 });
