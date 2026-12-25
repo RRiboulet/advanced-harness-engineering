@@ -392,6 +392,62 @@ test("restoreSnapshot handles mixed modified, deleted-before-checkpoint, and new
 	assert.equal(readFileSync(path.join(repo, "new-untracked.txt"), "utf8"), "keep-me\n");
 });
 
+test("restoreSnapshot skips an omitted path under a file and keeps the untracked file at the former directory", async (t) => {
+	const repo = createTempGitRepo(t);
+	mkdirSync(path.join(repo, "dir"));
+	writeFileSync(path.join(repo, "dir", "child.txt"), "child\n");
+	writeFileSync(path.join(repo, "z.txt"), "z\n");
+	git(repo, "add", "dir/child.txt", "z.txt");
+	git(repo, "commit", "-m", "add dir/child and z");
+
+	rmSync(path.join(repo, "dir"), { recursive: true, force: true });
+	rmSync(path.join(repo, "z.txt"));
+	const cap = await __test__.captureShadowSnapshot({
+		cwd: repo,
+		label: "file-replaces-dir",
+		nextId: () => "cp-1",
+	});
+	assert.equal(cap.status, "created");
+
+	writeFileSync(path.join(repo, "z.txt"), "recreated-z\n");
+	writeFileSync(path.join(repo, "dir"), "untracked-file-at-dir\n");
+
+	const res = await __test__.restoreSnapshot(repo, cap.checkpoint.sha);
+	assert.equal(res.ok, true, res.error);
+	assert.equal(existsSync(path.join(repo, "z.txt")), false);
+	assert.equal(readFileSync(path.join(repo, "dir"), "utf8"), "untracked-file-at-dir\n");
+});
+
+test("restoreSnapshot deletes earlier omitted files and keeps the captured file at dir", async (t) => {
+	const repo = createTempGitRepo(t);
+	mkdirSync(path.join(repo, "dir"));
+	writeFileSync(path.join(repo, "dir", "child.txt"), "child\n");
+	writeFileSync(path.join(repo, "a.txt"), "a\n");
+	git(repo, "add", "dir/child.txt", "a.txt");
+	git(repo, "commit", "-m", "add dir/child and a");
+
+	rmSync(path.join(repo, "dir"), { recursive: true, force: true });
+	rmSync(path.join(repo, "a.txt"));
+	writeFileSync(path.join(repo, "dir"), "captured-file-at-dir\n");
+	const cap = await __test__.captureShadowSnapshot({
+		cwd: repo,
+		label: "captured-file-omits-a",
+		nextId: () => "cp-1",
+	});
+	assert.equal(cap.status, "created");
+	const captured = git(repo, "ls-tree", "-r", "--name-only", cap.checkpoint.sha).split("\n");
+	assert.ok(captured.includes("dir"));
+	assert.ok(!captured.includes("a.txt"));
+
+	writeFileSync(path.join(repo, "a.txt"), "recreated-a\n");
+	writeFileSync(path.join(repo, "dir"), "mutated-after-capture\n");
+
+	const res = await __test__.restoreSnapshot(repo, cap.checkpoint.sha);
+	assert.equal(res.ok, true, res.error);
+	assert.equal(existsSync(path.join(repo, "a.txt")), false);
+	assert.equal(readFileSync(path.join(repo, "dir"), "utf8"), "captured-file-at-dir\n");
+});
+
 test("restoreSnapshot with an invalid sha does not delete an existing tracked file", async (t) => {
 	const repo = createTempGitRepo(t);
 	const res = await __test__.restoreSnapshot(repo, "0".repeat(40));

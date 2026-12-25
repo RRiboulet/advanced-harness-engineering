@@ -265,7 +265,9 @@ export async function restoreSnapshot(cwd: string, sha: string): Promise<Restore
 			try {
 				stat = await fs.lstat(candidate);
 			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+				// ENOTDIR is absence, not a failed restore.
+				const code = (error as NodeJS.ErrnoException).code;
+				if (code === "ENOENT" || code === "ENOTDIR") continue;
 				return {
 					ok: false,
 					error: error instanceof Error ? error.message : `Failed to inspect ${relPath}`,
