@@ -2044,12 +2044,37 @@ function isBareEnvInvocation(tokens: readonly string[]): boolean {
 	return true;
 }
 
+function isEnvironmentDumpInvocation(tokens: readonly string[]): boolean {
+	if (isBareEnvInvocation(tokens)) return true;
+	const { tokens: commandTokens } = stripCommandWrappers([...tokens]);
+	if (commandTokens.length === 0) return false;
+	const cmdName = path.posix.basename((commandTokens[0] ?? "").replace(/\\/g, "/"));
+	if (cmdName === "printenv") {
+		const vars = commandTokens.slice(1).filter((token) => !token.startsWith("-"));
+		return vars.length === 0 || vars.some(isCredentialEnvName);
+	}
+	if (
+		cmdName === "export" &&
+		commandTokens.slice(1).some((token) => /^-[A-Za-z]*p[A-Za-z]*$/u.test(token))
+	) {
+		return true;
+	}
+	if (cmdName === "set" && commandTokens.length === 1) return true;
+	if (
+		cmdName === "compgen" &&
+		commandTokens.slice(1).some((token) => /^-[A-Za-z]*e[A-Za-z]*$/u.test(token))
+	) {
+		return true;
+	}
+	return false;
+}
+
 function detectShellCredentialAccess(command: string, depth = 0): string | undefined {
 	if (!command || depth > 5) return undefined;
 	for (const segment of splitCommandSegments(command)) {
 		const rawTokens = tokenizeShellSegment(segment);
 		if (rawTokens.length === 0) continue;
-		if (isBareEnvInvocation(shellTokensWithoutRedirections(rawTokens))) {
+		if (isEnvironmentDumpInvocation(shellTokensWithoutRedirections(rawTokens))) {
 			return "credential-store:environment";
 		}
 		const { tokens } = stripCommandWrappers(rawTokens);
@@ -2066,22 +2091,6 @@ function detectShellCredentialAccess(command: string, depth = 0): string | undef
 		if (cmdName === "eval" && tokens.length > 1) {
 			const nested = detectShellCredentialAccess(tokens.slice(1).join(" "), depth + 1);
 			if (nested) return nested;
-		}
-		if (cmdName === "printenv") {
-			const vars = tokens.slice(1).filter((token) => !token.startsWith("-"));
-			if (vars.length === 0 || vars.some(isCredentialEnvName)) return "credential-store:environment";
-		}
-		if (cmdName === "export" && tokens.slice(1).some((token) => /^-[A-Za-z]*p[A-Za-z]*$/u.test(token))) {
-			return "credential-store:environment";
-		}
-		if (cmdName === "set" && tokens.length === 1) {
-			return "credential-store:environment";
-		}
-		if (
-			cmdName === "compgen" &&
-			tokens.slice(1).some((token) => /^-[A-Za-z]*e[A-Za-z]*$/u.test(token))
-		) {
-			return "credential-store:environment";
 		}
 		if (
 			(cmdName === "echo" || cmdName === "printf") &&
