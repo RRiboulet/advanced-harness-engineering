@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import dns from "node:dns";
 import { getEventListeners } from "node:events";
 import { afterEach, beforeEach, test, type TestContext } from "node:test";
 import { validateToolArguments } from "@earendil-works/pi-ai";
@@ -14,8 +15,15 @@ async function start(signal?: AbortSignal) {
 }
 
 const env = process.env;
-beforeEach(() => { process.env = { BRAVE_API_KEY: "test-token" }; });
-afterEach(() => { process.env = env; });
+const originalLookup = dns.promises.lookup;
+beforeEach(() => {
+	process.env = { BRAVE_API_KEY: "test-token" };
+	dns.promises.lookup = (async () => [{ address: "93.184.216.34", family: 4 }]) as unknown as typeof dns.promises.lookup;
+});
+afterEach(() => {
+	process.env = env;
+	dns.promises.lookup = originalLookup;
+});
 
 test("web_search schema allows only Brave and one to twenty results", async () => {
 	const host = await start();
@@ -1031,6 +1039,92 @@ test("web_fetch never falls back after caller cancellation", async (t) => {
 	await assert.rejects(host.callTool("web_fetch", { url: target }), { name: "AbortError" });
 	assert.deepEqual(request.mock.calls.map(({ arguments: [input] }) => String(input)), [reader]);
 	assert.equal(request.mock.calls[0].arguments[1]?.signal?.aborted, true);
+});
+
+for (const url of [
+	"http://127.0.0.1/",
+	"http://10.1.2.3/",
+	"http://169.254.169.254/",
+	"http://[::1]/",
+	"http://[::ffff:127.0.0.1]/",
+]) {
+	for (const provider of [undefined, "direct", "jina"] as const) {
+		test(`web_fetch rejects blocked literal destination ${url} with provider=${provider}`, async (t) => {
+			const request = t.mock.method(globalThis, "fetch", async () => new Response("page body"));
+			const host = await start();
+			const params = provider ? { url, provider } : { url };
+			await assert.rejects(host.callTool("web_fetch", params), /not allowed/i);
+			assert.equal(request.mock.callCount(), 0);
+		});
+	}
+}
+
+for (const url of [
+	"http://localhost/",
+	"http://localhost.localdomain/",
+	"http://sub.localhost/",
+	"http://service.local/",
+	"http://metadata.google.internal/",
+]) {
+	test(`web_fetch rejects blocked hostname ${url} before any fetch`, async (t) => {
+		const request = t.mock.method(globalThis, "fetch", async () => new Response("page body"));
+		const host = await start();
+		await assert.rejects(host.callTool("web_fetch", { url }), /not allowed/i);
+		assert.equal(request.mock.callCount(), 0);
+	});
+}
+
+for (const provider of [undefined, "direct", "jina"] as const) {
+	test(`web_fetch rejects a hostname resolving to a private address with provider=${provider}`, async (t) => {
+		dns.promises.lookup = (async () => [{ address: "10.0.0.1", family: 4 }]) as unknown as typeof dns.promises.lookup;
+		const request = t.mock.method(globalThis, "fetch", async () => new Response("page body"));
+		const host = await start();
+		const params = provider ? { url: "https://public.example/page", provider } : { url: "https://public.example/page" };
+		await assert.rejects(host.callTool("web_fetch", params), /not allowed/i);
+		assert.equal(request.mock.callCount(), 0);
+	});
+
+	test(`web_fetch rejects a hostname whose lookup throws with provider=${provider}`, async (t) => {
+		dns.promises.lookup = (async () => { throw new Error("lookup failed"); }) as unknown as typeof dns.promises.lookup;
+		const request = t.mock.method(globalThis, "fetch", async () => new Response("page body"));
+		const host = await start();
+		const params = provider ? { url: "https://public.example/page", provider } : { url: "https://public.example/page" };
+		await assert.rejects(host.callTool("web_fetch", params), /could not be resolved/i);
+		assert.equal(request.mock.callCount(), 0);
+	});
+}
+
+test("web_fetch refuses to follow a redirect to a blocked destination", async (t) => {
+	const request = t.mock.method(globalThis, "fetch", async (input) => {
+		assert.equal(String(input), "https://example.org/start");
+		return new Response(null, { status: 302, headers: { location: "http://127.0.0.1/latest" } });
+	});
+	const host = await start();
+	await assert.rejects(host.callTool("web_fetch", { url: "https://example.org/start", provider: "direct" }), /not allowed/i);
+	assert.equal(request.mock.callCount(), 1);
+	assert.equal(String(request.mock.calls[0].arguments[0]), "https://example.org/start");
+	assert.equal(request.mock.calls[0].arguments[1]?.redirect, "manual");
+});
+
+test("web_fetch follows a public redirect manually and returns the final body", async (t) => {
+	const request = t.mock.method(globalThis, "fetch", async (input) => {
+		const url = String(input);
+		if (url === "https://example.org/start") {
+			return new Response(null, { status: 302, headers: { location: "/next" } });
+		}
+		assert.equal(url, "https://example.org/next");
+		return new Response("final page");
+	});
+	const host = await start();
+	const result = await host.callTool("web_fetch", { url: "https://example.org/start", provider: "direct" });
+	assert.equal(result.content[0].text, "# example.org\n\nfinal page");
+	assert.deepEqual(request.mock.calls.map(({ arguments: [input] }) => String(input)), [
+		"https://example.org/start",
+		"https://example.org/next",
+	]);
+	for (const { arguments: [, init] } of request.mock.calls) {
+		assert.equal(init?.redirect, "manual");
+	}
 });
 
 test("session_start leaves existing tools alone, including a standalone pi-webfetch install", async () => {

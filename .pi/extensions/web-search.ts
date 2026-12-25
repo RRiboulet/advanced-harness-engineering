@@ -1,5 +1,7 @@
 // Adapted from @nbafrank/pi-webfetch 0.1.1 (src/core.ts and src/extension.ts).
 // Copyright (c) 2026 Francesco Vallania, MIT — see licenses/pi-webfetch.LICENSE.
+import dns from "node:dns";
+import net from "node:net";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { DEFAULT_MAX_BYTES, defineTool, type ExtensionAPI, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -22,6 +24,158 @@ function httpDestination(value: string, base?: URL | string): URL | null {
 		return url;
 	} catch {
 		return null;
+	}
+}
+
+const MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const BLOCKED_HOSTNAMES = new Set(["localhost", "localhost.localdomain", "metadata.google.internal"]);
+const BLOCKED_HOSTNAME_SUFFIXES = [".localhost", ".local"];
+const BLOCKED_IPV4_CIDRS: ReadonlyArray<readonly [string, number]> = [
+	["0.0.0.0", 8],
+	["10.0.0.0", 8],
+	["100.64.0.0", 10],
+	["127.0.0.0", 8],
+	["169.254.0.0", 16],
+	["172.16.0.0", 12],
+	["192.0.0.0", 24],
+	["192.0.2.0", 24],
+	["192.168.0.0", 16],
+	["198.18.0.0", 15],
+	["198.51.100.0", 24],
+	["203.0.113.0", 24],
+	["224.0.0.0", 4],
+	["240.0.0.0", 4],
+];
+
+function parseIPv4(address: string): number | null {
+	const parts = address.split(".");
+	if (parts.length !== 4) return null;
+	let value = 0;
+	for (const part of parts) {
+		if (!/^\d{1,3}$/.test(part)) return null;
+		const octet = Number(part);
+		if (octet > 255) return null;
+		value = value * 256 + octet;
+	}
+	return value;
+}
+
+function isBlockedIPv4(address: string): boolean {
+	const value = parseIPv4(address);
+	if (value === null) return true;
+	return BLOCKED_IPV4_CIDRS.some(([base, prefix]) => {
+		const start = parseIPv4(base);
+		return start !== null && value >= start && value < start + 2 ** (32 - prefix);
+	});
+}
+
+function parseIPv6(address: string): number[] | null {
+	let value = address.toLowerCase();
+	const zone = value.indexOf("%");
+	if (zone >= 0) value = value.slice(0, zone);
+	const lastColon = value.lastIndexOf(":");
+	if (lastColon >= 0 && value.slice(lastColon + 1).includes(".")) {
+		const embedded = parseIPv4(value.slice(lastColon + 1));
+		if (embedded === null) return null;
+		value = `${value.slice(0, lastColon + 1)}${((embedded >>> 16) & 0xffff).toString(16)}:${(embedded & 0xffff).toString(16)}`;
+	}
+	const halves = value.split("::");
+	if (halves.length > 2) return null;
+	const parseGroups = (part: string): number[] | null => {
+		if (part === "") return [];
+		const groups: number[] = [];
+		for (const item of part.split(":")) {
+			if (!/^[0-9a-f]{1,4}$/.test(item)) return null;
+			groups.push(parseInt(item, 16));
+		}
+		return groups;
+	};
+	if (halves.length === 1) {
+		const groups = parseGroups(halves[0]);
+		return groups && groups.length === 8 ? groups : null;
+	}
+	const head = parseGroups(halves[0]);
+	const tail = parseGroups(halves[1]);
+	if (!head || !tail) return null;
+	const missing = 8 - head.length - tail.length;
+	if (missing < 1) return null;
+	return [...head, ...Array<number>(missing).fill(0), ...tail];
+}
+
+function ipv4FromLastGroups(groups: number[]): string {
+	const value = ((groups[6] << 16) | groups[7]) >>> 0;
+	return `${value >>> 24}.${(value >>> 16) & 255}.${(value >>> 8) & 255}.${value & 255}`;
+}
+
+function isBlockedIPv6(address: string): boolean {
+	const groups = parseIPv6(address);
+	if (!groups) return true;
+	const zeroPrefix = (count: number) => groups.slice(0, count).every((group) => group === 0);
+	// Unspecified, loopback, and deprecated IPv4-compatible addresses.
+	if (zeroPrefix(6)) return true;
+	// IPv4-mapped addresses.
+	if (zeroPrefix(5) && groups[5] === 0xffff) return isBlockedIPv4(ipv4FromLastGroups(groups));
+	// NAT64 embedded IPv4.
+	if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every((group) => group === 0)) {
+		return isBlockedIPv4(ipv4FromLastGroups(groups));
+	}
+	const first = groups[0];
+	if ((first & 0xfe00) === 0xfc00) return true; // Unique local
+	if ((first & 0xffc0) === 0xfe80) return true; // Link-local
+	if ((first & 0xffc0) === 0xfec0) return true; // Site-local
+	if ((first & 0xff00) === 0xff00) return true; // Multicast
+	return false;
+}
+
+function isBlockedAddress(address: string): boolean {
+	const family = net.isIP(address);
+	if (family === 4) return isBlockedIPv4(address);
+	if (family === 6) return isBlockedIPv6(address);
+	return true;
+}
+
+function isBlockedHostname(hostname: string): boolean {
+	const host = hostname.toLowerCase().replace(/\.$/, "");
+	return BLOCKED_HOSTNAMES.has(host) || BLOCKED_HOSTNAME_SUFFIXES.some((suffix) => host.endsWith(suffix));
+}
+
+async function assertAllowedDestination(url: URL): Promise<void> {
+	const hostname = url.hostname;
+	const bare = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
+	if (net.isIP(bare)) {
+		if (isBlockedAddress(bare)) throw new Error("Destination address is not allowed.");
+		return;
+	}
+	if (isBlockedHostname(bare)) throw new Error("Destination hostname is not allowed.");
+	let addresses: Array<{ address: string }>;
+	try {
+		addresses = await dns.promises.lookup(bare, { all: true, verbatim: true });
+	} catch {
+		throw new Error("Destination hostname could not be resolved.");
+	}
+	if (!Array.isArray(addresses) || addresses.length === 0 || addresses.some(({ address }) => isBlockedAddress(address))) {
+		throw new Error("Destination address is not allowed.");
+	}
+	// Residual: fetch may resolve DNS again when connecting, so a rebinding race
+	// after this successful public lookup is not pinned here.
+}
+
+async function fetchFollowRedirects(start: URL, signal: AbortSignal): Promise<{ response: Response; url: URL }> {
+	let current = start;
+	let redirects = 0;
+	while (true) {
+		const response = await fetch(current, { signal, redirect: "manual" });
+		if (!REDIRECT_STATUSES.has(response.status)) return { response, url: current };
+		void response.body?.cancel().catch(() => {});
+		if (redirects >= MAX_REDIRECTS) throw new Error("Too many redirects.");
+		const location = response.headers.get("location");
+		if (!location) throw new Error("Redirect response is missing a Location header.");
+		const next = httpDestination(location, current);
+		if (!next) throw new Error("Invalid redirect destination.");
+		await assertAllowedDestination(next);
+		current = next;
+		redirects++;
 	}
 }
 
@@ -668,7 +822,9 @@ function formatPage({ title, content, links }: FetchResult) {
 }
 
 async function fetchPage(target: URL, reader: boolean, signal: AbortSignal): Promise<FetchResult> {
-	const response = await fetch(reader ? `https://r.jina.ai/${target}` : target, { signal });
+	await assertAllowedDestination(target);
+	const initial = reader ? new URL(`https://r.jina.ai/${target}`) : target;
+	const { response, url: responseUrl } = await fetchFollowRedirects(initial, signal);
 	checkHttpStatus(response, reader ? "Jina Reader" : "Direct fetch");
 	const { raw, truncated } = await readPage(response.body, signal);
 	const html = !reader && (/html/i.test(response.headers.get("content-type") ?? "") || /<html[\s>]/i.test(raw));
@@ -677,7 +833,7 @@ async function fetchPage(target: URL, reader: boolean, signal: AbortSignal): Pro
 	const { title, body } = parsed;
 	const marker = "\n…[truncated]";
 	const content = truncated || body.length > limit ? prefix(body, limit) + marker : body;
-	const links = "anchors" in parsed ? htmlLinks(parsed, response.url || target) : parsed.links;
+	const links = "anchors" in parsed ? htmlLinks(parsed, response.url || responseUrl) : parsed.links;
 	const page = { title: prefix(title || target.hostname, MAX_TITLE_CHARS), content, links };
 	// Reserve space for every link rather than losing the last ones to truncateHead.
 	if (Buffer.byteLength(formatPage(page)) > DEFAULT_MAX_BYTES) {
