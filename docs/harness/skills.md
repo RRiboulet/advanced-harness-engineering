@@ -15,7 +15,7 @@ User-invoked skills keep their existing `/<name>` and `/skill:<name>` entry poin
 
 The activation message names the exact `workflow:` ID. Use `/skill-workflow status` to inspect current and historical state, `/skill-workflow resume <skill> <workflow:ID>` for explicit resumption, and `/skill-workflow complete <skill> <workflow:ID>` or `/skill-workflow abandon <skill> <workflow:ID>` for terminal transitions. Completion and abandonment relock the skill. A later explicit `/skill:<name>` starts a fresh workflow; terminal workflow IDs cannot be resumed.
 
-Restart and branch reconstruction preserve audit history but grant no current activation. Legacy `orchestrator-policy-skill-unlock` entries are evidence only and require explicit user reactivation. Skill activation never grants a capability, tool, integration, repository, or worker authority. See the [unified capability execution contract](../specs/2026-12-22-unified-capability-execution-and-context-architecture.md) for the normative Q23 state machine.
+Restart and branch reconstruction preserve audit history but grant no current activation; historical unlock entries are evidence only and require explicit user reactivation. Skill activation never grants a capability, tool, integration, repository, or worker authority. The normative Q23 state machine and authority ceilings are in the [unified capability execution and context architecture spec](../specs/2026-12-22-unified-capability-execution-and-context-architecture.md).
 
 ## Repository overrides over adapted skill bodies
 

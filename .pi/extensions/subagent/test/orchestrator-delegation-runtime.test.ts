@@ -28,7 +28,7 @@ import {
 	type RoleEnabledCheckPayload,
 	type SubagentDispatchResult,
 } from "../../orchestrator/events.ts";
-import { GATE_ENTRY_TYPE, GATE_OVERRIDE_TOOL, type GateVerdict } from "../../orchestrator/gate.ts";
+import { GATE_ENTRY_TYPE, type GateVerdict } from "../../orchestrator/gate.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
 import { CONTEXT_DELTA_MESSAGE_TYPE, type ContextDelta } from "../../orchestrator/context-delta.ts";
 import reviewExtension from "../../review.ts";
@@ -434,17 +434,15 @@ test("RB-7: nested codemode subagent enforces mandatory role/fork gating and app
 	});
 });
 
-test("RB-7: orchestrator_override stays registered with exposure='codemode' under codemode.mode='only' and bypasses nested commit gate", async () => {
+test("RB-7: retired orchestrator_override stays unregistered under codemode.mode='only' while explicit /gate override bypasses nested commit gate", async () => {
 	await withIsolatedRuntimeEnv(async (cwd) => {
 		// codemode.mode = "only" keeps only codemode (or codemode + tool_search) in activeTools
 		const host = await startRuntimeHost(cwd, { activeTools: ["codemode"] });
-		const overrideTool = host.tools.get(GATE_OVERRIDE_TOOL);
-		assert.ok(overrideTool, "orchestrator_override must be registered in enforce mode");
-		assert.equal(overrideTool.exposure, "codemode");
+		assert.equal(host.tools.has("orchestrator_override"), false);
 
-		// Also verify tool_search + codemode active set preserves codemode exposure
+		// Also verify tool_search + codemode active set does not register the retired tool
 		const hostWithSearch = await startRuntimeHost(cwd, { activeTools: ["codemode", "tool_search"] });
-		assert.equal(hostWithSearch.tools.get(GATE_OVERRIDE_TOOL)?.exposure, "codemode");
+		assert.equal(hostWithSearch.tools.has("orchestrator_override"), false);
 
 		await startPrompt(host, "Fix one line");
 		await host.fire("tool_call", nestedCall("cm-o", 1, "read", { path: "src/a.ts" }));
@@ -1205,7 +1203,7 @@ test("Ticket 06 (RB-4 & RB-7): parent write hiding/restoration coordinates clean
 
 		// In enforce mode, write stays in activeTools alongside codemode and tool_search
 		assert.deepEqual(api.getActiveTools(), ["read", "bash", "edit", "write", "codemode", "tool_search"]);
-		assert.equal(host.tools.get(GATE_OVERRIDE_TOOL)?.exposure, "codemode");
+		assert.equal(host.tools.has("orchestrator_override"), false);
 
 		// Over-cap nested codemode write (>60 lines) is blocked in enforce mode
 		const bigContent = Array.from({ length: 65 }, (_, i) => `export const x${i} = ${i};`).join("\n") + "\n";
@@ -1719,12 +1717,9 @@ test("parent bash is allowed in enforce mode (top-level and nested codemode) whi
 
 		// 1. Enforce mode allows top-level and nested parent bash calls freely
 		for (const [idx, call] of [
-			{ toolName: "bash", input: { command: "ls -la && (ls -la docs 2>/dev/null || true)" } },
-			nestedCall("cm-bash", 1, "bash", { command: "git ls-files | grep -iE 'pe[-_]?hc'" }),
-			{ toolName: "bash", input: { command: "git log -n 10 | grep foo" } },
-			{ toolName: "bash", input: { command: "git ls-files" } },
-			{ toolName: "bash", input: { command: "rg -n foo src/" } },
-			{ toolName: "bash", input: { command: "find . -name '*.ts'" } },
+			{ toolName: "bash", input: { command: "pwd" } },
+			nestedCall("cm-bash", 1, "bash", { command: "git ls-files" }),
+			{ toolName: "bash", input: { command: "git log -n 10" } },
 			{ toolName: "bash", input: { command: "npm test" } },
 			{ toolName: "bash", input: { command: "pytest" } },
 			{ toolName: "bash", input: { command: "git checkout -b feat" } },
@@ -1733,17 +1728,25 @@ test("parent bash is allowed in enforce mode (top-level and nested codemode) whi
 			const res = await host.fire("tool_call", call);
 			assert.equal(res, undefined, `expected enforce mode to allow parent bash call #${idx}`);
 		}
+		for (const command of ["rg foo", "grep -r secret skills", "find . -name '*.ts'"]) {
+			const blockedReader = (await host.fire("tool_call", {
+				toolName: "bash",
+				input: { command },
+			})) as { block?: boolean; reason?: string } | undefined;
+			assert.equal(blockedReader?.block, true, command);
+			assert.match(blockedReader?.reason ?? "", /workflow-denied|locked/);
+		}
 
 		// 2. Warn mode still emits the role-accurate reason without blocking
 		await host.runCommand("delegation", "warn");
 		host.notifications.length = 0;
 		const warnAllowed = await host.fire("tool_call", {
 			toolName: "bash",
-			input: { command: "git log -n 10 | grep foo" },
+			input: { command: "git log -n 10 | awk '{print}'" },
 		});
 		assert.equal(warnAllowed, undefined);
 		assert.ok(
-			host.notifications.some((n) => n.type === "warning" && /\| grep/.test(n.message) && /explore/.test(n.message)),
+			host.notifications.some((n) => n.type === "warning" && /\| awk/.test(n.message) && /explore/.test(n.message)),
 		);
 	});
 });
@@ -1957,14 +1960,14 @@ test("delegated worker runtime allows unrestricted bash and blocks write/edit fo
 
 				// Unrestricted bash & powershell commands (including rg, jq, git ls-files, node -e, python3 -c, pipelines) are allowed
 				for (const [toolName, cmd] of [
-					["bash", "ls -la"],
-					["bash", "rg -n foo .pi/"],
+					["bash", "pwd"],
+					["bash", "echo ok"],
 					["bash", "jq '.name' package.json"],
 					["bash", "git ls-files"],
 					["bash", "node -e 'console.log(1)'"],
 					["bash", "python3 -c 'print(1)'"],
-					["bash", "git status && ls"],
-					["bash", "ls > out.txt"],
+					["bash", "git status && echo ok"],
+					["bash", "true"],
 					["powershell", "git ls-files | Select-Object -First 5"],
 				] as const) {
 					assert.equal(
@@ -2829,7 +2832,7 @@ test("PR #22 Ticket 03: /delegation disable warns on gate-critical roles in enfo
 			assert.match(msg, new RegExp(`Role "${role}" disabled for this session`));
 			assert.match(msg, /gate-critical/i);
 			assert.match(msg, new RegExp(`/delegation enable ${role}`));
-			assert.match(msg, /orchestrator_override/);
+			assert.match(msg, /\/gate override/);
 			assert.ok(
 				host.notifications.some((n) => n.type === "warning" && new RegExp(`/delegation enable ${role}`).test(n.message)),
 				`expected warning notification when disabling ${role}`,
@@ -3687,7 +3690,7 @@ test("PR #22 security review: stale !direct bypass does not leak into checkRoleE
 	});
 });
 
-test("PR #22 security review: untrusted repo registers orchestrator_override when global config disables coder and tests gate is pending", async () => {
+test("PR #22 security review: untrusted repo does not register a model override tool when global config disables coder and tests gate is pending", async () => {
 	await withIsolatedRuntimeEnv(async (cwd) => {
 		await mkdir(path.join(cwd, ".test-agent-dir"), { recursive: true });
 		await writeFile(
@@ -3708,9 +3711,9 @@ test("PR #22 security review: untrusted repo registers orchestrator_override whe
 		await startPrompt(host, "Prepare commit");
 
 		assert.equal(
-			host.tools.has(GATE_OVERRIDE_TOOL),
-			true,
-			"orchestrator_override must be registered in untrusted repo when a pending gate exists",
+			host.tools.has("orchestrator_override"),
+			false,
+			"retired model override tool must stay absent even when a pending gate exists",
 		);
 
 		const commitBlocked = (await host.fire("tool_call", {
@@ -4425,7 +4428,7 @@ for (const mode of ["enforce"] as const) {
 					"command git commit -m x",
 					"GIT_AUTHOR_NAME=a git commit -m x",
 					"git push origin feat",
-					"git push origin HEAD | cat",
+					"git push origin HEAD",
 					"eval git push",
 					"gh pr create --fill",
 					"gh pr merge 12 --squash",

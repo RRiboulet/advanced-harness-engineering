@@ -48,7 +48,6 @@ import {
 	type WorkerPolicyUpdate,
 } from "./worker-policy-sync.ts";
 import {
-	LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE,
 	POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
 	SkillWorkflowStore,
 	isExplicitSkillUserSource,
@@ -57,7 +56,6 @@ import {
 	type SkillWorkflowRecord,
 	type SkillWorkflowTransition,
 } from "./skill-workflow.ts";
-import { GATE_OVERRIDE_ENTRY_TYPE } from "./gate.ts";
 import {
 	createPolicyFileLoader,
 	defaultGlobalPolicyFile,
@@ -102,209 +100,7 @@ import {
 	type WorkerLaunchRecord,
 } from "./worker-authorization.ts";
 
-export const POLICY_SKILL_UNLOCK_ENTRY_TYPE = LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE;
 export { POLICY_SKILL_WORKFLOW_ENTRY_TYPE } from "./skill-workflow.ts";
-export const ALLOW_CAPABILITIES_ENV = "PI_ALLOW_CAPABILITIES";
-export const LEGACY_WORKER_CAPABILITIES_ENV = "PI_SUBAGENT_CAPABILITIES";
-
-export type LegacyAuthorityEntrySource = "parent-env" | "worker-env" | "allowed-capabilities";
-export type LegacyAuthorityEntryKind = "exact" | "wildcard" | "invalid";
-
-export interface LegacyAuthorityEntry {
-	source: LegacyAuthorityEntrySource;
-	envName?: typeof ALLOW_CAPABILITIES_ENV | typeof LEGACY_WORKER_CAPABILITIES_ENV;
-	token: string;
-	kind: LegacyAuthorityEntryKind;
-	capabilityId?: Capability;
-	convertible: boolean;
-}
-
-export interface HistoricalOverrideEvidence {
-	reason: string;
-	at: number | null;
-	activatedBy?: string;
-}
-
-export interface HistoricalSkillUnlockEvidence {
-	skill: string;
-	at: number | null;
-}
-
-export interface LegacyMigrationReport {
-	parentEnv: {
-		name: typeof ALLOW_CAPABILITIES_ENV;
-		present: boolean;
-		entries: LegacyAuthorityEntry[];
-	};
-	workerEnv: {
-		name: typeof LEGACY_WORKER_CAPABILITIES_ENV;
-		present: boolean;
-		entries: LegacyAuthorityEntry[];
-	};
-	historicalOverrides: HistoricalOverrideEvidence[];
-	historicalSkillUnlocks: HistoricalSkillUnlockEvidence[];
-}
-
-function legacyTokenLabel(raw: string): string {
-	const redacted = redactSecrets(raw).replace(/\s+/g, " ").trim();
-	return redacted.length > 96 ? `${redacted.slice(0, 95)}…` : redacted;
-}
-
-/** Parse legacy env entries as inert data; wildcards/globs/regexes never become authority. */
-export function inspectLegacyAuthorityEnv(
-	raw: string | undefined,
-	defaultSource: "parent-env" | "worker-env" = "parent-env",
-): LegacyAuthorityEntry[] {
-	if (typeof raw !== "string" || !raw.trim()) return [];
-	const envName = defaultSource === "worker-env" ? LEGACY_WORKER_CAPABILITIES_ENV : ALLOW_CAPABILITIES_ENV;
-	const entries: LegacyAuthorityEntry[] = [];
-	const seen = new Set<string>();
-	for (const part of raw.split(",")) {
-		const token = part.trim();
-		if (!token || seen.has(token)) continue;
-		seen.add(token);
-		if (token === "*") {
-			entries.push({ source: defaultSource, envName, token: "*", kind: "wildcard", convertible: false });
-			continue;
-		}
-		if ((ALL_CAPABILITIES as readonly string[]).includes(token)) {
-			const capabilityId = token as Capability;
-			entries.push({
-				source: defaultSource,
-				envName,
-				token: capabilityId,
-				kind: "exact",
-				capabilityId,
-				convertible: defaultSource === "parent-env",
-			});
-			continue;
-		}
-		entries.push({
-			source: defaultSource,
-			envName,
-			token: legacyTokenLabel(token),
-			kind: "invalid",
-			convertible: false,
-		});
-	}
-	return entries;
-}
-
-function legacyEntryLabels(entries: readonly LegacyAuthorityEntry[]): string {
-	return entries.map((entry) => (entry.kind === "exact" ? entry.capabilityId! : entry.token)).join(", ");
-}
-
-function legacyEnvRaw(env: Readonly<Record<string, string | undefined>>, name: string): string | undefined {
-	return typeof env[name] === "string" ? env[name] : undefined;
-}
-
-/** User-facing, secret-free legacy migration report; user-invoked only. */
-export function buildLegacyMigrationReport(options: {
-	env?: Readonly<Record<string, string | undefined>>;
-	branch?: readonly unknown[];
-	getAllowCapabilitiesEnv?: () => string | undefined;
-} = {}): LegacyMigrationReport {
-	const env = options.env ?? process.env;
-	const branch = Array.isArray(options.branch) ? options.branch : [];
-	const parentRaw = options.getAllowCapabilitiesEnv
-		? options.getAllowCapabilitiesEnv()
-		: legacyEnvRaw(env, ALLOW_CAPABILITIES_ENV);
-	const workerRaw = legacyEnvRaw(env, LEGACY_WORKER_CAPABILITIES_ENV);
-	const historicalOverrides: HistoricalOverrideEvidence[] = [];
-	const historicalSkillUnlocks: HistoricalSkillUnlockEvidence[] = [];
-	for (const raw of branch) {
-		if (!isRecord(raw) || raw.type !== "custom") continue;
-		const data = isRecord(raw.data) ? raw.data : {};
-		if (raw.customType === GATE_OVERRIDE_ENTRY_TYPE) {
-			const reason = typeof data.reason === "string" ? legacyTokenLabel(data.reason) : "";
-			const at = typeof data.at === "number" && Number.isFinite(data.at) ? data.at : null;
-			historicalOverrides.push({
-				reason: reason || "(no reason)",
-				at,
-				...(typeof data.activatedBy === "string" ? { activatedBy: legacyTokenLabel(data.activatedBy) } : {}),
-			});
-			continue;
-		}
-		if (raw.customType === LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE) {
-			const rawSkill =
-				typeof data.skill === "string"
-					? data.skill
-					: typeof data.skillId === "string"
-						? data.skillId
-						: "(unknown)";
-			const at = typeof data.at === "number" && Number.isFinite(data.at) ? data.at : null;
-			historicalSkillUnlocks.push({ skill: legacyTokenLabel(rawSkill), at });
-		}
-	}
-	return {
-		parentEnv: {
-			name: ALLOW_CAPABILITIES_ENV,
-			present: typeof parentRaw === "string" && parentRaw.trim().length > 0,
-			entries: inspectLegacyAuthorityEnv(parentRaw, "parent-env"),
-		},
-		workerEnv: {
-			name: LEGACY_WORKER_CAPABILITIES_ENV,
-			present: typeof workerRaw === "string" && workerRaw.trim().length > 0,
-			entries: inspectLegacyAuthorityEnv(workerRaw, "worker-env"),
-		},
-		historicalOverrides,
-		historicalSkillUnlocks,
-	};
-}
-
-function suggestedLegacyRuleId(entry: LegacyAuthorityEntry): string {
-	const capability = entry.capabilityId ?? "capability";
-	return `rule:legacy-${capability.replace(/[^A-Za-z0-9._-]/g, "-")}`;
-}
-
-export function formatLegacyMigrationReport(report: LegacyMigrationReport): string {
-	const lines: string[] = [
-		"Legacy authority migration report",
-		"Legacy inputs are ignored as authorization authority; only reviewed exact user rules and protected WorkerGrant approvals apply.",
-		"",
-		`Parent environment ${report.parentEnv.name}: ${report.parentEnv.present ? "present" : "absent"}`,
-	];
-	if (report.parentEnv.entries.length === 0) lines.push("  (no entries)");
-	for (const entry of report.parentEnv.entries) {
-		if (entry.kind === "exact") {
-			lines.push(
-				`  - exact capability "${entry.capabilityId}" (ignored as authority); review and convert only the exact approved scope with /permissions convert parent-env ${entry.capabilityId} ${suggestedLegacyRuleId(entry)}`,
-			);
-		} else if (entry.kind === "wildcard") {
-			lines.push("  - wildcard \"*\" (ignored): never auto-converted; review exact capabilities and convert only approved exact entries.");
-		} else {
-			lines.push(`  - invalid entry "${entry.token}" (ignored): regexes, globs, wildcards, and unknown entries have no effect.`);
-		}
-	}
-	lines.push("", `Worker environment ${report.workerEnv.name}: ${report.workerEnv.present ? "present" : "absent"}`);
-	if (report.workerEnv.entries.length === 0) lines.push("  (no entries)");
-	for (const entry of report.workerEnv.entries) {
-		if (entry.kind === "exact") {
-			lines.push(
-				`  - exact capability "${entry.capabilityId}" (ignored as authority); worker capabilities are requests only: approve an explicit WorkerGrant prompt in the parent or launch with reviewed exact scope; no automatic conversion.`,
-			);
-		} else if (entry.kind === "wildcard") {
-			lines.push("  - wildcard \"*\" (ignored): never auto-converted; explicit narrowed WorkerGrant approval is required.");
-		} else {
-			lines.push(`  - invalid entry "${entry.token}" (ignored): regexes, globs, wildcards, and unknown entries have no effect.`);
-		}
-	}
-	lines.push("", `Historical override entries: ${report.historicalOverrides.length} (evidence only; historical entries grant no authority).`);
-	for (const entry of report.historicalOverrides.slice(-16)) {
-		lines.push(`  - override at ${entry.at ?? "unknown"}: ${entry.reason}`);
-	}
-	if (report.historicalOverrides.length > 0) {
-		lines.push("  User activation: /gate override <reason> (one-shot soft workflow/settlement gate only; authorization ceilings still apply).");
-	}
-	lines.push("", `Historical skill unlock entries: ${report.historicalSkillUnlocks.length} (evidence only; historical entries grant no authority).`);
-	for (const entry of report.historicalSkillUnlocks.slice(-16)) {
-		lines.push(`  - skill unlock at ${entry.at ?? "unknown"}: ${entry.skill}`);
-	}
-	if (report.historicalSkillUnlocks.length > 0) {
-		lines.push("  Reactivation: invoke /skill:<name> as the user or /skill-workflow resume <skill> <workflow:ID>.");
-	}
-	return redactSecrets(lines.join("\n"));
-}
 
 export const DEFAULT_USER_ONLY_SKILLS = [
 	"arena",
@@ -337,12 +133,6 @@ export interface PolicyToolCallResult {
 }
 
 export interface PolicySessionOptions {
-	/** @deprecated Soft-gate overrides never bypass central authorization. */
-	consumeOverride?: () => boolean;
-	/** @deprecated Legacy request metadata only; never an authorization grant. */
-	allowedCapabilities?: ReadonlySet<Capability>;
-	/** @deprecated Legacy environment is ignored as authority. */
-	getAllowCapabilitiesEnv?: () => string | undefined;
 	/** Model-facing notification only; policy state remains in this session. */
 	emitDelta?: ContextDeltaEmitter;
 	/** Visible warning sink for ignored invalid/widening file constructs. */
@@ -540,14 +330,6 @@ export function parseUserSkillSlashCommand(text: string): string | null {
 	return match ? match[1].toLowerCase() : null;
 }
 
-/**
- * Legacy unlock entries are audit evidence only. Current authority comes only
- * from an explicit user transition in SkillWorkflowStore, never this history.
- */
-export function reconstructUnlockedSkills(_branch: readonly unknown[]): Set<string> {
-	return new Set();
-}
-
 function collectPathStrings(input: Record<string, unknown>): string[] {
 	const paths: string[] = [];
 	for (const key of ["path", "file_path", "dir", "directory", "cwd"]) {
@@ -622,9 +404,6 @@ function isSkillsAncestorPath(rawPath: string, cwd?: string): boolean {
 		if (resolved === normCwd || normCwd.startsWith(`${resolved}/`)) return true;
 	}
 	if (normalized.startsWith("../")) return true;
-	if (path.posix.isAbsolute(normalized) && !normalized.includes("/skills/") && !normalized.endsWith("/skills")) {
-		return true;
-	}
 	return false;
 }
 
@@ -686,6 +465,143 @@ function firstLockedSkill(
 	return null;
 }
 
+const LOCKED_SKILL_READERS = new Set([
+	"grep",
+	"rg",
+	"ag",
+	"ack",
+	"find",
+	"fd",
+	"ls",
+	"cat",
+	"head",
+	"tail",
+]);
+
+const READER_PATTERN_FLAGS = new Set(["-e", "-f", "--regexp", "--file"]);
+
+const READER_VALUE_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
+	grep: new Set([
+		"-e", "-f", "-m", "-A", "-B", "-C", "-d", "-D",
+		"--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context",
+		"--directories", "--devices", "--include", "--exclude", "--exclude-dir", "--label",
+		"--binary-files", "--color", "--colour",
+	]),
+	rg: new Set([
+		"-e", "-f", "-m", "-A", "-B", "-C", "-g", "-t", "-T", "-j", "-E", "-r",
+		"--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context",
+		"--glob", "--type", "--type-not", "--type-add", "--max-depth", "--threads", "--encoding",
+		"--engine", "--pre", "--pre-glob", "--replace", "--color", "--colors", "--sort", "--sortr",
+		"--path-separator", "--field-match-separator", "--context-separator", "--field-context-separator",
+	]),
+	ag: new Set([
+		"-e", "-m", "-A", "-B", "-C", "-G", "-g",
+		"--ignore", "--ignore-dir", "--depth", "--max-count", "--after", "--before", "--context",
+		"--color", "--color-path", "--color-match", "--pager", "--workers",
+	]),
+	ack: new Set([
+		"-e", "-m", "-A", "-B", "-C", "--match", "--max-count", "--after-context",
+		"--before-context", "--context", "--type", "--type-set", "--ignore-dir", "--ignore-file",
+		"--color", "--colour", "--pager",
+	]),
+	fd: new Set([
+		"-e", "-E", "-t", "-T", "-d", "-x", "-X", "-S", "-j", "-c",
+		"--extension", "--exclude", "--type", "--type-not", "--max-depth", "--maxdepth", "--exec",
+		"--exec-batch", "--threads", "--color", "--search-path", "--base-directory", "--path-separator",
+		"--ignore-file", "--changed-within", "--changed-before", "--size", "--owner",
+	]),
+	ls: new Set([
+		"-I", "--ignore", "-w", "--width", "-T", "--tabsize", "--format", "--hide", "--color",
+		"--quoting-style", "--time", "--block-size",
+	]),
+	cat: new Set(),
+	head: new Set(["-n", "-c", "--lines", "--bytes"]),
+	tail: new Set(["-n", "-c", "-s", "--lines", "--bytes", "--sleep-interval", "--pid"]),
+};
+
+function readerPathOperands(cmdName: string, tokens: readonly string[]): { paths: string[]; omitted: boolean } {
+	const args = tokens.slice(1);
+	if (cmdName === "find") {
+		let index = 0;
+		while (index < args.length) {
+			const tok = args[index]!;
+			if (tok === "-D") {
+				index += 2;
+				continue;
+			}
+			if (/^-(?:H|L|P|O[0-9]*)$/u.test(tok)) {
+				index += 1;
+				continue;
+			}
+			break;
+		}
+		const paths: string[] = [];
+		for (; index < args.length; index += 1) {
+			const tok = args[index]!;
+			if (tok === "(" || tok === ")" || tok === "!" || tok === "," || tok.startsWith("-")) break;
+			paths.push(tok);
+		}
+		return { paths, omitted: paths.length === 0 };
+	}
+
+	const valueFlags = READER_VALUE_FLAGS[cmdName] ?? new Set<string>();
+	const positionals: string[] = [];
+	let patternFromFlag = false;
+	let afterDashDash = false;
+	for (let index = 0; index < args.length; index += 1) {
+		const tok = args[index]!;
+		if (!afterDashDash && tok === "--") {
+			afterDashDash = true;
+			continue;
+		}
+		if (!afterDashDash && tok.startsWith("-") && tok !== "-") {
+			const eq = tok.indexOf("=");
+			const flag = eq === -1 ? tok : tok.slice(0, eq);
+			if (!tok.startsWith("--") && /^-[A-Za-z]+$/u.test(tok) && tok.length > 2) {
+				for (const ch of tok.slice(1)) {
+					if (READER_PATTERN_FLAGS.has(`-${ch}`)) patternFromFlag = true;
+				}
+				const lastFlag = `-${tok[tok.length - 1]}`;
+				if (valueFlags.has(lastFlag)) index += 1;
+				continue;
+			}
+			if (READER_PATTERN_FLAGS.has(flag)) patternFromFlag = true;
+			if (eq === -1 && valueFlags.has(flag)) index += 1;
+			continue;
+		}
+		positionals.push(tok);
+	}
+
+	if (cmdName === "ls" || cmdName === "cat" || cmdName === "head" || cmdName === "tail") {
+		return { paths: positionals, omitted: positionals.length === 0 };
+	}
+	if (patternFromFlag) {
+		return { paths: positionals, omitted: positionals.length === 0 };
+	}
+	const paths = positionals.slice(1);
+	return { paths, omitted: paths.length === 0 };
+}
+
+function readerPathTargetsSkillsRoot(
+	rawPath: string,
+	cwdHint: string | null,
+	cwd?: string,
+): boolean {
+	const unixPath = rawPath.replace(/\\/g, "/");
+	const effective = cwdHint && !unixPath.startsWith("/")
+		? path.posix.normalize(path.posix.join(cwdHint, unixPath))
+		: unixPath;
+	if (targetsSkillsRoot(effective)) return true;
+	return isSkillsAncestorPath(effective, cwd);
+}
+
+function isPlausibleBashPathToken(token: string): boolean {
+	if (!token) return false;
+	if (/[()'"`;|&$=]/u.test(token)) return false;
+	if (/\s/u.test(token)) return false;
+	return true;
+}
+
 /**
  * Detect whether a tool call reads or searches a locked `disable-model-invocation: true` skill.
  */
@@ -726,6 +642,7 @@ export function detectLockedSkillAccess(
 						if (afterColon) colonParts.push(afterColon);
 					}
 					for (const part of colonParts) {
+						if (!LOCKED_SKILL_READERS.has(cmdName) && !isPlausibleBashPathToken(part)) continue;
 						const { values: expandedParts, truncated } = expandSimpleBraces(part);
 						for (const expanded of expandedParts) {
 							const candidate = cwdHint && !expanded.startsWith("/") && !expanded.startsWith("skills/") && expanded !== "skills"
@@ -751,6 +668,23 @@ export function detectLockedSkillAccess(
 							const fallbackLocked = firstLockedSkill(userOnlySkills, unlockedSkills);
 							if (fallbackLocked) return fallbackLocked;
 						}
+					}
+				}
+			}
+
+			if (LOCKED_SKILL_READERS.has(cmdName)) {
+				const lockedSkill = firstLockedSkill(userOnlySkills, unlockedSkills);
+				if (lockedSkill) {
+					const { paths, omitted } = readerPathOperands(cmdName, stripped.tokens);
+					if (omitted) return lockedSkill;
+					for (const operand of paths) {
+						const { values: expandedPaths, truncated } = expandSimpleBraces(operand);
+						for (const expanded of expandedPaths) {
+							const clean = stripShellTokenDelimiters(expanded);
+							if (!clean) continue;
+							if (readerPathTargetsSkillsRoot(clean, cwdHint, cwd)) return lockedSkill;
+						}
+						if (truncated) return lockedSkill;
 					}
 				}
 			}
@@ -1366,6 +1300,15 @@ function stripCommandWrappers(rawTokens: string[]): {
 			}
 			continue;
 		}
+		if (base === "builtin") {
+			i += 1;
+			while (i < tokens.length && tokens[i].startsWith("-")) {
+				const flag = tokens[i];
+				i += 1;
+				if (flag === "--") break;
+			}
+			continue;
+		}
 		if (base === "command") {
 			i += 1;
 			while (i < tokens.length && (tokens[i] === "-p" || tokens[i] === "-v" || tokens[i] === "-V" || tokens[i] === "--")) {
@@ -1598,22 +1541,6 @@ export function detectRequiredCapabilities(command: string, depth = 0): Capabili
 	return [...found];
 }
 
-export function parseAllowedCapabilitiesEnv(raw?: string): Set<Capability> | "*" {
-	if (!raw || typeof raw !== "string") return new Set();
-	const tokens = raw
-		.split(",")
-		.map((s) => s.trim())
-		.filter(Boolean);
-	if (tokens.includes("*")) return "*";
-	const allowed = new Set<Capability>();
-	for (const tok of tokens) {
-		if ((ALL_CAPABILITIES as readonly string[]).includes(tok)) {
-			allowed.add(tok as Capability);
-		}
-	}
-	return allowed;
-}
-
 const CAPABILITY_COMMAND_PREVIEW_MAX_CHARS = 180;
 
 export function buildCapabilityPromptTitle(capability: Capability, command: string): string {
@@ -1793,13 +1720,17 @@ function analyzeShellCommand(
 		if (tokens.length === 0) continue;
 		const cmdName = path.posix.basename((tokens[0] ?? "").replace(/\\/g, "/"));
 		const commandEnv = { ...carriedEnv, ...env };
-		if (cmdName === "export") {
+		if (cmdName === "export" || cmdName === "declare" || cmdName === "typeset") {
 			for (const token of tokens.slice(1)) {
 				if (token.startsWith("-")) continue;
 				const eq = token.indexOf("=");
 				if (eq <= 0) continue;
-				const name = token.slice(0, eq);
-				if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) carriedEnv[name] = token.slice(eq + 1);
+				let name = token.slice(0, eq);
+				const append = name.endsWith("+");
+				if (append) name = name.slice(0, -1);
+				if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
+				const value = token.slice(eq + 1);
+				carriedEnv[name] = append && carriedEnv[name] !== undefined ? `${carriedEnv[name]}${value}` : value;
 			}
 		} else if (cmdName === "unset") {
 			for (const token of tokens.slice(1)) {
@@ -1815,8 +1746,8 @@ function analyzeShellCommand(
 		let gitSubcommand: string | null = null;
 		if (cmdName === "git") {
 			const parsed = parseGitSelection(tokens, cwd);
-			const envGitDir = env.GIT_DIR ? resolveShellPathToken(env.GIT_DIR, cwd) : undefined;
-			const envWorkTree = env.GIT_WORK_TREE ? resolveShellPathToken(env.GIT_WORK_TREE, cwd) : undefined;
+			const envGitDir = commandEnv.GIT_DIR ? resolveShellPathToken(commandEnv.GIT_DIR, cwd) : undefined;
+			const envWorkTree = commandEnv.GIT_WORK_TREE ? resolveShellPathToken(commandEnv.GIT_WORK_TREE, cwd) : undefined;
 			const gitDir = parsed.gitDir ?? envGitDir;
 			const workTree = parsed.workTree ?? envWorkTree;
 			const selection = {
@@ -1859,6 +1790,121 @@ function policyTokenPathCandidates(token: string): string[] {
 	return candidates;
 }
 
+function shellGlobMatches(pattern: string, value: string, caseInsensitive = false): boolean {
+	let source = "";
+	for (let index = 0; index < pattern.length; index += 1) {
+		const ch = pattern[index]!;
+		if (ch === "*") {
+			source += ".*";
+			continue;
+		}
+		if (ch === "?") {
+			source += ".";
+			continue;
+		}
+		if (ch === "[") {
+			const end = pattern.indexOf("]", index + 1);
+			if (end === -1) {
+				source += "\\[";
+				continue;
+			}
+			let content = pattern.slice(index + 1, end);
+			if (content.startsWith("!") || content.startsWith("^")) content = `^${content.slice(1)}`;
+			source += `[${content}]`;
+			index = end;
+			continue;
+		}
+		source += ch.replace(/[.+^${}()|\\]/g, "\\$&");
+	}
+	try {
+		return new RegExp(`^${source}$`, caseInsensitive ? "iu" : "u").test(value);
+	} catch {
+		return false;
+	}
+}
+
+function pathIsEqualOrAncestor(candidate: string, target: string): boolean {
+	const resolvedCandidate = path.resolve(candidate);
+	const resolvedTarget = path.resolve(target);
+	if (resolvedCandidate === resolvedTarget) return true;
+	const prefix = resolvedCandidate.endsWith(path.sep) ? resolvedCandidate : `${resolvedCandidate}${path.sep}`;
+	return resolvedTarget.startsWith(prefix);
+}
+
+function rmPolicyMutationTarget(
+	tokens: readonly string[],
+	currentCwd: string,
+	policyFiles: readonly string[],
+): string | null {
+	const operands: string[] = [];
+	let afterDashDash = false;
+	for (let index = 1; index < tokens.length; index += 1) {
+		const token = tokens[index]!;
+		if (!afterDashDash && token === "--") {
+			afterDashDash = true;
+			continue;
+		}
+		if (!afterDashDash && token.startsWith("-")) continue;
+		operands.push(token);
+	}
+	for (const operand of operands) {
+		const { values } = expandSimpleBraces(operand);
+		for (const expanded of values) {
+			const targetAbs = expandShellPathToken(expanded, currentCwd);
+			const exactHit = policyFiles.find((file) => isPolicyFilePath(targetAbs, [file], currentCwd));
+			if (exactHit) return exactHit;
+			const basePattern = path.basename(targetAbs);
+			if (/[*?[\]]/.test(basePattern)) {
+				const policyDirs = policyFiles.map((file) => path.dirname(path.resolve(file)));
+				if (isPolicyFilePath(path.dirname(targetAbs), policyDirs, currentCwd)) {
+					for (const file of policyFiles) {
+						if (shellGlobMatches(basePattern, path.basename(path.resolve(file)))) return file;
+					}
+				}
+				continue;
+			}
+			for (const file of policyFiles) {
+				if (pathIsEqualOrAncestor(targetAbs, file)) return file;
+			}
+		}
+	}
+	return null;
+}
+
+function findPolicyMutationTarget(
+	tokens: readonly string[],
+	policyFiles: readonly string[],
+): string | null {
+	let namePattern: string | null = null;
+	let caseInsensitive = false;
+	let deletesTarget = false;
+	for (let index = 1; index < tokens.length; index += 1) {
+		const token = tokens[index]!;
+		if (token === "-delete") {
+			deletesTarget = true;
+			continue;
+		}
+		if (token === "-name" || token === "-iname") {
+			const value = tokens[index + 1];
+			if (value !== undefined) {
+				namePattern = value;
+				caseInsensitive = token === "-iname";
+				index += 1;
+			}
+			continue;
+		}
+		if (token === "-exec" || token === "-execdir") {
+			const executable = tokens[index + 1];
+			if (executable && path.posix.basename(executable.replace(/\\/g, "/")) === "rm") deletesTarget = true;
+		}
+	}
+	if (!namePattern || !deletesTarget) return null;
+	for (const file of policyFiles) {
+		if (shellGlobMatches(namePattern, path.basename(path.resolve(file)), caseInsensitive)) return file;
+	}
+	return null;
+}
+
 function findPolicyMutationInCommand(
 	command: string,
 	cwd: string,
@@ -1897,6 +1943,14 @@ function findPolicyMutationInCommand(
 					);
 				}
 			}
+		}
+		if (cmdName === "rm") {
+			const hit = rmPolicyMutationTarget(tokens, currentCwd, policyFiles);
+			if (hit) return hit;
+		}
+		if (cmdName === "find") {
+			const hit = findPolicyMutationTarget(tokens, policyFiles);
+			if (hit) return hit;
 		}
 		const inner = extractShellWrapperInnerCommand(tokens);
 		if (inner) {
@@ -1943,13 +1997,111 @@ function isCredentialEnvName(name: string): boolean {
 	return /(?:^|_)(?:api_?key|key|token|secret|password|passwd|auth(?:_token)?|credentials?)(?:_|$)/iu.test(name.trim());
 }
 
+const SHELL_FD_PREFIX_RE = /^(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})$/u;
+const SHELL_REDIRECTION_OPERATOR_RE =
+	/^(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:&>>?|<<<|>>?|<&?|<>|>\|)(?:&-|&[0-9]*|-)?$/u;
+
+function shellRedirectionOperator(tok: string): { needsTarget: boolean } | null {
+	if (!SHELL_REDIRECTION_OPERATOR_RE.test(tok)) return null;
+	return { needsTarget: !/(?:&[0-9]+|&-)$/u.test(tok) };
+}
+
+function shellRedirectionTargetEnd(tokens: readonly string[], start: number): number {
+	let balance = 0;
+	let index = start;
+	for (; index < tokens.length; index += 1) {
+		for (const ch of tokens[index]!) {
+			if (ch === "(") balance += 1;
+			else if (ch === ")") balance -= 1;
+		}
+		if (balance <= 0) return index + 1;
+	}
+	return index;
+}
+
+function shellTokensWithoutRedirections(tokens: readonly string[]): string[] {
+	const out: string[] = [];
+	const attached = /^([\s\S]*?)((?:&>>?|<<<|>>?|<&?|<>|>\|)(?:&-|&[0-9]*|-)?)([\s\S]*)$/u;
+	const commentIndex = tokens.findIndex((tok) => tok.startsWith("#"));
+	const active = commentIndex === -1 ? tokens : tokens.slice(0, commentIndex);
+	for (let index = 0; index < active.length; index += 1) {
+		const tok = active[index]!;
+		const standalone = shellRedirectionOperator(tok);
+		if (standalone) {
+			if (standalone.needsTarget && index + 1 < active.length) {
+				index = shellRedirectionTargetEnd(active, index + 1) - 1;
+			}
+			continue;
+		}
+		const match = attached.exec(tok);
+		if (!match) {
+			out.push(tok);
+			continue;
+		}
+		const prefix = match[1] ?? "";
+		const operator = match[2] ?? "";
+		const suffix = match[3] ?? "";
+		if (prefix && !SHELL_FD_PREFIX_RE.test(prefix)) out.push(prefix);
+		if (!suffix && !/(?:&[0-9]+|&-)$/u.test(operator) && index + 1 < active.length) {
+			index = shellRedirectionTargetEnd(active, index + 1) - 1;
+		}
+	}
+	return out;
+}
+
+function isBareEnvInvocation(tokens: readonly string[]): boolean {
+	if (stripCommandWrappers([...tokens]).tokens.length > 0) return false;
+	const envIndex = tokens.findIndex((tok) => path.posix.basename(tok.replace(/\\/g, "/")) === "env");
+	if (envIndex === -1) return false;
+	for (let index = envIndex + 1; index < tokens.length; index += 1) {
+		const arg = tokens[index]!;
+		if (ENV_ARG_FLAGS.has(arg)) {
+			index += 1;
+			continue;
+		}
+		if (arg === "--" || arg.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) continue;
+		return false;
+	}
+	return true;
+}
+
+function isEnvironmentDumpInvocation(tokens: readonly string[]): boolean {
+	if (isBareEnvInvocation(tokens)) return true;
+	const { tokens: commandTokens } = stripCommandWrappers([...tokens]);
+	if (commandTokens.length === 0) return false;
+	const cmdName = path.posix.basename((commandTokens[0] ?? "").replace(/\\/g, "/"));
+	if (cmdName === "printenv") {
+		const vars = commandTokens.slice(1).filter((token) => !token.startsWith("-"));
+		return vars.length === 0 || vars.some(isCredentialEnvName);
+	}
+	if (
+		cmdName === "export" &&
+		commandTokens.slice(1).some((token) => /^-[A-Za-z]*p[A-Za-z]*$/u.test(token))
+	) {
+		return true;
+	}
+	if (cmdName === "set" && commandTokens.length === 1) return true;
+	if (
+		cmdName === "compgen" &&
+		commandTokens.slice(1).some((token) => /^-[A-Za-z]*e[A-Za-z]*$/u.test(token))
+	) {
+		return true;
+	}
+	return false;
+}
+
 function detectShellCredentialAccess(command: string, depth = 0): string | undefined {
 	if (!command || depth > 5) return undefined;
 	for (const segment of splitCommandSegments(command)) {
 		const rawTokens = tokenizeShellSegment(segment);
 		if (rawTokens.length === 0) continue;
+		if (isEnvironmentDumpInvocation(shellTokensWithoutRedirections(rawTokens))) {
+			return "credential-store:environment";
+		}
 		const { tokens } = stripCommandWrappers(rawTokens);
-		if (tokens.length === 0) continue;
+		if (tokens.length === 0) {
+			continue;
+		}
 		for (const token of [...rawTokens, ...tokens]) {
 			for (const piece of token.split(/[<>]+/u)) {
 				const cleaned = stripShellTokenDelimiters(piece);
@@ -1957,9 +2109,9 @@ function detectShellCredentialAccess(command: string, depth = 0): string | undef
 			}
 		}
 		const cmdName = path.posix.basename((tokens[0] ?? "").replace(/\\/g, "/"));
-		if (cmdName === "printenv") {
-			const vars = tokens.slice(1).filter((token) => !token.startsWith("-"));
-			if (vars.length === 0 || vars.some(isCredentialEnvName)) return "credential-store:environment";
+		if (cmdName === "eval" && tokens.length > 1) {
+			const nested = detectShellCredentialAccess(tokens.slice(1).join(" "), depth + 1);
+			if (nested) return nested;
 		}
 		if (
 			(cmdName === "echo" || cmdName === "printf") &&
@@ -2627,7 +2779,6 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 	let livePolicyFingerprint: ExactId | undefined;
 	let liveRestrictions: PermissionRule[] = [];
 	let workerPolicyPause: StructuredRejection | undefined;
-	let lastLegacyWarningSignature = "";
 	let workerPolicyMetadata: {
 		mode?: AuthorizationContext["mode"];
 		modeSource?: AuthorizationContext["modeSource"];
@@ -3183,71 +3334,6 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		}
 	};
 
-	const legacyWorkerEntriesMatchLaunch = (entries: readonly LegacyAuthorityEntry[]): boolean => {
-		if (!trustedLaunch) return false;
-		if (entries.some((entry) => entry.kind !== "exact" || !entry.capabilityId)) return false;
-		const values = [...new Set(entries.map((entry) => entry.capabilityId!))].sort();
-		const ceiling = [...new Set(trustedLaunch.capabilityCeiling)].sort();
-		return values.length === ceiling.length && values.every((value, index) => value === ceiling[index]);
-	};
-
-	const warnLegacyInputs = (branch: readonly unknown[]): void => {
-		const parentRaw = options.getAllowCapabilitiesEnv?.() ?? process.env[ALLOW_CAPABILITIES_ENV];
-		const parentEntries = inspectLegacyAuthorityEnv(parentRaw, "parent-env");
-		const optionEntries: LegacyAuthorityEntry[] = options.allowedCapabilities
-			? [...options.allowedCapabilities]
-					.filter((capability): capability is Capability =>
-						(ALL_CAPABILITIES as readonly string[]).includes(capability),
-					)
-					.sort()
-					.map((capabilityId) => ({
-						source: "allowed-capabilities" as const,
-						token: capabilityId,
-						kind: "exact" as const,
-						capabilityId,
-						convertible: false,
-					}))
-			: [];
-		const workerEntries = inspectLegacyAuthorityEnv(
-			process.env[LEGACY_WORKER_CAPABILITIES_ENV],
-			"worker-env",
-		);
-		const workerWarnings = legacyWorkerEntriesMatchLaunch(workerEntries) ? [] : workerEntries;
-		const history = buildLegacyMigrationReport({ env: {}, branch });
-		const signature = JSON.stringify({
-			parent: parentEntries.map((entry) => [entry.kind, entry.capabilityId ?? entry.token]),
-			option: optionEntries.map((entry) => entry.capabilityId),
-			worker: workerWarnings.map((entry) => [entry.kind, entry.capabilityId ?? entry.token]),
-			overrides: history.historicalOverrides.length,
-			unlocks: history.historicalSkillUnlocks.length,
-		});
-		if (signature === lastLegacyWarningSignature) return;
-		lastLegacyWarningSignature = signature;
-		if (parentEntries.length > 0) {
-			warnPolicy(
-				`Legacy ${ALLOW_CAPABILITIES_ENV} entries are deprecated and ignored as authority (${legacyEntryLabels(parentEntries)}). Review /permissions migration and convert only exact reviewed entries with /permissions convert parent-env <capability> <rule:ID>; wildcard "*" is never auto-converted.`,
-			);
-		}
-		if (optionEntries.length > 0) {
-			warnPolicy(
-				`Legacy allowedCapabilities option entries are deprecated and ignored as authority (${legacyEntryLabels(optionEntries)}). Use /permissions migration and reviewed exact rules; no wildcard or automatic conversion is accepted.`,
-			);
-		}
-		if (workerWarnings.length > 0) {
-			warnPolicy(
-				`Legacy ${LEGACY_WORKER_CAPABILITIES_ENV} entries are deprecated and ignored as authority (${legacyEntryLabels(workerWarnings)}). Worker capabilities are requests only: approve an explicit WorkerGrant prompt in the parent or review /permissions migration; wildcard "*" is never auto-converted.`,
-			);
-		}
-		if (
-			history.historicalOverrides.length > 0 ||
-			history.historicalSkillUnlocks.length > 0
-		) {
-			warnPolicy(
-				`Legacy override and skill-unlock entries found in session history (${history.historicalOverrides.length} override, ${history.historicalSkillUnlocks.length} skill unlock) are audit evidence only and grant no authority. Review /permissions migration; explicit user activation is /gate override <reason> or /skill:<name>.`,
-			);
-		}
-	};
-
 	const rebuildSessionCapabilities = (): void => {
 		sessionCapabilities.clear();
 		for (const rule of sessionRules) {
@@ -3344,7 +3430,6 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			branch = [];
 		}
 		workflows.reconstruct(branch);
-		warnLegacyInputs(branch);
 		if (actor === "parent") {
 			let restored: ExecutionModeState | undefined;
 			for (let index = branch.length - 1; index >= 0; index -= 1) {
@@ -4256,133 +4341,6 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			...(snapshot?.warnings ?? []),
 			...failures.map((failure) => `${failure.ruleId}: ${failure.remedy}`),
 		];
-		if ((action === "migration" || action === "migrate") && parts.length === 1) {
-			const branch = ctx.sessionManager?.getBranch?.() ?? [];
-			return formatLegacyMigrationReport(
-				buildLegacyMigrationReport({
-					env: process.env,
-					branch,
-					...(options.getAllowCapabilitiesEnv ? { getAllowCapabilitiesEnv: options.getAllowCapabilitiesEnv } : {}),
-				}),
-			);
-		}
-		if (action === "convert" && parts.length === 4) {
-			const source = parts[1]!;
-			const capability = parts[2]!;
-			const ruleId = parts[3]!;
-			if (source === "worker-env") {
-				return redactSecrets(
-					"Legacy worker-env entries cannot be auto-converted. Worker capabilities are requests only: approve an explicit WorkerGrant prompt in the parent or launch with reviewed exact scope. No authority changed.",
-				);
-			}
-			if (source !== "parent-env") {
-				return "Usage: /permissions convert parent-env <exact-capability> <rule:ID>. No authority changed.";
-			}
-			if (!isCanonicalExactId(capability) || !registry.getCapability(capability)) {
-				return redactSecrets(
-					`Legacy entry "${legacyTokenLabel(capability)}" is not an exact registered capability; wildcard "*" and regex/glob entries are never auto-converted. No authority changed.`,
-				);
-			}
-			const rawParent = options.getAllowCapabilitiesEnv?.() ?? process.env[ALLOW_CAPABILITIES_ENV];
-			const parentEntries = inspectLegacyAuthorityEnv(rawParent, "parent-env");
-			if (!parentEntries.some((entry) => entry.kind === "exact" && entry.capabilityId === capability)) {
-				return redactSecrets(
-					`${ALLOW_CAPABILITIES_ENV} does not contain the exact capability "${capability}"; only exact reviewed entries can be converted and wildcard "*" is never auto-converted. No authority changed.`,
-				);
-			}
-			if (!isCanonicalExactId(ruleId)) {
-				return "Conversion requires a canonical exact rule:ID; no authority changed.";
-			}
-			if (failures.length > 0) {
-				return `Repair the malformed/unreadable policy file before convert: ${failures[0]!.remedy}`;
-			}
-			if ([...(snapshot?.rules ?? []), ...sessionRules].some((rule) => rule.id === ruleId)) {
-				return `Rule ${ruleId} already exists; choose a unique exact rule ID. No authority changed.`;
-			}
-			if (!ctx.hasUI || typeof ctx.ui?.confirm !== "function") {
-				return "Conversion requires interactive user confirmation; no authority changed.";
-			}
-			let file: string;
-			try {
-				file = policyFileForScope("session");
-			} catch (error) {
-				return `${error instanceof Error ? error.message : String(error)} No authority changed.`;
-			}
-			const repoScope = primaryRepoContext?.id ?? repoId;
-			const convertGeneration = reconstructionGeneration;
-			const convertSessionId = sessionId;
-			const confirmed = await ctx.ui.confirm(
-				"Convert legacy capability to reviewed session rule",
-				`Convert legacy ${ALLOW_CAPABILITIES_ENV} exact entry "${capability}" into exact session/repo-scoped rule ${ruleId}? Scope: capability=${capability} repo=${repoScope} scope=session duration=session in ${file}. Legacy environment remains ignored and wildcard "*" is never converted.`,
-			);
-			if (!confirmed) return `Conversion cancelled for ${capability}; no authority changed.`;
-			if (convertGeneration !== reconstructionGeneration || convertSessionId !== sessionId) {
-				return "The session changed while conversion confirmation was pending; no authority changed. Review and run convert again.";
-			}
-			let currentFile: string;
-			try {
-				currentFile = policyFileForScope("session");
-			} catch (error) {
-				return `${error instanceof Error ? error.message : String(error)} No authority changed.`;
-			}
-			if (currentFile !== file) return "The policy target changed while conversion confirmation was pending; no authority changed.";
-			reloadPolicy();
-			const currentFailures = [
-				...(policyLoader?.snapshot.failures ?? []),
-				...(policyResolutionFailure ? [policyResolutionFailure] : []),
-			];
-			if (currentFailures.length > 0) {
-				return `Policy became malformed or unreadable while confirmation was pending: ${currentFailures[0]!.remedy} No authority changed.`;
-			}
-			if (policyLoader?.snapshot.rules.some((rule) => rule.id === ruleId)) {
-				return `Rule ${ruleId} already exists; choose a unique exact rule ID. No authority changed.`;
-			}
-			const convertedRule = {
-				id: ruleId,
-				effect: "allow" as const,
-				duration: "session" as const,
-				capabilityId: capability as Capability,
-				repoId: repoScope,
-				createdBy: "user" as const,
-			};
-			try {
-				await updatePolicyFileAtomic(file, (current): PolicyFileDocument => {
-					if (current.rules.some((rule) => isRecord(rule) && rule.id === ruleId)) {
-						throw new Error(`Rule ${ruleId} already exists`);
-					}
-					return { version: 1, rules: [...current.rules, convertedRule] };
-				});
-			} catch (error) {
-				return `Conversion failed: ${redactSecrets(error instanceof Error ? error.message : String(error))}; no authority changed.`;
-			}
-			reloadPolicy();
-			const stored = policyLoader?.snapshot.rules.some(
-				(rule) =>
-					rule.id === ruleId &&
-					rule.effect === "allow" &&
-					rule.scope === "session" &&
-					rule.duration === "session" &&
-					rule.capabilityId === capability &&
-					rule.repoId === repoScope,
-			);
-			if (!stored) throw new Error(`The converted rule ${ruleId} did not reload; capability execution remains closed for that scope. Repair ${file}.`);
-			options.emitDelta?.({
-				kind: "permission",
-				deltaId: `permission:${ruleId}:converted`,
-				payload: {
-					ruleId,
-					scope: "session",
-					duration: "session",
-					capabilityId: capability,
-					repoId: repoScope,
-					state: "converted",
-					legacySource: "parent-env",
-				},
-			});
-			return redactSecrets(
-				`Converted legacy ${ALLOW_CAPABILITIES_ENV} exact entry "${capability}" into reviewed session/repo-scoped rule ${ruleId} in ${file}. Legacy environment remains ignored and wildcard "*" was not converted.`,
-			);
-		}
 		if (action === "list" && parts.length === 1) {
 			const rules = [...(snapshot?.rules ?? []), ...sessionRules];
 			return redactSecrets([
@@ -4601,7 +4559,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			options.emitDelta?.({ kind: "permission", deltaId: nextPermissionTransitionDeltaId(id, "reset"), payload: { ruleId: id, scope, state: "reset" } });
 			return redactSecrets(`Reset only ${scope} rule ${id} after confirmation. Higher-scope and other exact denies were not removed.\n${intersectionLabel()}`);
 		}
-		return "Usage: /permissions list | explain [tool] [operation] [integration] | restrict <global|session|repo> <rule:ID> <capability|tool|integration|repo> <exact-ID> | reset <global|session|repo> <rule:ID> | migration | convert parent-env <exact-capability> <rule:ID>.";
+		return "Usage: /permissions list | explain [tool] [operation] [integration] | restrict <global|session|repo> <rule:ID> <capability|tool|integration|repo> <exact-ID> | reset <global|session|repo> <rule:ID>.";
 	};
 
 	const READ_ONLY_WORKER_ROLES = new Set([

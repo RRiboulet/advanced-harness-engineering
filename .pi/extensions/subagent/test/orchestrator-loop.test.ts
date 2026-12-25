@@ -23,7 +23,6 @@ import { gateConfigPath } from "../../orchestrator/config.ts";
 import {
 	GATE_LOOP_ENTRY_TYPE,
 	GATE_OVERRIDE_ENTRY_TYPE,
-	GATE_OVERRIDE_TOOL,
 	type LoopVerdict,
 } from "../../orchestrator/gate.ts";
 import { ORCHESTRATION_EVENTS } from "../../orchestrator/events.ts";
@@ -258,7 +257,7 @@ test("with block.loops the third identical call is blocked, recorded and named w
 
 		const blocked = await runCall(host, "edit", { path: "src/a.ts", oldText: "a", newText: "b" });
 		assert.equal(blocked?.block, true, "the third identical call is blocked");
-		assert.match(blocked?.reason ?? "", /orchestrator_override/);
+		assert.match(blocked?.reason ?? "", /\/gate override/);
 		assert.match(blocked?.reason ?? "", /src\/a\.ts/);
 		assert.equal(blocked?.terminate, undefined, "a block never terminates the run");
 

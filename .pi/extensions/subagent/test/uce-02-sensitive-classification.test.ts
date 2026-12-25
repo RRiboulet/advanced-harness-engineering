@@ -276,6 +276,112 @@ test("UCE-02 ordinary calls do not prompt while shell classes, credential reads,
 	}
 });
 
+test("UCE-02 credential environment dump classification includes env, export -p, set, and compgen -e without flagging assignments or interpreters", async () => {
+	const cwd = await tempDir("uce-02-env-dumps-");
+	try {
+		await withEnv({ PI_CODING_AGENT_DIR: path.join(cwd, "agent") }, async () => {
+			const policy = createPolicySession({ actor: "parent" });
+			reconstructPolicy(policy, cwd);
+			const prompts: string[] = [];
+			const deny = selectContext("Deny", prompts);
+			for (const command of [
+				"printenv",
+				"printenv > /tmp/out",
+				"printenv>/tmp/out",
+				"printenv >&2",
+				"printenv>&2",
+				"printenv OPENAI_API_KEY > /tmp/out",
+				"printenv OPENAI_API_KEY>/tmp/out",
+				"printenv OPENAI_API_KEY >&2",
+				"printenv OPENAI_API_KEY>&2",
+				"env",
+				"command env",
+				"sudo env",
+				"FOO=1 env",
+				"env > /tmp/out",
+				"env>/tmp/out",
+				"env &>/tmp/out",
+				"env >& /tmp/out",
+				"eval env",
+				"export -p",
+				"export -p > /tmp/out",
+				"export -p>/tmp/out",
+				"export -p >&2",
+				"export -p>&2",
+				"set",
+				"set > /tmp/out",
+				"set>/tmp/out",
+				"set >&2",
+				"set>&2",
+				"compgen -e",
+				"compgen -e OPEN",
+				"compgen -e > /tmp/out",
+				"compgen -e>/tmp/out",
+				"compgen -e >&2",
+				"compgen -e>&2",
+				"printenv > /tmp/out # comment",
+				"printenv>/tmp/out #x",
+				"set > /tmp/out #x",
+				"env > /tmp/out #x",
+				"command printenv > /tmp/out #x",
+				"printenv <<< x > /tmp/out",
+				"set <<< x > /tmp/out",
+				"env <<< x > /tmp/out",
+				"printenv <<<x > /tmp/out",
+				"printenv > >(tee /tmp/out)",
+				"set > >(tee /tmp/out)",
+				"env > >(tee /tmp/out)",
+				"printenv {fd}>/tmp/out",
+				"set {fd}>/tmp/out",
+				"env {fd}>/tmp/out",
+				"printenv {fd}>/dev/null > /tmp/out",
+			]) {
+				const before = prompts.length;
+				const result = await policy.evaluateCapabilities(
+					{ toolName: "bash", toolCallId: `call:dump:${command}`, input: { command } },
+					deny,
+				);
+				assert.ok(blocked(result), command);
+				assert.equal(prompts.length, before + 1, command);
+				const decision = policy.getAuthorizationDecisions().at(-1);
+				assert.ok(
+					decision?.classifications.some(
+						(classification) =>
+							classification.capabilities.includes("credential-store:read") &&
+							classification.class === "sensitive",
+					),
+					command,
+				);
+			}
+			for (const command of [
+				"printenv PATH > /tmp/out",
+				"printenv PATH>/tmp/out",
+				"printenv PATH#suffix > /tmp/out",
+				"env FOO=1 git status",
+				"env FOO=1 git status > /tmp/out",
+				"export FOO=bar",
+				"export FOO=bar > /tmp/out",
+				"export FOO=bar>/tmp/out",
+				"set -e",
+				"set -e > /tmp/out",
+				"set -o pipefail > /tmp/out",
+				"python3 -c 'print(open(\".env\").read())'",
+				"node -e 'console.log(process.env.GH_TOKEN)'",
+			]) {
+				const before = prompts.length;
+				const result = await policy.evaluateCapabilities(
+					{ toolName: "bash", toolCallId: `call:not-dump:${command}`, input: { command } },
+					deny,
+				);
+				assert.equal(result, undefined, command);
+				assert.equal(prompts.length, before, command);
+			}
+		});
+	} finally {
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("UCE-02 host-integrity denials win over allows, approvals, wildcard env, and override", async () => {
 	const registry = createCapabilityRegistry();
 	registry.registerRepo({ id: "repo:uce-02", activation: "Select repo:uce-02." });

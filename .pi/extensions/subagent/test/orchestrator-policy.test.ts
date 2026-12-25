@@ -4,11 +4,9 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
-import { GATE_OVERRIDE_TOOL } from "../../orchestrator/gate.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
 import {
 	DEFAULT_USER_ONLY_SKILLS,
-	POLICY_SKILL_UNLOCK_ENTRY_TYPE,
 	POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
 	buildCapabilityPromptTitle,
 	createPolicySession,
@@ -19,6 +17,8 @@ import {
 	parseUserSkillSlashCommand,
 } from "../../orchestrator/policy.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
+
+const LEGACY_SKILL_UNLOCK_ENTRY_TYPE = "orchestrator-policy-skill-unlock";
 import { withEnv } from "./helpers.ts";
 
 async function withIsolatedPolicyEnv<T>(
@@ -237,7 +237,7 @@ test("R6/AC6: blocks direct and nested codemode reads/searches until explicit us
 		assert.equal(data.state, "active");
 		assert.equal(data.activatedBy, "user");
 		assert.match(String(data.workflowId), /^workflow:/);
-		assert.equal(host.appended.some((entry) => entry.customType === POLICY_SKILL_UNLOCK_ENTRY_TYPE), false);
+		assert.equal(host.appended.some((entry) => entry.customType === LEGACY_SKILL_UNLOCK_ENTRY_TYPE), false);
 		assert.equal(
 			await host.fire("tool_call", {
 				toolName: "read",
@@ -274,7 +274,7 @@ test("R6/AC6: workflow state relocks on reconstruction and legacy history requir
 		branch.push({
 			type: "custom",
 			id: "u-1",
-			customType: POLICY_SKILL_UNLOCK_ENTRY_TYPE,
+			customType: LEGACY_SKILL_UNLOCK_ENTRY_TYPE,
 			data: { skill: "implement", at: Date.now() },
 		});
 		await host.fire("session_start", {});
@@ -343,9 +343,9 @@ test("R7/AC7: hard-blocks world-writable socket chmod despite UI, PI_ALLOW_CAPAB
 		assert.match(blocked?.reason ?? "", /sg docker -c/);
 		assert.equal(selectCalls, 0, "hard-blocked invariant must not prompt UI");
 
-		// Keep the legacy override entry point for soft workflow gates, but it is
-		// not authority over host-integrity or central authorization decisions.
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "deliberate host diagnostic" });
+		// An explicit user soft-workflow override is not authority over
+		// host-integrity or central authorization decisions.
+		await host.fire("input", { text: "/gate override deliberate host diagnostic", source: "interactive" });
 		const overrideBlocked = (await host.fire("tool_call", {
 			toolName: "bash",
 			input: { command: "chmod 666 /var/run/docker.sock" },
@@ -726,44 +726,132 @@ test("R6 adversarial: locked skill path normalization, grep/find globs, skills r
 	assert.equal(detectLockedSkillAccess("grep", { path: "../repo-dir", pattern: "foo", glob: "*implement*.ts" }, arenaLocked, unlocked, "/home/example/work/repo-dir"), null);
 });
 
-test("R8/AC8 adversarial: legacy environment and allowedCapabilities cannot bypass central UI authorization", async () => {
-	let selectCalls = 0;
-	const uiCtx = {
-		hasUI: true,
-		ui: {
-			select: async () => {
-				selectCalls += 1;
-				return "Deny";
+test("R4: bash reader commands targeting skills root or ancestors hit locked skills", async () => {
+	const locked = new Set<string>(DEFAULT_USER_ONLY_SKILLS);
+	const unlocked = new Set<string>();
+
+	for (const command of [
+		"grep -r secret skills",
+		"grep -r secret .",
+		"rg secret .",
+		"rg secret",
+		"ag secret skills",
+		"ack secret ..",
+		"find . -name permissions.json",
+		"fd secret skills",
+		"ls skills",
+		"ls",
+		"cat skills",
+		"cat",
+		"head -n 5 ..",
+		"tail -n 5 skills",
+	]) {
+		assert.ok(detectLockedSkillAccess("bash", { command }, locked, unlocked), `expected block for: ${command}`);
+	}
+
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "cat skills/to-spec/SKILL.md" }, locked, unlocked),
+		"to-spec",
+	);
+	assert.ok(detectLockedSkillAccess("grep", { path: "skills", pattern: "secret" }, locked, unlocked));
+	assert.equal(detectLockedSkillAccess("bash", { command: "npm test" }, locked, unlocked), null);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "cat /absolute/path/auth.json" }, locked, unlocked),
+		null,
+	);
+
+	for (const command of [
+		"grep -r secret src",
+		"rg secret src",
+		"ag secret src",
+		"ack secret src",
+		"find src -name '*.ts'",
+		"fd secret src",
+		"ls src",
+		"cat README.md",
+		"head -n 5 README.md",
+		"tail -n 5 README.md",
+	]) {
+		assert.equal(
+			detectLockedSkillAccess("bash", { command }, locked, unlocked),
+			null,
+			`expected allow for: ${command}`,
+		);
+	}
+
+	// Non-goal: interpreters naming a locked skill only inside a quoted string
+	assert.equal(
+		detectLockedSkillAccess(
+			"bash",
+			{ command: `python -c 'print(open("skills/to-spec/SKILL.md").read())'` },
+			locked,
+			unlocked,
+		),
+		null,
+	);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: `node -e 'console.log("skills/to-spec/SKILL.md")'` }, locked, unlocked),
+		null,
+	);
+	// Embedded skill paths inside non-path tokens of non-readers are not hits
+	assert.equal(
+		detectLockedSkillAccess(
+			"bash",
+			{ command: `python3 -c 'print(open("./skills/arena/SKILL.md").read())'` },
+			locked,
+			unlocked,
+		),
+		null,
+	);
+	assert.equal(
+		detectLockedSkillAccess(
+			"bash",
+			{ command: `node -e 'require("fs").readFileSync("./skills/arena/SKILL.md")'` },
+			locked,
+			unlocked,
+		),
+		null,
+	);
+});
+
+test("R4 production host hook blocks bash skills search and allows npm test", async () => {
+	await withIsolatedPolicyEnv({}, async (cwd) => {
+		const host = await startParentHost(cwd, { hasUI: false });
+		const blocked = (await host.fire("tool_call", {
+			toolName: "bash",
+			input: { command: "grep -r secret skills" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(blocked?.block, true);
+		assert.match(blocked?.reason ?? "", /user-only/i);
+		assert.equal(
+			await host.fire("tool_call", { toolName: "bash", input: { command: "npm test" } }),
+			undefined,
+		);
+	});
+});
+
+test("R8/AC8 adversarial: legacy environment inputs cannot bypass central UI authorization", async () => {
+	await withEnv({ PI_ALLOW_CAPABILITIES: "*", PI_SUBAGENT_CAPABILITIES: "git:push" }, async () => {
+		let selectCalls = 0;
+		const uiCtx = {
+			hasUI: true,
+			ui: {
+				select: async () => {
+					selectCalls += 1;
+					return "Deny";
+				},
 			},
-		},
-	} as unknown as Parameters<ReturnType<typeof createPolicySession>["evaluateCapabilities"]>[1];
+		} as unknown as Parameters<ReturnType<typeof createPolicySession>["evaluateCapabilities"]>[1];
 
-	// Legacy compatibility inputs remain accepted by the adapter, but neither an
-	// exact environment entry nor a caller-supplied capability set is a grant.
-	const allowedSession = createPolicySession({
-		allowedCapabilities: new Set(["git:push"]),
-		getAllowCapabilitiesEnv: () => "git:push",
+		const session = createPolicySession({});
+		const legacyDenied = await session.evaluateCapabilities(
+			{ toolName: "bash", input: { command: "git push origin dev" } },
+			uiCtx,
+		);
+		assert.equal(legacyDenied?.block, true);
+		assert.match(legacyDenied?.reason ?? "", /approval-denied/);
+		assert.equal(selectCalls, 1, "legacy environment must not replace central authorization");
 	});
-	const legacyAllowed = await allowedSession.evaluateCapabilities(
-		{ toolName: "bash", input: { command: "git push origin dev" } },
-		uiCtx,
-	);
-	assert.equal(legacyAllowed?.block, true);
-	assert.match(legacyAllowed?.reason ?? "", /git:push/);
-	assert.match(legacyAllowed?.reason ?? "", /approval-denied/);
-	assert.equal(selectCalls, 1, "legacy inputs must not suppress the explicit user prompt");
-
-	const deniedSession = createPolicySession({
-		allowedCapabilities: new Set(),
-		getAllowCapabilitiesEnv: () => "git:push",
-	});
-	const legacyDenied = await deniedSession.evaluateCapabilities(
-		{ toolName: "bash", input: { command: "git push origin dev" } },
-		uiCtx,
-	);
-	assert.equal(legacyDenied?.block, true);
-	assert.match(legacyDenied?.reason ?? "", /approval-denied/);
-	assert.equal(selectCalls, 2, "an empty legacy set must not replace central authorization");
 });
 
 test("buildCapabilityPromptTitle collapses huge multi-line commands and stays <= 4 lines", () => {

@@ -76,7 +76,6 @@ import {
 } from "../../orchestrator/delegation.ts";
 import { DEFAULT_GATE_CONFIG, readGateConfig } from "../../orchestrator/config.ts";
 import { ORCHESTRATION_EVENTS } from "../../orchestrator/events.ts";
-import { GATE_OVERRIDE_TOOL } from "../../orchestrator/gate.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
 import { CONTEXT_DELTA_MESSAGE_TYPE, type ContextDelta } from "../../orchestrator/context-delta.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
@@ -2284,10 +2283,10 @@ test("Fix 4: recordSteer tracks resumeOf lineage and rejects unknown run IDs", a
 	});
 });
 
-test("Fix 5a: trusted project without .pi/orchestrator.json registers orchestrator_override and clears overridden commit or settle gate until new edit", async () => {
+test("Fix 5a: trusted project without .pi/orchestrator.json keeps explicit /gate override behavior without a model override tool", async () => {
 	await withTempDir(async (cwd) => {
 		const host = await startOrchestrator(cwd, { trusted: true });
-		assert.equal(host.tools.has(GATE_OVERRIDE_TOOL), true);
+		assert.equal(host.tools.has("orchestrator_override"), false);
 
 		await runPrompt(host, "Implement fix");
 		await host.fire("tool_call", { toolName: "read", input: { path: "src/a.ts" } });
@@ -2405,9 +2404,9 @@ test("Fix 5c: untrusted project with .pi/orchestrator.json and no pending gate d
 			JSON.stringify({ version: 1, block: { openTodos: true, loops: true } }),
 		);
 		const host = await startOrchestrator(cwd, { trusted: false });
-		assert.equal(host.tools.has(GATE_OVERRIDE_TOOL), false);
+		assert.equal(host.tools.has("orchestrator_override"), false);
 		await runPrompt(host, "Hello");
-		assert.equal(host.tools.has(GATE_OVERRIDE_TOOL), false);
+		assert.equal(host.tools.has("orchestrator_override"), false);
 	});
 });
 
@@ -3487,7 +3486,7 @@ test("Worklog T04: recordMainModelReview keeps small low-risk diffs working and 
 	);
 	assert.equal(filesRes.ok, false);
 	assert.match(filesRes.error ?? "", /reviewer/i);
-	assert.match(filesRes.error ?? "", /orchestrator_override/);
+	assert.match(filesRes.error ?? "", /\/gate override/);
 	assert.equal(tooManyFiles.reviewVerified, false);
 
 	// 3. Exceeding selfReviewMaxLines (> 150) is rejected
@@ -3502,7 +3501,7 @@ test("Worklog T04: recordMainModelReview keeps small low-risk diffs working and 
 	);
 	assert.equal(linesRes.ok, false);
 	assert.match(linesRes.error ?? "", /reviewer/i);
-	assert.match(linesRes.error ?? "", /orchestrator_override/);
+	assert.match(linesRes.error ?? "", /\/gate override/);
 	assert.equal(tooManyLines.reviewVerified, false);
 
 	// 4. Matching selfReviewBlockedPatterns is rejected
@@ -3527,7 +3526,7 @@ test("Worklog T04: recordMainModelReview keeps small low-risk diffs working and 
 		);
 		assert.equal(res.ok, false, `Expected ${blockedPath} to be rejected for self-review`);
 		assert.match(res.error ?? "", /security-reviewer/i);
-		assert.match(res.error ?? "", /orchestrator_override/);
+		assert.match(res.error ?? "", /\/gate override/);
 		assert.equal(blockedState.reviewVerified, false);
 	}
 
@@ -3544,7 +3543,7 @@ test("Worklog T04: recordMainModelReview keeps small low-risk diffs working and 
 	);
 	assert.equal(secRes.ok, false);
 	assert.match(secRes.error ?? "", /security-reviewer/i);
-	assert.match(secRes.error ?? "", /orchestrator_override/);
+	assert.match(secRes.error ?? "", /\/gate override/);
 	assert.equal(securityState.reviewVerified, false);
 });
 
@@ -5444,7 +5443,7 @@ test("PR #22 Ticket 03: evaluateCompletionGate avoids contradictory subagent pro
 	assert.deepEqual(largeReviewGate.disabledRoles, ["reviewer"]);
 	assert.doesNotMatch(largeReviewGate.reason, /subagent\(\{\s*role:\s*"reviewer"/);
 	assert.match(largeReviewGate.reason, /\/delegation enable reviewer/);
-	assert.match(largeReviewGate.reason, /orchestrator_override/);
+	assert.match(largeReviewGate.reason, /\/gate override/);
 
 	// 4. security-reviewer disabled with security-sensitive diff -> blockedByDisabledRoles: true
 	const secDisabledCfg: DelegationConfig = {
@@ -5466,7 +5465,7 @@ test("PR #22 Ticket 03: evaluateCompletionGate avoids contradictory subagent pro
 	assert.deepEqual(secGate.disabledRoles, ["security-reviewer"]);
 	assert.doesNotMatch(secGate.reason, /subagent\(\{\s*role:\s*"security-reviewer"/);
 	assert.match(secGate.reason, /\/delegation enable security-reviewer/);
-	assert.match(secGate.reason, /orchestrator_override/);
+	assert.match(secGate.reason, /\/gate override/);
 });
 
 test("PR #22 Ticket 03: formatDelegationSection and formatTurnDirective avoid contradictory prompts when gate-critical roles are disabled", () => {
@@ -6281,7 +6280,7 @@ test("PR #22 Ticket 05 (RB-9d & RB-10): disabled reviewer/security-reviewer prom
 	assert.equal(reviewState.turnMode, "review");
 	const reviewDirective = formatTurnDirective(reviewState, reviewerDisabledCfg);
 	assert.match(reviewDirective, /use `orchestrator_record_review` within self-review limits/);
-	assert.match(reviewDirective, /role "reviewer" is disabled \(re-enable with \/delegation enable reviewer or use orchestrator_override\)/);
+	assert.match(reviewDirective, /role "reviewer" is disabled \(re-enable with \/delegation enable reviewer/);
 
 	// Disabled security-reviewer: formatDelegationSection
 	const secDisabledCfg: DelegationConfig = {
