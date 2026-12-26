@@ -1,0 +1,12 @@
+{
+  "defaultThinkingLevel": "high",
+  "defaultTools": [
+    "+codemode"
+  ],
+  "codemode": {
+    "mode": "on"
+  },
+  "notices": {
+    "cacheMisses": true
+  }
+}

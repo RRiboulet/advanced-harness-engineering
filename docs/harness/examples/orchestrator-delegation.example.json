@@ -1,0 +1,29 @@
+{
+  "mode": "warn",
+  "roles": {
+    "explore": {
+      "thinking": "medium",
+      "tools": ["read", "grep", "find", "ls", "bash"]
+    },
+    "research": {
+      "thinking": "low",
+      "tools": ["read", "grep", "find", "ls", "bash"]
+    },
+    "oracle": {
+      "thinking": "high",
+      "tools": ["read", "grep", "find", "ls", "bash"],
+      "enabled": true
+    },
+    "coder": {
+      "thinking": "high"
+    },
+    "reviewer": {
+      "thinking": "high",
+      "tools": ["read", "grep", "find", "ls", "bash"]
+    },
+    "security-reviewer": {
+      "thinking": "medium",
+      "tools": ["read", "grep", "find", "ls", "bash"]
+    }
+  }
+}
