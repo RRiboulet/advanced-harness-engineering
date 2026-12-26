@@ -2,6 +2,7 @@
 // crash-recovery tests. Parent tests talk to it over the Node IPC channel.
 // The child boots the real `todos.ts` extension factory against the temporary
 // PI_TODO_PATH the parent supplies.
+import { writeSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import todosExtension, { __test__ } from "../../todos.ts";
@@ -16,7 +17,11 @@ interface ChildConfig {
 	fakeDirIdentity?: { paths: string[]; dev: string; ino: string };
 	failChmod?: boolean;
 	beforeRenameBlock?: boolean;
+	blockModeLookup?: boolean;
 	failBeforeStaleUnlink?: boolean;
+	startupBarrier?: boolean;
+	exitBeforeReady?: number | { code?: number; stderr?: string };
+	neverReady?: boolean;
 }
 
 interface WireMessage {
@@ -144,6 +149,13 @@ if (config.beforeRenameBlock) {
 	});
 }
 
+if (config.blockModeLookup) {
+	__test__.setBeforeReplacementModeLookup(async (filePath) => {
+		const blockId = `mode-${++blockSeq}`;
+		await block(blockId, { type: "beforeModeLookup", filePath });
+	});
+}
+
 if (config.failBeforeStaleUnlink) {
 	__test__.setBeforeStaleUnlink(() => {
 		throw new Error("injected stale reclaim failure");
@@ -212,4 +224,31 @@ process.on("message", (raw: WireMessage) => {
 	}
 });
 
-send({ type: "ready" });
+if (config.exitBeforeReady !== undefined) {
+	const exit = typeof config.exitBeforeReady === "number" ? { code: config.exitBeforeReady } : config.exitBeforeReady;
+	writeSync(2, exit.stderr ?? "injected child exit before ready\n");
+	process.exit(exit.code ?? 7);
+}
+if (config.startupBarrier) {
+	await block("startup-barrier", { type: "startupBarrier" });
+}
+if (config.neverReady) {
+	writeSync(2, "injected never-ready child\n");
+	send({ type: "neverReady" });
+	setInterval(() => undefined, 1000);
+} else {
+	let netns: string | null = null;
+	if (process.platform === "linux") {
+		netns = await fs.readlink("/proc/self/ns/net").catch(() => null);
+	}
+	let dirDev: string | null = null;
+	let dirIno: string | null = null;
+	try {
+		const dirStats = await fs.stat(todosDir, { bigint: true });
+		dirDev = dirStats.dev.toString();
+		dirIno = dirStats.ino.toString();
+	} catch {
+		// Leave absent when the fixture directory cannot be stated.
+	}
+	send({ type: "ready", netns, dirDev, dirIno });
+}

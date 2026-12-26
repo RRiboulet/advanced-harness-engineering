@@ -562,6 +562,134 @@ fi
 	fail "unresolvable instruction symlink changed the decoy"
 ok "instruction symlink loops and unresolvable chains fail without replacing files"
 
+# --- invalid instruction ancestors --------------------------------------------
+# Existing ancestors must be validated physically before any missing-target
+# shortcut. These fixtures live under the suite's throwaway HOME.
+printf 'keep unrelated\n' >"$HOME/unrelated.txt"
+ln -s b "$HOME/a"
+ln -s a "$HOME/b"
+loop_snapshot="$(find "$HOME" -mindepth 1 | LC_ALL=C sort)"
+for ancestor_mode in dry-run uninstall both install; do
+	case "$ancestor_mode" in
+		dry-run) ancestor_args=(--instructions-only "$HOME/a/AGENTS.md" --dry-run) ;;
+		uninstall) ancestor_args=(--instructions-only "$HOME/a/AGENTS.md" --uninstall) ;;
+		both) ancestor_args=(--instructions-only "$HOME/a/AGENTS.md" --uninstall --dry-run) ;;
+		install) ancestor_args=(--instructions-only "$HOME/a/AGENTS.md") ;;
+	esac
+	if out="$("$INSTALL" "${ancestor_args[@]}" 2>&1)"; then
+		fail "intermediate symlink loop was accepted in $ancestor_mode mode"
+	fi
+	[ -n "$out" ] || fail "intermediate symlink loop in $ancestor_mode mode gave no diagnostic"
+done
+[ "$(find "$HOME" -mindepth 1 | LC_ALL=C sort)" = "$loop_snapshot" ] ||
+	fail "intermediate symlink loop failure changed the filesystem"
+[ -L "$HOME/a" ] && [ "$(readlink "$HOME/a")" = "b" ] &&
+	[ -L "$HOME/b" ] && [ "$(readlink "$HOME/b")" = "a" ] ||
+	fail "intermediate symlink loop failure changed a link"
+ok "intermediate symlink loops fail with diagnostics in every mode without writes"
+
+rm -f "$HOME/a" "$HOME/b"
+printf 'regular intermediate\n' >"$HOME/regular"
+regular_snapshot="$(find "$HOME" -mindepth 1 | LC_ALL=C sort)"
+for ancestor_mode in dry-run uninstall both install; do
+	case "$ancestor_mode" in
+		dry-run) ancestor_args=(--instructions-only "$HOME/regular/AGENTS.md" --dry-run) ;;
+		uninstall) ancestor_args=(--instructions-only "$HOME/regular/AGENTS.md" --uninstall) ;;
+		both) ancestor_args=(--instructions-only "$HOME/regular/AGENTS.md" --uninstall --dry-run) ;;
+		install) ancestor_args=(--instructions-only "$HOME/regular/AGENTS.md") ;;
+	esac
+	if out="$("$INSTALL" "${ancestor_args[@]}" 2>&1)"; then
+		fail "regular-file intermediate was accepted in $ancestor_mode mode"
+	fi
+	[ -n "$out" ] || fail "regular-file intermediate in $ancestor_mode mode gave no diagnostic"
+done
+[ "$(find "$HOME" -mindepth 1 | LC_ALL=C sort)" = "$regular_snapshot" ] ||
+	fail "regular-file intermediate failure changed the filesystem"
+[ -f "$HOME/regular" ] && [ "$(cat "$HOME/regular")" = "regular intermediate" ] ||
+	fail "regular-file intermediate failure changed the regular file"
+ok "regular-file instruction ancestors fail with diagnostics in every mode without writes"
+rm -f "$HOME/regular" "$HOME/unrelated.txt"
+
+# Genuinely missing parents and leaves remain valid missing-target no-ops in
+# dry-run and uninstall, while a real install still creates the intended file.
+missing_parent_dir="$HOME/missing-ancestor"
+missing_parent="$missing_parent_dir/AGENTS.md"
+if ! out="$("$INSTALL" --instructions-only "$missing_parent" --dry-run 2>&1)"; then
+	fail "dry-run failed for a genuinely missing parent: $out"
+fi
+[ ! -e "$missing_parent_dir" ] && [ ! -L "$missing_parent_dir" ] ||
+	fail "dry-run created a genuinely missing parent"
+quiet "$INSTALL" --instructions-only "$missing_parent" --uninstall ||
+	fail "uninstall failed for a genuinely missing parent"
+[ ! -e "$missing_parent_dir" ] && [ ! -L "$missing_parent_dir" ] ||
+	fail "uninstall created a genuinely missing parent"
+missing_leaf_dir="$HOME/missing-leaf"
+mkdir -p "$missing_leaf_dir"
+missing_leaf="$missing_leaf_dir/AGENTS.md"
+quiet "$INSTALL" --instructions-only "$missing_leaf" --dry-run ||
+	fail "dry-run failed for a genuinely missing leaf"
+quiet "$INSTALL" --instructions-only "$missing_leaf" --uninstall ||
+	fail "uninstall failed for a genuinely missing leaf"
+[ -z "$(ls -A "$missing_leaf_dir")" ] ||
+	fail "dry-run or uninstall wrote for a genuinely missing leaf"
+quiet "$INSTALL" --instructions-only "$missing_parent" ||
+	fail "normal install failed for a genuinely missing parent"
+[ -f "$missing_parent" ] &&
+	grep -qxF '<!-- agent-skills:begin -->' "$missing_parent" &&
+	grep -qxF '<!-- agent-skills:end -->' "$missing_parent" ||
+	fail "normal install did not create the intended file for a missing parent"
+ok "missing instruction parents and leaves stay no-ops in dry-run and uninstall and install normally"
+
+# Components and paths beyond the filesystem limits must fail as invalid
+# traversal, not be mistaken for missing targets by test -e/-L.
+limit_dir="$HOME/path-limits"
+mkdir -p "$limit_dir"
+printf 'keep limit fixture\n' >"$limit_dir/keep.txt"
+long_component="$(printf 'n%.0s' {1..256})"
+for limit_kind in intermediate final missing-final; do
+	case "$limit_kind" in
+		intermediate) limit_path="$limit_dir/$long_component/AGENTS.md" ;;
+		final) limit_path="$limit_dir/$long_component" ;;
+		missing-final) limit_path="$limit_dir/missing/$long_component" ;;
+	esac
+	limit_snapshot="$(find "$limit_dir" -mindepth 1 | LC_ALL=C sort)"
+	for limit_mode in dry-run uninstall both install; do
+		case "$limit_mode" in
+			dry-run) limit_args=(--instructions-only "$limit_path" --dry-run) ;;
+			uninstall) limit_args=(--instructions-only "$limit_path" --uninstall) ;;
+			both) limit_args=(--instructions-only "$limit_path" --uninstall --dry-run) ;;
+			install) limit_args=(--instructions-only "$limit_path") ;;
+		esac
+		if out="$("$INSTALL" "${limit_args[@]}" 2>&1)"; then
+			fail "$limit_kind overlong instruction path was accepted in $limit_mode mode"
+		fi
+		[ -n "$out" ] || fail "$limit_kind overlong instruction path in $limit_mode mode gave no diagnostic"
+	done
+	[ "$(find "$limit_dir" -mindepth 1 | LC_ALL=C sort)" = "$limit_snapshot" ] ||
+		fail "$limit_kind overlong instruction path failure changed the filesystem"
+done
+limit_path_max="$(LC_ALL=C getconf PATH_MAX "$limit_dir" 2>/dev/null || true)"
+case "$limit_path_max" in
+	'' | *[!0-9]*) limit_path_max=4096 ;;
+esac
+limit_segment="$(printf 'p%.0s' {1..32})"
+limit_long_path="$limit_dir/missing"
+while [ "${#limit_long_path}" -lt "$limit_path_max" ]; do
+	limit_long_path="$limit_long_path/$limit_segment"
+done
+limit_long_path="$limit_long_path/AGENTS.md"
+limit_snapshot="$(find "$limit_dir" -mindepth 1 | LC_ALL=C sort)"
+for limit_mode in dry-run uninstall; do
+	if out="$("$INSTALL" --instructions-only "$limit_long_path" "--$limit_mode" 2>&1)"; then
+		fail "overlong instruction path was accepted in $limit_mode mode"
+	fi
+	[ -n "$out" ] || fail "overlong instruction path in $limit_mode mode gave no diagnostic"
+done
+[ "$(find "$limit_dir" -mindepth 1 | LC_ALL=C sort)" = "$limit_snapshot" ] ||
+	fail "overlong instruction path failure changed the filesystem"
+rm -rf "$limit_dir"
+ok "overlong instruction components and paths fail with diagnostics in every mode without writes"
+
 # Trailing slash in a link target requires a directory; it is not decorative.
 trailing_paths="$paths/trailing"
 mkdir -p "$trailing_paths/regular" "$trailing_paths/absent"
@@ -700,6 +828,16 @@ else
 		chmod 700 "$unsearchable/denied"
 		fail "direct instruction path through an unsearchable directory was accepted"
 	fi
+	for traversal_flag in --dry-run --uninstall; do
+		if out="$("$INSTALL" --instructions-only "$unsearchable/denied/../AGENTS.md" "$traversal_flag" 2>&1)"; then
+			chmod 700 "$unsearchable/denied"
+			fail "unsearchable instruction traversal was accepted with $traversal_flag"
+		fi
+		[ -n "$out" ] || {
+			chmod 700 "$unsearchable/denied"
+			fail "unsearchable instruction traversal with $traversal_flag gave no diagnostic"
+		}
+	done
 	chmod 700 "$unsearchable/denied"
 	[ -L "$unsearchable/instructions" ] &&
 		[ "$(readlink "$unsearchable/instructions")" = "denied/../AGENTS.md" ] ||

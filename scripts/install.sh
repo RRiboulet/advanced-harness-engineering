@@ -181,20 +181,116 @@ backup() {
 
 failures=0
 
+# Count bytes the way the filesystem limits do, regardless of the caller locale.
+path_byte_length() {
+	local LC_ALL=C
+	printf '%s\n' "${#1}"
+}
+
+# Filesystem limits for an existing parent directory. Fall back to common POSIX
+# values when getconf cannot report them.
+path_name_max() {
+	local dir="$1" limit=""
+	[ -n "$dir" ] || dir="/"
+	limit="$(LC_ALL=C getconf NAME_MAX "$dir" 2>/dev/null)" || limit=""
+	case "$limit" in
+		'' | *[!0-9]*) limit=255 ;;
+	esac
+	printf '%s\n' "$limit"
+}
+
+path_max_limit() {
+	local dir="$1" limit=""
+	[ -n "$dir" ] || dir="/"
+	limit="$(LC_ALL=C getconf PATH_MAX "$dir" 2>/dev/null)" || limit=""
+	case "$limit" in
+		'' | *[!0-9]*) limit=4096 ;;
+	esac
+	printf '%s\n' "$limit"
+}
+
+# Validate a missing component and the remaining suffix against the existing
+# parent's limits before treating the path as genuinely absent. The OS reports
+# ENAMETOOLONG for these, which test -e/-L would otherwise mistake for absence.
+validate_missing_path() {
+	local original="$1" parent="$2" path="$3" tail="$4" comp="" name_limit path_limit bytes
+	name_limit="$(path_name_max "$parent")"
+	path_limit="$(path_max_limit "$parent")"
+	comp="${path##*/}"
+	bytes="$(path_byte_length "$comp")"
+	[ "$bytes" -le "$name_limit" ] ||
+		die "instruction path component is too long (${bytes} bytes, maximum ${name_limit}) in $original"
+	bytes="$(path_byte_length "$path")"
+	[ "$bytes" -lt "$path_limit" ] ||
+		die "instruction path is too long (${bytes} bytes, maximum $((path_limit - 1))) in $original"
+	while [ -n "$tail" ]; do
+		case "$tail" in
+			*/*)
+				comp="${tail%%/*}"
+				tail="${tail#*/}"
+				;;
+			*)
+				comp="$tail"
+				tail=""
+				;;
+		esac
+		[ -n "$comp" ] || continue
+		case "$comp" in
+			.) continue ;;
+			..)
+				case "$path" in
+					*/*) path="${path%/*}" ;;
+					*) path="" ;;
+				esac
+				continue
+				;;
+		esac
+		bytes="$(path_byte_length "$comp")"
+		[ "$bytes" -le "$name_limit" ] ||
+			die "instruction path component is too long (${bytes} bytes, maximum ${name_limit}) in $original"
+		if [ -n "$path" ]; then
+			path="$path/$comp"
+		else
+			path="/$comp"
+		fi
+		bytes="$(path_byte_length "$path")"
+		[ "$bytes" -lt "$path_limit" ] ||
+			die "instruction path is too long (${bytes} bytes, maximum $((path_limit - 1))) in $original"
+	done
+}
+
 # Follow a symlink chain (including directory symlinks) to the physical file it
 # names. Relative targets resolve from their containing directory and '..' is
 # applied physically, as the filesystem does. A dangling final symlink resolves
-# to its absent referent; loops and unresolvable paths are errors.
+# to its absent referent; loops and unresolvable paths are errors. A genuinely
+# absent component outside a symlink target returns 3 so callers can apply
+# their missing-target policy without bypassing validation of existing ancestors.
 resolve_real_file() {
-	local original="$1" current="" todo comp candidate link guard=0 sep=0 suffix newpath
+	local original="$1" current="" todo="" comp="" candidate="" link="" guard=0 sep=0 target=""
+	local strict=0 stack_count=0 need_dir=0 raw_dir="/" raw_limit=0 raw_bytes=0
+	local -a stack_todo=() stack_strict=()
 	case "$original" in
 		*$'\n'*) die "instruction path contains a newline; refusing" ;;
 	esac
+	# The OS rejects an overlong pathname argument before normalization, so
+	# callers must not later mistake its ENAMETOOLONG for a missing target.
+	case "$original" in /*) raw_dir="/" ;; *) raw_dir="$PWD" ;; esac
+	raw_limit="$(path_max_limit "$raw_dir")"
+	raw_bytes="$(path_byte_length "$original")"
+	[ "$raw_bytes" -lt "$raw_limit" ] ||
+		die "instruction path is too long (${raw_bytes} bytes, maximum $((raw_limit - 1))) in $original"
 	case "$original" in
 		/*) todo="${original#/}" ;;
 		*) todo="${PWD#/}/$original" ;;
 	esac
-	while [ -n "$todo" ]; do
+	while :; do
+		if [ -z "$todo" ]; then
+			[ "$stack_count" -gt 0 ] || break
+			stack_count=$((stack_count - 1))
+			todo="${stack_todo[$stack_count]}"
+			strict="${stack_strict[$stack_count]}"
+			continue
+		fi
 		case "$todo" in
 			*/*)
 				comp="${todo%%/*}"
@@ -229,28 +325,47 @@ resolve_real_file() {
 				*$'\n'*) die "symlink target contains a newline; refusing to resolve $original" ;;
 			esac
 			[ -n "$link" ] || die "cannot resolve $original"
-			suffix=""
 			if [ "$sep" -eq 1 ]; then
+				if [ -n "$todo" ]; then
+					stack_todo[$stack_count]="$todo"
+					stack_strict[$stack_count]="$strict"
+					stack_count=$((stack_count + 1))
+				fi
+				# A slash after the symlink requires its target to be a directory.
 				case "$link" in
-					*/) suffix="$todo" ;;
-					*) suffix="/$todo" ;;
+					*/) target="$link" ;;
+					*) target="$link/" ;;
 				esac
+			else
+				target="$link"
 			fi
-			newpath="$link$suffix"
-			case "$link" in
+			case "$target" in
 				/*)
 					current=""
-					todo="${newpath#/}"
+					todo="${target#/}"
 					;;
 				*)
-					todo="$newpath"
+					todo="$target"
 					;;
 			esac
+			strict=1
 			continue
 		fi
-		if [ "$sep" -eq 1 ]; then
-			[ -d "$candidate" ] || die "cannot resolve $original"
-			[ -x "$candidate" ] || die "cannot resolve $original"
+		need_dir=0
+		if [ "$sep" -eq 1 ] || [ "$stack_count" -gt 0 ]; then need_dir=1; fi
+		if [ -e "$candidate" ]; then
+			if [ "$need_dir" -eq 1 ]; then
+				[ -d "$candidate" ] || die "cannot resolve $original"
+				[ -x "$candidate" ] || die "cannot resolve $original"
+			fi
+		else
+			validate_missing_path "$original" "$current" "$candidate" "$todo"
+			if [ "$need_dir" -eq 1 ]; then
+				if [ "$strict" -eq 1 ] || [ "$stack_count" -gt 0 ]; then
+					die "cannot resolve $original"
+				fi
+				return 3
+			fi
 		fi
 		current="$candidate"
 	done
@@ -417,12 +532,21 @@ done
 # Rewrite FILE with the snippet block added or refreshed in place, or removed.
 # Writes through any symlink and keeps the file's permissions.
 update_instructions() {
-	local file="$1" state="none" real input="" stage mode_bits
+	local file="$1" state="none" real="" input="" stage mode_bits resolve_rc=0 missing=0
 
 	case "$file" in
 		*$'\n'*) die "instruction path contains a newline; refusing" ;;
 	esac
-	if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+	# Validate existing ancestors physically before taking any missing-target
+	# shortcut. Status 3 means a genuinely absent path component.
+	if real="$(resolve_real_file "$file")"; then
+		missing=0
+	else
+		resolve_rc=$?
+		[ "$resolve_rc" -eq 3 ] || exit "$resolve_rc"
+		missing=1
+	fi
+	if [ "$missing" -eq 1 ] || { [ ! -e "$file" ] && [ ! -L "$file" ]; }; then
 		if [ "$uninstall" -eq 1 ]; then
 			say "Instructions: $file does not exist, nothing to remove"
 			return 0
@@ -433,8 +557,6 @@ update_instructions() {
 			return 0
 		fi
 		mkdir -p -- "$(dirname "$file")" || die "cannot create parent directory for $file"
-		real="$(resolve_real_file "$file")" || exit 1
-	else
 		real="$(resolve_real_file "$file")" || exit 1
 	fi
 	if [ "$uninstall" -eq 1 ] && [ ! -e "$real" ] && [ ! -L "$real" ]; then
