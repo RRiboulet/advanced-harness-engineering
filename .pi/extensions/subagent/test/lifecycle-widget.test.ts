@@ -15,7 +15,7 @@ import { ORCHESTRATION_EVENTS, type RunSettledPayload } from "../../orchestrator
 import { waitFor, withTempAgentDir } from "./helpers.ts";
 import { createHarness, withHarness } from "./lifecycle-harness.ts";
 
-test("the widget is installed above the editor, only while a run is live, and only in TUI mode", async () => {
+test("the widget is installed above the editor, only while a run is live, and only in TUI mode", async (t) => {
 	await withHarness(undefined, async (h) => {
 		assert.deepEqual(h.widgetCalls, [], "an idle session never touches the widget");
 
@@ -32,11 +32,13 @@ test("the widget is installed above the editor, only while a run is live, and on
 
 	// RPC reports hasUI but forwards only string arrays, so a factory would be
 	// dropped and the widget would never update.
+	t.mock.timers.enable({ apis: ["setInterval"] });
 	await withTempAgentDir(async () => {
 		const harness = await createHarness({ mode: "rpc" });
 		try {
 			await harness.call("subagent", { task: "no widget here" });
-			await new Promise((resolve) => setTimeout(resolve, 1_500));
+			// Advance any ticker a regression might have started without waiting in real time.
+			t.mock.timers.tick(1_500);
 			assert.deepEqual(harness.widgetCalls, [], "no widget in a mode that cannot render one");
 		} finally {
 			await harness.shutdown();
@@ -74,7 +76,8 @@ test("confirming an interrupt updates the widget immediately", async () => {
 	});
 });
 
-test("an interrupted run reads as interrupted even while the child works again", async () => {
+test("an interrupted run reads as interrupted even while the child works again", async (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
 	await withHarness(undefined, async (h) => {
 		const run = (await h.call("subagent", { task: "steer me" })).details as unknown as RunRecord;
 		const child = await h.waitForChild(run.id);
@@ -85,20 +88,25 @@ test("an interrupted run reads as interrupted even while the child works again",
 		await waitFor(() => (h.renderWidget() ?? [])[0]?.includes("interrupted"));
 		assert.match((h.renderWidget() as string[])[0], /‖ .*interrupted\s+\d+s/);
 
+		const rendersBeforeActivity = h.renderRequests();
 		await h.emitRpcEvent(run, { type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "ls" } });
-		await new Promise((resolve) => setTimeout(resolve, 1_200));
+		// Wait for the activity snapshot to refresh the widget, then let the ticker run.
+		await waitFor(() => h.renderRequests() > rendersBeforeActivity);
+		t.mock.timers.tick(1_200);
 		assert.match((h.renderWidget() as string[])[0], /interrupted/);
 	});
 });
 
-test("the ticker keeps the widget alive", async () => {
+test("the ticker keeps the widget alive", async (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
 	await withHarness(undefined, async (h) => {
 		await h.call("subagent", { task: "live widget ticker" });
 		await waitFor(() => (h.renderWidget() ?? []).length === 1);
 		h.renderWidget();
 		const before = h.renderRequests();
 
-		await waitFor(() => h.renderRequests() >= before + 2, 3_500);
+		t.mock.timers.tick(400);
+		assert.ok(h.renderRequests() >= before + 2, `expected >= 2 ticks in 400ms at 200ms cadence, got ${h.renderRequests() - before}`);
 	});
 });
 
@@ -183,10 +191,15 @@ test("widget orders live non-interrupted, interrupted, and uncollected settled r
 	await withHarness({ maxConcurrent: "2" }, async (h) => {
 		await h.fire("agent_start");
 
-		// Two settled runs (uncollected because agent_start is active).
+		// Two settled runs (uncollected because agent_start is active). Ordering is
+		// newest-finished first, so wait for the real clock to move past the older
+		// finishedAt instead of mocking Date: polling helpers bound their deadline
+		// with Date.now, which a frozen Date mock would freeze indefinitely.
 		const settledOlder = (await h.call("subagent", { task: "settled older" })).details as unknown as RunRecord;
 		await h.completeRun(settledOlder, { output: "older" });
-		await new Promise((resolve) => setTimeout(resolve, 15));
+		const olderFinishedAt = (await h.readRuns()).find((run) => run.id === settledOlder.id)?.finishedAt;
+		assert.ok(olderFinishedAt !== undefined, "the older settled run must persist finishedAt");
+		await waitFor(() => Date.now() > olderFinishedAt, 1_000);
 		const settledNewer = (await h.call("subagent", { task: "settled newer" })).details as unknown as RunRecord;
 		await h.completeRun(settledNewer, { output: "newer" });
 
@@ -240,20 +253,24 @@ test("interrupted rows sort last, so they cannot push a live run out of view", a
 	});
 });
 
-test("a run's elapsed time starts when it starts, not when it was queued", async () => {
+test("a run's elapsed time starts when it starts, not when it was queued", async (t) => {
 	// subagent_status and /subagents both measure from run.startedAt. If the
 	// widget measured from createdAt it would count the queue wait forever, and two
 	// surfaces on screen would disagree about one number.
 	await withHarness({ maxConcurrent: "1" }, async (h) => {
 		const first = (await h.call("subagent", { task: "holds the slot" })).details as unknown as RunRecord;
+		// Backdate the queued run's createdAt by the mock clock only while it is
+		// created, then restore the real clock before polling: waitFor bounds itself
+		// with Date.now, which must not be frozen while it polls. The queued wait
+		// still differs from the run's later real-clocked startedAt by ~2.5 s, so a
+		// widget measuring from `createdAt` reports 2s or more while one measuring
+		// from `startedAt` reports 0s or 1s.
+		const beforeQueued = Date.now();
+		t.mock.timers.enable({ apis: ["Date"] });
+		t.mock.timers.setTime(beforeQueued - 2_500);
 		const queued = (await h.call("subagent", { task: "waits in the queue" })).details as unknown as RunRecord;
+		t.mock.timers.reset();
 		await waitFor(() => (h.renderWidget() ?? []).some((line) => line.includes(`agent#${queued.id.slice(0, 4)}`) && /queued for a slot/.test(line)));
-
-		// Hold the queue long enough that "counts the queue wait" and "counts only
-		// the run" differ by more than the rounding noise a loaded box adds: with a
-		// ~2.5 s queue, a widget measuring from `createdAt` reports 2s or more, while
-		// one measuring from `startedAt` reports 0s or 1s.
-		await new Promise((resolve) => setTimeout(resolve, 2_500));
 
 		// Free the slot so the queued run actually starts, then wait for the WIDGET to
 		// say so: the run record flips first and the widget refreshes on its own
@@ -281,7 +298,8 @@ test("a run's elapsed time starts when it starts, not when it was queued", async
 	});
 });
 
-test("adaptive ticker runs at 200ms with spinner motion while active/starting, and slows to 1000ms when only interrupted", async () => {
+test("adaptive ticker runs at 200ms with spinner motion while active/starting, and slows to 1000ms when only interrupted", async (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
 	await withHarness(undefined, async (h) => {
 		const run = (await h.call("subagent", { task: "spinner test" })).details as unknown as RunRecord;
 		await waitFor(() => (h.renderWidget() ?? []).length === 1);
@@ -289,21 +307,26 @@ test("adaptive ticker runs at 200ms with spinner motion while active/starting, a
 
 		const beforeActive = h.renderRequests();
 		const firstChar = (h.renderWidget() as string[])[0]!.slice(0, 1);
-		await new Promise((resolve) => setTimeout(resolve, 750));
+		t.mock.timers.tick(600);
 		const afterActive = h.renderRequests();
-		assert.ok(afterActive >= beforeActive + 3, `expected >= 3 ticks in 750ms at 200ms cadence, got ${afterActive - beforeActive}`);
+		assert.equal(afterActive - beforeActive, 3, `expected 3 ticks in 600ms at 200ms cadence, got ${afterActive - beforeActive}`);
+		const activeChar = (h.renderWidget() as string[])[0]!.slice(0, 1);
+		assert.notEqual(activeChar, firstChar, `spinner glyph must change while active: ${firstChar} -> ${activeChar}`);
 
 		const child = await h.waitForChild(run.id);
 		child.on("command", (cmd: Record<string, unknown>) => {
 			if (cmd.type === "abort") child.emitRecord({ type: "agent_settled", aborted: true });
 		});
+		const beforeInterrupt = h.renderRequests();
 		await h.call("subagent_interrupt", { id: run.id });
 		await waitFor(() => (h.renderWidget() ?? [])[0]?.includes("interrupted"));
+		// Wait for the interrupt refresh so the ticker has switched to its idle cadence.
+		await waitFor(() => h.renderRequests() > beforeInterrupt);
 
 		const beforeIdle = h.renderRequests();
-		await new Promise((resolve) => setTimeout(resolve, 1_100));
+		t.mock.timers.tick(1_000);
 		const afterIdle = h.renderRequests();
-		assert.ok(afterIdle - beforeIdle <= 2, `expected <= 2 ticks in 1100ms at 1000ms cadence, got ${afterIdle - beforeIdle}`);
+		assert.equal(afterIdle - beforeIdle, 1, `expected 1 tick in 1000ms at 1000ms cadence, got ${afterIdle - beforeIdle}`);
 		assert.ok(firstChar.length > 0);
 	});
 });
@@ -313,7 +336,6 @@ test("widget sorts failed runs before completed runs among settled entries", asy
 		await h.fire("agent_start");
 		const completed = (await h.call("subagent", { task: "completed task", role: "explore" })).details as unknown as RunRecord;
 		await h.completeRun(completed, { output: "ok" });
-		await new Promise((resolve) => setTimeout(resolve, 15));
 
 		const failed = (await h.call("subagent", { task: "failed task", role: "coder" })).details as unknown as RunRecord;
 		await h.failRun(failed, { error: "boom" });
