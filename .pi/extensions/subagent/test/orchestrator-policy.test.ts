@@ -177,6 +177,18 @@ test("policy: detectRequiredCapabilities classifies git:push, gh:write, env:depl
 	assert.deepEqual(detectRequiredCapabilities("sudo ./deploy.sh"), ["system:sudo", "env:deploy"]);
 });
 
+test("policy: rtk wrapper chains cannot hide git:push or sudo and keep reads unclassified", () => {
+	assert.deepEqual(detectRequiredCapabilities("rtk -- git push"), ["git:push"]);
+	assert.deepEqual(detectRequiredCapabilities("rtk -q git push"), ["git:push"]);
+	assert.deepEqual(detectRequiredCapabilities("rtk sudo git push"), ["system:sudo", "git:push"]);
+	assert.deepEqual(detectRequiredCapabilities("rtk env git push"), ["git:push"]);
+	assert.deepEqual(detectRequiredCapabilities("rtk rtk git push"), ["git:push"]);
+
+	assert.deepEqual(detectRequiredCapabilities("rtk git status"), []);
+	assert.deepEqual(detectRequiredCapabilities("rtk -- ls -la"), []);
+	assert.deepEqual(detectRequiredCapabilities("rtk -q git diff"), []);
+});
+
 // --- R6 / AC6: Runtime lock on disable-model-invocation: true skills --------
 
 test("R6/AC6: blocks direct and nested codemode reads/searches until explicit user workflow activation", async () => {
