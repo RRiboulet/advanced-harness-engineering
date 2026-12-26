@@ -2580,9 +2580,57 @@ export function explainWorkerReadOnlyBashBlock(command: string, role?: string): 
 
 const REVIEW_INSPECTION_GIT_SUBCOMMANDS = new Set(["diff", "show", "status", "log"]);
 
+function stripLeadingRtkToken(command: string): string {
+	const raw = String(command ?? "");
+	let i = 0;
+	while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+	const start = i;
+	let token = "";
+	let inSingle = false;
+	let inDouble = false;
+	for (; i < raw.length; i += 1) {
+		const ch = raw[i]!;
+		if (inSingle) {
+			if (ch === "'") inSingle = false;
+			else token += ch;
+			continue;
+		}
+		if (inDouble) {
+			if (ch === '"') {
+				inDouble = false;
+			} else if (ch === "\\" && i + 1 < raw.length) {
+				token += raw[i + 1]!;
+				i += 1;
+			} else {
+				token += ch;
+			}
+			continue;
+		}
+		if (ch === "'") {
+			inSingle = true;
+			continue;
+		}
+		if (ch === '"') {
+			inDouble = true;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < raw.length) {
+			token += raw[i + 1]!;
+			i += 1;
+			continue;
+		}
+		if (/\s/.test(ch)) break;
+		token += ch;
+	}
+	if (start >= raw.length || inSingle || inDouble) return raw;
+	if (path.posix.basename(token.replace(/\\/g, "/")) !== "rtk") return raw;
+	return raw.slice(i).trim();
+}
+
 export function isReviewInspectionBashCommand(command: string): boolean {
-	if (!isReadOnlyBashAllowed(command)) return false;
-	const parsed = parseReadOnlyPipeline(String(command ?? "").trim());
+	const normalizedCommand = stripLeadingRtkToken(command);
+	if (!isReadOnlyBashAllowed(normalizedCommand)) return false;
+	const parsed = parseReadOnlyPipeline(normalizedCommand.trim());
 	if (!parsed.ok || parsed.stages.length === 0) return false;
 	const first = parsed.stages[0]!;
 	if (first[0] === "git") {
@@ -2803,7 +2851,7 @@ export function isCommitOrPrCommand(command: string): boolean {
 	return classifyCommitOrPrCommand(command) !== null;
 }
 
-const COMMIT_OR_PR_WRAPPERS = new Set(["env", "command", "builtin", "exec", "nohup", "time", "sudo", "nice", "timeout", "xargs"]);
+const COMMIT_OR_PR_WRAPPERS = new Set(["env", "command", "builtin", "exec", "nohup", "time", "sudo", "nice", "timeout", "xargs", "rtk"]);
 const SHELL_KEYWORDS = new Set(["if", "then", "elif", "else", "do", "while", "until", "!"]);
 const GIT_OPTS_WITH_ARG = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path"]);
 const SHELL_DASH_C_BINS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
@@ -5597,7 +5645,7 @@ export function recordMainModelReview(
 		return {
 			ok: false,
 			error:
-				`${RECORD_REVIEW_TOOL} is not permitted ${state.turnMode === "security" ? "in 'security' task mode" : "after edits made during a 'security' turn"}. Dispatch an isolated subagent({ role: "security-reviewer", task: "..." }) instead (or grant orchestrator_override if explicitly bypassing).`,
+				`${RECORD_REVIEW_TOOL} is not permitted ${state.turnMode === "security" ? "in 'security' task mode" : "after edits made during a 'security' turn"}. Dispatch an isolated subagent({ role: "security-reviewer", task: "..." }) instead (or ask the user to run /gate override <reason> if explicitly bypassing).`,
 		};
 	}
 
@@ -5612,7 +5660,7 @@ export function recordMainModelReview(
 		return {
 			ok: false,
 			error:
-				`${RECORD_REVIEW_TOOL} is not permitted for sensitive path(s) (${listed}${extra}) matching selfReviewBlockedPatterns. Dispatch an isolated subagent({ role: "security-reviewer", task: "..." }) instead (or grant orchestrator_override if explicitly bypassing).`,
+				`${RECORD_REVIEW_TOOL} is not permitted for sensitive path(s) (${listed}${extra}) matching selfReviewBlockedPatterns. Dispatch an isolated subagent({ role: "security-reviewer", task: "..." }) instead (or ask the user to run /gate override <reason> if explicitly bypassing).`,
 		};
 	}
 
@@ -5624,7 +5672,7 @@ export function recordMainModelReview(
 		return {
 			ok: false,
 			error:
-				`${RECORD_REVIEW_TOOL} is not permitted on parent-edited diffs once the review gate triggers (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s); threshold: ${reviewThresholds.files} file(s) or ${reviewThresholds.lines} line(s)). Dispatch an isolated subagent({ role: "reviewer", task: "..." }) (or "security-reviewer" for security-sensitive diffs) instead (or grant orchestrator_override if explicitly bypassing).`,
+				`${RECORD_REVIEW_TOOL} is not permitted on parent-edited diffs once the review gate triggers (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s); threshold: ${reviewThresholds.files} file(s) or ${reviewThresholds.lines} line(s)). Dispatch an isolated subagent({ role: "reviewer", task: "..." }) (or "security-reviewer" for security-sensitive diffs) instead (or ask the user to run /gate override <reason> if explicitly bypassing).`,
 		};
 	}
 
@@ -5632,7 +5680,7 @@ export function recordMainModelReview(
 		return {
 			ok: false,
 			error:
-				`${RECORD_REVIEW_TOOL} is limited to <= ${config.selfReviewMaxFiles} dirty review-relevant file(s) (got ${state.dirtyReviewFiles.size}). Dispatch an isolated subagent({ role: "reviewer", task: "..." }) (or "security-reviewer" for high-risk diffs) instead (or grant orchestrator_override if explicitly bypassing).`,
+				`${RECORD_REVIEW_TOOL} is limited to <= ${config.selfReviewMaxFiles} dirty review-relevant file(s) (got ${state.dirtyReviewFiles.size}). Dispatch an isolated subagent({ role: "reviewer", task: "..." }) (or "security-reviewer" for high-risk diffs) instead (or ask the user to run /gate override <reason> if explicitly bypassing).`,
 		};
 	}
 
@@ -5640,7 +5688,7 @@ export function recordMainModelReview(
 		return {
 			ok: false,
 			error:
-				`${RECORD_REVIEW_TOOL} is limited to <= ${config.selfReviewMaxLines} changed line(s) (got ${state.dirtyReviewLines}). Dispatch an isolated subagent({ role: "reviewer", task: "..." }) (or "security-reviewer" for high-risk diffs) instead (or grant orchestrator_override if explicitly bypassing).`,
+				`${RECORD_REVIEW_TOOL} is limited to <= ${config.selfReviewMaxLines} changed line(s) (got ${state.dirtyReviewLines}). Dispatch an isolated subagent({ role: "reviewer", task: "..." }) (or "security-reviewer" for high-risk diffs) instead (or ask the user to run /gate override <reason> if explicitly bypassing).`,
 		};
 	}
 
@@ -6157,7 +6205,7 @@ export function evaluateCompletionGate(
 			} else {
 				disabledRoles.push("coder");
 				parts.push(
-					`blocking review findings remain unresolved${summaryNote}, and role "coder" is disabled (re-enable with /delegation enable coder or use orchestrator_override)`,
+					`blocking review findings remain unresolved${summaryNote}, and role "coder" is disabled (re-enable with /delegation enable coder or ask the user to run /gate override <reason>)`,
 				);
 			}
 		} else {
@@ -6202,7 +6250,7 @@ export function evaluateCompletionGate(
 				} else {
 					disabledRoles.push("security-reviewer");
 					parts.push(
-						`role "security-reviewer" is disabled and self-review is not permitted for security-sensitive diffs (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s)); re-enable with /delegation enable security-reviewer or use orchestrator_override`,
+						`role "security-reviewer" is disabled and self-review is not permitted for security-sensitive diffs (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s)); re-enable with /delegation enable security-reviewer or ask the user to run /gate override <reason>`,
 					);
 				}
 			} else if (isRoleEnabled(config, "reviewer")) {
@@ -6224,17 +6272,17 @@ export function evaluateCompletionGate(
 				satisfiablePending.push("code-review");
 				const postStartSuffix = postStartNote ? ` — ${postStartNote}` : "";
 				parts.push(
-					`inspect the diff and call ${RECORD_REVIEW_TOOL}${postStartSuffix} (role "reviewer" is disabled; re-enable with /delegation enable reviewer or use orchestrator_override)`,
+					`inspect the diff and call ${RECORD_REVIEW_TOOL}${postStartSuffix} (role "reviewer" is disabled; re-enable with /delegation enable reviewer or ask the user to run /gate override <reason>)`,
 				);
 			} else {
 				disabledRoles.push("reviewer");
 				if (state.reviewFindingsBlocking) {
 					parts.push(
-						`role "reviewer" is disabled and self-review cannot clear blocking review findings (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s)); re-enable with /delegation enable reviewer or use orchestrator_override`,
+						`role "reviewer" is disabled and self-review cannot clear blocking review findings (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s)); re-enable with /delegation enable reviewer or ask the user to run /gate override <reason>`,
 					);
 				} else {
 					parts.push(
-						`role "reviewer" is disabled and the diff (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s)) exceeds self-review limits; re-enable with /delegation enable reviewer or use orchestrator_override`,
+						`role "reviewer" is disabled and the diff (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s)) exceeds self-review limits; re-enable with /delegation enable reviewer or ask the user to run /gate override <reason>`,
 					);
 				}
 			}
@@ -6255,7 +6303,7 @@ export function formatLiveRunsSettlementMessage(
 ): string {
 	const ids = liveRunIds.filter((id) => typeof id === "string" && id.trim().length > 0);
 	const listed = ids.length > 0 ? ids.join(", ") : "active background worker(s)";
-	const base = `Live delegated subagent run(s) are still active (${listed}). Wait for and collect their results with subagent_wait({ id / ids / plan }) or inspect with subagent_status before settling (or grant orchestrator_override if intentionally leaving them running).`;
+	const base = `Live delegated subagent run(s) are still active (${listed}). Wait for and collect their results with subagent_wait({ id / ids / plan }) or inspect with subagent_status before settling (or grant /gate override <reason> if intentionally leaving them running).`;
 	return pendingGateReason ? `${base} ${pendingGateReason}` : base;
 }
 
@@ -6283,19 +6331,19 @@ export function formatTurnDirective(state: DelegationState, config: DelegationCo
 	const disabledNotes: string[] = [];
 	if (state.turnMode === "security" && !isRoleEnabled(config, "security-reviewer")) {
 		directive = `Mode: security (direct discovery budget: ${state.discoveryBudget}). Delegate recon/discovery to \`explore\`; \`security-reviewer\` is disabled for final review; avoid broad manual reads or test runs on the parent.`;
-		disabledNotes.push('role "security-reviewer" is disabled (re-enable with /delegation enable security-reviewer or use orchestrator_override)');
+		disabledNotes.push('role "security-reviewer" is disabled (re-enable with /delegation enable security-reviewer or ask the user to run /gate override <reason>)');
 	} else if (state.turnMode === "review" && !isRoleEnabled(config, "reviewer")) {
 		const explorePart = isRoleEnabled(config, "explore")
 			? "Delegate broader lookups to `explore`; "
 			: "";
 		directive = `Mode: review (direct discovery budget: ${state.discoveryBudget}). ${explorePart}use \`${RECORD_REVIEW_TOOL}\` within self-review limits; keep parent shell calls read-only.`;
-		disabledNotes.push('role "reviewer" is disabled (re-enable with /delegation enable reviewer or use orchestrator_override)');
+		disabledNotes.push('role "reviewer" is disabled (re-enable with /delegation enable reviewer or ask the user to run /gate override <reason>)');
 	} else if ((state.turnMode === "debug" || state.turnMode === "implement" || state.turnMode === "quick-fix") && !isRoleEnabled(config, "coder")) {
 		const explorePart = state.turnMode !== "quick-fix" && isRoleEnabled(config, "explore")
 			? "Delegate broad search to `explore`; "
 			: "";
 		directive = `Mode: ${state.turnMode} (direct discovery budget: ${state.discoveryBudget}). ${explorePart}\`coder\` is disabled for delegated edits/tests.`;
-		disabledNotes.push(`role "coder" is disabled (re-enable with /delegation enable coder, use ${config.directPrefix}, or use orchestrator_override)`);
+		disabledNotes.push(`role "coder" is disabled (re-enable with /delegation enable coder, use ${config.directPrefix}, or ask the user to run /gate override <reason>)`);
 	}
 	if (disabledNotes.length > 0) {
 		directive = `${directive} Note: ${disabledNotes.join("; ")}.`;
@@ -6341,17 +6389,17 @@ export function formatDelegationSection(config: DelegationConfig): string {
 
 	const verifyTestsInstruction = coderEnabled
 		? "tests/lint/build in `coder`"
-		: "`coder` disabled (`/delegation enable coder` or `orchestrator_override`)";
+		: "`coder` disabled (`/delegation enable coder` or /gate override <reason>)";
 	const verifyReviewInstruction = reviewerEnabled
 		? `≤1 final review (≥${config.reviewThresholdFiles} files/${config.reviewThresholdLines}L: \`reviewer\`/\`/review\` or \`${RECORD_REVIEW_TOOL}\`)`
-		: `≤1 final review via \`${RECORD_REVIEW_TOOL}\` (\`reviewer\` is currently disabled; for larger diffs re-enable with \`/delegation enable reviewer\` or use \`orchestrator_override\`)`;
+		: `≤1 final review via \`${RECORD_REVIEW_TOOL}\` (\`reviewer\` is currently disabled; for larger diffs re-enable with \`/delegation enable reviewer\` or use \`/gate override <reason>\`)`;
 	const verifySecurityInstruction = securityReviewerEnabled
 		? "route high-risk diffs to `security-reviewer`"
-		: "high-risk diffs require `security-reviewer`, which is currently disabled (`/delegation enable security-reviewer` or `orchestrator_override`)";
+		: "high-risk diffs require `security-reviewer`, which is currently disabled (`/delegation enable security-reviewer` or /gate override <reason>)";
 	const delegationUsage = "/delegation [enforce|warn|off|direct|enable <role>|disable <role>|reset|--json]";
 	const skillOverrideLine = coderEnabled
 		? `Override: route edit/build via \`subagent({ role: "coder" })\`. Escape: \`${config.directPrefix}\` where supported (SDK/RPC) or \`/delegation direct\` next turn in Pi interactive (\`!\` runs bash first); \`${delegationUsage}\`.`
-		: `Override: \`coder\` disabled—\`/delegation enable coder\`, \`${config.directPrefix}\`, or \`orchestrator_override\`. Escape: \`${config.directPrefix}\` where supported (SDK/RPC) or \`/delegation direct\` next turn in Pi interactive (\`!\` runs bash first); \`${delegationUsage}\`.`;
+		: `Override: \`coder\` disabled—\`/delegation enable coder\`, \`${config.directPrefix}\`, or \`/gate override <reason>\`. Escape: \`${config.directPrefix}\` where supported (SDK/RPC) or \`/delegation direct\` next turn in Pi interactive (\`!\` runs bash first); \`${delegationUsage}\`.`;
 
 	return [
 		`## Pragmatic Orchestrator Delegation (${config.mode})`,
@@ -6364,7 +6412,7 @@ export function formatDelegationSection(config: DelegationConfig): string {
 		...(disabledRoles.length > 0 ? [`Disabled roles: ${disabledRoles.join(", ")}`] : []),
 		...(disabledGateCritical.length > 0 && config.mode === "enforce"
 			? [
-					`Disabled gate-critical roles in enforce mode (${disabledGateCritical.join(", ")}): do not invoke disabled roles; re-enable with \`/delegation enable <role>\` or use \`orchestrator_override\`.`,
+					`Disabled gate-critical roles in enforce mode (${disabledGateCritical.join(", ")}): do not invoke disabled roles; re-enable with \`/delegation enable <role>\` or use \`/gate override <reason>\`.`,
 				]
 			: []),
 		"",

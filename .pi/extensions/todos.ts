@@ -7,6 +7,34 @@
 //       Both the `todo` tool and the `/todos` manager publish; list/get actions
 //       do not, because they change nothing. The directory stays the source of
 //       truth — a subscriber that misses an event can still read it.
+//   (2) A lock file records a random owner token. The complete lock JSON is
+//       written and closed in a private unique sibling opened with `wx`, then
+//       published atomically without clobbering via hard link to the `.lock`
+//       name. A SIGKILL before the link leaves only a harmless orphan temp;
+//       the `.lock` is either absent or complete. The releaser, session_shutdown,
+//       and process exit unlink only when that token is still present. A live
+//       pid cannot be stolen. A dead pid can be reclaimed immediately, including
+//       non-interactive, only if the token is unchanged immediately before unlink;
+//       stale reclamation, lock creation and owner release are serialized across
+//       processes by a per-lock OS guard keyed by the bigint device/inode of the
+//       lock's parent directory plus the normalized lock filename; a stat failure
+//       fails closed with no lexical fallback. On Linux that process-owned socket
+//       guard is paired with a stable hidden per-todo guard file locked by
+//       `/usr/bin/flock -n` on an inherited descriptor, so cooperating writers
+//       sharing the directory across network namespaces still exclude each other.
+//       The guard file is never unlinked and is ignored by the todo list; missing
+//       or failing coordination fails closed before changing the lock or todo.
+//       The owner keeps its guard from before creation until after release, and
+//       the kernel releases it when its holder dies. Locks without a token are not
+//       given one; they are reclaimed only when the pid is dead or the existing
+//       interactive stale confirm applies.
+//   (3) writeTodoFile replaces the live markdown file atomically: it writes a
+//       sibling temporary whose name does not end in .md, fsyncs that file,
+//       renames it over the live file, then fsyncs the directory. A crash before
+//       the rename leaves the previous bytes. On POSIX an existing regular
+//       todo's mode is preserved: the stage starts at 0600 intersected with the
+//       original rwx bits and receives those original bits before its final
+//       sync and rename. The todo-changed event is published only after the rename.
 //
 // Provides the `todo` tool (list, list-all, get, create, update, append,
 // delete, claim, release) and the `/todos` interactive manager. Todos are
@@ -49,8 +77,20 @@ import { DynamicBorder, copyToClipboard, getMarkdownTheme, keyHint, type Extensi
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import path from "node:path";
+import net from "node:net";
 import fs from "node:fs/promises";
-import { existsSync } from "node:fs";
+import {
+	close as closeFd,
+	closeSync as closeFdSync,
+	constants as fsConstants,
+	existsSync,
+	fstat as fstatFd,
+	open as openFd,
+	readFileSync,
+	unlinkSync,
+	type Stats,
+} from "node:fs";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import { ORCHESTRATION_EVENTS, publishOrchestrationEvent } from "./orchestrator/events.ts";
 import {
@@ -80,6 +120,9 @@ const DEFAULT_TODO_SETTINGS = {
 	gcDays: 7,
 };
 const LOCK_TTL_MS = 30 * 60 * 1000;
+const LINUX_FLOCK_PATH = "/usr/bin/flock";
+const LINUX_FLOCK_BUSY_CODE = 75;
+const LINUX_FLOCK_TIMEOUT_MS = 10_000;
 
 interface TodoFrontMatter {
 	id: string;
@@ -99,6 +142,8 @@ interface LockInfo {
 	pid: number;
 	session?: string | null;
 	created_at: string;
+	/** Absent on locks written before the owner-token patch. Never invented. */
+	token?: string;
 }
 
 interface TodoSettings {
@@ -794,7 +839,11 @@ async function readTodoSettings(todosDir: string): Promise<TodoSettings> {
 	return normalizeTodoSettings(data);
 }
 
-async function garbageCollectTodos(todosDir: string, settings: TodoSettings): Promise<void> {
+async function garbageCollectTodos(
+	todosDir: string,
+	settings: TodoSettings,
+	ctx: ExtensionContext,
+): Promise<void> {
 	if (!settings.gc) return;
 
 	let entries: string[] = [];
@@ -805,27 +854,39 @@ async function garbageCollectTodos(todosDir: string, settings: TodoSettings): Pr
 	}
 
 	const cutoff = Date.now() - settings.gcDays * 24 * 60 * 60 * 1000;
-	await Promise.all(
-		entries
-			.filter((entry) => entry.endsWith(".md"))
-			.map(async (entry) => {
-				const id = entry.slice(0, -3);
-				const filePath = path.join(todosDir, entry);
-				try {
-					const content = await fs.readFile(filePath, "utf8");
-					const { frontMatter } = splitFrontMatter(content);
-					const parsed = parseFrontMatter(frontMatter, id);
-					if (!isTodoClosed(parsed.status)) return;
-					const createdAt = Date.parse(parsed.created_at);
-					if (!Number.isFinite(createdAt)) return;
-					if (createdAt < cutoff) {
-						await fs.unlink(filePath);
-					}
-				} catch {
-					// ignore unreadable todo
-				}
-			}),
-	);
+	const candidates: Array<{ id: string; filePath: string }> = [];
+	for (const entry of entries) {
+		if (!entry.endsWith(".md")) continue;
+		const id = entry.slice(0, -3);
+		const filePath = path.join(todosDir, entry);
+		try {
+			const content = await fs.readFile(filePath, "utf8");
+			const parsed = readTodoContent(content, id);
+			if (!parsed || !isTodoClosed(parsed.status)) continue;
+			const createdAt = Date.parse(parsed.created_at);
+			if (!Number.isFinite(createdAt) || createdAt >= cutoff) continue;
+			candidates.push({ id, filePath });
+		} catch {
+			// Ignore unreadable todos; GC must not disrupt startup.
+		}
+	}
+
+	const lockCtx = { ...ctx, hasUI: false } as ExtensionContext;
+	for (const candidate of candidates) {
+		try {
+			if (beforeGcCandidateLock) await beforeGcCandidateLock(candidate);
+			await withTodoLock(todosDir, candidate.id, lockCtx, async () => {
+				const content = await fs.readFile(candidate.filePath, "utf8");
+				const parsed = readTodoContent(content, candidate.id);
+				if (!parsed || !isTodoClosed(parsed.status)) return;
+				const createdAt = Date.parse(parsed.created_at);
+				if (!Number.isFinite(createdAt) || createdAt >= cutoff) return;
+				await fs.unlink(candidate.filePath).catch(() => undefined);
+			});
+		} catch {
+			// Busy, unverifiable or disappeared candidates are skipped.
+		}
+	}
 }
 
 function getTodoPath(todosDir: string, id: string): string {
@@ -834,39 +895,6 @@ function getTodoPath(todosDir: string, id: string): string {
 
 function getLockPath(todosDir: string, id: string): string {
 	return path.join(todosDir, `${id}.lock`);
-}
-
-function parseFrontMatter(text: string, idFallback: string): TodoFrontMatter {
-	const data: TodoFrontMatter = {
-		id: idFallback,
-		title: "",
-		tags: [],
-		status: "open",
-		created_at: "",
-		assigned_to_session: undefined,
-	};
-
-	const trimmed = text.trim();
-	if (!trimmed) return data;
-
-	try {
-		const parsed = JSON.parse(trimmed) as Partial<TodoFrontMatter> | null;
-		if (!parsed || typeof parsed !== "object") return data;
-		if (typeof parsed.id === "string" && parsed.id) data.id = parsed.id;
-		if (typeof parsed.title === "string") data.title = parsed.title;
-		if (typeof parsed.status === "string" && parsed.status) data.status = parsed.status;
-		if (typeof parsed.created_at === "string") data.created_at = parsed.created_at;
-		if (typeof parsed.assigned_to_session === "string" && parsed.assigned_to_session.trim()) {
-			data.assigned_to_session = parsed.assigned_to_session;
-		}
-		if (Array.isArray(parsed.tags)) {
-			data.tags = parsed.tags.filter((tag): tag is string => typeof tag === "string");
-		}
-	} catch {
-		return data;
-	}
-
-	return data;
 }
 
 function findJsonObjectEnd(content: string): number {
@@ -911,32 +939,45 @@ function findJsonObjectEnd(content: string): number {
 	return -1;
 }
 
-function splitFrontMatter(content: string): { frontMatter: string; body: string } {
+/**
+ * A file that does not start with `{` is a hand-edited body: open and untitled.
+ * A leading `{` that is not a complete JSON object is a torn write, not a todo.
+ */
+function readTodoContent(content: string, idFallback: string): TodoRecord | null {
 	if (!content.startsWith("{")) {
-		return { frontMatter: "", body: content };
+		return {
+			id: idFallback,
+			title: "",
+			tags: [],
+			status: "open",
+			created_at: "",
+			assigned_to_session: undefined,
+			body: content,
+		};
 	}
 
 	const endIndex = findJsonObjectEnd(content);
-	if (endIndex === -1) {
-		return { frontMatter: "", body: content };
-	}
-
+	if (endIndex === -1) return null;
 	const frontMatter = content.slice(0, endIndex + 1);
-	const body = content.slice(endIndex + 1).replace(/^\r?\n+/, "");
-	return { frontMatter, body };
-}
-
-function parseTodoContent(content: string, idFallback: string): TodoRecord {
-	const { frontMatter, body } = splitFrontMatter(content);
-	const parsed = parseFrontMatter(frontMatter, idFallback);
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(frontMatter);
+	} catch {
+		return null;
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+	const data = parsed as Partial<TodoFrontMatter>;
 	return {
 		id: idFallback,
-		title: parsed.title,
-		tags: parsed.tags ?? [],
-		status: parsed.status,
-		created_at: parsed.created_at,
-		assigned_to_session: parsed.assigned_to_session,
-		body: body ?? "",
+		title: typeof data.title === "string" ? data.title : "",
+		tags: Array.isArray(data.tags) ? data.tags.filter((tag): tag is string => typeof tag === "string") : [],
+		status: typeof data.status === "string" && data.status ? data.status : "open",
+		created_at: typeof data.created_at === "string" ? data.created_at : "",
+		assigned_to_session:
+			typeof data.assigned_to_session === "string" && data.assigned_to_session.trim()
+				? data.assigned_to_session
+				: undefined,
+		body: content.slice(endIndex + 1).replace(/^\r?\n+/, ""),
 	};
 }
 
@@ -964,13 +1005,88 @@ async function ensureTodosDir(todosDir: string) {
 	await fs.mkdir(todosDir, { recursive: true });
 }
 
-async function readTodoFile(filePath: string, idFallback: string): Promise<TodoRecord> {
+async function readTodoFile(filePath: string, idFallback: string): Promise<TodoRecord | null> {
 	const content = await fs.readFile(filePath, "utf8");
-	return parseTodoContent(content, idFallback);
+	return readTodoContent(content, idFallback);
 }
 
-async function writeTodoFile(filePath: string, todo: TodoRecord) {
-	await fs.writeFile(filePath, serializeTodo(todo), "utf8");
+/** Test seam: runs after the temp file is fsynced and before it is renamed. */
+let beforeTodoRename: ((tempPath: string, filePath: string) => void | Promise<void>) | undefined;
+
+/** Test seam: runs after a replacement target was read and before its mode is looked up. */
+let beforeReplacementModeLookup: ((filePath: string) => void | Promise<void>) | undefined;
+
+/** Test seam: runs after GC candidate discovery and before a candidate is locked. */
+let beforeGcCandidateLock:
+	| ((candidate: { id: string; filePath: string }) => void | Promise<void>)
+	| undefined;
+
+async function fsyncDirectory(dir: string): Promise<void> {
+	const handle = await fs.open(dir, "r");
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
+/**
+ * Mode to preserve when replacing an existing regular todo. Missing or
+ * non-regular targets throw on every platform so replacement fails closed
+ * instead of falling back to the new-file path. Windows still validates the
+ * target; its preserved mode remains undefined.
+ */
+async function readExistingReplacementMode(filePath: string): Promise<number | undefined> {
+	let stats: Stats;
+	try {
+		stats = await fs.stat(filePath);
+	} catch (error: any) {
+		if (error?.code === "ENOENT") {
+			throw new Error(`Todo replacement target is missing: ${filePath}`);
+		}
+		throw error;
+	}
+	if (!stats.isFile()) {
+		throw new Error(`Todo replacement target is not a regular file: ${filePath}`);
+	}
+	if (process.platform === "win32") return undefined;
+	return stats.mode & 0o777;
+}
+
+type TodoWriteIntent = "create" | "replace";
+
+async function writeTodoFile(filePath: string, todo: TodoRecord, intent: TodoWriteIntent) {
+	const dir = path.dirname(filePath);
+	// Sibling of the live file. The suffix must not be `.md` or `list` would show it.
+	const tempPath = path.join(dir, `.${path.basename(filePath)}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+	if (intent === "replace" && beforeReplacementModeLookup) {
+		await beforeReplacementModeLookup(filePath);
+	}
+	const existingMode = intent === "replace" ? await readExistingReplacementMode(filePath) : undefined;
+	// Existing todos start no broader than the original mode before any content
+	// is written; the exact original mode is restored on the stage before its
+	// final sync and rename. New todos keep the normal umask-based mode.
+	const stageMode = existingMode === undefined ? undefined : existingMode & 0o600;
+	const handle =
+		stageMode === undefined ? await fs.open(tempPath, "wx") : await fs.open(tempPath, "wx", stageMode);
+	try {
+		await handle.writeFile(serializeTodo(todo), "utf8");
+		if (existingMode !== undefined) await fs.chmod(tempPath, existingMode);
+		await handle.sync();
+		await handle.close();
+	} catch (error) {
+		await handle.close().catch(() => undefined);
+		await fs.unlink(tempPath).catch(() => undefined);
+		throw error;
+	}
+	if (beforeTodoRename) await beforeTodoRename(tempPath, filePath);
+	try {
+		await fs.rename(tempPath, filePath);
+	} catch (error) {
+		await fs.unlink(tempPath).catch(() => undefined);
+		throw error;
+	}
+	await fsyncDirectory(dir);
 }
 
 async function generateTodoId(todosDir: string): Promise<string> {
@@ -1081,59 +1197,545 @@ function todoToolError(action: TodoSingleAction, error: string, text: string = e
 	};
 }
 
+interface HeldLock {
+	lockPath: string;
+	token: string;
+	guard: LockGuard;
+}
+
+interface LockGuard {
+	close: () => Promise<void>;
+	closeSync: () => void;
+}
+
+const heldLocks = new Map<string, HeldLock>();
+
+type PidLiveness = "alive" | "dead" | "unknown";
+
+/** Test seam for EPERM, which this process cannot force for an arbitrary pid. */
+let pidLivenessOverride: ((pid: number) => PidLiveness | undefined) | undefined;
+
+/**
+ * Test seam for the window after a dead-pid (or confirmed stale) decision and
+ * before the unlink. Production leaves it unset.
+ */
+let beforeStaleUnlink: ((info: LockInfo | null) => void | Promise<void>) | undefined;
+
+/**
+ * Per-lock-file OS guard used to serialize every lock creation and removal
+ * transition. On Linux an abstract unix socket has no filesystem entry and the
+ * kernel closes it when the owning process dies (including SIGKILL); a hidden
+ * per-todo guard file also holds a util-linux flock across network namespaces
+ * and is never unlinked. Windows named pipes have the same process-owned
+ * lifetime; other POSIX uses a deterministic loopback TCP port. A failed or
+ * killed holder therefore never leaves a stale guard.
+ */
+type LockGuardEndpoint =
+	| { kind: "path"; path: string }
+	| { kind: "port"; port: number };
+
+/**
+ * Identify a lock by its parent directory's filesystem identity plus the lock
+ * filename. Device/inode match across symlink and bind-mount aliases; bigint
+ * stats keep 64-bit inode values exact. A stat failure propagates so callers
+ * fail closed rather than falling back to a lexical path that could diverge.
+ */
+async function lockGuardKey(lockPath: string): Promise<string> {
+	const fileName = path.basename(lockPath);
+	const normalizedFileName = process.platform === "win32" ? fileName.toLowerCase() : fileName;
+	const stats = await fs.stat(path.dirname(lockPath), { bigint: true });
+	return `${stats.dev}:${stats.ino}:${normalizedFileName}`;
+}
+
+async function lockGuardEndpoint(lockPath: string): Promise<LockGuardEndpoint> {
+	const digest = crypto.createHash("sha256").update(await lockGuardKey(lockPath)).digest("hex");
+	if (process.platform === "linux") {
+		return { kind: "path", path: `\0pi-todo-lock-guard-${digest.slice(0, 48)}` };
+	}
+	if (process.platform === "win32") {
+		return { kind: "path", path: `\\\\.\\pipe\\pi-todo-lock-guard-${digest.slice(0, 48)}` };
+	}
+	return { kind: "port", port: 20000 + (Number.parseInt(digest.slice(0, 8), 16) % 45000) };
+}
+
+async function bindLockGuard(lockPath: string): Promise<net.Server | null> {
+	const endpoint = await lockGuardEndpoint(lockPath);
+	const server = net.createServer((socket) => socket.destroy());
+	return new Promise((resolve, reject) => {
+		let settled = false;
+		const onError = (error: NodeJS.ErrnoException) => {
+			if (settled) return;
+			settled = true;
+			server.removeListener("listening", onListening);
+			if (error.code === "EADDRINUSE") resolve(null);
+			else reject(error);
+		};
+		const onListening = () => {
+			if (settled) return;
+			settled = true;
+			server.removeListener("error", onError);
+			server.on("error", () => undefined);
+			server.unref();
+			resolve(server);
+		};
+		server.once("error", onError);
+		server.once("listening", onListening);
+		if (endpoint.kind === "path") server.listen(endpoint.path);
+		else server.listen({ host: "127.0.0.1", port: endpoint.port });
+	});
+}
+
+function closeLockGuard(server: net.Server): Promise<void> {
+	return new Promise((resolve) => {
+		try {
+			server.close(() => resolve());
+		} catch {
+			resolve();
+		}
+	});
+}
+
+function closeLockGuardSync(server: net.Server): void {
+	try {
+		server.close();
+	} catch {
+		// Already closed.
+	}
+}
+
+async function acquireLegacyLockGuard(lockPath: string): Promise<LockGuard | null> {
+	const server = await bindLockGuard(lockPath);
+	if (!server) return null;
+	return {
+		close: () => closeLockGuard(server),
+		closeSync: () => closeLockGuardSync(server),
+	};
+}
+
+/** Stable hidden per-todo coordination file; never unlinked, ignored by listing. */
+function lockGuardFilePath(lockPath: string): string {
+	return path.join(path.dirname(lockPath), `.${path.basename(lockPath)}.guard`);
+}
+
+function openGuardDescriptor(guardPath: string): Promise<number> {
+	const flags =
+		fsConstants.O_RDWR |
+		fsConstants.O_CREAT |
+		fsConstants.O_NOFOLLOW |
+		fsConstants.O_NONBLOCK |
+		(fsConstants.O_CLOEXEC ?? 0);
+	return new Promise((resolve, reject) => {
+		openFd(guardPath, flags, 0o600, (error, fd) => {
+			if (error) reject(error);
+			else resolve(fd);
+		});
+	});
+}
+
+function fstatGuardDescriptor(fd: number): Promise<Stats> {
+	return new Promise((resolve, reject) => {
+		fstatFd(fd, (error, stats) => {
+			if (error) reject(error);
+			else resolve(stats);
+		});
+	});
+}
+
+function closeGuardDescriptor(fd: number): Promise<void> {
+	return new Promise((resolve, reject) => {
+		closeFd(fd, (error) => {
+			if (error) reject(error);
+			else resolve();
+		});
+	});
+}
+
+/**
+ * Lock an inherited guard descriptor with util-linux flock. The flock process
+ * exits after acquiring, leaving the lock attached to the shared open file
+ * description that this process keeps until release. Exit code 75 means busy;
+ * every other non-zero result or spawn failure is a coordination error.
+ */
+function lockGuardWithFlock(fd: number, guardPath: string): Promise<"acquired" | "busy"> {
+	return new Promise((resolve, reject) => {
+		let settled = false;
+		let timedOut = false;
+		let timer: NodeJS.Timeout | undefined;
+		let child: ReturnType<typeof spawn>;
+		try {
+			child = spawn(LINUX_FLOCK_PATH, ["-n", "-E", String(LINUX_FLOCK_BUSY_CODE), "3"], {
+				stdio: ["ignore", "ignore", "pipe", fd],
+				env: {},
+			});
+		} catch (error: any) {
+			reject(
+				new Error(
+					`Failed to coordinate todo lock guard ${guardPath} with ${LINUX_FLOCK_PATH}: ${error?.message ?? "spawn failed"}`,
+				),
+			);
+			return;
+		}
+		let stderr = "";
+		child.stderr?.setEncoding("utf8");
+		child.stderr?.on("data", (chunk: string) => {
+			if (stderr.length < 4096) stderr += chunk.slice(0, 4096 - stderr.length);
+		});
+		const cleanup = () => {
+			if (timer) clearTimeout(timer);
+		};
+		const fail = (message: string) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			reject(new Error(message));
+		};
+		timer = setTimeout(() => {
+			timedOut = true;
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// The close handler reports the timeout.
+			}
+		}, LINUX_FLOCK_TIMEOUT_MS);
+		child.once("error", (error) => {
+			fail(
+				`Failed to coordinate todo lock guard ${guardPath} with ${LINUX_FLOCK_PATH}: ${error.message}`,
+			);
+		});
+		child.once("close", (code, signal) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			if (timedOut) {
+				reject(
+					new Error(
+						`Failed to coordinate todo lock guard ${guardPath} with ${LINUX_FLOCK_PATH}: timed out after ${LINUX_FLOCK_TIMEOUT_MS}ms`,
+					),
+				);
+			} else if (code === 0) {
+				resolve("acquired");
+			} else if (code === LINUX_FLOCK_BUSY_CODE) {
+				resolve("busy");
+			} else {
+				const exit = code !== null ? `exit code ${code}` : `signal ${signal ?? "unknown"}`;
+				const detail = stderr.trim();
+				reject(
+					new Error(
+						`Failed to coordinate todo lock guard ${guardPath} with ${LINUX_FLOCK_PATH}: ${exit}${detail ? ` (${detail})` : ""}`,
+					),
+				);
+			}
+		});
+	});
+}
+
+async function acquireLinuxFileGuard(lockPath: string): Promise<LockGuard | null> {
+	const guardPath = lockGuardFilePath(lockPath);
+	let fd: number;
+	try {
+		fd = await openGuardDescriptor(guardPath);
+	} catch (error: any) {
+		throw new Error(`Failed to open todo lock guard ${guardPath}: ${error?.message ?? "unknown error"}`);
+	}
+	let closed = false;
+	const close = async (): Promise<void> => {
+		if (closed) return;
+		closed = true;
+		try {
+			await closeGuardDescriptor(fd);
+		} catch (error: any) {
+			if (error?.code === "EBADF") return;
+			try {
+				closeFdSync(fd);
+			} catch {
+				// Report the original close failure below.
+			}
+			throw error;
+		}
+	};
+	const closeSync = (): void => {
+		if (closed) return;
+		closed = true;
+		try {
+			closeFdSync(fd);
+		} catch {
+			// Process exit cannot report close failures.
+		}
+	};
+	try {
+		const stats = await fstatGuardDescriptor(fd);
+		if (!stats.isFile()) {
+			throw new Error(`Todo lock guard ${guardPath} is not a regular file`);
+		}
+		const outcome = await lockGuardWithFlock(fd, guardPath);
+		if (outcome === "busy") {
+			await close().catch(() => undefined);
+			return null;
+		}
+		return { close, closeSync };
+	} catch (error) {
+		await close().catch(() => undefined);
+		throw error;
+	}
+}
+
+async function acquireLockGuard(lockPath: string): Promise<LockGuard | null> {
+	const legacyGuard = await acquireLegacyLockGuard(lockPath);
+	if (!legacyGuard) return null;
+	if (process.platform !== "linux") return legacyGuard;
+	let fileGuard: LockGuard | null;
+	try {
+		fileGuard = await acquireLinuxFileGuard(lockPath);
+	} catch (error) {
+		await legacyGuard.close().catch(() => undefined);
+		throw error;
+	}
+	if (!fileGuard) {
+		await legacyGuard.close().catch(() => undefined);
+		return null;
+	}
+	let closed = false;
+	return {
+		async close() {
+			if (closed) return;
+			closed = true;
+			const outcomes = await Promise.allSettled([fileGuard.close(), legacyGuard.close()]);
+			const failed = outcomes.find(
+				(outcome): outcome is PromiseRejectedResult => outcome.status === "rejected",
+			);
+			if (failed) throw failed.reason;
+		},
+		closeSync() {
+			if (closed) return;
+			closed = true;
+			fileGuard.closeSync();
+			legacyGuard.closeSync();
+		},
+	};
+}
+
+function lockToken(info: LockInfo | null | undefined): string | undefined {
+	if (!info || typeof info.token !== "string" || info.token.length === 0) return undefined;
+	return info.token;
+}
+
+/**
+ * The token judged reclaimable is unchanged. A missing token stays missing —
+ * this does not invent one — and a tokenless lock must still be the same pid.
+ * Two unreadable reads are the same corrupt file the interactive path may steal.
+ */
+function sameLockToken(before: LockInfo | null, after: LockInfo | null): boolean {
+	const beforeToken = lockToken(before);
+	const afterToken = lockToken(after);
+	if (beforeToken !== afterToken) return false;
+	if (beforeToken !== undefined) return true;
+	if (!before && !after) return true;
+	return before?.pid === after?.pid;
+}
+
+function pidLiveness(pid: unknown): PidLiveness {
+	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return "unknown";
+	const overridden = pidLivenessOverride?.(pid);
+	if (overridden) return overridden;
+	try {
+		process.kill(pid, 0);
+		return "alive";
+	} catch (error: any) {
+		if (error?.code === "ESRCH") return "dead";
+		return "unknown";
+	}
+}
+
+function lockedError(id: string, info: LockInfo | null): ErrorResult {
+	const owner = info?.session ? ` (session ${info.session})` : "";
+	return { error: `Todo ${displayTodoId(id)} is locked${owner}. Try again later.` };
+}
+
+async function releaseHeldLock(token: string): Promise<void> {
+	const held = heldLocks.get(token);
+	if (!held) return;
+	heldLocks.delete(token);
+	try {
+		const info = JSON.parse(await fs.readFile(held.lockPath, "utf8")) as LockInfo;
+		if (info.token === token) await fs.unlink(held.lockPath);
+	} catch {
+		// A missing file is a successful release. Anything we cannot prove we own stays.
+	} finally {
+		await held.guard.close();
+	}
+}
+
+async function releaseAllHeldLocks(): Promise<void> {
+	await Promise.all([...heldLocks.keys()].map((token) => releaseHeldLock(token)));
+}
+
+function releaseAllHeldLocksSync(): void {
+	for (const token of [...heldLocks.keys()]) {
+		const held = heldLocks.get(token);
+		heldLocks.delete(token);
+		if (!held) continue;
+		try {
+			const info = JSON.parse(readFileSync(held.lockPath, "utf8")) as LockInfo;
+			if (info.token === token) unlinkSync(held.lockPath);
+		} catch {
+			// A missing file is a successful release. Anything we cannot prove we own stays.
+		}
+		held.guard.closeSync();
+	}
+}
+
+let exitHookInstalled = false;
+function installLockExitHook(): void {
+	if (exitHookInstalled) return;
+	exitHookInstalled = true;
+	process.on("exit", releaseAllHeldLocksSync);
+}
+
+type RecheckResult = { missing: true } | { missing: false; info: LockInfo | null };
+
+async function recheckLockFile(lockPath: string): Promise<RecheckResult> {
+	try {
+		return { missing: false, info: JSON.parse(await fs.readFile(lockPath, "utf8")) as LockInfo };
+	} catch (error: any) {
+		if (error?.code === "ENOENT") return { missing: true };
+		return { missing: false, info: null };
+	}
+}
+
+async function createLockWithGuard(
+	lockPath: string,
+	id: string,
+	session: string | null | undefined,
+	guard: LockGuard,
+): Promise<(() => Promise<void>) | ErrorResult> {
+	const token = crypto.randomBytes(16).toString("hex");
+	// Private unique sibling; the lock name is only published by the no-clobber
+	// hard link after the complete JSON has been written and closed. A kill
+	// before the link leaves this temp orphaned and the `.lock` absent.
+	const tempPath = path.join(
+		path.dirname(lockPath),
+		`.${path.basename(lockPath)}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+	);
+	let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+	let createdTemp = false;
+	try {
+		handle = await fs.open(tempPath, "wx", 0o600);
+		createdTemp = true;
+		const info: LockInfo = {
+			id,
+			pid: process.pid,
+			session,
+			created_at: new Date().toISOString(),
+			token,
+		};
+		await handle.writeFile(JSON.stringify(info, null, 2), "utf8");
+		await handle.close();
+		handle = undefined;
+		try {
+			await fs.link(tempPath, lockPath);
+		} catch (linkError: any) {
+			if (linkError?.code === "EEXIST") return lockedError(id, await readLockInfo(lockPath));
+			return { error: `Failed to acquire lock: ${linkError?.message ?? "unknown error"}` };
+		}
+		heldLocks.set(token, { lockPath, token, guard });
+		return async () => {
+			await releaseHeldLock(token);
+		};
+	} catch (error: any) {
+		return { error: `Failed to acquire lock: ${error?.message ?? "unknown error"}` };
+	} finally {
+		if (handle) await handle.close().catch(() => undefined);
+		// Only this call's own temp is ever removed here; a concurrent owner's
+		// `.lock` is never touched on failure.
+		if (createdTemp) await fs.unlink(tempPath).catch(() => undefined);
+	}
+}
+
 async function acquireLock(
 	todosDir: string,
 	id: string,
 	ctx: ExtensionContext,
 ): Promise<(() => Promise<void>) | ErrorResult> {
+	installLockExitHook();
 	const lockPath = getLockPath(todosDir, id);
-	const now = Date.now();
 	const session = ctx.sessionManager.getSessionFile();
+	let pendingConfirmed: { info: LockInfo | null } | null = null;
 
 	for (let attempt = 0; attempt < 2; attempt += 1) {
+		const guard = await acquireLockGuard(lockPath);
+		if (!guard) return lockedError(id, await readLockInfo(lockPath));
+		let guardClosed = false;
+		let guardHandedOff = false;
 		try {
-			const handle = await fs.open(lockPath, "wx");
-			const info: LockInfo = {
-				id,
-				pid: process.pid,
-				session,
-				created_at: new Date(now).toISOString(),
+			const finishCreate = async () => {
+				const created = await createLockWithGuard(lockPath, id, session, guard);
+				if (!isError(created)) guardHandedOff = true;
+				return created;
 			};
-			await handle.writeFile(JSON.stringify(info, null, 2), "utf8");
-			await handle.close();
-			return async () => {
-				try {
-					await fs.unlink(lockPath);
-				} catch {
-					// ignore
+
+			if (pendingConfirmed) {
+				if (beforeStaleUnlink) await beforeStaleUnlink(pendingConfirmed.info);
+				const again = await recheckLockFile(lockPath);
+				if (again.missing) return await finishCreate();
+				if (!sameLockToken(pendingConfirmed.info, again.info)) {
+					return lockedError(id, again.info);
 				}
-			};
-		} catch (error: any) {
-			if (error?.code !== "EEXIST") {
-				return { error: `Failed to acquire lock: ${error?.message ?? "unknown error"}` };
+				await fs.unlink(lockPath).catch(() => undefined);
+				return await finishCreate();
 			}
-			const stats = await fs.stat(lockPath).catch(() => null);
-			const lockAge = stats ? now - stats.mtimeMs : LOCK_TTL_MS + 1;
-			if (lockAge <= LOCK_TTL_MS) {
-				const info = await readLockInfo(lockPath);
-				const owner = info?.session ? ` (session ${info.session})` : "";
-				return { error: `Todo ${displayTodoId(id)} is locked${owner}. Try again later.` };
+
+			let stats: { mtimeMs: number } | null = null;
+			let missing = false;
+			try {
+				stats = await fs.stat(lockPath);
+			} catch (error: any) {
+				if (error?.code === "ENOENT") missing = true;
+				stats = null;
 			}
-			if (!ctx.hasUI) {
-				return { error: `Todo ${displayTodoId(id)} lock is stale; rerun in interactive mode to steal it.` };
+			if (missing) return await finishCreate();
+			const lockAge = stats ? Date.now() - stats.mtimeMs : LOCK_TTL_MS + 1;
+			const info = await readLockInfo(lockPath);
+			const liveness = pidLiveness(info?.pid);
+
+			// A live pid cannot be stolen at any age, token or not.
+			if (liveness === "alive") return lockedError(id, info);
+
+			let needsConfirm = false;
+			if (liveness !== "dead") {
+				// EPERM, an unreadable lock, or a lock with no pid. Dead is the only
+				// immediate reclaim. Younger than the TTL is refused in both modes.
+				if (lockAge <= LOCK_TTL_MS) return lockedError(id, info);
+				if (!ctx.hasUI) {
+					return { error: `Todo ${displayTodoId(id)} lock is stale; rerun in interactive mode to steal it.` };
+				}
+				needsConfirm = true;
 			}
-			const ok = await ctx.ui.confirm(
-				"Todo locked",
-				`Todo ${displayTodoId(id)} appears locked. Steal the lock?`,
-			);
-			if (!ok) {
-				return { error: `Todo ${displayTodoId(id)} remains locked.` };
+
+			if (needsConfirm) {
+				// Never hold the guard across an interactive wait.
+				await guard.close();
+				guardClosed = true;
+				const ok = await ctx.ui.confirm(
+					"Todo locked",
+					`Todo ${displayTodoId(id)} appears locked. Steal the lock?`,
+				);
+				if (!ok) return { error: `Todo ${displayTodoId(id)} remains locked.` };
+				pendingConfirmed = { info };
+				continue;
 			}
+
+			if (beforeStaleUnlink) await beforeStaleUnlink(info);
+			const again = await recheckLockFile(lockPath);
+			if (again.missing) return await finishCreate();
+			if (!sameLockToken(info, again.info)) return lockedError(id, again.info);
 			await fs.unlink(lockPath).catch(() => undefined);
+			return await finishCreate();
+		} finally {
+			if (!guardHandedOff && !guardClosed) await guard.close();
 		}
 	}
 
-	return { error: `Failed to acquire lock for todo ${displayTodoId(id)}.` };
+	return { error: `Todo ${displayTodoId(id)} is locked. Try again later.` };
 }
 
 async function withTodoLock<T>(
@@ -1166,8 +1768,8 @@ async function listTodos(todosDir: string): Promise<TodoFrontMatter[]> {
 		const filePath = path.join(todosDir, entry);
 		try {
 			const content = await fs.readFile(filePath, "utf8");
-			const { frontMatter } = splitFrontMatter(content);
-			const parsed = parseFrontMatter(frontMatter, id);
+			const parsed = readTodoContent(content, id);
+			if (!parsed) continue;
 			todos.push({
 				id,
 				title: parsed.title,
@@ -1373,7 +1975,7 @@ async function ensureTodoExists(filePath: string, id: string): Promise<TodoRecor
 async function appendTodoBody(filePath: string, todo: TodoRecord, text: string): Promise<TodoRecord> {
 	const spacer = todo.body.trim().length ? "\n\n" : "";
 	todo.body = `${todo.body.replace(/\s+$/, "")}${spacer}${text.trim()}\n`;
-	await writeTodoFile(filePath, todo);
+	await writeTodoFile(filePath, todo, "replace");
 	return todo;
 }
 
@@ -1398,7 +2000,7 @@ async function updateTodoStatus(
 		if (!existing) return { error: `Todo ${displayTodoId(id)} not found` } as const;
 		existing.status = status;
 		clearAssignmentIfClosed(existing);
-		await writeTodoFile(filePath, existing);
+		await writeTodoFile(filePath, existing, "replace");
 		return existing;
 	});
 
@@ -1439,7 +2041,7 @@ async function claimTodoAssignment(
 		}
 		if (assigned !== sessionId) {
 			existing.assigned_to_session = sessionId;
-			await writeTodoFile(filePath, existing);
+			await writeTodoFile(filePath, existing, "replace");
 		}
 		return existing;
 	});
@@ -1480,7 +2082,7 @@ async function releaseTodoAssignment(
 			} as const;
 		}
 		existing.assigned_to_session = undefined;
-		await writeTodoFile(filePath, existing);
+		await writeTodoFile(filePath, existing, "replace");
 		return existing;
 	});
 
@@ -1521,11 +2123,16 @@ async function deleteTodo(
 }
 
 export default function todosExtension(pi: ExtensionAPI) {
+	installLockExitHook();
 	pi.on("session_start", async (_event, ctx) => {
 		const todosDir = getTodosDir(ctx.cwd);
 		await ensureTodosDir(todosDir);
 		const settings = await readTodoSettings(todosDir);
-		await garbageCollectTodos(todosDir, settings);
+		await garbageCollectTodos(todosDir, settings, ctx);
+	});
+
+	pi.on("session_shutdown", async () => {
+		await releaseAllHeldLocks();
 	});
 
 	const todosDirLabel = getTodosDirLabel(process.cwd());
@@ -1572,9 +2179,14 @@ export default function todosExtension(pi: ExtensionAPI) {
 					if ("error" in resolved) {
 						return todoToolError("get", resolved.detailsError, resolved.error);
 					}
-					const todo = await ensureTodoExists(resolved.filePath, resolved.id);
+					const content = await fs.readFile(resolved.filePath, "utf8");
+					const todo = readTodoContent(content, resolved.id);
 					if (!todo) {
-						return todoToolError("get", "not found", `Todo ${resolved.displayId} not found`);
+						return todoToolError(
+							"get",
+							"corrupt",
+							`Todo ${resolved.displayId} has incomplete front matter`,
+						);
 					}
 					return todoToolResult("get", todo);
 				}
@@ -1594,7 +2206,7 @@ export default function todosExtension(pi: ExtensionAPI) {
 					};
 
 					const result = await withTodoLock(todosDir, id, ctx, async () => {
-						await writeTodoFile(filePath, todo);
+						await writeTodoFile(filePath, todo, "create");
 						return todo;
 					});
 
@@ -1622,7 +2234,7 @@ export default function todosExtension(pi: ExtensionAPI) {
 						if (!existing.created_at) existing.created_at = new Date().toISOString();
 						clearAssignmentIfClosed(existing);
 
-						await writeTodoFile(filePath, existing);
+						await writeTodoFile(filePath, existing, "replace");
 						return existing;
 					});
 
@@ -2047,3 +2659,31 @@ export default function todosExtension(pi: ExtensionAPI) {
 	});
 
 }
+
+/** Seams the tool surface cannot stage: a held releaser, a token swap, EPERM. */
+export const __test__ = {
+	acquireLock,
+	withTodoLock,
+	releaseAllHeldLocks,
+	releaseAllHeldLocksSync,
+	setPidLivenessOverride(fn: ((pid: number) => PidLiveness | undefined) | undefined) {
+		pidLivenessOverride = fn;
+	},
+	setBeforeStaleUnlink(fn: ((info: LockInfo | null) => void | Promise<void>) | undefined) {
+		beforeStaleUnlink = fn;
+	},
+	setBeforeTodoRename(fn: ((tempPath: string, filePath: string) => void | Promise<void>) | undefined) {
+		beforeTodoRename = fn;
+	},
+	setBeforeReplacementModeLookup(fn: ((filePath: string) => void | Promise<void>) | undefined) {
+		beforeReplacementModeLookup = fn;
+	},
+	setBeforeGcCandidateLock(
+		fn: ((candidate: { id: string; filePath: string }) => void | Promise<void>) | undefined,
+	) {
+		beforeGcCandidateLock = fn;
+	},
+	heldTokens(): string[] {
+		return [...heldLocks.keys()];
+	},
+};

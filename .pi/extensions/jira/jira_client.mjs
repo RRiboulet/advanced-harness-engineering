@@ -224,6 +224,7 @@ export async function jiraRequest(
 			method,
 			headers,
 			body: requestBody,
+			redirect: "manual",
 			signal: AbortSignal.timeout(timeoutMs),
 		});
 	} catch (err) {
@@ -233,6 +234,14 @@ export async function jiraRequest(
 			throw new Error(`Jira request timed out after ${timeoutMs}ms (${method} ${normalizedPath}): ${safeMsg}`);
 		}
 		throw new Error(`Jira request failed (${method} ${normalizedPath}): ${safeMsg}`);
+	}
+
+	if (res.status >= 300 && res.status < 400) {
+		try {
+			const body = res.body;
+			if (body && typeof body.cancel === "function") void body.cancel().catch(() => {});
+		} catch {}
+		throw new Error(`Jira API redirect (${res.status}) for ${method} ${normalizedPath} was not followed.`);
 	}
 
 	if (res.status === 204) {

@@ -115,6 +115,13 @@ function canonicalRepoId(canonical: string): ExactId {
 export function resolveRepoPolicyContext(cwd: string, selection: RepoPolicySelection = {}): RepoPolicyContext {
 	const canonical = canonicalCwd(cwd);
 	const nonGitId = canonicalRepoId(canonical);
+	if (selection.workTree) {
+		try {
+			realpathSync(path.resolve(canonical, selection.workTree));
+		} catch {
+			throw new Error(`Cannot resolve explicit git work-tree policy identity for ${safePath(canonical)}`);
+		}
+	}
 	const gitArgs: string[] = [];
 	if (selection.gitDir) gitArgs.push(`--git-dir=${selection.gitDir}`);
 	if (selection.workTree) gitArgs.push(`--work-tree=${selection.workTree}`);
@@ -128,7 +135,8 @@ export function resolveRepoPolicyContext(cwd: string, selection: RepoPolicySelec
 		}).trim();
 	} catch (error) {
 		const detail = isRecord(error) ? String(error.stderr ?? error.message ?? "") : String(error);
-		if (/not a git repository|not a git repo/iu.test(detail)) {
+		const explicitTarget = Boolean(selection.gitDir || selection.workTree);
+		if (!explicitTarget && /not a git repository|not a git repo/iu.test(detail)) {
 			return {
 				id: nonGitId,
 				root: canonical,
@@ -262,6 +270,7 @@ class VersionedPolicyFileLoader implements PolicyFileLoader {
 		filePaths: [],
 	};
 	private lastSignature: string | null = null;
+	private readonly observedPaths = new Set<string>();
 	private lastWarnings = new Set<string>();
 
 	constructor(options: PolicyFileLoaderOptions) {
@@ -431,7 +440,9 @@ class VersionedPolicyFileLoader implements PolicyFileLoader {
 		const resolved = path.resolve(filePath);
 		let raw: string;
 		try {
-			if (lstatSync(resolved).isSymbolicLink()) {
+			const stat = lstatSync(resolved);
+			this.observedPaths.add(resolved);
+			if (stat.isSymbolicLink()) {
 				return {
 					scope,
 					filePath: resolved,
@@ -445,8 +456,19 @@ class VersionedPolicyFileLoader implements PolicyFileLoader {
 		} catch (error) {
 			const code = isRecord(error) ? String(error.code ?? "") : "";
 			if (code === "ENOENT") {
+				if (this.observedPaths.has(resolved)) {
+					return {
+						scope,
+						filePath: resolved,
+						signature: "missing-after-present",
+						rules: [],
+						warnings: [],
+						failures: [this.failure(scope, resolved)],
+					};
+				}
 				return { scope, filePath: resolved, signature: "missing", rules: [], warnings: [], failures: [] };
 			}
+			this.observedPaths.add(resolved);
 			return {
 				scope,
 				filePath: resolved,

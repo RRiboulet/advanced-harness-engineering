@@ -574,6 +574,64 @@ describe("pi jira extension: error handling and token redaction", () => {
 		});
 	});
 
+	it("refuses to follow a Jira redirect without leaking the token or Location target", async () => {
+		await withTempDir(async (dir) => {
+			const token = "secret-pi-redirect-token-321";
+			const tokenFile = await writeTokenFile(dir, `${token}\n`);
+			const location = "https://redirected.example/secret-location-target";
+			let fetchCalls = 0;
+			const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+				fetchCalls += 1;
+				assert.equal(String(url), "http://10.0.0.1/rest/api/2/project/PROJ");
+				assert.equal(init?.redirect, "manual");
+				return {
+					status: 302,
+					statusText: "Found",
+					ok: false,
+					redirected: false,
+					body: { cancel: async () => {} },
+					headers: {
+						get(name: string) {
+							return name.toLowerCase() === "location" ? location : null;
+						},
+					},
+					async text() {
+						return `redirect body ${token}`;
+					},
+				} as unknown as Response;
+			}) as typeof fetch;
+
+			const error = await getRejectionError(
+				jiraRequest("/project/PROJ", { baseUrl: "http://10.0.0.1", tokenFile, fetchImpl }),
+			);
+			const message = error instanceof Error ? error.message : String(error);
+			assert.equal(fetchCalls, 1);
+			assert.match(message, /redirect/i);
+			assert.equal(message.includes(token), false);
+			assert.equal(message.includes(location), false);
+			assert.equal(serializeFullError(error).includes(token), false);
+			assert.equal(serializeFullError(error).includes(location), false);
+		});
+	});
+
+	it("still requests a configured internal Jira base URL once", async () => {
+		await withTempDir(async (dir) => {
+			const tokenFile = await writeTokenFile(dir, "pat-internal-token\n");
+			const requests: string[] = [];
+			const fetchImpl = (async (url: string | URL) => {
+				requests.push(String(url));
+				return makeResponse({ body: { key: "PROJ", name: "Internal Project" } });
+			}) as typeof fetch;
+			const result = await jiraRequest("/project/PROJ", {
+				baseUrl: "http://10.0.0.1",
+				tokenFile,
+				fetchImpl,
+			});
+			assert.deepEqual(result, { key: "PROJ", name: "Internal Project" });
+			assert.deepEqual(requests, ["http://10.0.0.1/rest/api/2/project/PROJ"]);
+		});
+	});
+
 	it("returns isError: true on client-side validation and missing token file errors", async () => {
 		await withTempDir(async (dir) => {
 			const tokenFile = await writeTokenFile(dir, "pat-valid-token\n");

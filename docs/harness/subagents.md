@@ -1,5 +1,7 @@
 # Subagent Tools and Worktree Isolation
 
+Capability authorization, execution modes, `WorkerGrant` ceilings, and worker recovery are governed by the [unified capability execution and context architecture spec](../specs/2026-12-22-unified-capability-execution-and-context-architecture.md); this document covers subagent routing, planning, and worktree isolation.
+
 ## Role routing and `--tools` allowlists
 
 `subagent` accepts optional `role` and `tools` parameters on both single-run calls and `tasks[]` plan steps:

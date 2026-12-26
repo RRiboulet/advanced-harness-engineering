@@ -13,7 +13,6 @@ import { isCanonicalExactId, type ExactId } from "./capability-registry.ts";
 
 export const SKILL_WORKFLOW_CONTRACT_VERSION = 1 as const;
 export const POLICY_SKILL_WORKFLOW_ENTRY_TYPE = "orchestrator-policy-skill-workflow";
-export const LEGACY_POLICY_SKILL_UNLOCK_ENTRY_TYPE = "orchestrator-policy-skill-unlock";
 
 export type SkillWorkflowState = "active" | "completed" | "abandoned";
 export type SkillWorkflowAction = "activate" | "resume" | "complete" | "abandon";

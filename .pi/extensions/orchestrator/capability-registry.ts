@@ -394,7 +394,6 @@ export class CapabilityRegistry {
 			"orchestrator_reserve",
 			"orchestrator_message",
 			"orchestrator_record_review",
-			"orchestrator_override",
 		];
 		const integrations: IntegrationDescriptor[] = [
 			{ id: "local", defaultClass: "ordinary", tools: localTools, activation: "Use the local built-in tool catalog." },

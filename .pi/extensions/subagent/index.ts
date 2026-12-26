@@ -420,7 +420,6 @@ import {
 const ATTACH_FLAG = "attach-subagent";
 const CHILD_ENV = "PI_SUBAGENT_CHILD";
 const LEGACY_CHILD_ENV = "PI_TMUX_SUBAGENT_CHILD";
-const CAPABILITIES_ENV = "PI_SUBAGENT_CAPABILITIES";
 const DEFAULT_MAX_TURNS_CODER = 30;
 const DEFAULT_MAX_TURNS_READONLY_OR_REVIEW = 20;
 export const SUBAGENT_MAX_TURNS_MARGIN = 0.15;
@@ -1155,18 +1154,6 @@ function sanitizeCapabilities(capabilities: readonly string[] | undefined): Capa
 		}
 	}
 	return cleaned.length > 0 ? cleaned : undefined;
-}
-
-function parseChildCapabilitiesEnv(raw: string | undefined): Set<Capability> {
-	const allowed = new Set<Capability>();
-	if (!raw || typeof raw !== "string") return allowed;
-	for (const part of raw.split(",")) {
-		const trimmed = part.trim();
-		if ((ALL_CAPABILITIES as readonly string[]).includes(trimmed)) {
-			allowed.add(trimmed as Capability);
-		}
-	}
-	return allowed;
 }
 
 function resolveMaxTurns(explicit: number | undefined, role: string | undefined): number {
@@ -2211,7 +2198,6 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 			// shared capability policy, loop-breaker, and context-delta runtime directly here
 			// (both top-level and nested codemode tool calls carrying parentToolCallId).
 			const childRole = sanitizeRole(process.env.PI_SUBAGENT_ROLE);
-			const allowedCapabilities = parseChildCapabilitiesEnv(process.env[CAPABILITIES_ENV]);
 			let trustedLaunch: WorkerLaunchRecord | undefined;
 			let trustedLaunchError: string | undefined;
 			const rawTrustedLaunch = process.env[WORKER_LAUNCH_ENV];
@@ -2251,7 +2237,6 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 			let childStructuralCatalog: StructuralCatalog | undefined;
 			let latestAuthorizationDecision: AuthorizationDecision | undefined;
 			const childPolicy = createPolicySession({
-				allowedCapabilities: trustedLaunch ? new Set<Capability>() : allowedCapabilities,
 				emitDelta: emitChildDelta,
 				registry: workerRegistry,
 				getStructuralCatalog: () => childStructuralCatalog,
@@ -2709,7 +2694,8 @@ export function createSubagentExtension(deps: SubagentExtensionDeps = {}): (pi: 
 			delete process.env[CHILD_ENV];
 			delete process.env[LEGACY_CHILD_ENV];
 			delete process.env.PI_SUBAGENT_RPC;
-			delete process.env[CAPABILITIES_ENV];
+			delete process.env.PI_SUBAGENT_CAPABILITIES;
+			delete process.env.PI_ALLOW_CAPABILITIES;
 			delete process.env[MAX_TURNS_ENV];
 			delete process.env[WORKER_LAUNCH_ENV];
 			return;
@@ -4774,15 +4760,12 @@ const installWidget = (): void => {
 					PI_ORCHESTRATOR_ROLE: "worker",
 					[WORKER_LAUNCH_ENV]: serializeWorkerLaunchRecord(launchRecord),
 				};
+				delete childEnv.PI_SUBAGENT_CAPABILITIES;
+				delete childEnv.PI_ALLOW_CAPABILITIES;
 				if (run.role) {
 					childEnv.PI_SUBAGENT_ROLE = run.role;
 				} else {
 					delete childEnv.PI_SUBAGENT_ROLE;
-				}
-				if (run.capabilities && run.capabilities.length > 0) {
-					childEnv[CAPABILITIES_ENV] = run.capabilities.join(",");
-				} else {
-					delete childEnv[CAPABILITIES_ENV];
 				}
 				if (typeof run.maxTurns === "number" && Number.isInteger(run.maxTurns) && run.maxTurns >= 1) {
 					childEnv[MAX_TURNS_ENV] = String(run.maxTurns);

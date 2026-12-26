@@ -326,8 +326,7 @@ test("UCE-09 !direct changes only the delegation cap and leaves every non-delega
 				});
 				try {
 					await host.runCommand("delegation", mode);
-					// Model-callable override remains a soft workflow mechanism, never a grant.
-					await host.callTool("orchestrator_override", { reason: "legacy override probe" });
+					assert.equal(host.tools?.has?.("orchestrator_override") ?? false, false);
 					await host.fire("input", { text: "/mode auto", source: "interactive" });
 					await startPrompt(host, "!direct Implement the compatibility fixture");
 					assert.equal(lastDirectBypass(host), true, `${mode}: !direct active for the turn`);

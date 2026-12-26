@@ -20,7 +20,7 @@ Before timing anything, check `cat /proc/loadavg` and `ps`, and record the load 
 
 `tools/quality-gate.mjs` is a zero-dependency Node runner that executes the checks declared in `.agent/quality.yaml` (`reusable-coding-quality` v1 schema) and caches passing receipts per worktree.
 
-- **Deterministic tree hashing:** hashes `HEAD` + staged/unstaged working tree changes + untracked files (using safe git flags) and stores receipts in `<gitDir>/quality-gate-receipts.json` (bounded to 64 entries, isolated per worktree). Unchanged trees reuse cached passing receipts unless `--no-cache` is passed.
+- **Deterministic tree hashing:** hashes `HEAD` + staged/unstaged working tree changes + untracked files (using safe git flags) and stores receipts in `<gitDir>/quality-gate-receipts.json` (bounded to 64 entries, isolated per worktree). An unchanged tree reuses cached passing receipts only when the inherited environment is unchanged; `--no-cache` still forces a fresh run.
 - **Stages and checks:**
   - `node tools/quality-gate.mjs --stage final_gate` (or `lint`, `full_test`) runs all checks in a stage.
   - `node tools/quality-gate.mjs --check syntax,validate-skills` runs specific named checks (comma-separated or repeated `--check`).

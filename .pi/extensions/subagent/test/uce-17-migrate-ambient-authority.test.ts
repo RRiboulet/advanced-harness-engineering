@@ -7,11 +7,9 @@ import { test } from "node:test";
 import orchestratorExtension from "../../orchestrator/index.ts";
 import {
 	GATE_OVERRIDE_ENTRY_TYPE,
-	GATE_OVERRIDE_TOOL,
 	GATE_VERSION,
 } from "../../orchestrator/gate.ts";
 import {
-	POLICY_SKILL_UNLOCK_ENTRY_TYPE,
 	POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
 	WORKER_LAUNCH_ENV,
 	WORKER_POLICY_SYNC_PREFIX,
@@ -27,6 +25,7 @@ import { createFakeHost, type FakeHost } from "./fake-pi.ts";
 import { withEnv } from "./helpers.ts";
 
 const SENTINEL = "uce17-synthetic-token-4f3c";
+const LEGACY_SKILL_UNLOCK_ENTRY_TYPE = "orchestrator-policy-skill-unlock";
 
 const BASE_ENV = {
 	PI_ALLOW_CAPABILITIES: undefined as string | undefined,
@@ -231,10 +230,10 @@ function workerAuthorizationRequest(
 	};
 }
 
-test("UCE-17 legacy env entries are inert with visible warnings, a migration report, and exact reviewed conversion", async () => {
+test("UCE-19 post-cleanup legacy env entries are inert with no migration conversion path", async () => {
 	await withWorkspace(
 		"uce17-migration-",
-		async ({ cwd, sessionFile }) => {
+		async ({ cwd, agentDir, sessionFile }) => {
 			const prompts: string[] = [];
 			const host = await startParentHost(cwd, sessionFile, {
 				select: async (title) => {
@@ -243,26 +242,10 @@ test("UCE-17 legacy env entries are inert with visible warnings, a migration rep
 				},
 			});
 			const warnings = host.notifications.filter((entry) => entry.type === "warning").map((entry) => entry.message);
-			assert.ok(
-				warnings.some(
-					(message) =>
-						/PI_ALLOW_CAPABILITIES/.test(message) &&
-						/ignored|no authority/i.test(message) &&
-						/git:push/.test(message) &&
-						/env:deploy/.test(message) &&
-						/\*/.test(message) &&
-						/\/permissions migration/.test(message),
-				),
-				JSON.stringify(warnings),
-			);
-			assert.ok(
-				warnings.some(
-					(message) =>
-						/PI_SUBAGENT_CAPABILITIES/.test(message) &&
-						/ignored|no authority/i.test(message) &&
-						/system:sudo/.test(message),
-				),
-				JSON.stringify(warnings),
+			assert.equal(
+				warnings.some((message) => /PI_ALLOW_CAPABILITIES|PI_SUBAGENT_CAPABILITIES|migration/i.test(message)),
+				false,
+				"legacy env parsers and migration warnings were removed",
 			);
 
 			const push = await fireTool(host, {
@@ -275,136 +258,20 @@ test("UCE-17 legacy env entries are inert with visible warnings, a migration rep
 			assert.equal(prompts.length, 1, "central approval must still prompt despite legacy env");
 
 			const report = await runPermissions(host, "migration");
-			assert.match(report, /Legacy authority migration report/);
-			assert.match(report, /PI_ALLOW_CAPABILITIES/);
-			assert.match(report, /exact capability "git:push"/);
-			assert.match(report, /exact capability "env:deploy"/);
-			assert.match(report, /wildcard "\*".*never auto-converted/i);
-			assert.match(report, /PI_SUBAGENT_CAPABILITIES/);
-			assert.match(report, /exact capability "system:sudo"/);
-			assert.match(report, /WorkerGrant/);
-			assert.match(report, /\/permissions convert parent-env git:push/);
-			assert.match(report, /Historical override entries/);
-			assert.match(report, /Historical skill unlock entries/);
-
-			const wildcardAttempt = await runPermissions(host, "convert parent-env * rule:bad-wildcard");
-			assert.match(wildcardAttempt, /wildcard|exact/i);
-			const workerAttempt = await runPermissions(host, "convert worker-env git:push rule:bad-worker");
-			assert.match(workerAttempt, /worker-env|WorkerGrant|explicit/i);
-			const missingAttempt = await runPermissions(host, "convert parent-env gh:write rule:bad-missing");
-			assert.match(missingAttempt, /PI_ALLOW_CAPABILITIES|not.*present|cannot convert/i);
+			assert.match(report, /Usage: \/permissions/);
+			assert.doesNotMatch(report, /Legacy authority migration report/);
 
 			const sessionPolicy = sessionPolicyFile(sessionFile);
 			await assert.rejects(() => readFile(sessionPolicy, "utf8"));
-
-			host.ctx.ui.confirm = async () => true;
-			const converted = await runPermissions(host, "convert parent-env git:push rule:legacy-git-push");
-			assert.match(converted, /Converted/i);
-			assert.match(converted, /git:push/);
-			assert.match(converted, /rule:legacy-git-push/);
-			const document = JSON.parse(await readFile(sessionPolicy, "utf8")) as {
-				version: number;
-				rules: Record<string, unknown>[];
-			};
-			assert.equal(document.version, 1);
-			assert.equal(document.rules.length, 1, "only the approved exact entry may be converted");
-			assert.deepEqual(document.rules[0], {
-				id: "rule:legacy-git-push",
-				effect: "allow",
-				duration: "session",
-				capabilityId: "git:push",
-				repoId: resolveRepoPolicyContext(cwd).id,
-				createdBy: "user",
-			});
-
-			const allowedPush = await fireTool(host, {
-				toolName: "bash",
-				toolCallId: "call:uce17:converted-push",
-				input: { command: "git push origin main" },
-			});
-			assert.equal(allowedPush, undefined, "reviewed exact conversion allows the approved scope");
-			const deniedDeploy = await fireTool(host, {
-				toolName: "bash",
-				toolCallId: "call:uce17:unconverted-deploy",
-				input: { command: "terraform apply -auto-approve" },
-			});
-			assert.ok(blocked(deniedDeploy), "conversion must not widen to other legacy entries or wildcard");
-			assert.match(deniedDeploy.reason ?? "", /env:deploy/);
-			assert.equal(document.rules.length, 1);
-
-			host.ctx.ui.confirm = async () => false;
-			const deniedConversion = await runPermissions(host, "convert parent-env env:deploy rule:denied-deploy");
-			assert.match(deniedConversion, /cancelled|no authority changed/i);
-			const unchanged = JSON.parse(await readFile(sessionPolicy, "utf8")) as { rules: unknown[] };
-			assert.equal(unchanged.rules.length, 1);
-
-			const agentAttempt = await fireInput(
-				host,
-				"/permissions convert parent-env env:deploy rule:agent-grant",
-				"extension",
-			);
-			assert.deepEqual(agentAttempt, { action: "handled" });
-			const afterAgent = JSON.parse(await readFile(sessionPolicy, "utf8")) as { rules: unknown[] };
-			assert.equal(afterAgent.rules.length, 1, "agent input cannot convert or self-grant");
+			await runPermissions(host, "convert parent-env git:push rule:legacy-git-push");
+			await assert.rejects(() => readFile(sessionPolicy, "utf8"), "removed conversion path must not write a session rule");
+			assert.equal(agentDir.length > 0, true);
 		},
 		{
 			PI_ALLOW_CAPABILITIES: "git:push,env:deploy,*",
 			PI_SUBAGENT_CAPABILITIES: "git:push,system:sudo",
 		},
 	);
-});
-
-test("UCE-17 public migration report exports exact entries, redacts secrets, and includes history evidence", async () => {
-	const events = (await import("../../orchestrator/events.ts")) as Record<string, unknown>;
-	assert.equal(typeof events.inspectLegacyAuthorityEnv, "function");
-	assert.equal(typeof events.buildLegacyMigrationReport, "function");
-	assert.equal(typeof events.formatLegacyMigrationReport, "function");
-	const inspect = events.inspectLegacyAuthorityEnv as (
-		raw: string | undefined,
-		source: string,
-	) => { kind: string; capabilityId?: string; token: string; convertible: boolean }[];
-	const entries = inspect(`git:push, token=${SENTINEL}, *`, "parent-env");
-	assert.deepEqual(
-		entries.map((entry) => [entry.kind, entry.capabilityId ?? entry.token, entry.convertible]),
-		[
-			["exact", "git:push", true],
-			["invalid", entries[1]!.token, false],
-			["wildcard", "*", false],
-		],
-	);
-	assert.equal(entries[1]!.token.includes(SENTINEL), false, "invalid entries are redacted too");
-	const build = events.buildLegacyMigrationReport as (input: {
-		env: Record<string, string | undefined>;
-		branch: readonly unknown[];
-	}) => Record<string, any>;
-	const format = events.formatLegacyMigrationReport as (report: Record<string, any>) => string;
-	const report = build({
-		env: { PI_ALLOW_CAPABILITIES: `git:push,token=${SENTINEL},*`, PI_SUBAGENT_CAPABILITIES: "git:push" },
-		branch: [
-			{
-				type: "custom",
-				customType: GATE_OVERRIDE_ENTRY_TYPE,
-				data: { version: GATE_VERSION, action: "grant", reason: "legacy override", at: 10 },
-			},
-			{
-				type: "custom",
-				customType: POLICY_SKILL_UNLOCK_ENTRY_TYPE,
-				data: { skill: "implement", at: 11 },
-			},
-		],
-	});
-	assert.equal(report.parentEnv.entries[0].capabilityId, "git:push");
-	assert.equal(report.parentEnv.entries.some((entry: { kind: string }) => entry.kind === "wildcard"), true);
-	assert.equal(report.workerEnv.entries.length, 1);
-	assert.equal(report.historicalOverrides.length, 1);
-	assert.equal(report.historicalSkillUnlocks.length, 1);
-	const text = format(report);
-	assert.match(text, /git:push/);
-	assert.match(text, /system:sudo|\*/);
-	assert.match(text, /Historical override entries/);
-	assert.match(text, /Historical skill unlock entries/);
-	assert.equal(text.includes(SENTINEL), false, "secret-like legacy tokens must be redacted");
-	assert.equal(JSON.stringify(report).includes(SENTINEL), false, "report data must redact secrets");
 });
 
 test("UCE-17 historical override and skill-unlock entries grant no authority without explicit user activation", async () => {
@@ -432,27 +299,15 @@ test("UCE-17 historical override and skill-unlock entries grant no authority wit
 				{
 					type: "custom",
 					id: "legacy-unlock",
-					customType: POLICY_SKILL_UNLOCK_ENTRY_TYPE,
+					customType: LEGACY_SKILL_UNLOCK_ENTRY_TYPE,
 					data: { skill: "implement", at: 11 },
 				},
 			];
 			const host = await startParentHost(cwd, sessionFile, { branch, confirm: async () => true });
-			const warnings = host.notifications.filter((entry) => entry.type === "warning").map((entry) => entry.message);
-			assert.ok(
-				warnings.some(
-					(message) =>
-						/historical|legacy/i.test(message) &&
-						/override/i.test(message) &&
-						/evidence|no authority|ignored/i.test(message),
-				),
-				JSON.stringify(warnings),
-			);
-			assert.ok(
-				warnings.some(
-					(message) =>
-						/skill/i.test(message) && /evidence|no authority|ignored/i.test(message),
-				),
-				JSON.stringify(warnings),
+			assert.equal(
+				host.notifications.some((entry) => /legacy|migration|historical/i.test(entry.message)),
+				false,
+				"post-cleanup legacy history does not produce migration warnings",
 			);
 
 			const lockedSkill = await fireTool(host, {
@@ -481,12 +336,6 @@ test("UCE-17 historical override and skill-unlock entries grant no authority wit
 			})) as { continue?: boolean };
 			assert.notEqual(settled?.continue, true, "explicit user override can settle the soft workflow gate once");
 
-			const report = await runPermissions(host, "migration");
-			assert.match(report, /Historical override entries: 2/);
-			assert.match(report, /Historical skill unlock entries: 1/);
-			assert.match(report, /skill: implement|\bimplement\b/);
-			assert.match(report, /\/skill-workflow resume|\/skill:<name>|skill:implement/i);
-
 			await fireInput(host, "/skill:implement explicit reactivation");
 			const activeWorkflow = host.appended.findLast(
 				(entry) => entry.customType === POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
@@ -502,7 +351,7 @@ test("UCE-17 historical override and skill-unlock entries grant no authority wit
 	});
 });
 
-test("UCE-17 model override requires explicit user confirmation and every override attempt respects authorization ceilings", async () => {
+test("UCE-19 retired model override tool is absent and explicit /gate override respects authorization ceilings", async () => {
 	await withWorkspace("uce17-override-", async ({ cwd, sessionFile }) => {
 		await mkdir(path.join(cwd, ".pi"), { recursive: true });
 		await writeFile(
@@ -519,45 +368,11 @@ test("UCE-17 model override requires explicit user confirmation and every overri
 			},
 			select: async () => "Deny",
 		});
-		const deniedTool = await host.callTool(GATE_OVERRIDE_TOOL, { reason: "model initiated override" });
-		const deniedText = deniedTool.content.map((part) => part.text ?? "").join(" ");
-		assert.match(deniedText, /explicit|user|not activated|\/gate override/i);
-		assert.equal(confirms, 1, "model override must ask the user");
-		assert.equal(
-			host.appended.some((entry) => entry.customType === GATE_OVERRIDE_ENTRY_TYPE),
-			false,
-			"unconfirmed model override must not be audited as a grant",
-		);
-		assert.ok(
-			host.notifications.some(
-				(entry) => entry.type === "warning" && /override|explicit|user/i.test(entry.message),
-			),
-			"denied override attempt must warn the user",
-		);
-
-		host.ctx.ui.confirm = async () => true;
-		await host.callTool(GATE_OVERRIDE_TOOL, { reason: "user confirmed override" });
-		const confirmedAudit = host.appended.findLast((entry) => entry.customType === GATE_OVERRIDE_ENTRY_TYPE);
-		assert.ok(confirmedAudit);
-		assert.equal((confirmedAudit.data as Record<string, unknown>).activatedBy, "user");
-		assert.equal((confirmedAudit.data as Record<string, unknown>).scope, "soft-workflow");
-
-		const headless = await startParentHost(cwd, path.join(path.dirname(sessionFile), "headless.jsonl"), {
-			hasUI: false,
-		});
-		const headlessResult = await headless.callTool(GATE_OVERRIDE_TOOL, { reason: "headless attempt" });
-		assert.match(
-			headlessResult.content.map((part) => part.text ?? "").join(" "),
-			/explicit|user|not activated|\/gate override/i,
-		);
-		assert.equal(
-			headless.appended.some((entry) => entry.customType === GATE_OVERRIDE_ENTRY_TYPE),
-			false,
-			"headless model override cannot arm",
-		);
+		assert.equal(host.tools.has("orchestrator_override"), false, "retired model override tool is not registered");
+		assert.equal(confirms, 0);
 		await assert.rejects(
-			async () => await headless.callTool("orchestrator_override", {}),
-			/non-empty reason/,
+			async () => await host.callTool("orchestrator_override", { reason: "retired model override" }),
+			/unknown|not registered|tool/i,
 		);
 
 		// Explicit user activation is limited to soft workflow gates. Every
@@ -657,7 +472,7 @@ test("UCE-17 model override requires explicit user confirmation and every overri
 				return "Allow once";
 			},
 		});
-		assert.equal(worker.tools.has(GATE_OVERRIDE_TOOL), false, "workers never get the override tool");
+		assert.equal(worker.tools.has("orchestrator_override"), false, "workers never get a model override tool");
 		const workerDenied = await fireTool(worker, {
 			toolName: "bash",
 			toolCallId: "call:uce17:worker-ceiling",
@@ -861,18 +676,15 @@ test("UCE-17 disconnected worker policy channel pauses capability execution and 
 	});
 });
 
-test("PR8 R20 migration report uses the effective parent configuration accessor", async () => {
+test("UCE-19 retired legacy migration accessor and command are gone", async () => {
 	const root = await mkdtemp(path.join(tmpdir(), "pr8-r20-migration-"));
 	const cwd = path.join(root, "repo");
 	const agentDir = path.join(root, "agent");
 	try {
 		await mkdir(cwd, { recursive: true });
 		await mkdir(agentDir, { recursive: true });
-		await withEnv({ PI_CODING_AGENT_DIR: agentDir, PI_ALLOW_CAPABILITIES: undefined }, async () => {
-			const policy = createPolicySession({
-				actor: "parent",
-				getAllowCapabilitiesEnv: () => "git:push",
-			});
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir, PI_ALLOW_CAPABILITIES: "git:push" }, async () => {
+			const policy = createPolicySession({ actor: "parent" });
 			policy.reconstruct({
 				cwd,
 				sessionManager: {
@@ -882,9 +694,8 @@ test("PR8 R20 migration report uses the effective parent configuration accessor"
 				},
 			} as never);
 			const report = await policy.permissionsCommand("migration", { hasUI: false, ui: {} } as never);
-			assert.match(report, /Parent environment PI_ALLOW_CAPABILITIES: present/);
-			assert.match(report, /exact capability "git:push"/);
-			assert.doesNotMatch(report, /PI_ALLOW_CAPABILITIES: absent/);
+			assert.match(report, /Usage: \/permissions/);
+			assert.doesNotMatch(report, /PI_ALLOW_CAPABILITIES|Legacy authority migration report/);
 		});
 	} finally {
 		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

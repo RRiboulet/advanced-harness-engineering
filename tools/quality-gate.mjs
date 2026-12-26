@@ -8,12 +8,15 @@
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const RECEIPTS_FILENAME = "quality-gate-receipts.json";
+export const ENV_KEY_FILENAME = "quality-gate-env-key";
 export const MAX_RECEIPTS = 64;
 export const DEFAULT_TIMEOUT_SECONDS = 300;
+const ENV_KEY_BYTES = 32;
 const MAX_CAPTURED_OUTPUT_CHARS = 64 * 1024;
 const JSON_TAIL_CHARS = 4096;
 const SAFE_GIT_FLAGS = [
@@ -605,17 +608,26 @@ function normalizeCheckFields(item, name, stage) {
 	};
 }
 
-function computeCheckHash({ command, timeoutSeconds, workingDirectory, environment }) {
+function digestEffectiveEnvironment(environment, key) {
+	const effective = { ...process.env, ...(environment ?? {}) };
+	const sortedKeys = Object.keys(effective).sort();
+	const entries = sortedKeys.map((name) => [name, String(effective[name])]);
+	return crypto.createHmac("sha256", key).update(JSON.stringify(entries)).digest("hex");
+}
+
+function computeCheckHash({ command, timeoutSeconds, workingDirectory, environment, envKey }) {
 	const sortedEnv =
 		environment && Object.keys(environment).length > 0
 			? Object.fromEntries(Object.entries(environment).sort(([a], [b]) => a.localeCompare(b)))
 			: null;
+	const effectiveEnvDigest = digestEffectiveEnvironment(environment, envKey);
 	return sha256(
 		JSON.stringify({
 			command: command.trim(),
 			timeoutSeconds: timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS,
 			workingDirectory: workingDirectory ?? ".",
 			environment: sortedEnv,
+			effectiveEnvDigest,
 		}),
 	);
 }
@@ -848,23 +860,815 @@ function receiptsFilePath(gitDir) {
 	return path.join(gitDir, RECEIPTS_FILENAME);
 }
 
-function readReceipts(gitDir) {
-	const file = receiptsFilePath(gitDir);
-	if (!fs.existsSync(file)) return [];
+function receiptLockPath(gitDir) {
+	return path.join(gitDir, "quality-gate-receipts.lock");
+}
+
+function sleepSync(ms) {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+const RECEIPT_LOCK_TIMEOUT_MS = 2000;
+const RECEIPT_LOCK_RETRY_MS = 25;
+const RECEIPT_LOCK_INVALID_GRACE_MS = 2000;
+const ENV_KEY_RETRY_BUDGET_MS = 300;
+const RECORD_CLAIM_STALE_MS = 1000;
+const LIVE_SOCKET_MAX_PATH_BYTES = 100;
+const LIVE_SOCKET_PROBE_TIMEOUT_MS = 150;
+
+function isProcessAlive(pid) {
 	try {
-		const raw = fs.readFileSync(file, "utf8");
-		const data = JSON.parse(raw);
-		if (!data || !Array.isArray(data.receipts)) return [];
-		return data.receipts.filter(
-			(r) =>
-				r &&
-				typeof r.treeHash === "string" &&
-				typeof r.checkName === "string" &&
-				typeof r.commandHash === "string",
-		);
-	} catch {
-		return [];
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		if (err && err.code === "EPERM") return true;
+		return false;
 	}
+}
+
+function sleep(ms) {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function liveSocketPathFor(filePath) {
+	const socketPath = `${filePath}.live`;
+	if (Buffer.byteLength(socketPath, "utf8") > LIVE_SOCKET_MAX_PATH_BYTES) return null;
+	return socketPath;
+}
+
+function probeLiveSocket(socketPath, timeoutMs = LIVE_SOCKET_PROBE_TIMEOUT_MS) {
+	if (!socketPath) return Promise.resolve(false);
+	return new Promise((resolve) => {
+		let settled = false;
+		let socket = null;
+		const done = (alive) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			if (socket) {
+				try {
+					socket.destroy();
+				} catch {
+					// ignore destroy error
+				}
+			}
+			resolve(alive);
+		};
+		const timer = setTimeout(() => done(false), timeoutMs);
+		try {
+			socket = net.createConnection({ path: socketPath });
+			socket.once("connect", () => done(true));
+			socket.once("error", () => done(false));
+			socket.once("timeout", () => done(false));
+		} catch {
+			done(false);
+		}
+	});
+}
+
+function listenUnixSocket(socketPath) {
+	return new Promise((resolve) => {
+		const server = net.createServer((socket) => {
+			try {
+				socket.end();
+			} catch {
+				// ignore close error
+			}
+		});
+		let settled = false;
+		const finish = (value) => {
+			if (settled) return;
+			settled = true;
+			resolve(value);
+		};
+		server.once("error", (error) => {
+			try {
+				server.close();
+			} catch {
+				// ignore close error
+			}
+			finish({ server: null, error, path: socketPath });
+		});
+		server.listen(socketPath, () => {
+			let stat = null;
+			try {
+				stat = fs.lstatSync(socketPath);
+			} catch {
+				// ignore stat error
+			}
+			finish({
+				server,
+				path: socketPath,
+				ino: stat ? stat.ino : null,
+				dev: stat ? stat.dev : null,
+			});
+		});
+	});
+}
+
+function unlinkSymlinkOnly(symlinkPath) {
+	try {
+		const stat = fs.lstatSync(symlinkPath);
+		if (stat.isSymbolicLink()) fs.unlinkSync(symlinkPath);
+	} catch {
+		// Symlink already gone or could not be removed.
+	}
+}
+
+async function liveSocketPathIsAlive(socketPath) {
+	if (!socketPath) return false;
+	let stat;
+	try {
+		stat = fs.lstatSync(socketPath);
+	} catch {
+		return false;
+	}
+	if (stat.isSymbolicLink()) {
+		unlinkSymlinkOnly(socketPath);
+		return false;
+	}
+	if (!stat.isSocket()) return false;
+	return await probeLiveSocket(socketPath);
+}
+
+async function acquireLiveSocket(socketPath) {
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const res = await listenUnixSocket(socketPath);
+		if (res.server) return { live: res };
+		if (res.error && (res.error.code === "EADDRINUSE" || res.error.code === "EEXIST")) {
+			let stat;
+			try {
+				stat = fs.lstatSync(socketPath);
+			} catch {
+				// Socket disappeared or could not be inspected; retry listen.
+				continue;
+			}
+			if (stat.isSymbolicLink()) {
+				unlinkSymlinkOnly(socketPath);
+				continue;
+			}
+			if (stat.isDirectory()) return { unavailable: true };
+			if (stat.isSocket() && (await probeLiveSocket(socketPath))) return { busy: true };
+			try {
+				fs.rmSync(socketPath, { force: true });
+			} catch {
+				// Could not remove stale socket; retry listen.
+			}
+			continue;
+		}
+		return { unavailable: true };
+	}
+	return { busy: true };
+}
+
+async function closeLiveSocket(live) {
+	if (!live || !live.server) return;
+	await new Promise((resolve) => {
+		try {
+			if (typeof live.server.closeAllConnections === "function") live.server.closeAllConnections();
+		} catch {
+			// ignore close error
+		}
+		try {
+			live.server.close(() => resolve());
+		} catch {
+			resolve();
+		}
+	});
+	if (!live.path) return;
+	try {
+		const stat = fs.lstatSync(live.path);
+		if (live.ino !== null && live.dev !== null && stat.ino === live.ino && stat.dev === live.dev) {
+			fs.rmSync(live.path, { force: true });
+		}
+	} catch {
+		// ignore cleanup error
+	}
+}
+
+function readLockHolder(filePath) {
+	const missingRecord = {
+		missing: true,
+		valid: false,
+		pid: null,
+		token: null,
+		socket: null,
+		raw: null,
+		signature: null,
+		mtimeMs: 0,
+		sourcePath: filePath,
+		symlink: false,
+	};
+	let lst;
+	try {
+		lst = fs.lstatSync(filePath);
+	} catch (err) {
+		if (err && err.code === "ENOENT") return missingRecord;
+		return { ...missingRecord, missing: false };
+	}
+	if (lst.isSymbolicLink()) {
+		let target = "";
+		try {
+			target = fs.readlinkSync(filePath);
+		} catch {
+			// Treat an unreadable link target as an empty target.
+		}
+		return {
+			missing: false,
+			valid: false,
+			pid: null,
+			token: null,
+			socket: null,
+			raw: null,
+			signature: sha256(`symlink:${lst.dev}:${lst.ino}:${lst.mtimeMs}:${target}`),
+			mtimeMs: lst.mtimeMs,
+			sourcePath: filePath,
+			symlink: true,
+		};
+	}
+	if (!lst.isFile()) {
+		return {
+			missing: false,
+			valid: false,
+			pid: null,
+			token: null,
+			socket: null,
+			raw: null,
+			signature: sha256(`nonfile:${lst.dev}:${lst.ino}:${lst.mtimeMs}:${lst.mode}`),
+			mtimeMs: lst.mtimeMs,
+			sourcePath: filePath,
+			symlink: false,
+		};
+	}
+	let fd;
+	try {
+		fd = fs.openSync(filePath, "r");
+	} catch (err) {
+		if (err && err.code === "ENOENT") return missingRecord;
+		return { ...missingRecord, missing: false };
+	}
+	try {
+		const stat = fs.fstatSync(fd);
+		const raw = fs.readFileSync(fd, "utf8");
+		const base = {
+			missing: false,
+			raw,
+			signature: sha256(raw),
+			mtimeMs: stat.mtimeMs,
+			sourcePath: filePath,
+			symlink: false,
+		};
+		const trimmed = raw.trim();
+		if (trimmed.startsWith("{")) {
+			try {
+				const data = JSON.parse(trimmed);
+				if (
+					data &&
+					typeof data === "object" &&
+					Number.isSafeInteger(data.pid) &&
+					data.pid > 0 &&
+					typeof data.token === "string" &&
+					data.token.length > 0
+				) {
+					return {
+						...base,
+						valid: true,
+						pid: data.pid,
+						token: data.token,
+						socket: typeof data.socket === "string" && data.socket.length > 0 ? data.socket : null,
+					};
+				}
+			} catch {
+				// Invalid JSON falls through to an invalid lock record.
+			}
+			return { ...base, valid: false, pid: null, token: null, socket: null };
+		}
+		if (/^\d+$/.test(trimmed)) {
+			const pid = Number(trimmed);
+			if (Number.isSafeInteger(pid) && pid > 0) {
+				return { ...base, valid: true, pid, token: null, socket: null };
+			}
+		}
+		return { ...base, valid: false, pid: null, token: null, socket: null };
+	} catch {
+		return {
+			missing: false,
+			valid: false,
+			pid: null,
+			token: null,
+			socket: null,
+			raw: null,
+			signature: null,
+			mtimeMs: 0,
+			sourcePath: filePath,
+			symlink: false,
+		};
+	} finally {
+		try {
+			fs.closeSync(fd);
+		} catch {
+			// ignore close error
+		}
+	}
+}
+
+function writeTempFileBeside(filePath, content) {
+	const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+	try {
+		fs.writeFileSync(tmpPath, content, { mode: 0o600, flag: "wx" });
+		try {
+			fs.chmodSync(tmpPath, 0o600);
+		} catch {
+			// Best-effort mode enforcement; creation already requested 0600.
+		}
+		return tmpPath;
+	} catch (err) {
+		try {
+			fs.rmSync(tmpPath, { force: true });
+		} catch {
+			// ignore cleanup error
+		}
+		throw err;
+	}
+}
+
+function publishFileExclusive(filePath, content) {
+	const tmpPath = writeTempFileBeside(filePath, content);
+	try {
+		fs.linkSync(tmpPath, filePath);
+		return true;
+	} catch (err) {
+		if (err && err.code === "EEXIST") return false;
+		throw err;
+	} finally {
+		try {
+			fs.rmSync(tmpPath, { force: true });
+		} catch {
+			// ignore cleanup error
+		}
+	}
+}
+
+function ownerRecord(socketPath = null) {
+	const token = crypto.randomBytes(12).toString("hex");
+	const data = { pid: process.pid, token };
+	if (socketPath) data.socket = socketPath;
+	return { token, content: JSON.stringify(data) + "\n" };
+}
+
+function takeIfSignatureMatches(filePath, expectedSignature) {
+	if (!expectedSignature) return { removed: false };
+	let stat;
+	try {
+		stat = fs.lstatSync(filePath);
+	} catch {
+		return { removed: false };
+	}
+	const isSymlink = stat.isSymbolicLink();
+	if (!stat.isFile() && !isSymlink) return { removed: false };
+	let linkTarget = null;
+	if (isSymlink) {
+		try {
+			linkTarget = fs.readlinkSync(filePath);
+		} catch {
+			return { removed: false };
+		}
+	}
+	const tombstone = `${filePath}.reap.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+	try {
+		fs.renameSync(filePath, tombstone);
+	} catch {
+		return { removed: false };
+	}
+	const moved = readLockHolder(tombstone);
+	if (moved.signature !== expectedSignature) {
+		// A different generation appeared between the check and the move. Put it back and never delete it.
+		let restored = false;
+		try {
+			if (linkTarget !== null) fs.symlinkSync(linkTarget, filePath);
+			else fs.linkSync(tombstone, filePath);
+			restored = true;
+		} catch {
+			// Leave the tombstone intact if the path was already re-occupied.
+		}
+		if (restored) {
+			try {
+				fs.rmSync(tombstone, { force: true });
+			} catch {
+				// ignore cleanup error
+			}
+		}
+		return { removed: false, restored };
+	}
+	try {
+		fs.rmSync(tombstone, { force: true });
+	} catch {
+		// ignore cleanup error
+	}
+	return { removed: true };
+}
+
+function releaseOwnedRecord(record) {
+	if (!record || !record.path || !record.token) return;
+	const holder = readLockHolder(record.path);
+	if (
+		holder.missing ||
+		!holder.valid ||
+		holder.pid !== process.pid ||
+		holder.token !== record.token
+	) {
+		return;
+	}
+	takeIfSignatureMatches(record.path, holder.signature);
+}
+
+function acquireRecordClaim(filePath, signature, deadline) {
+	const claimPath = `${filePath}.claim-${sha256(String(signature)).slice(0, 16)}`;
+	for (;;) {
+		const owner = ownerRecord();
+		if (publishFileExclusive(claimPath, owner.content)) {
+			return { path: claimPath, token: owner.token };
+		}
+		const holder = readLockHolder(claimPath);
+		if (holder.missing) {
+			if (Date.now() >= deadline) return null;
+			sleepSync(Math.min(RECEIPT_LOCK_RETRY_MS, Math.max(1, deadline - Date.now())));
+			continue;
+		}
+		if (holder.symlink) {
+			const result = takeIfSignatureMatches(claimPath, holder.signature);
+			if (result.removed) continue;
+			if (Date.now() >= deadline) return null;
+			sleepSync(Math.min(RECEIPT_LOCK_RETRY_MS, Math.max(1, deadline - Date.now())));
+			continue;
+		}
+		if (holder.valid && holder.pid !== null && isProcessAlive(holder.pid)) {
+			if (Date.now() >= deadline) return null;
+			sleepSync(Math.min(RECEIPT_LOCK_RETRY_MS, Math.max(1, deadline - Date.now())));
+			continue;
+		}
+		const now = Date.now();
+		if (holder.mtimeMs && now - holder.mtimeMs >= RECORD_CLAIM_STALE_MS) {
+			const check = readLockHolder(claimPath);
+			if (check.missing) continue;
+			if (check.signature === holder.signature) {
+				const result = takeIfSignatureMatches(claimPath, holder.signature);
+				if (result.removed) continue;
+			}
+		}
+		if (Date.now() >= deadline) return null;
+		sleepSync(Math.min(RECEIPT_LOCK_RETRY_MS, Math.max(1, deadline - Date.now())));
+	}
+}
+
+async function removeStaleRecord(filePath, observed, deadline, isStale) {
+	if (!observed.signature) return false;
+	const claim = acquireRecordClaim(filePath, observed.signature, deadline);
+	if (!claim) return false;
+	try {
+		const current = readLockHolder(filePath);
+		if (current.missing || current.signature !== observed.signature) return false;
+		if (!(await isStale(current, Date.now()))) return false;
+		const result = takeIfSignatureMatches(filePath, observed.signature);
+		return result.removed === true;
+	} finally {
+		releaseOwnedRecord(claim);
+	}
+}
+
+async function isLockHolderStale(holder, now) {
+	if (holder.missing) return false;
+	if (holder.symlink) return true;
+	if (holder.valid && holder.pid !== null) {
+		if (isProcessAlive(holder.pid)) return false;
+		// Never probe a socket path taken from the lock JSON; only the derived
+		// <lockPath>.live path can prove a same-namespace holder is alive.
+		const derived = liveSocketPathFor(holder.sourcePath);
+		if (derived && (await liveSocketPathIsAlive(derived))) return false;
+		return true;
+	}
+	return now - holder.mtimeMs >= RECEIPT_LOCK_INVALID_GRACE_MS;
+}
+
+function warnReceiptLockSkipped(holder) {
+	const holderLabel = holder && holder.valid && holder.pid !== null ? `pid ${holder.pid}` : "another process";
+	console.error(
+		`[quality-gate] warning: receipt lock held by ${holderLabel}; skipping receipt write`,
+	);
+}
+
+function warnReceiptLockUnavailable() {
+	console.error("[quality-gate] warning: receipt lock unavailable; skipping receipt write");
+}
+
+async function acquireReceiptLock(gitDir, deadline = Date.now() + RECEIPT_LOCK_TIMEOUT_MS) {
+	const lockPath = receiptLockPath(gitDir);
+	const livePath = liveSocketPathFor(lockPath);
+	for (;;) {
+		const holder = readLockHolder(lockPath);
+		if (!holder.missing) {
+			if (await isLockHolderStale(holder, Date.now())) {
+				const removed = await removeStaleRecord(lockPath, holder, deadline, isLockHolderStale);
+				if (removed) continue;
+				const remaining = deadline - Date.now();
+				if (remaining <= 0) {
+					warnReceiptLockSkipped(holder);
+					return null;
+				}
+				await sleep(Math.min(RECEIPT_LOCK_RETRY_MS, remaining));
+				continue;
+			}
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) {
+				warnReceiptLockSkipped(holder);
+				return null;
+			}
+			await sleep(Math.min(RECEIPT_LOCK_RETRY_MS, remaining));
+			continue;
+		}
+
+		if (Date.now() >= deadline) {
+			const current = readLockHolder(lockPath);
+			if (!current.missing) warnReceiptLockSkipped(current);
+			else warnReceiptLockUnavailable();
+			return null;
+		}
+
+		let live = null;
+		if (livePath) {
+			const acquired = await acquireLiveSocket(livePath);
+			if (acquired.live) {
+				live = acquired.live;
+			} else if (acquired.busy) {
+				const remaining = deadline - Date.now();
+				if (remaining <= 0) {
+					const current = readLockHolder(lockPath);
+					if (!current.missing) warnReceiptLockSkipped(current);
+					else warnReceiptLockUnavailable();
+					return null;
+				}
+				await sleep(Math.min(RECEIPT_LOCK_RETRY_MS, remaining));
+				continue;
+			}
+		}
+
+		const owner = ownerRecord(live ? livePath : null);
+		if (publishFileExclusive(lockPath, owner.content)) {
+			return { path: lockPath, token: owner.token, live };
+		}
+		// Another writer published first; release our socket before inspecting the lock.
+		await closeLiveSocket(live);
+		const after = readLockHolder(lockPath);
+		if (after.missing) {
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) {
+				warnReceiptLockUnavailable();
+				return null;
+			}
+			await sleep(Math.min(RECEIPT_LOCK_RETRY_MS, remaining));
+			continue;
+		}
+		if (await isLockHolderStale(after, Date.now())) {
+			await removeStaleRecord(lockPath, after, deadline, isLockHolderStale);
+			continue;
+		}
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) {
+			warnReceiptLockSkipped(after);
+			return null;
+		}
+		await sleep(Math.min(RECEIPT_LOCK_RETRY_MS, remaining));
+	}
+}
+
+async function releaseReceiptLock(lock) {
+	releaseOwnedRecord(lock);
+	await closeLiveSocket(lock && lock.live);
+}
+
+function readEnvKeyFile(keyPath) {
+	let lst;
+	try {
+		lst = fs.lstatSync(keyPath);
+	} catch (err) {
+		if (err && err.code === "ENOENT") {
+			return { missing: true, error: false, invalid: false, replaceable: false, bytes: null, length: 0, mtimeMs: 0, signature: null };
+		}
+		return { missing: false, error: true, invalid: false, replaceable: false, bytes: null, length: 0, mtimeMs: 0, signature: null };
+	}
+	if (lst.isSymbolicLink()) {
+		let target = "";
+		try {
+			target = fs.readlinkSync(keyPath);
+		} catch {
+			// Treat unreadable link text as an invalid replaceable entry.
+		}
+		return {
+			missing: false,
+			error: false,
+			invalid: true,
+			replaceable: true,
+			bytes: null,
+			length: 0,
+			mtimeMs: lst.mtimeMs,
+			signature: sha256(`symlink:${target}`),
+		};
+	}
+	if (!lst.isFile()) {
+		return {
+			missing: false,
+			error: true,
+			invalid: false,
+			replaceable: false,
+			bytes: null,
+			length: 0,
+			mtimeMs: lst.mtimeMs,
+			signature: sha256(`nonfile:${lst.dev}:${lst.ino}:${lst.mtimeMs}`),
+		};
+	}
+	const lstatSignature = sha256(`lstat:${lst.dev}:${lst.ino}:${lst.mtimeMs}:${lst.size}:${lst.mode}`);
+	let fd;
+	try {
+		fd = fs.openSync(keyPath, "r");
+	} catch {
+		return {
+			missing: false,
+			error: true,
+			invalid: false,
+			replaceable: true,
+			bytes: null,
+			length: 0,
+			mtimeMs: lst.mtimeMs,
+			signature: lstatSignature,
+		};
+	}
+	try {
+		const stat = fs.fstatSync(fd);
+		const bytes = fs.readFileSync(fd);
+		if (bytes.length !== ENV_KEY_BYTES) {
+			return {
+				missing: false,
+				error: false,
+				invalid: true,
+				replaceable: true,
+				bytes,
+				length: bytes.length,
+				mtimeMs: stat.mtimeMs,
+				signature: sha256(bytes),
+			};
+		}
+		return {
+			missing: false,
+			error: false,
+			invalid: false,
+			replaceable: false,
+			bytes,
+			length: bytes.length,
+			mtimeMs: stat.mtimeMs,
+			signature: sha256(bytes),
+		};
+	} catch {
+		return {
+			missing: false,
+			error: true,
+			invalid: false,
+			replaceable: true,
+			bytes: null,
+			length: 0,
+			mtimeMs: lst.mtimeMs,
+			signature: lstatSignature,
+		};
+	} finally {
+		try {
+			fs.closeSync(fd);
+		} catch {
+			// ignore close error
+		}
+	}
+}
+
+function loadOrCreateEnvKey(gitDir) {
+	try {
+		return loadOrCreateEnvKeyInner(gitDir);
+	} catch {
+		return null;
+	}
+}
+
+function loadOrCreateEnvKeyInner(gitDir) {
+	const keyPath = path.join(gitDir, ENV_KEY_FILENAME);
+	const deadline = Date.now() + ENV_KEY_RETRY_BUDGET_MS;
+	for (;;) {
+		const existing = readEnvKeyFile(keyPath);
+		if (!existing.missing && !existing.error && !existing.invalid && existing.length === ENV_KEY_BYTES) {
+			return existing.bytes;
+		}
+		if (Date.now() >= deadline) return null;
+		if (existing.missing) {
+			const fresh = crypto.randomBytes(ENV_KEY_BYTES);
+			if (publishFileExclusive(keyPath, fresh)) return fresh;
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) return null;
+			sleepSync(Math.min(RECEIPT_LOCK_RETRY_MS, Math.max(1, remaining)));
+			continue;
+		}
+		if (!existing.replaceable) {
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) return null;
+			sleepSync(Math.min(RECEIPT_LOCK_RETRY_MS, Math.max(1, remaining)));
+			continue;
+		}
+
+		// Dangling symlinks, unreadable files and wrong-length files are replaced under a claim.
+		if (existing.signature) {
+			const claim = acquireRecordClaim(keyPath, `key:${existing.signature}`, deadline);
+			if (claim) {
+				let outcome = null;
+				try {
+					const current = readEnvKeyFile(keyPath);
+					if (!current.missing && !current.error && !current.invalid && current.length === ENV_KEY_BYTES) {
+						outcome = current.bytes;
+					} else if (current.missing) {
+						const fresh = crypto.randomBytes(ENV_KEY_BYTES);
+						if (publishFileExclusive(keyPath, fresh)) outcome = fresh;
+					} else if (current.replaceable && current.signature === existing.signature) {
+						try {
+							fs.rmSync(keyPath, { force: true });
+						} catch {
+							// Replacement impossible; fall through to retry until the deadline.
+						}
+						const fresh = crypto.randomBytes(ENV_KEY_BYTES);
+						if (publishFileExclusive(keyPath, fresh)) outcome = fresh;
+					}
+				} finally {
+					releaseOwnedRecord(claim);
+				}
+				if (outcome) return outcome;
+			}
+		}
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) return null;
+		sleepSync(Math.min(RECEIPT_LOCK_RETRY_MS, Math.max(1, remaining)));
+	}
+}
+
+function filterValidReceipts(receipts) {
+	return receipts.filter(
+		(r) =>
+			r &&
+			typeof r.treeHash === "string" &&
+			typeof r.checkName === "string" &&
+			typeof r.commandHash === "string",
+	);
+}
+
+function readReceiptsState(gitDir) {
+	const file = receiptsFilePath(gitDir);
+	let raw;
+	try {
+		raw = fs.readFileSync(file, "utf8");
+	} catch (err) {
+		if (err && err.code === "ENOENT") return { status: "missing", receipts: [] };
+		return { status: "corrupt", receipts: [] };
+	}
+	let data;
+	try {
+		data = JSON.parse(raw);
+	} catch {
+		return { status: "corrupt", receipts: [] };
+	}
+	if (!data || typeof data !== "object" || !Array.isArray(data.receipts)) {
+		return { status: "corrupt", receipts: [] };
+	}
+	return { status: "valid", receipts: filterValidReceipts(data.receipts) };
+}
+
+function readReceipts(gitDir) {
+	return readReceiptsState(gitDir).receipts;
+}
+
+function nextQuarantinePath(gitDir) {
+	const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+	const base = `${receiptsFilePath(gitDir)}.corrupt-${timestamp}`;
+	let candidate = base;
+	let suffix = 1;
+	while (fs.existsSync(candidate)) {
+		candidate = `${base}-${suffix++}`;
+	}
+	return candidate;
+}
+
+function quarantineCorruptReceipts(gitDir) {
+	const file = receiptsFilePath(gitDir);
+	const dest = nextQuarantinePath(gitDir);
+	try {
+		fs.renameSync(file, dest);
+	} catch (err) {
+		const code = err && err.code ? err.code : "error";
+		throw new Error(`failed to quarantine corrupt receipt file (${code})`);
+	}
+	console.error(`[quality-gate] warning: corrupt receipt file quarantined as ${path.basename(dest)}`);
+	return dest;
 }
 
 function writeReceiptsAtomic(gitDir, receipts) {
@@ -884,17 +1688,48 @@ function writeReceiptsAtomic(gitDir, receipts) {
 	}
 }
 
-function recordReceipt(gitDir, receipt) {
-	const existing = readReceipts(gitDir).filter(
-		(r) =>
-			!(
-				r.treeHash === receipt.treeHash &&
-				r.checkName === receipt.checkName &&
-				r.commandHash === receipt.commandHash
-			),
+function receiptMatchesIdentity(r, receipt) {
+	return (
+		r &&
+		r.treeHash === receipt.treeHash &&
+		r.checkName === receipt.checkName &&
+		r.commandHash === receipt.commandHash
 	);
-	existing.push(receipt);
-	writeReceiptsAtomic(gitDir, existing);
+}
+
+async function recordReceipt(gitDir, receipt) {
+	const deadline = Date.now() + RECEIPT_LOCK_TIMEOUT_MS;
+	for (;;) {
+		if (Date.now() >= deadline) {
+			console.error("[quality-gate] warning: receipt lock deadline reached; skipping receipt write");
+			return false;
+		}
+		const lock = await acquireReceiptLock(gitDir, deadline);
+		if (!lock) return false;
+		try {
+			const state = readReceiptsState(gitDir);
+			let existing;
+			if (state.status === "corrupt") {
+				quarantineCorruptReceipts(gitDir);
+				existing = [];
+			} else {
+				existing = state.receipts;
+			}
+			existing = existing.filter((r) => !receiptMatchesIdentity(r, receipt));
+			existing.push(receipt);
+			writeReceiptsAtomic(gitDir, existing);
+		} finally {
+			await releaseReceiptLock(lock);
+		}
+
+		const after = readReceipts(gitDir);
+		if (after.some((r) => receiptMatchesIdentity(r, receipt))) return true;
+		if (Date.now() >= deadline) {
+			console.error("[quality-gate] warning: receipt lock deadline reached; skipping receipt write");
+			return false;
+		}
+		await sleep(Math.min(RECEIPT_LOCK_RETRY_MS, Math.max(1, deadline - Date.now())));
+	}
 }
 
 function findMatchingReceipt(receipts, treeHash, checkName, commandHash) {
@@ -908,6 +1743,7 @@ export function getReceiptStatus(cwd = process.cwd(), { configPath } = {}) {
 	if (!tree) return null;
 
 	const receipts = readReceipts(tree.gitDir);
+	const envKey = loadOrCreateEnvKey(tree.gitDir);
 	let config = null;
 	let configError = null;
 	try {
@@ -920,7 +1756,7 @@ export function getReceiptStatus(cwd = process.cwd(), { configPath } = {}) {
 	const treeReceipts = receipts.filter((r) => r.treeHash === tree.hash);
 	const passedChecksSet = new Set();
 
-	if (config) {
+	if (config && envKey) {
 		const byName = buildCheckIndex(config.commands);
 		for (const r of treeReceipts) {
 			const entry = byName.get(r.checkName);
@@ -928,7 +1764,7 @@ export function getReceiptStatus(cwd = process.cwd(), { configPath } = {}) {
 			let expectedHash;
 			try {
 				const fields = normalizeCheckFields(entry.item, r.checkName, entry.stage);
-				expectedHash = computeCheckHash({ command: entry.item.command, ...fields });
+				expectedHash = computeCheckHash({ command: entry.item.command, ...fields, envKey });
 			} catch {
 				continue;
 			}
@@ -1094,6 +1930,8 @@ export async function runQualityGate(options = {}) {
 	const steps = resolveSteps(config, { stage, check });
 	let tree = computeTreeHash(cwd);
 	const receipts = tree ? readReceipts(tree.gitDir) : [];
+	const loadedEnvKey = tree ? loadOrCreateEnvKey(tree.gitDir) : null;
+	const envKey = loadedEnvKey ?? crypto.randomBytes(ENV_KEY_BYTES);
 	const runCwd = tree?.repoRoot ?? path.resolve(cwd || process.cwd());
 
 	// Pre-validate all working_directory values before running any check
@@ -1116,7 +1954,7 @@ export async function runQualityGate(options = {}) {
 
 	try {
 		for (const step of steps) {
-			const commandHash = computeCheckHash(step);
+			const commandHash = computeCheckHash({ ...step, envKey });
 			const hit = !noCache && tree ? findMatchingReceipt(receipts, tree.hash, step.name, commandHash) : null;
 
 			if (hit) {
@@ -1147,20 +1985,27 @@ export async function runQualityGate(options = {}) {
 				if (tree) {
 					const postTree = computeTreeHash(cwd);
 					if (postTree && postTree.hash === tree.hash) {
-						const newReceipt = {
-							treeHash: tree.hash,
-							checkName: step.name,
-							commandHash,
-							stage: step.stage,
-							passedAt: new Date().toISOString(),
-							durationMs: execRes.durationMs,
-						};
-						try {
-							recordReceipt(tree.gitDir, newReceipt);
-							receipts.push(newReceipt);
-						} catch (err) {
-							const msg = err instanceof Error ? err.message : String(err);
-							console.error(`[quality-gate] warning: failed to write receipt to ${tree.gitDir}: ${msg}`);
+						if (!loadedEnvKey) {
+							console.error(
+								"[quality-gate] warning: environment key unavailable; skipping receipt write",
+							);
+						} else {
+							const newReceipt = {
+								treeHash: tree.hash,
+								checkName: step.name,
+								commandHash,
+								stage: step.stage,
+								passedAt: new Date().toISOString(),
+								durationMs: execRes.durationMs,
+							};
+							try {
+								if (await recordReceipt(tree.gitDir, newReceipt)) {
+									receipts.push(newReceipt);
+								}
+							} catch (err) {
+								const msg = err instanceof Error ? err.message : String(err);
+								console.error(`[quality-gate] warning: failed to write receipt to ${tree.gitDir}: ${msg}`);
+							}
 						}
 					} else if (postTree) {
 						// Advance tree hash so subsequent steps cannot hit stale pre-mutation receipts.

@@ -386,7 +386,6 @@ test("UCE-01 inventory contains actual orchestrator, codemode, workspace, and na
 		"orchestrator_reserve",
 		"orchestrator_message",
 		"orchestrator_record_review",
-		"orchestrator_override",
 	]) {
 		assert.ok(registry.getTool(id), `missing actual built-in tool ${id}`);
 	}
