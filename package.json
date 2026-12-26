@@ -12,6 +12,7 @@
       ".pi/extensions/git-checkpoint.ts",
       ".pi/extensions/jira/index.ts",
       ".pi/extensions/mcp-servers.ts",
+      ".pi/extensions/rtk.ts",
       ".pi/extensions/orchestrator/index.ts",
       ".pi/extensions/review.ts",
       ".pi/extensions/session-cost/index.ts",

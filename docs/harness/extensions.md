@@ -4,7 +4,7 @@ Normative capability authorization, policy precedence, execution modes, WorkerGr
 
 ## Cross-extension event bus and settlement gate
 
-Cross-extension imports have one home per extension: `.pi/extensions/orchestrator/events.ts` owns the typed event bus (`orchestrator:run-started`, `orchestrator:runs-snapshot`, `orchestrator:run-settled`, `orchestrator:plan-settled`, `orchestrator:todo-changed`, `orchestrator:gate-decided`, `orchestrator:subagent-dispatch`) imported by `todos.ts`, `review.ts`, `session-cost/index.ts`, and `subagent/index.ts`, keeping the publisher independent of the bus and avoiding directories without entry points (which fail the manifest test for the 9 `.pi/extensions/` entry points).
+Cross-extension imports have one home per extension: `.pi/extensions/orchestrator/events.ts` owns the typed event bus (`orchestrator:run-started`, `orchestrator:runs-snapshot`, `orchestrator:run-settled`, `orchestrator:plan-settled`, `orchestrator:todo-changed`, `orchestrator:gate-decided`, `orchestrator:subagent-dispatch`) imported by `todos.ts`, `review.ts`, `session-cost/index.ts`, and `subagent/index.ts`, keeping the publisher independent of the bus and avoiding directories without entry points (which fail the manifest test for the 10 `.pi/extensions/` entry points).
 
 The settlement gate (`.pi/extensions/orchestrator/`) records a verdict as a session `custom` entry at `agent_before_settle`, publishes `orchestrator:gate-decided`, and acts only when a trusted project commits `.pi/orchestrator.json` (see `orchestrator.example.json` beside the extension). This repository intentionally commits none, so its gate is report-only.
 
@@ -34,6 +34,15 @@ When configured:
 - A clean tree records one in-memory baseline when the latest checkpoint does not already record that tree.
 - Automatic capture failure notifies instead of succeeding silently.
 - Provides `/checkpoint [list | save <label> | <label>]`, UI-confirmed `/undo [n]` (restoring via `git checkout <sha> -- :/` against a temporary `GIT_INDEX_FILE`, leaving post-checkpoint untracked files untouched), and a `session_before_fork` restore prompt on `/fork`.
+
+## RTK command rewriting (`.pi/extensions/rtk.ts`)
+
+- Rewrites only one small Set of exact literal read-only `bash` commands through `rtk rewrite -- <command>` when `rtk >= 0.25.0` is in `PATH`: `git status`, `git status -sb`, `git status --short`, `git diff`, `git diff --stat`, `git diff --cached`, `git log`, `git log --oneline`, `ls`, and `ls -la`. No arbitrary arguments, flag combinations, paths, or variants are accepted. Other commands (including compound shell syntax, mutating git operations, and unsafe flags such as `--output` or `--ext-diff`) are never sent to `rtk`.
+- Accepts exit codes `0` and `3` only when stdout is exactly `rtk <original>`; arbitrary or altered stdout, no equivalent (`1`), other exit codes, killed/timed-out/aborted calls, blank output, and identical rewrites pass through unchanged.
+- Skips non-bash calls, blank commands, commands already starting with `rtk `, frozen inputs (for example a bash input the orchestrator has already authorized and frozen), commands outside the allowlist, and all rewrites when `RTK_DISABLED=1`. It never unfreezes or mutates frozen input and never bypasses policy.
+- Loads before `orchestrator` in the package manifest so normal package order rewrites allowed read-only commands before the orchestrator freezes `bash` input. Because the accepted rewrite is only `rtk <exact allowed command>`, the orchestrator still authorizes the exact command that executes and keeps its policy intact; when the orchestrator runs first (for example in restricted contexts), frozen inputs are skipped before invoking `rtk`.
+- Fails open when the version probe rejects or reports a missing/too-old `rtk`: the extension disables itself, reports `RTK disabled: <reason>` via `ctx.ui.setStatus("rtk", ...)` once `session_start` supplies context, and never blocks command execution on unexpected errors. Warnings exclude command contents and subprocess diagnostics.
+- Migration from a standalone RTK extension: delete the duplicate standalone file (for example `~/.pi/agent/extensions/rtk.ts`) and remove its `extensions` entry from the agent `settings.json` before relying on the bundled extension, so the hook is not loaded twice.
 
 ## Pragmatic Orchestrator delegation (`delegation.ts` / `delegation-runtime.ts`)
 

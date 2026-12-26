@@ -29,6 +29,7 @@ const EXTENSIONS = [
 	"../../jira/index.ts",
 	"../../mcp-servers.ts",
 	"../../orchestrator/index.ts",
+	"../../rtk.ts",
 	"../../review.ts",
 	"../../session-cost/index.ts",
 	"../../todos.ts",

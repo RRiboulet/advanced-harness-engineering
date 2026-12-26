@@ -1670,6 +1670,53 @@ test("Ticket 07 (RB-6 & RB-7): orchestrator_record_review enforces inspection pr
 	});
 });
 
+test("RTK: rewritten git diff inspection through tool_result satisfies post-edit review evidence on a normal turn", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		const host = await startRuntimeHost(cwd, {
+			activeTools: ["read", "bash", "edit", "codemode", "tool_search"],
+		});
+		await startPrompt(host, "Implement multi-file feature");
+		const t0 = Date.now();
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "coder-rtk",
+			status: "completed",
+			role: "coder",
+			startedAt: t0,
+			finishedAt: t0,
+			activitySummary: {
+				editedFiles: [
+					{ path: "src/a.ts", changedLines: 15, lastEditAt: t0 },
+					{ path: "src/b.ts", changedLines: 15, lastEditAt: t0 },
+					{ path: "src/c.ts", changedLines: 15, lastEditAt: t0 },
+				],
+				passedCommands: [{ command: "node --test", at: t0 }],
+				lastEditAt: t0,
+			},
+		});
+
+		const before = (await host.callTool(RECORD_REVIEW_TOOL, {
+			verdict: "pass",
+			scope: "src/a.ts, src/b.ts",
+			summary: "Before inspection",
+		})) as { isError?: boolean };
+		assert.equal(before.isError, true);
+
+		await host.fire(
+			"tool_result",
+			nestedCall("cm-rtk", 1, "bash", { command: "rtk git diff --stat" }, { isError: false, content: [] }),
+		);
+
+		const reviewed = (await host.callTool(RECORD_REVIEW_TOOL, {
+			verdict: "pass",
+			scope: "src/a.ts, src/b.ts",
+			summary: "RTK inspection recorded",
+			inspectedPaths: ["src/a.ts", "src/b.ts"],
+		})) as { isError?: boolean; details?: { reviewVerified?: boolean } };
+		assert.notEqual(reviewed.isError, true);
+		assert.equal(reviewed.details?.reviewVerified, true);
+	});
+});
+
 test("Ticket 07 (RB-7): orchestrator_record_review uses codemode exposure under codemode/tool_search, transitions cleanly, and is absent on worker", async () => {
 	for (const activeTool of ["codemode", "tool_search"]) {
 		await withIsolatedRuntimeEnv(async (cwd) => {

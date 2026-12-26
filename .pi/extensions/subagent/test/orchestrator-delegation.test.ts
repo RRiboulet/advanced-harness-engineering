@@ -3140,6 +3140,8 @@ test("Ticket 07 (RB-6): isReviewInspectionBashCommand accepts diff/file git insp
 		"git status --porcelain",
 		"git log -p -n 2 | head -n 40",
 		"gh pr diff 12",
+		"rtk git diff --stat",
+		"rtk git diff --stat | head",
 	]) {
 		assert.equal(isReviewInspectionBashCommand(cmd), true, `expected inspection command: ${cmd}`);
 	}
@@ -3153,6 +3155,8 @@ test("Ticket 07 (RB-6): isReviewInspectionBashCommand accepts diff/file git insp
 		"node --test",
 		"git diff && rm -rf /",
 		"git diff --output=/tmp/x",
+		"rtk ls -la",
+		"rtk git diff && rm -rf /",
 	]) {
 		assert.equal(isReviewInspectionBashCommand(cmd), false, `expected non-inspection command: ${cmd}`);
 	}
@@ -7242,6 +7246,10 @@ test("detectAnyCommitOrPrCommand catches chained, piped, wrapped, env-prefixed, 
 	assert.equal(detectAnyCommitOrPrCommand("timeout 60 git push origin HEAD"), "push");
 	assert.equal(detectAnyCommitOrPrCommand("sudo -u root git push origin HEAD"), "push");
 	assert.equal(detectAnyCommitOrPrCommand("env -S 'git push origin HEAD'"), "push");
+	assert.equal(detectAnyCommitOrPrCommand("rtk git commit -m x"), "commit");
+	assert.equal(detectAnyCommitOrPrCommand("rtk git push"), "push");
+	assert.equal(classifyCommitOrPrCommand("rtk git commit -m x"), null);
+	assert.equal(classifyCommitOrPrCommand("rtk git push"), null);
 	// Plain classifier still returns null for chained trailing commands so dirty state is not blindly cleared
 	assert.equal(classifyCommitOrPrCommand("git commit -m x && echo dirty > a.ts"), null);
 	// Non-commit commands mentioning git commit in arguments must not false-positive

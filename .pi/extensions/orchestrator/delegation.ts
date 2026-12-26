@@ -2580,9 +2580,57 @@ export function explainWorkerReadOnlyBashBlock(command: string, role?: string): 
 
 const REVIEW_INSPECTION_GIT_SUBCOMMANDS = new Set(["diff", "show", "status", "log"]);
 
+function stripLeadingRtkToken(command: string): string {
+	const raw = String(command ?? "");
+	let i = 0;
+	while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+	const start = i;
+	let token = "";
+	let inSingle = false;
+	let inDouble = false;
+	for (; i < raw.length; i += 1) {
+		const ch = raw[i]!;
+		if (inSingle) {
+			if (ch === "'") inSingle = false;
+			else token += ch;
+			continue;
+		}
+		if (inDouble) {
+			if (ch === '"') {
+				inDouble = false;
+			} else if (ch === "\\" && i + 1 < raw.length) {
+				token += raw[i + 1]!;
+				i += 1;
+			} else {
+				token += ch;
+			}
+			continue;
+		}
+		if (ch === "'") {
+			inSingle = true;
+			continue;
+		}
+		if (ch === '"') {
+			inDouble = true;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < raw.length) {
+			token += raw[i + 1]!;
+			i += 1;
+			continue;
+		}
+		if (/\s/.test(ch)) break;
+		token += ch;
+	}
+	if (start >= raw.length || inSingle || inDouble) return raw;
+	if (path.posix.basename(token.replace(/\\/g, "/")) !== "rtk") return raw;
+	return raw.slice(i).trim();
+}
+
 export function isReviewInspectionBashCommand(command: string): boolean {
-	if (!isReadOnlyBashAllowed(command)) return false;
-	const parsed = parseReadOnlyPipeline(String(command ?? "").trim());
+	const normalizedCommand = stripLeadingRtkToken(command);
+	if (!isReadOnlyBashAllowed(normalizedCommand)) return false;
+	const parsed = parseReadOnlyPipeline(normalizedCommand.trim());
 	if (!parsed.ok || parsed.stages.length === 0) return false;
 	const first = parsed.stages[0]!;
 	if (first[0] === "git") {
@@ -2803,7 +2851,7 @@ export function isCommitOrPrCommand(command: string): boolean {
 	return classifyCommitOrPrCommand(command) !== null;
 }
 
-const COMMIT_OR_PR_WRAPPERS = new Set(["env", "command", "builtin", "exec", "nohup", "time", "sudo", "nice", "timeout", "xargs"]);
+const COMMIT_OR_PR_WRAPPERS = new Set(["env", "command", "builtin", "exec", "nohup", "time", "sudo", "nice", "timeout", "xargs", "rtk"]);
 const SHELL_KEYWORDS = new Set(["if", "then", "elif", "else", "do", "while", "until", "!"]);
 const GIT_OPTS_WITH_ARG = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path"]);
 const SHELL_DASH_C_BINS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);

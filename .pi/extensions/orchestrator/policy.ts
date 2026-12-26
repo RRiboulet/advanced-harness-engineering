@@ -1322,6 +1322,10 @@ function stripCommandWrappers(rawTokens: string[]): {
 			i += 1;
 			continue;
 		}
+		if (base === "rtk") {
+			i += 1;
+			break;
+		}
 		if (base === "exec") {
 			i += 1;
 			while (i < tokens.length && tokens[i].startsWith("-")) {

@@ -2,7 +2,7 @@
 
 Harness engineering setup for the **`pi` coding agent**, hosted at `https://github.com/RRiboulet/advanced-harness-engineering`.
 
-This repository provides **31 canonical Agent Skills** ([`skills/`](skills/)), **9 `pi` extensions** (`.pi/extensions/`), and devcontainer/worktree isolation tooling (`bin/`, [`.devcontainer/`](.devcontainer/devcontainer.json)).
+This repository provides **31 canonical Agent Skills** ([`skills/`](skills/)), **10 `pi` extensions** (`.pi/extensions/`), and devcontainer/worktree isolation tooling (`bin/`, [`.devcontainer/`](.devcontainer/devcontainer.json)).
 
 ---
 
@@ -37,7 +37,7 @@ Pi discovers project extensions from `.pi/extensions/` and skills from `.pi/skil
 bash scripts/install.sh --instructions-only ~/.pi/agent/AGENTS.md
 ```
 
-- [`package.json`](package.json) declares all 9 entry points in `.pi/extensions/` and all 31 skills in `skills/`.
+- [`package.json`](package.json) declares all 10 entry points in `.pi/extensions/` and all 31 skills in `skills/`.
 - Use `--instructions-only` (rather than `--instructions`) so `scripts/install.sh` does not also link skills into `~/.agents/skills/`, which would collide with `pi install`.
 - **Isolated checkouts and linked worktrees:** Never combine a `git:` install with a working checkout of this repo—`pi` treats duplicate tool registration as a hard load error. See [One copy of the extensions, never two](#one-copy-of-the-extensions-never-two) below.
 
@@ -87,7 +87,7 @@ in-your-own-words ──► grilling (if coupled decisions remain)
 |---|---|
 | `docs/harness/` | `pi` deep dives: [`branches.md`](docs/harness/branches.md), [`extensions.md`](docs/harness/extensions.md), [`github-auth.md`](docs/harness/github-auth.md), [`pi-local-setup.md`](docs/harness/pi-local-setup.md), [`reviews.md`](docs/harness/reviews.md), [`skills.md`](docs/harness/skills.md), [`subagents.md`](docs/harness/subagents.md), [`testing.md`](docs/harness/testing.md), [`workflow-schema.md`](docs/harness/workflow-schema.md) |
 | [`skills/`](skills/) | 31 canonical Agent Skills (15 user-invoked, 16 model-invoked) |
-| `.pi/extensions/` | 9 `pi` extensions: `web-search`, `subagent`, `orchestrator`, `review`, `todos`, `jira`, `session-cost`, `mcp-servers`, `git-checkpoint` (file-level `/checkpoint`, `/undo`, and `/fork` restore) |
+| `.pi/extensions/` | 10 `pi` extensions: `web-search`, `subagent`, `orchestrator`, `rtk`, `review`, `todos`, `jira`, `session-cost`, `mcp-servers`, `git-checkpoint` (file-level `/checkpoint`, `/undo`, and `/fork` restore) |
 | [`.pi/settings.json`](.pi/settings.json) | Default `pi` tool config (`+codemode`, `codemode.mode: "on"`) |
 | [`instructions/AGENTS.md`](instructions/AGENTS.md) | Shared global instruction snippet injected by `scripts/install.sh --instructions-only` |
 | `bin/` | Host & container wrappers: [`devc`](bin/devc), [`pi-agent-dir`](bin/pi-agent-dir), [`pi-wrapped`](bin/pi-wrapped) |
@@ -95,6 +95,12 @@ in-your-own-words ──► grilling (if coupled decisions remain)
 | `tools/` | Node stdlib repo checkers and tooling (`skills-index.mjs`, `branch-base.mjs`, `quality-gate.mjs`, `bench/`) |
 | [`AGENTS.md`](AGENTS.md) & [`REVIEW_GUIDELINES.md`](REVIEW_GUIDELINES.md) | Repository workflow invariants, rule-enforcement table, and review rubric |
 | [`NOTICE.md`](NOTICE.md) & [`licenses/`](licenses/NOTICE.md) | Upstream attributions and license texts |
+
+### RTK command rewriting
+
+[`.pi/extensions/rtk.ts`](.pi/extensions/rtk.ts) rewrites bash commands to use `rtk` for token savings when `rtk >= 0.25.0` is in `PATH`. It only sends an exact literal allowlist of read-only commands (`git status`, `git status -sb`, `git status --short`, `git diff`, `git diff --stat`, `git diff --cached`, `git log`, `git log --oneline`, `ls`, `ls -la` — no arbitrary arguments or variants) to `rtk rewrite`, accepts exit codes `0` and `3` only for the exact wrapper `rtk <original>` (never arbitrary stdout), and skips commands already starting with `rtk `, frozen bash inputs, and commands outside the allowlist. It passes commands through unchanged when `rtk` is missing, too old, or fails. In the `pi.extensions` manifest it loads before `orchestrator` so read-only commands can be rewritten before the orchestrator freezes bash input; the orchestrator still authorizes the final `rtk ...` command, and restricted commands are never sent to `rtk`. Set `RTK_DISABLED=1` in the environment that launches Pi to disable rewriting; unavailable status is reported via the `rtk` footer status rather than blocking execution. Warnings contain no command contents or subprocess diagnostics.
+
+**Migrating from a standalone RTK extension?** Remove the duplicate standalone file (for example `~/.pi/agent/extensions/rtk.ts`, or the file path configured in that profile) and delete its entry from the `extensions` array in your agent `settings.json` (for example `~/.pi/agent/settings.json` or `$PI_CODING_AGENT_DIR/settings.json`), then reload Pi. Loading both copies applies the rewrite hook twice.
 
 ### Brave web search and page fetch
 
