@@ -7,18 +7,28 @@
 //       Both the `todo` tool and the `/todos` manager publish; list/get actions
 //       do not, because they change nothing. The directory stays the source of
 //       truth — a subscriber that misses an event can still read it.
-//   (2) A lock file records a random owner token, written through the exclusive
-//       create handle before the lock is held. The releaser, session_shutdown,
+//   (2) A lock file records a random owner token. The complete lock JSON is
+//       written and closed in a private unique sibling opened with `wx`, then
+//       published atomically without clobbering via hard link to the `.lock`
+//       name. A SIGKILL before the link leaves only a harmless orphan temp;
+//       the `.lock` is either absent or complete. The releaser, session_shutdown,
 //       and process exit unlink only when that token is still present. A live
 //       pid cannot be stolen. A dead pid can be reclaimed immediately, including
-//       non-interactive, only if the token is unchanged immediately before unlink.
-//       Locks without a token are not given one; they are reclaimed only when the
-//       pid is dead or the existing interactive stale confirm applies.
+//       non-interactive, only if the token is unchanged immediately before unlink;
+//       stale reclamation, lock creation and owner release are serialized across
+//       processes by a per-lock OS guard keyed by the bigint device/inode of the
+//       lock's parent directory plus the normalized lock filename; a stat failure
+//       fails closed with no lexical fallback. The owner keeps its guard from
+//       before creation until after release, and the kernel releases it when its
+//       holder dies. Locks without a token are not given one; they are reclaimed
+//       only when the pid is dead or the existing interactive stale confirm applies.
 //   (3) writeTodoFile replaces the live markdown file atomically: it writes a
 //       sibling temporary whose name does not end in .md, fsyncs that file,
 //       renames it over the live file, then fsyncs the directory. A crash before
-//       the rename leaves the previous bytes. The todo-changed event is published
-//       only after the rename.
+//       the rename leaves the previous bytes. On POSIX an existing regular
+//       todo's mode is preserved: the stage starts at 0600 intersected with the
+//       original rwx bits and receives those original bits before its final
+//       sync and rename. The todo-changed event is published only after the rename.
 //
 // Provides the `todo` tool (list, list-all, get, create, update, append,
 // delete, claim, release) and the `/todos` interactive manager. Todos are
@@ -61,6 +71,7 @@ import { DynamicBorder, copyToClipboard, getMarkdownTheme, keyHint, type Extensi
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import path from "node:path";
+import net from "node:net";
 import fs from "node:fs/promises";
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import crypto from "node:crypto";
@@ -974,20 +985,45 @@ async function fsyncDirectory(dir: string): Promise<void> {
 	}
 }
 
+/**
+ * Mode to preserve when replacing an existing regular todo, or undefined when
+ * the target does not exist (a new todo keeps the normal umask-based mode).
+ * A stat failure other than ENOENT is fatal so replacement cannot proceed on a
+ * mode we could not read.
+ */
+async function readExistingTodoMode(filePath: string): Promise<number | undefined> {
+	if (process.platform === "win32") return undefined;
+	try {
+		const stats = await fs.stat(filePath);
+		if (!stats.isFile()) return undefined;
+		return stats.mode & 0o777;
+	} catch (error: any) {
+		if (error?.code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
 async function writeTodoFile(filePath: string, todo: TodoRecord) {
 	const dir = path.dirname(filePath);
 	// Sibling of the live file. The suffix must not be `.md` or `list` would show it.
 	const tempPath = path.join(dir, `.${path.basename(filePath)}.${crypto.randomBytes(6).toString("hex")}.tmp`);
-	const handle = await fs.open(tempPath, "wx");
+	const existingMode = await readExistingTodoMode(filePath);
+	// Existing todos start no broader than the original mode before any content
+	// is written; the exact original mode is restored on the stage before its
+	// final sync and rename. New todos keep the normal umask-based mode.
+	const stageMode = existingMode === undefined ? undefined : existingMode & 0o600;
+	const handle =
+		stageMode === undefined ? await fs.open(tempPath, "wx") : await fs.open(tempPath, "wx", stageMode);
 	try {
 		await handle.writeFile(serializeTodo(todo), "utf8");
+		if (existingMode !== undefined) await fs.chmod(tempPath, existingMode);
 		await handle.sync();
+		await handle.close();
 	} catch (error) {
 		await handle.close().catch(() => undefined);
 		await fs.unlink(tempPath).catch(() => undefined);
 		throw error;
 	}
-	await handle.close();
 	if (beforeTodoRename) await beforeTodoRename(tempPath, filePath);
 	try {
 		await fs.rename(tempPath, filePath);
@@ -1109,6 +1145,12 @@ function todoToolError(action: TodoSingleAction, error: string, text: string = e
 interface HeldLock {
 	lockPath: string;
 	token: string;
+	guard: LockGuard;
+}
+
+interface LockGuard {
+	close: () => Promise<void>;
+	closeSync: () => void;
 }
 
 const heldLocks = new Map<string, HeldLock>();
@@ -1123,6 +1165,96 @@ let pidLivenessOverride: ((pid: number) => PidLiveness | undefined) | undefined;
  * before the unlink. Production leaves it unset.
  */
 let beforeStaleUnlink: ((info: LockInfo | null) => void | Promise<void>) | undefined;
+
+/**
+ * Per-lock-file OS guard used to serialize every lock creation and removal
+ * transition. On Linux an abstract unix socket has no filesystem entry and the
+ * kernel closes it when the owning process dies (including SIGKILL). Windows
+ * named pipes have the same process-owned lifetime; other POSIX uses a
+ * deterministic loopback TCP port. A failed or killed holder therefore never
+ * leaves a stale guard.
+ */
+type LockGuardEndpoint =
+	| { kind: "path"; path: string }
+	| { kind: "port"; port: number };
+
+/**
+ * Identify a lock by its parent directory's filesystem identity plus the lock
+ * filename. Device/inode match across symlink and bind-mount aliases; bigint
+ * stats keep 64-bit inode values exact. A stat failure propagates so callers
+ * fail closed rather than falling back to a lexical path that could diverge.
+ */
+async function lockGuardKey(lockPath: string): Promise<string> {
+	const fileName = path.basename(lockPath);
+	const normalizedFileName = process.platform === "win32" ? fileName.toLowerCase() : fileName;
+	const stats = await fs.stat(path.dirname(lockPath), { bigint: true });
+	return `${stats.dev}:${stats.ino}:${normalizedFileName}`;
+}
+
+async function lockGuardEndpoint(lockPath: string): Promise<LockGuardEndpoint> {
+	const digest = crypto.createHash("sha256").update(await lockGuardKey(lockPath)).digest("hex");
+	if (process.platform === "linux") {
+		return { kind: "path", path: `\0pi-todo-lock-guard-${digest.slice(0, 48)}` };
+	}
+	if (process.platform === "win32") {
+		return { kind: "path", path: `\\\\.\\pipe\\pi-todo-lock-guard-${digest.slice(0, 48)}` };
+	}
+	return { kind: "port", port: 20000 + (Number.parseInt(digest.slice(0, 8), 16) % 45000) };
+}
+
+async function bindLockGuard(lockPath: string): Promise<net.Server | null> {
+	const endpoint = await lockGuardEndpoint(lockPath);
+	const server = net.createServer((socket) => socket.destroy());
+	return new Promise((resolve, reject) => {
+		let settled = false;
+		const onError = (error: NodeJS.ErrnoException) => {
+			if (settled) return;
+			settled = true;
+			server.removeListener("listening", onListening);
+			if (error.code === "EADDRINUSE") resolve(null);
+			else reject(error);
+		};
+		const onListening = () => {
+			if (settled) return;
+			settled = true;
+			server.removeListener("error", onError);
+			server.on("error", () => undefined);
+			server.unref();
+			resolve(server);
+		};
+		server.once("error", onError);
+		server.once("listening", onListening);
+		if (endpoint.kind === "path") server.listen(endpoint.path);
+		else server.listen({ host: "127.0.0.1", port: endpoint.port });
+	});
+}
+
+function closeLockGuard(server: net.Server): Promise<void> {
+	return new Promise((resolve) => {
+		try {
+			server.close(() => resolve());
+		} catch {
+			resolve();
+		}
+	});
+}
+
+function closeLockGuardSync(server: net.Server): void {
+	try {
+		server.close();
+	} catch {
+		// Already closed.
+	}
+}
+
+async function acquireLockGuard(lockPath: string): Promise<LockGuard | null> {
+	const server = await bindLockGuard(lockPath);
+	if (!server) return null;
+	return {
+		close: () => closeLockGuard(server),
+		closeSync: () => closeLockGuardSync(server),
+	};
+}
 
 function lockToken(info: LockInfo | null | undefined): string | undefined {
 	if (!info || typeof info.token !== "string" || info.token.length === 0) return undefined;
@@ -1161,31 +1293,18 @@ function lockedError(id: string, info: LockInfo | null): ErrorResult {
 	return { error: `Todo ${displayTodoId(id)} is locked${owner}. Try again later.` };
 }
 
-async function releaseLockIfOwner(lockPath: string, token: string): Promise<void> {
-	try {
-		const info = JSON.parse(await fs.readFile(lockPath, "utf8")) as LockInfo;
-		if (info.token !== token) return;
-		await fs.unlink(lockPath);
-	} catch {
-		// A missing file is a successful release. Anything we cannot prove we own stays.
-	}
-}
-
-function releaseLockIfOwnerSync(lockPath: string, token: string): void {
-	try {
-		const info = JSON.parse(readFileSync(lockPath, "utf8")) as LockInfo;
-		if (info.token !== token) return;
-		unlinkSync(lockPath);
-	} catch {
-		// A missing file is a successful release. Anything we cannot prove we own stays.
-	}
-}
-
 async function releaseHeldLock(token: string): Promise<void> {
 	const held = heldLocks.get(token);
 	if (!held) return;
 	heldLocks.delete(token);
-	await releaseLockIfOwner(held.lockPath, token);
+	try {
+		const info = JSON.parse(await fs.readFile(held.lockPath, "utf8")) as LockInfo;
+		if (info.token === token) await fs.unlink(held.lockPath);
+	} catch {
+		// A missing file is a successful release. Anything we cannot prove we own stays.
+	} finally {
+		await held.guard.close();
+	}
 }
 
 async function releaseAllHeldLocks(): Promise<void> {
@@ -1196,7 +1315,14 @@ function releaseAllHeldLocksSync(): void {
 	for (const token of [...heldLocks.keys()]) {
 		const held = heldLocks.get(token);
 		heldLocks.delete(token);
-		if (held) releaseLockIfOwnerSync(held.lockPath, token);
+		if (!held) continue;
+		try {
+			const info = JSON.parse(readFileSync(held.lockPath, "utf8")) as LockInfo;
+			if (info.token === token) unlinkSync(held.lockPath);
+		} catch {
+			// A missing file is a successful release. Anything we cannot prove we own stays.
+		}
+		held.guard.closeSync();
 	}
 }
 
@@ -1207,65 +1333,64 @@ function installLockExitHook(): void {
 	process.on("exit", releaseAllHeldLocksSync);
 }
 
-/**
- * Unlink a stale lock only when a read immediately before the unlink still shows
- * the token that was judged reclaimable. A changed token is left in place.
- */
-async function unlinkIfTokenUnchanged(lockPath: string, judged: LockInfo | null): Promise<"retry" | "changed"> {
-	if (beforeStaleUnlink) await beforeStaleUnlink(judged);
-	let again: LockInfo | null = null;
+type RecheckResult = { missing: true } | { missing: false; info: LockInfo | null };
+
+async function recheckLockFile(lockPath: string): Promise<RecheckResult> {
 	try {
-		again = JSON.parse(await fs.readFile(lockPath, "utf8")) as LockInfo;
+		return { missing: false, info: JSON.parse(await fs.readFile(lockPath, "utf8")) as LockInfo };
 	} catch (error: any) {
-		if (error?.code === "ENOENT") return "retry";
-		again = null;
+		if (error?.code === "ENOENT") return { missing: true };
+		return { missing: false, info: null };
 	}
-	if (!sameLockToken(judged, again)) return "changed";
-	await fs.unlink(lockPath).catch(() => undefined);
-	return "retry";
 }
 
-async function reclaimStaleLock(
+async function createLockWithGuard(
 	lockPath: string,
 	id: string,
-	ctx: ExtensionContext,
-): Promise<"retry" | ErrorResult> {
-	let stats: { mtimeMs: number } | null = null;
+	session: string | null | undefined,
+	guard: LockGuard,
+): Promise<(() => Promise<void>) | ErrorResult> {
+	const token = crypto.randomBytes(16).toString("hex");
+	// Private unique sibling; the lock name is only published by the no-clobber
+	// hard link after the complete JSON has been written and closed. A kill
+	// before the link leaves this temp orphaned and the `.lock` absent.
+	const tempPath = path.join(
+		path.dirname(lockPath),
+		`.${path.basename(lockPath)}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+	);
+	let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+	let createdTemp = false;
 	try {
-		stats = await fs.stat(lockPath);
-	} catch (error: any) {
-		if (error?.code === "ENOENT") return "retry";
-		stats = null;
-	}
-	const lockAge = stats ? Date.now() - stats.mtimeMs : LOCK_TTL_MS + 1;
-	const info = await readLockInfo(lockPath);
-	const liveness = pidLiveness(info?.pid);
-
-	// A live pid cannot be stolen at any age, token or not.
-	if (liveness === "alive") return lockedError(id, info);
-
-	let needsConfirm = false;
-	if (liveness !== "dead") {
-		// EPERM, an unreadable lock, or a lock with no pid. Dead is the only
-		// immediate reclaim. Younger than the TTL is refused in both modes.
-		if (lockAge <= LOCK_TTL_MS) return lockedError(id, info);
-		if (!ctx.hasUI) {
-			return { error: `Todo ${displayTodoId(id)} lock is stale; rerun in interactive mode to steal it.` };
+		handle = await fs.open(tempPath, "wx", 0o600);
+		createdTemp = true;
+		const info: LockInfo = {
+			id,
+			pid: process.pid,
+			session,
+			created_at: new Date().toISOString(),
+			token,
+		};
+		await handle.writeFile(JSON.stringify(info, null, 2), "utf8");
+		await handle.close();
+		handle = undefined;
+		try {
+			await fs.link(tempPath, lockPath);
+		} catch (linkError: any) {
+			if (linkError?.code === "EEXIST") return lockedError(id, await readLockInfo(lockPath));
+			return { error: `Failed to acquire lock: ${linkError?.message ?? "unknown error"}` };
 		}
-		needsConfirm = true;
+		heldLocks.set(token, { lockPath, token, guard });
+		return async () => {
+			await releaseHeldLock(token);
+		};
+	} catch (error: any) {
+		return { error: `Failed to acquire lock: ${error?.message ?? "unknown error"}` };
+	} finally {
+		if (handle) await handle.close().catch(() => undefined);
+		// Only this call's own temp is ever removed here; a concurrent owner's
+		// `.lock` is never touched on failure.
+		if (createdTemp) await fs.unlink(tempPath).catch(() => undefined);
 	}
-
-	if (needsConfirm) {
-		const ok = await ctx.ui.confirm(
-			"Todo locked",
-			`Todo ${displayTodoId(id)} appears locked. Steal the lock?`,
-		);
-		if (!ok) return { error: `Todo ${displayTodoId(id)} remains locked.` };
-	}
-
-	const unlinked = await unlinkIfTokenUnchanged(lockPath, info);
-	if (unlinked === "changed") return lockedError(id, await readLockInfo(lockPath));
-	return "retry";
 }
 
 async function acquireLock(
@@ -1276,48 +1401,83 @@ async function acquireLock(
 	installLockExitHook();
 	const lockPath = getLockPath(todosDir, id);
 	const session = ctx.sessionManager.getSessionFile();
+	let pendingConfirmed: { info: LockInfo | null } | null = null;
 
 	for (let attempt = 0; attempt < 2; attempt += 1) {
-		const token = crypto.randomBytes(16).toString("hex");
-		let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+		const guard = await acquireLockGuard(lockPath);
+		if (!guard) return lockedError(id, await readLockInfo(lockPath));
+		let guardClosed = false;
+		let guardHandedOff = false;
 		try {
-			handle = await fs.open(lockPath, "wx");
-			const info: LockInfo = {
-				id,
-				pid: process.pid,
-				session,
-				created_at: new Date().toISOString(),
-				token,
+			const finishCreate = async () => {
+				const created = await createLockWithGuard(lockPath, id, session, guard);
+				if (!isError(created)) guardHandedOff = true;
+				return created;
 			};
+
+			if (pendingConfirmed) {
+				if (beforeStaleUnlink) await beforeStaleUnlink(pendingConfirmed.info);
+				const again = await recheckLockFile(lockPath);
+				if (again.missing) return await finishCreate();
+				if (!sameLockToken(pendingConfirmed.info, again.info)) {
+					return lockedError(id, again.info);
+				}
+				await fs.unlink(lockPath).catch(() => undefined);
+				return await finishCreate();
+			}
+
+			let stats: { mtimeMs: number } | null = null;
+			let missing = false;
 			try {
-				await handle.writeFile(JSON.stringify(info, null, 2), "utf8");
-			} catch (writeError: any) {
-				await handle.close().catch(() => undefined);
-				handle = undefined;
-				await fs.unlink(lockPath).catch(() => undefined);
-				return { error: `Failed to acquire lock: ${writeError?.message ?? "unknown error"}` };
+				stats = await fs.stat(lockPath);
+			} catch (error: any) {
+				if (error?.code === "ENOENT") missing = true;
+				stats = null;
 			}
-			await handle.close();
-			handle = undefined;
-			heldLocks.set(token, { lockPath, token });
-			return async () => {
-				await releaseHeldLock(token);
-			};
-		} catch (error: any) {
-			if (handle) {
-				await handle.close().catch(() => undefined);
-				await fs.unlink(lockPath).catch(() => undefined);
+			if (missing) return await finishCreate();
+			const lockAge = stats ? Date.now() - stats.mtimeMs : LOCK_TTL_MS + 1;
+			const info = await readLockInfo(lockPath);
+			const liveness = pidLiveness(info?.pid);
+
+			// A live pid cannot be stolen at any age, token or not.
+			if (liveness === "alive") return lockedError(id, info);
+
+			let needsConfirm = false;
+			if (liveness !== "dead") {
+				// EPERM, an unreadable lock, or a lock with no pid. Dead is the only
+				// immediate reclaim. Younger than the TTL is refused in both modes.
+				if (lockAge <= LOCK_TTL_MS) return lockedError(id, info);
+				if (!ctx.hasUI) {
+					return { error: `Todo ${displayTodoId(id)} lock is stale; rerun in interactive mode to steal it.` };
+				}
+				needsConfirm = true;
 			}
-			if (error?.code !== "EEXIST") {
-				return { error: `Failed to acquire lock: ${error?.message ?? "unknown error"}` };
+
+			if (needsConfirm) {
+				// Never hold the guard across an interactive wait.
+				await guard.close();
+				guardClosed = true;
+				const ok = await ctx.ui.confirm(
+					"Todo locked",
+					`Todo ${displayTodoId(id)} appears locked. Steal the lock?`,
+				);
+				if (!ok) return { error: `Todo ${displayTodoId(id)} remains locked.` };
+				pendingConfirmed = { info };
+				continue;
 			}
-			const reclaimed = await reclaimStaleLock(lockPath, id, ctx);
-			if (reclaimed === "retry") continue;
-			return reclaimed;
+
+			if (beforeStaleUnlink) await beforeStaleUnlink(info);
+			const again = await recheckLockFile(lockPath);
+			if (again.missing) return await finishCreate();
+			if (!sameLockToken(info, again.info)) return lockedError(id, again.info);
+			await fs.unlink(lockPath).catch(() => undefined);
+			return await finishCreate();
+		} finally {
+			if (!guardHandedOff && !guardClosed) await guard.close();
 		}
 	}
 
-	return { error: `Failed to acquire lock for todo ${displayTodoId(id)}.` };
+	return { error: `Todo ${displayTodoId(id)} is locked. Try again later.` };
 }
 
 async function withTodoLock<T>(

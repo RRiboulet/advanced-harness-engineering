@@ -21,12 +21,13 @@
 // extension-load.test.ts now lists todos.ts too, pinning the strict-ESM load.
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { fork, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import todosExtension, { __test__ } from "../../todos.ts";
 
@@ -160,6 +161,163 @@ function lockCtx(dir: string, sessionId: string) {
 }
 
 const STALE_MS = 31 * 60 * 1000;
+const TODOS_CHILD_HELPER = path.join(path.dirname(fileURLToPath(import.meta.url)), "todos-child.ts");
+
+interface TodoChildCallResult {
+	text: string;
+	details: Record<string, any>;
+}
+
+/** Parent half of the isolated todo writer used by the lock/mode/kill tests. */
+class TodoChild {
+	readonly child: ReturnType<typeof fork>;
+	readonly messages: Record<string, any>[] = [];
+	readonly events: { channel: string; payload: any }[] = [];
+	private readonly consumed = new Set<Record<string, any>>();
+	private readonly waiters: Array<{
+		predicate: (message: Record<string, any>) => boolean;
+		resolve: (message: Record<string, any>) => void;
+		reject: (error: Error) => void;
+		timer: NodeJS.Timeout;
+	}> = [];
+	private stderr = "";
+	private exitResult?: { code: number | null; signal: NodeJS.Signals | null };
+	private seq = 0;
+
+	constructor(config: Record<string, any>) {
+		const env: NodeJS.ProcessEnv = { ...process.env, TODOS_CHILD_CONFIG: JSON.stringify(config) };
+		if (typeof config.todoDir === "string") env.PI_TODO_PATH = config.todoDir;
+		this.child = fork(TODOS_CHILD_HELPER, [], {
+			env,
+			stdio: ["ignore", "ignore", "pipe", "ipc"],
+		});
+		this.child.stderr?.on("data", (chunk) => {
+			this.stderr += chunk.toString();
+		});
+		this.child.on("message", (raw) => {
+			const message = raw as Record<string, any>;
+			if (!message || typeof message !== "object") return;
+			if (message.type === "event") {
+				this.events.push({ channel: String(message.channel), payload: message.payload });
+			}
+			this.messages.push(message);
+			for (const waiter of [...this.waiters]) {
+				if (waiter.predicate(message)) {
+					clearTimeout(waiter.timer);
+					this.waiters.splice(this.waiters.indexOf(waiter), 1);
+					this.consumed.add(message);
+					waiter.resolve(message);
+				}
+			}
+		});
+		this.child.on("exit", (code, signal) => {
+			this.exitResult = { code, signal };
+			for (const waiter of [...this.waiters]) {
+				clearTimeout(waiter.timer);
+				this.waiters.splice(this.waiters.indexOf(waiter), 1);
+				waiter.reject(
+					new Error(
+						`todo child exited (code=${code}, signal=${signal}) while waiting; stderr=${this.stderr.trim()}`,
+					),
+				);
+			}
+		});
+	}
+
+	get exited(): boolean {
+		return this.exitResult !== undefined;
+	}
+
+	waitFor(
+		predicate: (message: Record<string, any>) => boolean,
+		label: string,
+		timeoutMs = 5000,
+	): Promise<Record<string, any>> {
+		const buffered = this.messages.find((message) => !this.consumed.has(message) && predicate(message));
+		if (buffered) {
+			this.consumed.add(buffered);
+			return Promise.resolve(buffered);
+		}
+		return new Promise((resolve, reject) => {
+			const timer = setTimeout(() => {
+				const index = this.waiters.findIndex((waiter) => waiter.timer === timer);
+				if (index >= 0) this.waiters.splice(index, 1);
+				reject(new Error(`timed out waiting for ${label}; stderr=${this.stderr.trim()}`));
+			}, timeoutMs);
+			this.waiters.push({ predicate, resolve, reject, timer });
+		});
+	}
+
+	send(message: Record<string, unknown>): void {
+		if (this.exited || !this.child.connected) throw new Error("todo child IPC is closed");
+		this.child.send(message);
+	}
+
+	release(blockId: string): void {
+		this.send({ type: "release", blockId });
+	}
+
+	async call(params: Record<string, unknown>, timeoutMs = 5000): Promise<TodoChildCallResult> {
+		const id = `call-${++this.seq}`;
+		this.send({ type: "call", id, params });
+		const message = await this.waitFor(
+			(item) => (item.type === "result" || item.type === "callError") && item.id === id,
+			`result for ${id}`,
+			timeoutMs,
+		);
+		if (message.type === "callError") throw new Error(String(message.message));
+		return {
+			text: String(message.text ?? ""),
+			details: (message.details ?? {}) as Record<string, any>,
+		};
+	}
+
+	waitForExit(timeoutMs = 5000): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+		if (this.exitResult) return Promise.resolve(this.exitResult);
+		return new Promise((resolve, reject) => {
+			const timer = setTimeout(() => {
+				reject(new Error(`timed out waiting for child exit; stderr=${this.stderr.trim()}`));
+			}, timeoutMs);
+			this.child.once("exit", (code, signal) => {
+				clearTimeout(timer);
+				resolve({ code, signal });
+			});
+		});
+	}
+
+	async dispose(): Promise<void> {
+		if (this.exited) return;
+		try {
+			this.child.kill("SIGKILL");
+		} catch {
+			// The child already exited between the check and the kill.
+		}
+		await this.waitForExit(2000).catch(() => undefined);
+	}
+}
+
+async function spawnTodoChild(config: Record<string, any> = {}): Promise<TodoChild> {
+	const child = new TodoChild(config);
+	try {
+		await child.waitFor((message) => message.type === "ready", "child ready");
+		return child;
+	} catch (error) {
+		await child.dispose();
+		throw error;
+	}
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+	return haystack.split(needle).length - 1;
+}
+
+function todoSeed(id: string, body: string): string {
+	return `${JSON.stringify(
+		{ id, title: "seed", tags: [], status: "open", created_at: "2026-01-01T00:00:00.000Z" },
+		null,
+		2,
+	)}\n\n${body}\n`;
+}
 
 const ACTIONS = ["get", "update", "append", "delete", "claim", "release"] as const;
 
@@ -690,6 +848,757 @@ test("a crash before rename leaves the previous bytes and overlapping updates do
 		assert.equal(after.includes("beta-body"), false);
 		assert.equal(publishedDuringPause, false, "todo-changed is published only after rename");
 		assert.ok(events.some((event) => event.channel === "orchestrator:todo-changed"));
+	});
+});
+
+const POSIX_ONLY = { skip: process.platform === "win32" };
+
+test("a delayed stale reclaim cannot remove a live successor lock or enter its mutation", POSIX_ONLY, async () => {
+	const dir = await mkdtemp(path.join(tmpdir(), "todos-reclaim-race-"));
+	let reclaimer: TodoChild | undefined;
+	let contender: TodoChild | undefined;
+	try {
+		const id = "a1b2c3d4";
+		const filePath = path.join(dir, `${id}.md`);
+		const lockPath = path.join(dir, `${id}.lock`);
+		const seed = todoSeed(id, "base");
+		await writeFile(filePath, seed, "utf8");
+		await writeLock(dir, id, {
+			id,
+			pid: await deadPid(),
+			token: "dead-token",
+			session: "old.jsonl",
+			created_at: new Date().toISOString(),
+		});
+
+		// B stops immediately before the old unlink call, after its final token
+		// comparison. With serialized recovery it holds the recovery guard here.
+		reclaimer = await spawnTodoChild({ todoDir: dir, blockUnlinkPath: lockPath, beforeRenameBlock: true });
+		contender = await spawnTodoChild({ todoDir: dir, beforeRenameBlock: true });
+
+		const reclaimerFirst = reclaimer.call({ action: "append", id, body: "from-b" });
+		reclaimerFirst.catch(() => undefined);
+		const beforeUnlink = await reclaimer.waitFor(
+			(message) => message.type === "beforeUnlink",
+			"reclaimer paused before stale unlink",
+		);
+
+		const contenderFirst = contender.call({ action: "append", id, body: "from-c" });
+		contenderFirst.catch(() => undefined);
+		const contenderOutcome = await contender.waitFor(
+			(message) => message.type === "beforeRename" || message.type === "result" || message.type === "callError",
+			"contender outcome while stale unlink is paused",
+		);
+
+		if (contenderOutcome.type === "beforeRename") {
+			// The old race: the contender reclaimed the dead lock and entered its
+			// mutation while the first reclaimer was still paused before unlink.
+			const successorToken = (JSON.parse(await readFile(lockPath, "utf8")) as { token: string }).token;
+			assert.notEqual(successorToken, "dead-token");
+			await reclaimer.release(String(beforeUnlink.blockId));
+			const reclaimerOutcome = await reclaimer.waitFor(
+				(message) => message.type === "beforeRename" || message.type === "result" || message.type === "callError",
+				"reclaimer outcome after delayed unlink",
+			);
+			assert.equal(reclaimerOutcome.type, "beforeRename", "the stale reclaimer should reach its mutation once unblocked");
+			const currentRaw = await readFile(lockPath, "utf8").catch(() => "");
+			const currentToken = currentRaw ? (JSON.parse(currentRaw) as { token?: string }).token : undefined;
+			assert.equal(
+				currentToken,
+				successorToken,
+				"the delayed stale unlink must not remove the successor's live lock",
+			);
+			return;
+		}
+
+		assert.equal(contenderOutcome.type, "result", "the blocked contender must not enter the mutation or crash");
+		const blockedResult = await contenderFirst;
+		assert.ok(blockedResult.details.error, "the contender is refused while the guard is held");
+		assert.equal(
+			(JSON.parse(await readFile(lockPath, "utf8")) as { token: string }).token,
+			"dead-token",
+			"the blocked contender leaves the dead lock untouched",
+		);
+		assert.equal(await readFile(filePath, "utf8"), seed, "the blocked contender does not touch the todo");
+		assert.equal(
+			contender.messages.some((message) => message.type === "beforeRename"),
+			false,
+			"the contender never entered its mutation while the reclaimer held the guard",
+		);
+
+		await reclaimer.release(String(beforeUnlink.blockId));
+		const reclaimerRename = await reclaimer.waitFor(
+			(message) => message.type === "beforeRename",
+			"reclaimer enters its mutation",
+		);
+		const liveInfo = JSON.parse(await readFile(lockPath, "utf8")) as { pid: number; token: string };
+		assert.equal(liveInfo.pid, reclaimer.child.pid);
+		assert.notEqual(liveInfo.token, "dead-token");
+		assert.equal(await readFile(filePath, "utf8"), seed, "the winner has not renamed yet");
+
+		const duringMutation = await contender.call({ action: "append", id, body: "from-c" });
+		assert.ok(duringMutation.details.error, "a live owner inside mutation refuses the loser");
+		assert.deepEqual(
+			JSON.parse(await readFile(lockPath, "utf8")),
+			liveInfo,
+			"the loser does not change the winner's live token",
+		);
+		assert.equal(await readFile(filePath, "utf8"), seed, "the loser does not enter or alter the mutation");
+		assert.equal(contender.events.length, 0, "the loser publishes no success event");
+
+		await reclaimer.release(String(reclaimerRename.blockId));
+		const reclaimerDone = await reclaimerFirst;
+		assert.equal(reclaimerDone.details.error, undefined);
+		assert.equal(reclaimerDone.details.action, "append");
+		await reclaimer.waitFor(
+			(message) => message.type === "event" && message.channel === "orchestrator:todo-changed",
+			"winner mutation event",
+		);
+		assert.equal(reclaimer.events.length, 1);
+		assert.equal(existsSync(lockPath), false, "the winner releases its lock");
+		const afterWinner = await readFile(filePath, "utf8");
+		assert.equal(countOccurrences(afterWinner, "from-b"), 1);
+		assert.equal(countOccurrences(afterWinner, "from-c"), 0);
+
+		const contenderFinal = contender.call({ action: "append", id, body: "from-c" });
+		contenderFinal.catch(() => undefined);
+		const contenderRename = await contender.waitFor(
+			(message) => message.type === "beforeRename",
+			"retried contender enters its mutation",
+		);
+		await contender.release(String(contenderRename.blockId));
+		const contenderDone = await contenderFinal;
+		assert.equal(contenderDone.details.error, undefined);
+		assert.equal(contenderDone.details.action, "append");
+		await contender.waitFor(
+			(message) => message.type === "event" && message.channel === "orchestrator:todo-changed",
+			"loser retry mutation event",
+		);
+		assert.equal(contender.events.length, 1);
+		const finalText = await readFile(filePath, "utf8");
+		assert.equal(countOccurrences(finalText, "from-b"), 1, "the winner's append survives once");
+		assert.equal(countOccurrences(finalText, "from-c"), 1, "the retried loser's append survives once");
+		assert.equal(existsSync(lockPath), false, "the retried writer releases its lock");
+	} finally {
+		await reclaimer?.dispose();
+		await contender?.dispose();
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("a symlinked todo directory shares the stale-reclaim guard", POSIX_ONLY, async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "todos-guard-alias-"));
+	const realDir = path.join(root, "real");
+	const aliasDir = path.join(root, "alias");
+	let reclaimer: TodoChild | undefined;
+	let contender: TodoChild | undefined;
+	try {
+		await mkdir(realDir);
+		await symlink(realDir, aliasDir, "dir");
+		const id = "d1e2f3a4";
+		const filePath = path.join(realDir, `${id}.md`);
+		const lockPath = path.join(realDir, `${id}.lock`);
+		const seed = todoSeed(id, "base");
+		await writeFile(filePath, seed, "utf8");
+		await writeLock(realDir, id, {
+			id,
+			pid: await deadPid(),
+			token: "dead-token",
+			session: "old.jsonl",
+			created_at: new Date().toISOString(),
+		});
+
+		reclaimer = await spawnTodoChild({
+			todoDir: realDir,
+			blockUnlinkPath: lockPath,
+			beforeRenameBlock: true,
+		});
+		contender = await spawnTodoChild({ todoDir: aliasDir, beforeRenameBlock: true });
+
+		const reclaimerFirst = reclaimer.call({ action: "append", id, body: "from-real" });
+		reclaimerFirst.catch(() => undefined);
+		const beforeUnlink = await reclaimer.waitFor(
+			(message) => message.type === "beforeUnlink",
+			"reclaimer paused before stale unlink",
+		);
+
+		const contenderFirst = contender.call({ action: "append", id, body: "from-alias" }, 4000);
+		contenderFirst.catch(() => undefined);
+		const outcome = await contender.waitFor(
+			(message) => message.type === "beforeRename" || message.type === "result" || message.type === "callError",
+			"alias contender outcome while guard is held",
+			4000,
+		);
+		assert.notEqual(
+			outcome.type,
+			"beforeRename",
+			"a contender through a symlink alias must not bypass the physical reclaim guard",
+		);
+		const blocked = await contenderFirst;
+		assert.ok(blocked.details.error, "the alias contender is refused while the guard is held");
+		assert.equal(
+			(JSON.parse(await readFile(lockPath, "utf8")) as { token: string }).token,
+			"dead-token",
+			"the blocked alias contender leaves the judged dead lock untouched",
+		);
+		assert.equal(await readFile(filePath, "utf8"), seed, "the blocked alias contender does not mutate the todo");
+		assert.equal(
+			contender.messages.some((message) => message.type === "beforeRename"),
+			false,
+			"the alias contender never enters its mutation while the guard is held",
+		);
+
+		await reclaimer.release(String(beforeUnlink.blockId));
+		const reclaimerRename = await reclaimer.waitFor(
+			(message) => message.type === "beforeRename",
+			"reclaimer enters its mutation",
+		);
+		await reclaimer.release(String(reclaimerRename.blockId));
+		const reclaimerDone = await reclaimerFirst;
+		assert.equal(reclaimerDone.details.error, undefined);
+		assert.equal(countOccurrences(await readFile(filePath, "utf8"), "from-real"), 1);
+		assert.equal(existsSync(lockPath), false);
+
+		const retry = contender.call({ action: "append", id, body: "from-alias" });
+		retry.catch(() => undefined);
+		const retryRename = await contender.waitFor(
+			(message) => message.type === "beforeRename",
+			"alias contender retry enters its mutation",
+		);
+		await contender.release(String(retryRename.blockId));
+		const retryDone = await retry;
+		assert.equal(retryDone.details.error, undefined);
+		const finalText = await readFile(filePath, "utf8");
+		assert.equal(countOccurrences(finalText, "from-real"), 1, "the real-path update survives once");
+		assert.equal(countOccurrences(finalText, "from-alias"), 1, "the alias retry update survives once");
+	} finally {
+		await reclaimer?.dispose();
+		await contender?.dispose();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("a paused reclaimer after unlink blocks acquisition without abandoning a live token", POSIX_ONLY, async () => {
+	const dir = await mkdtemp(path.join(tmpdir(), "todos-reclaim-after-unlink-"));
+	let reclaimer: TodoChild | undefined;
+	let contender: TodoChild | undefined;
+	try {
+		const id = "e2f3a4b5";
+		const filePath = path.join(dir, `${id}.md`);
+		const lockPath = path.join(dir, `${id}.lock`);
+		const seed = todoSeed(id, "base");
+		await writeFile(filePath, seed, "utf8");
+		await writeLock(dir, id, {
+			id,
+			pid: await deadPid(),
+			token: "dead-token",
+			session: "old.jsonl",
+			created_at: new Date().toISOString(),
+		});
+
+		reclaimer = await spawnTodoChild({
+			todoDir: dir,
+			blockAfterUnlinkPath: lockPath,
+			beforeRenameBlock: true,
+		});
+		const reclaimerFirst = reclaimer.call({ action: "append", id, body: "from-reclaimer" });
+		reclaimerFirst.catch(() => undefined);
+		const afterUnlink = await reclaimer.waitFor(
+			(message) => message.type === "afterUnlink",
+			"reclaimer paused after stale unlink",
+		);
+		assert.equal(afterUnlink.path, lockPath);
+		assert.equal(existsSync(lockPath), false, "the stale lock is already unlinked while the guard is held");
+
+		contender = await spawnTodoChild({ todoDir: dir });
+		const refused = await contender.call({ action: "append", id, body: "from-contender" }, 4000);
+		assert.ok(
+			refused.details.error,
+			"a contender must be refused while the paused reclaimer holds the guard after unlink",
+		);
+		assert.equal(existsSync(lockPath), false, "a refused contender creates no live token");
+		assert.equal(await readFile(filePath, "utf8"), seed, "a refused contender does not mutate the todo");
+		assert.equal(contender.events.length, 0, "a refused contender publishes no success event");
+
+		await reclaimer.release(String(afterUnlink.blockId));
+		const reclaimerRename = await reclaimer.waitFor(
+			(message) => message.type === "beforeRename",
+			"reclaimer enters its mutation after unlink",
+		);
+		await reclaimer.release(String(reclaimerRename.blockId));
+		const reclaimerDone = await reclaimerFirst;
+		assert.equal(reclaimerDone.details.error, undefined);
+		await reclaimer.waitFor(
+			(message) => message.type === "event" && message.channel === "orchestrator:todo-changed",
+			"reclaimer mutation event",
+		);
+		assert.equal(existsSync(lockPath), false, "the reclaimer releases its live token");
+		assert.equal(countOccurrences(await readFile(filePath, "utf8"), "from-reclaimer"), 1);
+
+		const retried = await contender.call({ action: "append", id, body: "from-contender" });
+		assert.equal(retried.details.error, undefined);
+		const finalText = await readFile(filePath, "utf8");
+		assert.equal(countOccurrences(finalText, "from-reclaimer"), 1, "the reclaimer update survives once");
+		assert.equal(countOccurrences(finalText, "from-contender"), 1, "the retried contender update survives once");
+	} finally {
+		await reclaimer?.dispose();
+		await contender?.dispose();
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("a killed reclaimer releases its recovery guard for a fresh contender", POSIX_ONLY, async () => {
+	const dir = await mkdtemp(path.join(tmpdir(), "todos-reclaimer-kill-"));
+	let reclaimer: TodoChild | undefined;
+	let fresh: TodoChild | undefined;
+	try {
+		const id = "b1c2d3e4";
+		const filePath = path.join(dir, `${id}.md`);
+		const lockPath = path.join(dir, `${id}.lock`);
+		const seed = todoSeed(id, "base");
+		await writeFile(filePath, seed, "utf8");
+		await writeLock(dir, id, {
+			id,
+			pid: await deadPid(),
+			token: "dead-token",
+			session: "old.jsonl",
+			created_at: new Date().toISOString(),
+		});
+
+		reclaimer = await spawnTodoChild({ todoDir: dir, blockUnlinkPath: lockPath });
+		const doomed = reclaimer.call({ action: "append", id, body: "doomed" });
+		doomed.catch(() => undefined);
+		const beforeUnlink = await reclaimer.waitFor(
+			(message) => message.type === "beforeUnlink",
+			"reclaimer paused before stale unlink",
+		);
+		assert.equal(beforeUnlink.path, lockPath);
+		reclaimer.child.kill("SIGKILL");
+		const exit = await reclaimer.waitForExit();
+		assert.equal(exit.code, null);
+		assert.equal(exit.signal, "SIGKILL");
+		assert.equal(
+			(JSON.parse(await readFile(lockPath, "utf8")) as { token: string }).token,
+			"dead-token",
+			"the SIGKILLed reclaimer left the judged dead lock in place",
+		);
+
+		fresh = await spawnTodoChild({ todoDir: dir });
+		const recovered = await fresh.call({ action: "append", id, body: "recovered" });
+		assert.equal(recovered.details.error, undefined);
+		assert.equal(recovered.details.action, "append");
+		const finalText = await readFile(filePath, "utf8");
+		assert.equal(countOccurrences(finalText, "recovered"), 1);
+		assert.equal(existsSync(lockPath), false);
+	} finally {
+		await reclaimer?.dispose();
+		await fresh?.dispose();
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("a reclaimer killed after exclusive lock creation leaves no ambiguous lock and a fresh writer recovers", POSIX_ONLY, async () => {
+	const dir = await mkdtemp(path.join(tmpdir(), "todos-lock-publish-kill-"));
+	let reclaimer: TodoChild | undefined;
+	let fresh: TodoChild | undefined;
+	try {
+		const id = "d4e5f6a7";
+		const filePath = path.join(dir, `${id}.md`);
+		const lockPath = path.join(dir, `${id}.lock`);
+		const seed = todoSeed(id, "base");
+		await writeFile(filePath, seed, "utf8");
+		await writeLock(dir, id, {
+			id,
+			pid: await deadPid(),
+			token: "dead-token",
+			session: "old.jsonl",
+			created_at: new Date().toISOString(),
+		});
+
+		reclaimer = await spawnTodoChild({ todoDir: dir, blockLockOpen: { todoId: id } });
+		const doomed = reclaimer.call({ action: "append", id, body: "doomed" });
+		doomed.catch(() => undefined);
+		const barrier = await reclaimer.waitFor(
+			(message) => message.type === "beforeLockWrite",
+			"reclaimer paused after exclusive lock-file creation before JSON",
+		);
+		const createdPath = String(barrier.path);
+
+		reclaimer.child.kill("SIGKILL");
+		const exit = await reclaimer.waitForExit();
+		assert.equal(exit.code, null, "the reclaimer died from a signal");
+		assert.equal(exit.signal, "SIGKILL", "the reclaimer was killed with SIGKILL");
+
+		assert.equal(
+			existsSync(lockPath),
+			false,
+			"killing reclamation after exclusive creation leaves no ambiguous unreadable .lock",
+		);
+		assert.notEqual(createdPath, lockPath, "the incomplete lock was only a private sibling, never published");
+		assert.equal(existsSync(createdPath), true, "the killed reclaimer leaves only its orphan temp");
+		assert.equal((await stat(createdPath)).mode & 0o777, 0o600, "the orphan lock temp is private");
+		assert.equal(await readFile(filePath, "utf8"), seed, "the killed reclaimer did not mutate the todo");
+
+		const unknownId = "e5f6a7b8";
+		const unknownFile = path.join(dir, `${unknownId}.md`);
+		const unknownLockPath = path.join(dir, `${unknownId}.lock`);
+		const unknownTodo = todoSeed(unknownId, "protected");
+		const unknownLock = "{not complete json";
+		await writeFile(unknownFile, unknownTodo, "utf8");
+		await writeFile(unknownLockPath, unknownLock, "utf8");
+
+		fresh = await spawnTodoChild({ todoDir: dir });
+		const protectedResult = await fresh.call({ action: "append", id: unknownId, body: "nope" });
+		assert.ok(protectedResult.details.error, "an unrelated unknown-owner .lock is still protected non-interactively");
+		assert.equal(await readFile(unknownLockPath, "utf8"), unknownLock, "the unknown owner's lock is untouched");
+		assert.equal(await readFile(unknownFile, "utf8"), unknownTodo, "the unknown owner's todo is untouched");
+		assert.equal(fresh.events.length, 0, "the protected attempt publishes no event");
+
+		const recovered = await fresh.call({ action: "append", id, body: "recovered" });
+		assert.equal(recovered.details.error, undefined, "a fresh writer recovers without manual cleanup");
+		assert.equal(recovered.details.action, "append");
+		const finalText = await readFile(filePath, "utf8");
+		assert.equal(countOccurrences(finalText, "recovered"), 1);
+		assert.equal(countOccurrences(finalText, "doomed"), 0);
+		assert.equal(existsSync(lockPath), false, "the fresh writer releases its lock");
+	} finally {
+		await reclaimer?.dispose();
+		await fresh?.dispose();
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("distinct todo directories with the same filesystem identity share one reclaim guard", POSIX_ONLY, async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "todos-guard-identity-"));
+	const dirA = path.join(root, "a");
+	const dirB = path.join(root, "b");
+	let reclaimer: TodoChild | undefined;
+	let contender: TodoChild | undefined;
+	try {
+		await mkdir(dirA);
+		await mkdir(dirB);
+		const id = "f6a7b8c9";
+		const fileA = path.join(dirA, `${id}.md`);
+		const fileB = path.join(dirB, `${id}.md`);
+		const lockA = path.join(dirA, `${id}.lock`);
+		const seedA = todoSeed(id, "base-a");
+		const seedB = todoSeed(id, "base-b");
+		await writeFile(fileA, seedA, "utf8");
+		await writeFile(fileB, seedB, "utf8");
+		await writeLock(dirA, id, {
+			id,
+			pid: await deadPid(),
+			token: "dead-token",
+			session: "old.jsonl",
+			created_at: new Date().toISOString(),
+		});
+
+		// Simulate a bind-mount alias without privileges: two distinct pathnames
+		// report the same bigint device/inode for their parent directory.
+		const fakeDirIdentity = {
+			paths: [dirA, dirB],
+			dev: "9007199254740993",
+			ino: "9007199254740995",
+		};
+		reclaimer = await spawnTodoChild({
+			todoDir: dirA,
+			blockUnlinkPath: lockA,
+			beforeRenameBlock: true,
+			fakeDirIdentity,
+		});
+		contender = await spawnTodoChild({
+			todoDir: dirB,
+			beforeRenameBlock: true,
+			fakeDirIdentity,
+		});
+
+		const reclaimerFirst = reclaimer.call({ action: "append", id, body: "from-a" });
+		reclaimerFirst.catch(() => undefined);
+		const beforeUnlink = await reclaimer.waitFor(
+			(message) => message.type === "beforeUnlink",
+			"reclaimer paused before stale unlink",
+		);
+
+		const contenderFirst = contender.call({ action: "append", id, body: "from-b" }, 4000);
+		contenderFirst.catch(() => undefined);
+		const outcome = await contender.waitFor(
+			(message) => message.type === "beforeRename" || message.type === "result" || message.type === "callError",
+			"contender outcome while identity-sharing guard is held",
+			4000,
+		);
+		assert.notEqual(
+			outcome.type,
+			"beforeRename",
+			"distinct pathnames with the same parent filesystem identity must share the guard",
+		);
+		const blocked = await contenderFirst;
+		assert.ok(blocked.details.error, "the contender is refused while the shared guard is held");
+		assert.equal(await readFile(fileB, "utf8"), seedB, "the blocked contender does not mutate its todo");
+		assert.equal(
+			contender.messages.some((message) => message.type === "beforeRename"),
+			false,
+			"the blocked contender never enters its mutation",
+		);
+
+		await reclaimer.release(String(beforeUnlink.blockId));
+		const reclaimerRename = await reclaimer.waitFor(
+			(message) => message.type === "beforeRename",
+			"reclaimer enters its mutation",
+		);
+		const liveInfo = JSON.parse(await readFile(lockA, "utf8")) as { pid: number; token: string };
+		assert.equal(liveInfo.pid, reclaimer.child.pid);
+		assert.notEqual(liveInfo.token, "dead-token");
+		await reclaimer.release(String(reclaimerRename.blockId));
+		const reclaimerDone = await reclaimerFirst;
+		assert.equal(reclaimerDone.details.error, undefined);
+		assert.equal(countOccurrences(await readFile(fileA, "utf8"), "from-a"), 1);
+		assert.equal(existsSync(lockA), false);
+
+		const retried = contender.call({ action: "append", id, body: "from-b" });
+		retried.catch(() => undefined);
+		const retryRename = await contender.waitFor(
+			(message) => message.type === "beforeRename",
+			"retried contender enters its mutation",
+		);
+		await contender.release(String(retryRename.blockId));
+		const retriedDone = await retried;
+		assert.equal(retriedDone.details.error, undefined);
+		const finalA = await readFile(fileA, "utf8");
+		const finalB = await readFile(fileB, "utf8");
+		assert.equal(countOccurrences(finalA, "from-a"), 1);
+		assert.equal(countOccurrences(finalA, "from-b"), 0);
+		assert.equal(countOccurrences(finalB, "from-b"), 1);
+		assert.equal(countOccurrences(finalB, "from-a"), 0);
+	} finally {
+		await reclaimer?.dispose();
+		await contender?.dispose();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("a stat failure on the lock parent fails closed without a lexical fallback", POSIX_ONLY, async () => {
+	const dir = await mkdtemp(path.join(tmpdir(), "todos-guard-stat-fail-"));
+	let child: TodoChild | undefined;
+	try {
+		const id = "a7b8c9d0";
+		const filePath = path.join(dir, `${id}.md`);
+		const lockPath = path.join(dir, `${id}.lock`);
+		const seed = todoSeed(id, "base");
+		await writeFile(filePath, seed, "utf8");
+		await writeLock(dir, id, {
+			id,
+			pid: await deadPid(),
+			token: "dead-token",
+			session: "old.jsonl",
+			created_at: new Date().toISOString(),
+		});
+
+		child = await spawnTodoChild({ todoDir: dir, failStatPath: dir });
+		await assert.rejects(
+			() => child!.call({ action: "append", id, body: "must-not-run" }),
+			/injected stat failure/,
+		);
+		assert.equal(await readFile(filePath, "utf8"), seed, "the todo is untouched when guard identity cannot be read");
+		assert.equal(
+			(JSON.parse(await readFile(lockPath, "utf8")) as { token?: string }).token,
+			"dead-token",
+			"no lexical fallback key acquired or removed the lock",
+		);
+		assert.equal(child.events.length, 0, "a failed guard identity check publishes no event");
+		assert.deepEqual((await readdir(dir)).sort(), [`${id}.lock`, `${id}.md`].sort(), "no lock temp is left behind");
+	} finally {
+		await child?.dispose();
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("a failed stale reclaim releases the recovery guard", POSIX_ONLY, async () => {
+	const dir = await mkdtemp(path.join(tmpdir(), "todos-reclaim-fail-"));
+	let failed: TodoChild | undefined;
+	let fresh: TodoChild | undefined;
+	try {
+		const id = "c1d2e3f4";
+		const filePath = path.join(dir, `${id}.md`);
+		const lockPath = path.join(dir, `${id}.lock`);
+		const seed = todoSeed(id, "base");
+		await writeFile(filePath, seed, "utf8");
+		await writeLock(dir, id, {
+			id,
+			pid: await deadPid(),
+			token: "dead-token",
+			session: "old.jsonl",
+			created_at: new Date().toISOString(),
+		});
+
+		failed = await spawnTodoChild({ todoDir: dir, failBeforeStaleUnlink: true });
+		await assert.rejects(
+			() => failed!.call({ action: "append", id, body: "failed" }),
+			/injected stale reclaim failure/,
+		);
+		assert.equal(await readFile(filePath, "utf8"), seed);
+		assert.equal(
+			(JSON.parse(await readFile(lockPath, "utf8")) as { token: string }).token,
+			"dead-token",
+		);
+
+		fresh = await spawnTodoChild({ todoDir: dir });
+		const recovered = await fresh.call({ action: "append", id, body: "after-failure" });
+		assert.equal(recovered.details.error, undefined);
+		assert.equal(recovered.details.action, "append");
+		assert.equal(countOccurrences(await readFile(filePath, "utf8"), "after-failure"), 1);
+		assert.equal(existsSync(lockPath), false);
+	} finally {
+		await failed?.dispose();
+		await fresh?.dispose();
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+for (const originalMode of [0o600, 0o640, 0o400]) {
+	test(
+		`replacing a ${originalMode.toString(8)} todo keeps it private through staging`, POSIX_ONLY,
+		async () => {
+			await withTodoTool(async (call, { dir }) => {
+				const created = await call("create", { action: "create", title: "private", body: "old-body" });
+				const id = (created.details.todo as { id: string }).id;
+				const filePath = path.join(dir, `${id}.md`);
+				await chmod(filePath, originalMode);
+				const before = await readFile(filePath);
+				assert.equal((await stat(filePath)).mode & 0o777, originalMode);
+
+				let child: TodoChild | undefined;
+				try {
+					child = await spawnTodoChild({
+						umask: 0o022,
+						recordStageOpen: { todoId: id },
+						beforeRenameBlock: true,
+					});
+					const updatePromise = child.call({ action: "update", id, title: "private", body: "new-body" });
+					updatePromise.catch(() => undefined);
+					const stageCreated = await child.waitFor(
+						(message) => message.type === "stageCreated",
+						"stage creation",
+					);
+					const beforeRename = await child.waitFor(
+						(message) => message.type === "beforeRename",
+						"populated stage",
+					);
+					const expectedStageMode = originalMode & 0o600;
+					assert.equal(
+						Number(stageCreated.mode),
+						expectedStageMode,
+						"the stage starts at the restrictively intersected creation mode before content",
+					);
+					assert.equal(
+						Number(stageCreated.mode) & ~originalMode,
+						0,
+						"the stage never grants a permission bit the existing todo lacked",
+					);
+					const stagePath = String(beforeRename.tempPath);
+					assert.equal(stagePath.endsWith(".md"), false, "the stage is not a live todo name");
+					assert.equal((await stat(stagePath)).mode & 0o777, originalMode, "populated stage keeps original mode");
+					assert.match(await readFile(stagePath, "utf8"), /new-body/);
+					assert.equal((await stat(filePath)).mode & 0o777, originalMode, "live todo keeps its mode until rename");
+					assert.deepEqual(await readFile(filePath), before, "live bytes are untouched until rename");
+
+					await child.release(String(beforeRename.blockId));
+					const updated = await updatePromise;
+					assert.equal(updated.details.error, undefined);
+					assert.equal(updated.details.action, "update");
+					assert.equal((await stat(filePath)).mode & 0o777, originalMode, "replacement keeps exact mode");
+					assert.match(await readFile(filePath, "utf8"), /new-body/);
+					await child.waitFor(
+						(message) => message.type === "event" && message.channel === "orchestrator:todo-changed",
+						"update event",
+					);
+					assert.equal(child.events.length, 1, "exactly one success event is published");
+					assert.equal(child.events[0].payload.action, "update");
+				} finally {
+					await child?.dispose();
+				}
+			});
+		},
+	);
+}
+
+for (const failure of ["read", "apply"] as const) {
+	test(`a mode ${failure} failure preserves the original todo and publishes no event`, POSIX_ONLY, async () => {
+		await withTodoTool(async (call, { dir }) => {
+			const created = await call("create", { action: "create", title: "private", body: "kept" });
+			const id = (created.details.todo as { id: string }).id;
+			const filePath = path.join(dir, `${id}.md`);
+			await chmod(filePath, 0o600);
+			const before = await readFile(filePath);
+			const config =
+				failure === "read"
+					? { umask: 0o022, failStatPath: filePath }
+					: { umask: 0o022, failChmod: true };
+			let child: TodoChild | undefined;
+			try {
+				child = await spawnTodoChild(config);
+				await assert.rejects(
+					() => child!.call({ action: "update", id, title: "private", body: "replaced" }),
+					new RegExp(failure === "read" ? "injected stat failure" : "injected chmod failure"),
+				);
+				assert.equal(child.events.length, 0, "no mutation event on a failed mode operation");
+				assert.deepEqual(await readFile(filePath), before, "original bytes remain");
+				assert.equal((await stat(filePath)).mode & 0o777, 0o600, "original mode remains");
+				const entries = await readdir(dir);
+				assert.deepEqual(entries, [`${id}.md`], "no stage or lock is left behind");
+			} finally {
+				await child?.dispose();
+			}
+		});
+	});
+}
+
+test("a hard-killed todo writer leaves the live todo untouched and a fresh writer reclaims", POSIX_ONLY, async () => {
+	await withTodoTool(async (call, { dir }) => {
+		const created = await call("create", { action: "create", title: "kept", body: "kept" });
+		const id = (created.details.todo as { id: string }).id;
+		const filePath = path.join(dir, `${id}.md`);
+		const lockPath = path.join(dir, `${id}.lock`);
+		await chmod(filePath, 0o600);
+		const originalBytes = await readFile(filePath);
+		const originalMode = (await stat(filePath)).mode & 0o777;
+
+		let writer: TodoChild | undefined;
+		try {
+			writer = await spawnTodoChild({ beforeRenameBlock: true });
+			const updatePromise = writer.call({ action: "update", id, title: "kept", body: "replaced" });
+			updatePromise.catch(() => undefined);
+			const beforeRename = await writer.waitFor(
+				(message) => message.type === "beforeRename",
+				"writer paused after sync/close before rename",
+			);
+			const stagePath = String(beforeRename.tempPath);
+			assert.equal(stagePath.endsWith(".md"), false);
+			assert.equal(existsSync(stagePath), true, "the staged file exists before the hard kill");
+			assert.ok(writer.child.pid);
+
+			writer.child.kill("SIGKILL");
+			const exit = await writer.waitForExit();
+			assert.equal(exit.code, null, "the writer died from a signal");
+			assert.equal(exit.signal, "SIGKILL", "the writer was killed with SIGKILL");
+
+			assert.deepEqual(await readFile(filePath), originalBytes, "live bytes are unchanged before retry");
+			assert.equal((await stat(filePath)).mode & 0o777, originalMode, "live mode is unchanged before retry");
+			assert.equal(writer.events.length, 0, "no success event was observed before retry");
+			const listed = await call("list", { action: "list" });
+			const todos = listed.details.todos as { id: string; title: string }[];
+			assert.equal(todos.length, 1, "list still returns only the original todo");
+			assert.equal(todos[0].id, id);
+			assert.equal(todos[0].title, "kept");
+			assert.equal(existsSync(lockPath), true, "the dead writer left its lock for reclamation");
+
+			const recovered = await call("update", { action: "update", id, title: "kept", body: "recovered" });
+			assert.equal(recovered.details.error, undefined);
+			assert.equal(recovered.details.action, "update");
+			assert.match(await readFile(filePath, "utf8"), /recovered/);
+			assert.equal(existsSync(lockPath), false, "the fresh writer releases the reclaimed lock");
+		} finally {
+			await writer?.dispose();
+		}
 	});
 });
 

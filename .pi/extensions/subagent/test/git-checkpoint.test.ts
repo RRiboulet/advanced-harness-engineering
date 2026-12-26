@@ -45,6 +45,7 @@ function createMockCtx(options: {
 	cwd: string;
 	hasUI?: boolean;
 	leafId?: string;
+	sessionManager?: any;
 	confirmResult?: boolean;
 	selectResult?: string | undefined;
 }) {
@@ -55,7 +56,7 @@ function createMockCtx(options: {
 	const ctx = {
 		cwd: options.cwd,
 		hasUI: options.hasUI ?? true,
-		sessionManager: {
+		sessionManager: options.sessionManager ?? {
 			getLeafEntry: () => (options.leafId ? { id: options.leafId } : undefined),
 		},
 		ui: {
@@ -815,4 +816,889 @@ test("manual /checkpoint reports a thrown capture with the capture-failure prefi
 
 	await harness.runCommand("checkpoint", "list", ctx);
 	assert.match(notifications[1].message, /No checkpoints recorded/);
+});
+
+test("duplicate clean turns at distinct leaf IDs share one baseline and restore from either fork", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	const statuses: string[] = [];
+	const checkpointIds: string[] = [];
+	gitCheckpointExtension(harness.pi, async (options) => {
+		const res = await __test__.captureShadowSnapshot(options);
+		statuses.push(res.status);
+		if (res.status === "created" || res.status === "duplicate") {
+			checkpointIds.push(res.checkpoint.id);
+		}
+		return res;
+	});
+
+	const trackedPath = path.join(repo, "tracked.txt");
+	const cleanBytes = readFileSync(trackedPath, "utf8");
+	const ctxA = createMockCtx({ cwd: repo, leafId: "leaf-A" });
+	const ctxB = createMockCtx({ cwd: repo, leafId: "leaf-B" });
+
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: 0 }, ctxA.ctx);
+	const objectsAfterBaseline = looseObjectCount(repo);
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: 1 }, ctxB.ctx);
+
+	assert.deepEqual(statuses, ["created", "duplicate"]);
+	assert.deepEqual(checkpointIds, ["cp-1", "cp-1"]);
+	assert.equal(looseObjectCount(repo), objectsAfterBaseline);
+
+	await harness.runCommand("checkpoint", "list", ctxA.ctx);
+	assert.match(ctxA.notifications[0].message, /\[cp-1\] turn-0/);
+	assert.doesNotMatch(ctxA.notifications[0].message, /cp-2/);
+	assert.equal(
+		ctxA.notifications[0].message.split("\n").filter((line) => /^\d+\./.test(line)).length,
+		1,
+	);
+
+	// Edit before forking at A: declining keeps the edit, accepting restores clean bytes.
+	writeFileSync(trackedPath, "edit-before-fork-a\n");
+	const forkADecline = createMockCtx({ cwd: repo, hasUI: true, selectResult: "No, keep current code" });
+	await harness.emit(
+		"session_before_fork",
+		{ type: "session_before_fork", entryId: "leaf-A", position: "at" },
+		forkADecline.ctx,
+	);
+	assert.equal(forkADecline.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), "edit-before-fork-a\n");
+
+	const forkAAccept = createMockCtx({ cwd: repo, hasUI: true, selectResult: "Yes, restore code to that point" });
+	await harness.emit(
+		"session_before_fork",
+		{ type: "session_before_fork", entryId: "leaf-A", position: "at" },
+		forkAAccept.ctx,
+	);
+	assert.equal(forkAAccept.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), cleanBytes);
+
+	// Edit before forking at B: both decline and accept offer the same baseline.
+	writeFileSync(trackedPath, "edit-before-fork-b\n");
+	const forkBDecline = createMockCtx({ cwd: repo, hasUI: true, selectResult: "No, keep current code" });
+	await harness.emit(
+		"session_before_fork",
+		{ type: "session_before_fork", entryId: "leaf-B", position: "at" },
+		forkBDecline.ctx,
+	);
+	assert.equal(forkBDecline.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), "edit-before-fork-b\n");
+
+	const forkBAccept = createMockCtx({ cwd: repo, hasUI: true, selectResult: "Yes, restore code to that point" });
+	await harness.emit(
+		"session_before_fork",
+		{ type: "session_before_fork", entryId: "leaf-B", position: "at" },
+		forkBAccept.ctx,
+	);
+	assert.equal(forkBAccept.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), cleanBytes);
+});
+
+test("eviction removes duplicate-turn fork associations for original and alias leaf IDs", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi);
+	const trackedPath = path.join(repo, "tracked.txt");
+
+	await harness.emit(
+		"turn_start",
+		{ type: "turn_start", turnIndex: 0 },
+		createMockCtx({ cwd: repo, leafId: "leaf-A" }).ctx,
+	);
+	await harness.emit(
+		"turn_start",
+		{ type: "turn_start", turnIndex: 1 },
+		createMockCtx({ cwd: repo, leafId: "leaf-B" }).ctx,
+	);
+
+	for (const entryId of ["leaf-A", "leaf-B"]) {
+		const fork = createMockCtx({ cwd: repo, hasUI: true, selectResult: "No, keep current code" });
+		await harness.emit(
+			"session_before_fork",
+			{ type: "session_before_fork", entryId, position: "at" },
+			fork.ctx,
+		);
+		assert.equal(fork.selects.length, 1, `expected ${entryId} to resolve before eviction`);
+	}
+
+	for (let i = 0; i < 20; i++) {
+		writeFileSync(trackedPath, `newer-state-${i}\n`);
+		await harness.emit(
+			"turn_start",
+			{ type: "turn_start", turnIndex: i + 2 },
+			createMockCtx({ cwd: repo, leafId: `newer-leaf-${i}` }).ctx,
+		);
+	}
+
+	const listCtx = createMockCtx({ cwd: repo });
+	await harness.runCommand("checkpoint", "list", listCtx.ctx);
+	assert.doesNotMatch(listCtx.notifications[0].message, /\[cp-1\]/);
+	assert.match(listCtx.notifications[0].message, /\[cp-21\]/);
+
+	const beforeForks = readFileSync(trackedPath, "utf8");
+	for (const entryId of ["leaf-A", "leaf-B"]) {
+		const fork = createMockCtx({ cwd: repo, hasUI: true, selectResult: "Yes, restore code to that point" });
+		await harness.emit(
+			"session_before_fork",
+			{ type: "session_before_fork", entryId, position: "at" },
+			fork.ctx,
+		);
+		assert.equal(fork.selects.length, 0, `expected ${entryId} not to resolve after eviction`);
+		assert.equal(readFileSync(trackedPath, "utf8"), beforeForks);
+	}
+});
+
+test("session reset clears duplicate-turn associations without relying on eviction", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi);
+	const trackedPath = path.join(repo, "tracked.txt");
+	const cleanBytes = readFileSync(trackedPath, "utf8");
+
+	const startCleanTurn = async (leafId: string, turnIndex: number) => {
+		const ctx = createMockCtx({ cwd: repo, leafId });
+		await harness.emit("turn_start", { type: "turn_start", turnIndex }, ctx.ctx);
+	};
+	const fork = async (entryId: string, selectResult: string) => {
+		const ctx = createMockCtx({ cwd: repo, hasUI: true, selectResult });
+		await harness.emit(
+			"session_before_fork",
+			{ type: "session_before_fork", entryId, position: "at" },
+			ctx.ctx,
+		);
+		return ctx;
+	};
+
+	await startCleanTurn("old-A", 0);
+	await startCleanTurn("old-B", 1);
+	await harness.emit("session_start", { type: "session_start" }, createMockCtx({ cwd: repo }).ctx);
+
+	// Fresh pair shares a retained baseline without any eviction.
+	await startCleanTurn("new-C", 0);
+	await startCleanTurn("new-D", 1);
+
+	const listCtx = createMockCtx({ cwd: repo });
+	await harness.runCommand("checkpoint", "list", listCtx.ctx);
+	assert.match(listCtx.notifications[0].message, /\[cp-1\] turn-0/);
+	assert.doesNotMatch(listCtx.notifications[0].message, /cp-2/);
+
+	writeFileSync(trackedPath, "edited-after-reset\n");
+	for (const oldId of ["old-A", "old-B"]) {
+		const oldFork = await fork(oldId, "Yes, restore code to that point");
+		assert.equal(oldFork.selects.length, 0, `expected stale ${oldId} association cleared on session reset`);
+	}
+	for (const newId of ["new-C", "new-D"]) {
+		const retainedFork = await fork(newId, "No, keep current code");
+		assert.equal(retainedFork.selects.length, 1, `expected ${newId} to resolve after reset`);
+	}
+	assert.equal(readFileSync(trackedPath, "utf8"), "edited-after-reset\n");
+
+	const accept = await fork("new-D", "Yes, restore code to that point");
+	assert.equal(accept.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), cleanBytes);
+});
+
+type RuntimeSessionEntry = {
+	type: "message";
+	id: string;
+	parentId: string | null;
+	timestamp: string;
+	message: { role: "user" | "assistant" | "system"; content: string; timestamp: number };
+};
+
+function createRuntimeSession() {
+	const entries = new Map<string, RuntimeSessionEntry>();
+	let leafId: string | null = null;
+
+	const append = (role: "user" | "assistant" | "system", id: string, text: string) => {
+		const entry: RuntimeSessionEntry = {
+			type: "message",
+			id,
+			parentId: leafId,
+			timestamp: new Date().toISOString(),
+			message: { role, content: text, timestamp: Date.now() },
+		};
+		entries.set(id, entry);
+		leafId = id;
+		return entry;
+	};
+
+	return {
+		entries,
+		getLeafEntry: () => (leafId ? entries.get(leafId) : undefined),
+		getLeafId: () => leafId,
+		getEntry: (id: string) => entries.get(id),
+		appendUser: (id: string, text: string) => append("user", id, text),
+		appendAssistant: (id: string, text: string) => append("assistant", id, text),
+		appendSystem: (id: string, text: string) => append("system", id, text),
+		setLeaf: (id: string | null) => {
+			leafId = id;
+		},
+	};
+}
+
+async function emitRuntimePrompt(
+	harness: Awaited<ReturnType<typeof createMockPi>>,
+	options: {
+		cwd: string;
+		session: ReturnType<typeof createRuntimeSession>;
+		turnIndex: number;
+		userId: string;
+		assistantId: string;
+		text: string;
+		postPersistenceEvent?: boolean;
+		appendAssistant?: boolean;
+	},
+) {
+	const ctx = createMockCtx({ cwd: options.cwd, hasUI: true, sessionManager: options.session });
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: options.turnIndex }, ctx.ctx);
+	const userMessage = { role: "user", content: options.text, timestamp: Date.now() };
+	await harness.emit("message_start", { type: "message_start", message: userMessage }, ctx.ctx);
+	// Pi persists the incoming user message only after dispatching message_end.
+	await harness.emit("message_end", { type: "message_end", message: userMessage }, ctx.ctx);
+	options.session.appendUser(options.userId, options.text);
+	if (options.postPersistenceEvent !== false) {
+		await harness.emit(
+			"message_start",
+			{ type: "message_start", message: { role: "assistant", content: "" } },
+			ctx.ctx,
+		);
+	}
+	if (options.appendAssistant !== false) {
+		options.session.appendAssistant(options.assistantId, "done");
+	}
+	return ctx;
+}
+
+async function emitRuntimePromptWithSystem(
+	harness: Awaited<ReturnType<typeof createMockPi>>,
+	options: {
+		cwd: string;
+		session: ReturnType<typeof createRuntimeSession>;
+		turnIndex: number;
+		systemId: string;
+		userId: string;
+		assistantId: string;
+		text: string;
+	},
+) {
+	const ctx = createMockCtx({ cwd: options.cwd, hasUI: true, sessionManager: options.session });
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: options.turnIndex }, ctx.ctx);
+	// Pi persists a system update after turn_start on a first prompt or loadout change,
+	// so the user entry is parented to the system entry rather than the pre-turn leaf.
+	const systemMessage = { role: "system", content: "updated loadout", timestamp: Date.now() };
+	await harness.emit("message_end", { type: "message_end", message: systemMessage }, ctx.ctx);
+	options.session.appendSystem(options.systemId, "updated loadout");
+	const userMessage = { role: "user", content: options.text, timestamp: Date.now() };
+	await harness.emit("message_start", { type: "message_start", message: userMessage }, ctx.ctx);
+	await harness.emit("message_end", { type: "message_end", message: userMessage }, ctx.ctx);
+	options.session.appendUser(options.userId, options.text);
+	options.session.appendAssistant(options.assistantId, "done");
+	return ctx;
+}
+
+async function emitRuntimeFork(
+	harness: Awaited<ReturnType<typeof createMockPi>>,
+	options: {
+		cwd: string;
+		session: ReturnType<typeof createRuntimeSession>;
+		entryId: string;
+		position?: "before" | "at";
+		selectResult: string;
+	},
+) {
+	const ctx = createMockCtx({
+		cwd: options.cwd,
+		hasUI: true,
+		sessionManager: options.session,
+		selectResult: options.selectResult,
+	});
+	await harness.emit(
+		"session_before_fork",
+		{ type: "session_before_fork", entryId: options.entryId, position: options.position ?? "before" },
+		ctx.ctx,
+	);
+	return ctx;
+}
+
+test("real prompts associate first and duplicate clean turns with user message IDs for forks before prompt", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	const session = createRuntimeSession();
+	const statuses: string[] = [];
+	const checkpointIds: string[] = [];
+	gitCheckpointExtension(harness.pi, async (options) => {
+		const res = await __test__.captureShadowSnapshot(options);
+		statuses.push(res.status);
+		if (res.status === "created" || res.status === "duplicate") checkpointIds.push(res.checkpoint.id);
+		return res;
+	});
+
+	const trackedPath = path.join(repo, "tracked.txt");
+	const cleanBytes = readFileSync(trackedPath, "utf8");
+
+	// First prompt: turn_start sees no previous leaf. Second prompt is a clean duplicate.
+	await emitRuntimePrompt(harness, {
+		cwd: repo,
+		session,
+		turnIndex: 0,
+		userId: "user-A",
+		assistantId: "assistant-A",
+		text: "first prompt",
+	});
+	const objectsAfterBaseline = looseObjectCount(repo);
+	await emitRuntimePrompt(harness, {
+		cwd: repo,
+		session,
+		turnIndex: 1,
+		userId: "user-B",
+		assistantId: "assistant-B",
+		text: "second prompt",
+	});
+
+	assert.deepEqual(statuses, ["created", "duplicate"]);
+	assert.deepEqual(checkpointIds, ["cp-1", "cp-1"]);
+	assert.equal(looseObjectCount(repo), objectsAfterBaseline);
+
+	const listCtx = createMockCtx({ cwd: repo, sessionManager: session });
+	await harness.runCommand("checkpoint", "list", listCtx.ctx);
+	assert.match(listCtx.notifications[0].message, /\[cp-1\] turn-0/);
+	assert.doesNotMatch(listCtx.notifications[0].message, /cp-2/);
+
+	// Edit before forking at user-A: declining keeps the edit, accepting restores clean bytes.
+	writeFileSync(trackedPath, "edit-before-fork-a\n");
+	const forkADecline = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-A",
+		selectResult: "No, keep current code",
+	});
+	assert.equal(forkADecline.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), "edit-before-fork-a\n");
+
+	const forkAAccept = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-A",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(forkAAccept.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), cleanBytes);
+
+	// Edit before forking at user-B: both IDs share the same baseline.
+	writeFileSync(trackedPath, "edit-before-fork-b\n");
+	const forkBDecline = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-B",
+		selectResult: "No, keep current code",
+	});
+	assert.equal(forkBDecline.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), "edit-before-fork-b\n");
+
+	const forkBAccept = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-B",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(forkBAccept.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), cleanBytes);
+});
+
+test("before fork at an assistant alias from a duplicate clean turn does not prompt or restore", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	const session = createRuntimeSession();
+	gitCheckpointExtension(harness.pi);
+	const trackedPath = path.join(repo, "tracked.txt");
+	const cleanBytes = readFileSync(trackedPath, "utf8");
+
+	await emitRuntimePrompt(harness, {
+		cwd: repo,
+		session,
+		turnIndex: 0,
+		userId: "user-A",
+		assistantId: "assistant-A",
+		text: "first prompt",
+	});
+	await emitRuntimePrompt(harness, {
+		cwd: repo,
+		session,
+		turnIndex: 1,
+		userId: "user-B",
+		assistantId: "assistant-B",
+		text: "second prompt",
+	});
+
+	// The duplicate turn associated assistant-A as an alias of the shared baseline.
+	writeFileSync(trackedPath, "edited-before-assistant-fork\n");
+	const beforeAssistant = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "assistant-A",
+		position: "before",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(beforeAssistant.selects.length, 0);
+	assert.equal(readFileSync(trackedPath, "utf8"), "edited-before-assistant-fork\n");
+
+	const atAssistant = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "assistant-A",
+		position: "at",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(atAssistant.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), cleanBytes);
+});
+
+test("real prompt lookup resolves pending user associations without a post-persistence event", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	const session = createRuntimeSession();
+	gitCheckpointExtension(harness.pi);
+	const trackedPath = path.join(repo, "tracked.txt");
+	const cleanBytes = readFileSync(trackedPath, "utf8");
+
+	// First prompt: no leaf at turn_start and no post-persistence event before lookup.
+	await emitRuntimePrompt(harness, {
+		cwd: repo,
+		session,
+		turnIndex: 0,
+		userId: "user-lookup-A",
+		assistantId: "assistant-lookup-A",
+		text: "first prompt",
+		postPersistenceEvent: false,
+		appendAssistant: false,
+	});
+
+	writeFileSync(trackedPath, "edit-before-lookup-a\n");
+	const forkADecline = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-lookup-A",
+		selectResult: "No, keep current code",
+	});
+	assert.equal(forkADecline.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), "edit-before-lookup-a\n");
+
+	const forkAAccept = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-lookup-A",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(forkAAccept.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), cleanBytes);
+
+	// Second clean turn leaves the previous user entry as leaf; its duplicate also resolves at lookup.
+	await emitRuntimePrompt(harness, {
+		cwd: repo,
+		session,
+		turnIndex: 1,
+		userId: "user-lookup-B",
+		assistantId: "assistant-lookup-B",
+		text: "second prompt",
+		postPersistenceEvent: false,
+		appendAssistant: false,
+	});
+	writeFileSync(trackedPath, "edit-before-lookup-b\n");
+	const forkBDecline = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-lookup-B",
+		selectResult: "No, keep current code",
+	});
+	assert.equal(forkBDecline.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), "edit-before-lookup-b\n");
+
+	const forkBAccept = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-lookup-B",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(forkBAccept.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), cleanBytes);
+});
+
+test("real prompt does not associate a new checkpoint with the preceding user message", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	const session = createRuntimeSession();
+	gitCheckpointExtension(harness.pi);
+	const trackedPath = path.join(repo, "tracked.txt");
+	const initialBytes = readFileSync(trackedPath, "utf8");
+
+	// Leave user-A as the leaf so the next turn_start sees the preceding user entry.
+	await emitRuntimePrompt(harness, {
+		cwd: repo,
+		session,
+		turnIndex: 0,
+		userId: "user-A",
+		assistantId: "assistant-A",
+		text: "first prompt",
+		appendAssistant: false,
+	});
+	assert.equal(session.getLeafEntry()?.id, "user-A");
+
+	writeFileSync(trackedPath, "state-before-b\n");
+	const ctxB = createMockCtx({ cwd: repo, hasUI: true, sessionManager: session });
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: 1 }, ctxB.ctx);
+	const userBMessage = { role: "user", content: "second prompt", timestamp: Date.now() };
+	await harness.emit("message_start", { type: "message_start", message: userBMessage }, ctxB.ctx);
+	// message_end fires before Pi appends user-B and still sees user-A as the leaf.
+	await harness.emit("message_end", { type: "message_end", message: userBMessage }, ctxB.ctx);
+
+	// Forking before user-A must still restore the first checkpoint, not state-before-b.
+	const forkA = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-A",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(forkA.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), initialBytes);
+
+	session.appendUser("user-B", "second prompt");
+	await harness.emit(
+		"message_start",
+		{ type: "message_start", message: { role: "assistant", content: "" } },
+		ctxB.ctx,
+	);
+	const forkB = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-B",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(forkB.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), "state-before-b\n");
+});
+
+test("real prompt user associations are evicted with their shared baseline", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	const session = createRuntimeSession();
+	gitCheckpointExtension(harness.pi);
+	const trackedPath = path.join(repo, "tracked.txt");
+
+	await emitRuntimePrompt(harness, {
+		cwd: repo,
+		session,
+		turnIndex: 0,
+		userId: "user-A",
+		assistantId: "assistant-A",
+		text: "first prompt",
+	});
+	await emitRuntimePrompt(harness, {
+		cwd: repo,
+		session,
+		turnIndex: 1,
+		userId: "user-B",
+		assistantId: "assistant-B",
+		text: "second prompt",
+	});
+
+	for (const entryId of ["user-A", "user-B"]) {
+		const fork = await emitRuntimeFork(harness, {
+			cwd: repo,
+			session,
+			entryId,
+			selectResult: "No, keep current code",
+		});
+		assert.equal(fork.selects.length, 1, `expected ${entryId} to resolve before eviction`);
+	}
+
+	for (let i = 0; i < 20; i++) {
+		writeFileSync(trackedPath, `newer-state-${i}\n`);
+		await emitRuntimePrompt(harness, {
+			cwd: repo,
+			session,
+			turnIndex: i + 2,
+			userId: `newer-user-${i}`,
+			assistantId: `newer-assistant-${i}`,
+			text: `newer prompt ${i}`,
+		});
+	}
+
+	const listCtx = createMockCtx({ cwd: repo, sessionManager: session });
+	await harness.runCommand("checkpoint", "list", listCtx.ctx);
+	assert.doesNotMatch(listCtx.notifications[0].message, /\[cp-1\]/);
+	assert.match(listCtx.notifications[0].message, /\[cp-21\]/);
+
+	const beforeForks = readFileSync(trackedPath, "utf8");
+	for (const entryId of ["user-A", "user-B"]) {
+		const fork = await emitRuntimeFork(harness, {
+			cwd: repo,
+			session,
+			entryId,
+			selectResult: "Yes, restore code to that point",
+		});
+		assert.equal(fork.selects.length, 0, `expected ${entryId} not to resolve after eviction`);
+		assert.equal(readFileSync(trackedPath, "utf8"), beforeForks);
+	}
+});
+
+test("fork before a user prompt traverses persisted system updates from the pre-turn anchor", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	const session = createRuntimeSession();
+	const statuses: string[] = [];
+	const checkpointIds: string[] = [];
+	gitCheckpointExtension(harness.pi, async (options) => {
+		const res = await __test__.captureShadowSnapshot(options);
+		statuses.push(res.status);
+		if (res.status === "created" || res.status === "duplicate") checkpointIds.push(res.checkpoint.id);
+		return res;
+	});
+
+	const trackedPath = path.join(repo, "tracked.txt");
+	const cleanBytes = readFileSync(trackedPath, "utf8");
+
+	// First clean prompt: turn_start sees no leaf, then Pi persists a system update before the user.
+	await emitRuntimePromptWithSystem(harness, {
+		cwd: repo,
+		session,
+		turnIndex: 0,
+		systemId: "system-A",
+		userId: "user-A",
+		assistantId: "assistant-A",
+		text: "first prompt",
+	});
+	const objectsAfterBaseline = looseObjectCount(repo);
+
+	writeFileSync(trackedPath, "edit-before-fork-a\n");
+	const forkADecline = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-A",
+		selectResult: "No, keep current code",
+	});
+	assert.equal(forkADecline.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), "edit-before-fork-a\n");
+
+	const forkAAccept = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-A",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(forkAAccept.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), cleanBytes);
+
+	// Duplicate clean turn after a loadout change: system-B sits between assistant-A and user-B.
+	await emitRuntimePromptWithSystem(harness, {
+		cwd: repo,
+		session,
+		turnIndex: 1,
+		systemId: "system-B",
+		userId: "user-B",
+		assistantId: "assistant-B",
+		text: "second prompt",
+	});
+
+	assert.deepEqual(statuses, ["created", "duplicate"]);
+	assert.deepEqual(checkpointIds, ["cp-1", "cp-1"]);
+	assert.equal(looseObjectCount(repo), objectsAfterBaseline);
+
+	const listCtx = createMockCtx({ cwd: repo, sessionManager: session });
+	await harness.runCommand("checkpoint", "list", listCtx.ctx);
+	assert.match(listCtx.notifications[0].message, /\[cp-1\] turn-0/);
+	assert.doesNotMatch(listCtx.notifications[0].message, /cp-2/);
+
+	writeFileSync(trackedPath, "edit-before-fork-b\n");
+	const forkBDecline = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-B",
+		selectResult: "No, keep current code",
+	});
+	assert.equal(forkBDecline.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), "edit-before-fork-b\n");
+
+	const forkBAccept = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-B",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(forkBAccept.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), cleanBytes);
+});
+
+test("fork before a user entry does not traverse unrelated non-system entries to the pre-turn anchor", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	const session = createRuntimeSession();
+	gitCheckpointExtension(harness.pi);
+	const trackedPath = path.join(repo, "tracked.txt");
+
+	session.appendAssistant("anchor-assistant", "prior assistant");
+	await harness.emit(
+		"turn_start",
+		{ type: "turn_start", turnIndex: 0 },
+		createMockCtx({ cwd: repo, hasUI: true, sessionManager: session }).ctx,
+	);
+	writeFileSync(trackedPath, "edited-before-unrelated-fork\n");
+	session.appendSystem("system-update", "updated loadout");
+	session.appendAssistant("unrelated-assistant", "unrelated branch");
+	session.appendUser("user-after-unrelated-assistant", "prompt");
+
+	const assistantBranch = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-after-unrelated-assistant",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(assistantBranch.selects.length, 0);
+	assert.equal(readFileSync(trackedPath, "utf8"), "edited-before-unrelated-fork\n");
+
+	session.appendUser("user-after-unrelated-user", "next prompt");
+	const userBranch = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-after-unrelated-user",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(userBranch.selects.length, 0);
+	assert.equal(readFileSync(trackedPath, "utf8"), "edited-before-unrelated-fork\n");
+});
+
+test("unknown and non-user before-position fork IDs do not consume pending associations or restore", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	const session = createRuntimeSession();
+	gitCheckpointExtension(harness.pi);
+	const trackedPath = path.join(repo, "tracked.txt");
+	const cleanBytes = readFileSync(trackedPath, "utf8");
+
+	await harness.emit(
+		"turn_start",
+		{ type: "turn_start", turnIndex: 0 },
+		createMockCtx({ cwd: repo, hasUI: true, sessionManager: session }).ctx,
+	);
+	session.appendSystem("system-update", "updated loadout");
+	writeFileSync(trackedPath, "edited-before-unknown-fork\n");
+
+	const unknownFork = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "missing-user",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(unknownFork.selects.length, 0);
+	assert.equal(readFileSync(trackedPath, "utf8"), "edited-before-unknown-fork\n");
+
+	const systemFork = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "system-update",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(systemFork.selects.length, 0);
+	assert.equal(readFileSync(trackedPath, "utf8"), "edited-before-unknown-fork\n");
+
+	// The real subsequent user still resolves the pending baseline through the system entry.
+	session.appendUser("user-real", "real prompt");
+	session.appendAssistant("assistant-real", "done");
+	const realFork = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session,
+		entryId: "user-real",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(realFork.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), cleanBytes);
+});
+
+test("session reset clears real user-message associations without relying on eviction", async (t) => {
+	const repo = createTempGitRepo(t);
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi);
+	const trackedPath = path.join(repo, "tracked.txt");
+	const cleanBytes = readFileSync(trackedPath, "utf8");
+
+	const oldSession = createRuntimeSession();
+	await emitRuntimePrompt(harness, {
+		cwd: repo,
+		session: oldSession,
+		turnIndex: 0,
+		userId: "old-A",
+		assistantId: "old-assistant-A",
+		text: "first old prompt",
+	});
+	await emitRuntimePrompt(harness, {
+		cwd: repo,
+		session: oldSession,
+		turnIndex: 1,
+		userId: "old-B",
+		assistantId: "old-assistant-B",
+		text: "second old prompt",
+	});
+
+	await harness.emit(
+		"session_start",
+		{ type: "session_start" },
+		createMockCtx({ cwd: repo, sessionManager: createRuntimeSession() }).ctx,
+	);
+
+	const newSession = createRuntimeSession();
+	await emitRuntimePrompt(harness, {
+		cwd: repo,
+		session: newSession,
+		turnIndex: 0,
+		userId: "new-C",
+		assistantId: "new-assistant-C",
+		text: "first new prompt",
+	});
+	await emitRuntimePrompt(harness, {
+		cwd: repo,
+		session: newSession,
+		turnIndex: 1,
+		userId: "new-D",
+		assistantId: "new-assistant-D",
+		text: "second new prompt",
+	});
+
+	const listCtx = createMockCtx({ cwd: repo, sessionManager: newSession });
+	await harness.runCommand("checkpoint", "list", listCtx.ctx);
+	assert.match(listCtx.notifications[0].message, /\[cp-1\] turn-0/);
+	assert.doesNotMatch(listCtx.notifications[0].message, /cp-2/);
+
+	writeFileSync(trackedPath, "edited-after-reset\n");
+	for (const [session, entryId] of [
+		[oldSession, "old-A"],
+		[oldSession, "old-B"],
+	] as const) {
+		const oldFork = await emitRuntimeFork(harness, {
+			cwd: repo,
+			session,
+			entryId,
+			selectResult: "Yes, restore code to that point",
+		});
+		assert.equal(oldFork.selects.length, 0, `expected stale ${entryId} association cleared on session reset`);
+	}
+
+	for (const entryId of ["new-C", "new-D"]) {
+		const retainedFork = await emitRuntimeFork(harness, {
+			cwd: repo,
+			session: newSession,
+			entryId,
+			selectResult: "No, keep current code",
+		});
+		assert.equal(retainedFork.selects.length, 1, `expected ${entryId} to resolve after reset`);
+	}
+	assert.equal(readFileSync(trackedPath, "utf8"), "edited-after-reset\n");
+
+	const accept = await emitRuntimeFork(harness, {
+		cwd: repo,
+		session: newSession,
+		entryId: "new-D",
+		selectResult: "Yes, restore code to that point",
+	});
+	assert.equal(accept.selects.length, 1);
+	assert.equal(readFileSync(trackedPath, "utf8"), cleanBytes);
 });

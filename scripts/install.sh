@@ -89,6 +89,13 @@ while [ "$#" -gt 0 ]; do
 		--project | --target | --skills | --instructions | --instructions-only)
 			[ "$#" -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"
 			case "$1" in
+				--project | --target | --instructions | --instructions-only)
+					case "$2" in
+						*$'\n'*) die "$1 path contains a newline; refusing" ;;
+					esac
+					;;
+			esac
+			case "$1" in
 				--project) dests+=("$(absolute "$2")/.agents/skills") ;;
 				--target) dests+=("$(absolute "$2")") ;;
 				--skills) selected="$2" ;;
@@ -174,26 +181,91 @@ backup() {
 
 failures=0
 
-# Follow a symlink to the regular file it names, then resolve directory symlinks.
+# Follow a symlink chain (including directory symlinks) to the physical file it
+# names. Relative targets resolve from their containing directory and '..' is
+# applied physically, as the filesystem does. A dangling final symlink resolves
+# to its absent referent; loops and unresolvable paths are errors.
 resolve_real_file() {
-	local f="$1" guard=0 link dir base
-	while [ -L "$f" ]; do
-		guard=$((guard + 1))
-		[ "$guard" -lt 40 ] || die "too many symlinks resolving $1"
-		link="$(readlink "$f")" || die "cannot read symlink $f"
-		case "$link" in
-			/*) f="$link" ;;
-			*) f="$(dirname "$f")/$link" ;;
+	local original="$1" current="" todo comp candidate link guard=0 sep=0 suffix newpath
+	case "$original" in
+		*$'\n'*) die "instruction path contains a newline; refusing" ;;
+	esac
+	case "$original" in
+		/*) todo="${original#/}" ;;
+		*) todo="${PWD#/}/$original" ;;
+	esac
+	while [ -n "$todo" ]; do
+		case "$todo" in
+			*/*)
+				comp="${todo%%/*}"
+				todo="${todo#*/}"
+				sep=1
+				;;
+			*)
+				comp="$todo"
+				todo=""
+				sep=0
+				;;
 		esac
+		[ -n "$comp" ] || continue
+		if [ "$comp" = "." ]; then continue; fi
+		if [ "$comp" = ".." ]; then
+			case "$current" in
+				*/*) current="${current%/*}" ;;
+				*) current="" ;;
+			esac
+			continue
+		fi
+		candidate="$current/$comp"
+		if [ -L "$candidate" ]; then
+			guard=$((guard + 1))
+			[ "$guard" -lt 40 ] || die "too many symlinks resolving $original"
+			link="$(readlink "$candidate" && printf x)" || die "cannot read symlink $candidate"
+			# Drop the sentinel, then readlink's single trailing delimiter newline,
+			# so a newline that was part of the target itself is still visible.
+			link="${link%x}"
+			link="${link%$'\n'}"
+			case "$link" in
+				*$'\n'*) die "symlink target contains a newline; refusing to resolve $original" ;;
+			esac
+			[ -n "$link" ] || die "cannot resolve $original"
+			suffix=""
+			if [ "$sep" -eq 1 ]; then
+				case "$link" in
+					*/) suffix="$todo" ;;
+					*) suffix="/$todo" ;;
+				esac
+			fi
+			newpath="$link$suffix"
+			case "$link" in
+				/*)
+					current=""
+					todo="${newpath#/}"
+					;;
+				*)
+					todo="$newpath"
+					;;
+			esac
+			continue
+		fi
+		if [ "$sep" -eq 1 ]; then
+			[ -d "$candidate" ] || die "cannot resolve $original"
+			[ -x "$candidate" ] || die "cannot resolve $original"
+		fi
+		current="$candidate"
 	done
-	dir="$(dirname "$f")"
-	base="$(basename "$f")"
-	dir="$(cd "$dir" && pwd -P)" || die "cannot resolve $1"
-	printf '%s/%s\n' "$dir" "$base"
+	[ -n "$current" ] || current="/"
+	printf '%s\n' "$current"
 }
 
 file_mode() {
 	stat -c %a "$1" 2>/dev/null || stat -f %OLp "$1"
+}
+
+new_file_mode() {
+	local mask
+	mask="$(umask)"
+	printf '%03o\n' $((0666 & ~(8#$mask)))
 }
 
 fsync_file() {
@@ -345,23 +417,42 @@ done
 # Rewrite FILE with the snippet block added or refreshed in place, or removed.
 # Writes through any symlink and keeps the file's permissions.
 update_instructions() {
-	local file="$1" state tmp
-	if [ ! -e "$file" ]; then
+	local file="$1" state="none" real input="" stage mode_bits
+
+	case "$file" in
+		*$'\n'*) die "instruction path contains a newline; refusing" ;;
+	esac
+	if [ ! -e "$file" ] && [ ! -L "$file" ]; then
 		if [ "$uninstall" -eq 1 ]; then
 			say "Instructions: $file does not exist, nothing to remove"
 			return 0
 		fi
-		run mkdir -p "$(dirname "$file")"
-		[ "$dry" -eq 1 ] || : >"$file"
+		if [ "$dry" -eq 1 ]; then
+			run mkdir -p "$(dirname "$file")"
+			say "[dry-run] add or refresh the agent-skills block in $file"
+			return 0
+		fi
+		mkdir -p -- "$(dirname "$file")" || die "cannot create parent directory for $file"
+		real="$(resolve_real_file "$file")" || exit 1
+	else
+		real="$(resolve_real_file "$file")" || exit 1
 	fi
-	[ -f "$file" ] || [ "$dry" -eq 1 ] || die "$file is not a regular file"
-	state="none"
-	if [ -f "$file" ]; then
+	if [ "$uninstall" -eq 1 ] && [ ! -e "$real" ] && [ ! -L "$real" ]; then
+		say "Instructions: $file does not exist, nothing to remove"
+		return 0
+	fi
+	if [ -e "$real" ] && [ ! -f "$real" ]; then
+		[ "$dry" -eq 1 ] || die "$file is not a regular file"
+	fi
+	if [ -f "$real" ]; then
+		input="$real"
 		state="$(awk -v b="$BEGIN_MARK" -v e="$END_MARK" "$AWK_NORM"'
 			{ l = norm($0) }
 			l == b { if (seen || open) bad = 1; open = 1; seen = 1; next }
 			l == e { if (!open) bad = 1; open = 0 }
-			END { print (bad || open) ? "bad" : (seen ? "one" : "none") }' "$file")"
+			END { print (bad || open) ? "bad" : (seen ? "one" : "none") }' "$real")"
+	else
+		input="/dev/null"
 	fi
 	[ "$state" != "bad" ] || die "$file has misordered, unbalanced, or repeated agent-skills markers; fix them by hand"
 	if [ "$dry" -eq 1 ]; then
@@ -371,17 +462,6 @@ update_instructions() {
 			say "[dry-run] add or refresh the agent-skills block in $file"
 		fi
 		return 0
-	fi
-	local input real stage mode_bits
-	if [ -e "$file" ] || [ -L "$file" ]; then
-		real="$(resolve_real_file "$file")"
-		input="$file"
-	else
-		local parent
-		parent="$(dirname "$file")"
-		parent="$(cd "$parent" && pwd -P)" || die "cannot resolve $(dirname "$file")"
-		real="$parent/$(basename "$file")"
-		input="/dev/null"
 	fi
 	stage="$(mktemp "$(dirname "$real")/.agent-skills-instructions.XXXXXX")" || die "could not stage instructions for $file"
 	if [ "$uninstall" -eq 1 ]; then
@@ -424,9 +504,17 @@ update_instructions() {
 		say "Instructions: added or refreshed the agent-skills block in $file"
 	fi
 	if [ -f "$real" ]; then
-		mode_bits="$(file_mode "$real")"
-		chmod "$mode_bits" "$stage"
+		mode_bits="$(file_mode "$real")" || {
+			rm -f "$stage"
+			die "cannot read permissions of $real"
+		}
+	else
+		mode_bits="$(new_file_mode)"
 	fi
+	chmod "$mode_bits" "$stage" || {
+		rm -f "$stage"
+		die "cannot set permissions on stage for $file"
+	}
 	fsync_file "$stage"
 	if [ "${AGENT_SKILLS_FAILPOINT:-}" = "instructions-replace" ]; then
 		die "failpoint instructions-replace"
