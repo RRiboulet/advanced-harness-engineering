@@ -369,15 +369,37 @@ commands:
 	assert.ok(!statusAfterFail.passedChecks.includes("failing-check"));
 
 	// 8. Receipt cap at MAX_RECEIPTS (64)
-	for (let i = 0; i < MAX_RECEIPTS + 10; i++) {
-		fs.writeFileSync(path.join(repo, "src.txt"), `cap-${i}\n`);
-		const res = await runQualityGate({ check: "check-a", cwd: repo, json: true });
-		assert.equal(res.ok, true);
-	}
+	// Seed the store to exactly the cap instead of running 74 real checks: one
+	// new passing check must push the oldest receipt out while staying at 64.
 	const gitDir = git(repo, "rev-parse", "--git-dir");
 	const receiptsPath = path.join(repo, gitDir, RECEIPTS_FILENAME);
+	const existing = JSON.parse(fs.readFileSync(receiptsPath, "utf8")).receipts;
+	const padding = [];
+	for (let i = 0; existing.length + padding.length < MAX_RECEIPTS; i++) {
+		padding.push({
+			treeHash: `padding-tree-${i}`,
+			checkName: `padding-check-${i}`,
+			commandHash: `padding-command-${i}`,
+		});
+	}
+	fs.writeFileSync(
+		receiptsPath,
+		`${JSON.stringify({ version: 1, receipts: [...padding, ...existing] }, null, 2)}\n`,
+	);
+	fs.writeFileSync(path.join(repo, "src.txt"), "cap-new\n");
+	const capRes = await runQualityGate({ check: "check-a", cwd: repo, json: true });
+	assert.equal(capRes.ok, true);
 	const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
 	assert.equal(stored.receipts.length, MAX_RECEIPTS);
+	assert.ok(
+		!stored.receipts.some((r) => r.treeHash === "padding-tree-0"),
+		"oldest receipt must be pruned when the cap is exceeded",
+	);
+	const capTreeHash = computeTreeHash(repo).hash;
+	assert.ok(
+		stored.receipts.some((r) => r.treeHash === capTreeHash && r.checkName === "check-a"),
+		"new receipt must be kept after applying the cap",
+	);
 });
 
 test("timeout kills process group so grandchildren like sleep 20 do not orphan or hold --json pipes open", () => {
@@ -740,7 +762,7 @@ commands:
 	// Wait for grandchild.pid to appear
 	const deadline = Date.now() + 5000;
 	while (!fs.existsSync(pidFile) && Date.now() < deadline) {
-		await new Promise((r) => setTimeout(r, 50));
+		await new Promise((r) => setTimeout(r, 10));
 	}
 	assert.ok(fs.existsSync(pidFile), "grandchild process should have started");
 	const grandchildPid = Number(fs.readFileSync(pidFile, "utf8").trim());
@@ -755,8 +777,18 @@ commands:
 	});
 	assert.notEqual(exit.code, 0);
 
-	// Give kernel a brief moment to reap, then verify grandchild is dead
-	await new Promise((r) => setTimeout(r, 150));
+	// Poll briefly for the kernel to reap instead of sleeping a fixed interval.
+	const reapDeadline = Date.now() + 2000;
+	for (;;) {
+		try {
+			process.kill(grandchildPid, 0);
+		} catch (err) {
+			if (err && err.code === "ESRCH") break;
+			throw err;
+		}
+		if (Date.now() >= reapDeadline) break;
+		await new Promise((r) => setTimeout(r, 10));
+	}
 	assert.throws(() => process.kill(grandchildPid, 0), /ESRCH/);
 });
 
@@ -1463,19 +1495,7 @@ commands:
 	git(repo, "add", ".");
 	git(repo, "commit", "-q", "-m", "add check");
 
-	const probe = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
-		encoding: "utf8",
-		env: ENV,
-		timeout: 5000,
-	});
-	assert.equal(probe.status, 0, probe.stderr);
-	const deadPid = Number(probe.stdout);
-	assert.ok(Number.isInteger(deadPid) && deadPid > 0);
-	assert.throws(
-		() => process.kill(deadPid, 0),
-		(err) => err && err.code === "ESRCH",
-		"probe process should have exited",
-	);
+	const deadPid = getDeadPid();
 
 	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
 	const lockPath = path.join(gitDir, "quality-gate-receipts.lock");
@@ -1658,13 +1678,7 @@ commands:
 	git(repo, "add", ".");
 	git(repo, "commit", "-q", "-m", "add checks");
 
-	const probe = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
-		encoding: "utf8",
-		env: ENV,
-		timeout: 5000,
-	});
-	assert.equal(probe.status, 0, probe.stderr);
-	const deadPid = Number(probe.stdout);
+	const deadPid = getDeadPid();
 	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
 	const lockPath = path.join(gitDir, "quality-gate-receipts.lock");
 	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
@@ -1701,13 +1715,7 @@ test("receipt-04: wider concurrent dead-pid takeover keeps every receipt and rel
 	git(repo, "add", ".");
 	git(repo, "commit", "-q", "-m", "add checks");
 
-	const probe = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
-		encoding: "utf8",
-		env: ENV,
-		timeout: 5000,
-	});
-	assert.equal(probe.status, 0, probe.stderr);
-	const deadPid = Number(probe.stdout);
+	const deadPid = getDeadPid();
 	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
 	const lockPath = path.join(gitDir, "quality-gate-receipts.lock");
 	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
@@ -1831,14 +1839,7 @@ commands:
 	git(repo, "add", ".");
 	git(repo, "commit", "-q", "-m", "add check");
 
-	const probe = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
-		encoding: "utf8",
-		env: ENV,
-		timeout: 5000,
-	});
-	assert.equal(probe.status, 0, probe.stderr);
-	const deadPid = Number(probe.stdout);
-	assert.throws(() => process.kill(deadPid, 0), (err) => err && err.code === "ESRCH");
+	const deadPid = getDeadPid();
 
 	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
 	const lockPath = path.join(gitDir, "quality-gate-receipts.lock");
@@ -2003,7 +2004,15 @@ commands:
 	};
 }
 
+let cachedDeadPid = null;
 function getDeadPid() {
+	if (cachedDeadPid !== null) {
+		try {
+			process.kill(cachedDeadPid, 0);
+		} catch (err) {
+			if (err && err.code === "ESRCH") return cachedDeadPid;
+		}
+	}
 	const probe = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
 		encoding: "utf8",
 		env: ENV,
@@ -2013,6 +2022,7 @@ function getDeadPid() {
 	const deadPid = Number(probe.stdout);
 	assert.ok(Number.isInteger(deadPid) && deadPid > 0);
 	assert.throws(() => process.kill(deadPid, 0), (err) => err && err.code === "ESRCH");
+	cachedDeadPid = deadPid;
 	return deadPid;
 }
 
