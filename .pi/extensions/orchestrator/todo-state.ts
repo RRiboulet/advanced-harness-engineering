@@ -92,16 +92,18 @@ function leadingJsonObject(text: string): string | null {
 }
 
 /**
- * Mirror `todos.ts`'s fallback: a file with no parsable front matter is an
- * open, untitled todo rather than an invisible one. The todo list shows it, so
- * the gate must not be the only reader that pretends it is absent.
+ * Match `todos.ts`. A file that does not start with `{` is a hand-edited body:
+ * an open, untitled todo. A leading `{` that is not a complete JSON object is
+ * a torn write, not an open todo — return null so the caller skips it, the
+ * same way list skips it. An unreadable file is skipped by the caller.
  */
-function parseTodo(text: string, id: string): OpenTodo {
+function parseTodo(text: string, id: string): OpenTodo | null {
+	if (!text.startsWith("{")) return { id, title: "", status: "open", tags: [] };
 	const frontMatter = leadingJsonObject(text);
-	if (!frontMatter) return { id, title: "", status: "open", tags: [] };
+	if (!frontMatter) return null;
 	try {
 		const parsed = JSON.parse(frontMatter) as { title?: unknown; status?: unknown; tags?: unknown } | null;
-		if (!parsed || typeof parsed !== "object") return { id, title: "", status: "open", tags: [] };
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
 		return {
 			id,
 			title: typeof parsed.title === "string" ? parsed.title : "",
@@ -111,12 +113,13 @@ function parseTodo(text: string, id: string): OpenTodo {
 				: [],
 		};
 	} catch {
-		return { id, title: "", status: "open", tags: [] };
+		return null;
 	}
 }
 
 /** Read every open todo, newest ordering irrelevant: the caller only needs a
- *  stable list for a report. */
+ *  stable list for a report. A torn leading `{` is not an open todo and is
+ *  skipped. A file that does not start with `{` is still open and untitled. */
 export async function readOpenTodos(cwd: string): Promise<TodoRead> {
 	const directory = todoDirectory(cwd);
 	let entries: string[];
@@ -142,6 +145,7 @@ export async function readOpenTodos(cwd: string): Promise<TodoRead> {
 		try {
 			const text = await readFile(join(directory, entry), "utf8");
 			const todo = parseTodo(text, id);
+			if (!todo) continue;
 			if (!CLOSED_STATUSES.has(todo.status.toLowerCase())) todos.push(todo);
 		} catch {
 			// Unreadable todo: the todo extension also ignores it. The gate must

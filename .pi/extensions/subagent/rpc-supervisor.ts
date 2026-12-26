@@ -1,7 +1,7 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { EventEmitter } from "node:events";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync } from "node:fs";
 import { appendFile, readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -898,6 +898,84 @@ export function clampUiPromptText(
 	return trimmed ? `${trimmed}${separator}${UI_PROMPT_TRUNCATE_SUFFIX}` : UI_PROMPT_TRUNCATE_SUFFIX;
 }
 
+interface OwnedProcessIdentity {
+	pid: number;
+	/** Linux /proc starttime. Absent when the platform cannot provide one. */
+	starttime?: number;
+}
+
+function parseProcIdentity(stat: string): { pgrp: number; starttime: number } | undefined {
+	const end = stat.lastIndexOf(")");
+	if (end < 0) return undefined;
+	const fields = stat.slice(end + 2).trim().split(/\s+/);
+	const pgrp = Number(fields[2]);
+	const starttime = Number(fields[19]);
+	if (!Number.isInteger(pgrp) || pgrp <= 0) return undefined;
+	if (!Number.isInteger(starttime) || starttime < 0) return undefined;
+	return { pgrp, starttime };
+}
+
+/** pgrp of a live process, plus Linux starttime so a reused pid is not treated as ours. */
+function readProcessIdentity(pid: number): { pgrp: number; starttime?: number } | undefined {
+	if (!Number.isInteger(pid) || pid <= 1 || process.platform === "win32") return undefined;
+	if (process.platform === "linux") {
+		try {
+			return parseProcIdentity(readFileSync(`/proc/${pid}/stat`, "utf8"));
+		} catch {
+			return undefined;
+		}
+	}
+	try {
+		const out = execFileSync("ps", ["-o", "pid=,pgid=", "-p", String(pid)], {
+			encoding: "utf8",
+			timeout: 2_000,
+		});
+		const parts = out.trim().split(/\s+/);
+		const found = Number(parts[0]);
+		const pgrp = Number(parts[1]);
+		if (found !== pid || !Number.isInteger(pgrp) || pgrp <= 0) return undefined;
+		return { pgrp };
+	} catch {
+		return undefined;
+	}
+}
+
+/** Members of pgid except the leader. A pid outside this group is unrelated and must not be signaled. */
+function listProcessGroupMembers(pgid: number): number[] {
+	if (!Number.isInteger(pgid) || pgid <= 1 || process.platform === "win32") return [];
+	if (process.platform === "linux") {
+		let entries: string[];
+		try {
+			entries = readdirSync("/proc");
+		} catch {
+			return [];
+		}
+		const members: number[] = [];
+		for (const entry of entries) {
+			if (!/^[1-9]\d*$/.test(entry)) continue;
+			const pid = Number(entry);
+			if (pid === pgid || pid === process.pid || pid <= 1) continue;
+			const ident = readProcessIdentity(pid);
+			if (ident?.pgrp === pgid) members.push(pid);
+		}
+		return members;
+	}
+	try {
+		const out = execFileSync("ps", ["-axo", "pid=,pgid="], { encoding: "utf8", timeout: 2_000 });
+		const members: number[] = [];
+		for (const line of out.split("\n")) {
+			const parts = line.trim().split(/\s+/);
+			if (parts.length < 2) continue;
+			const pid = Number(parts[0]);
+			const group = Number(parts[1]);
+			if (pid > 1 && pid !== pgid && pid !== process.pid && group === pgid) members.push(pid);
+		}
+		return members;
+	} catch {
+		return [];
+	}
+}
+
 export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 	const spawnFn = options.spawnRpc ?? defaultSpawnRpc;
 	let trustedLaunch: WorkerLaunchRecord | undefined;
@@ -960,6 +1038,15 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 	child.stdin?.on("error", () => {
 		/* ignore EPIPE on fast-exiting child */
 	});
+
+	let workerIdentity: OwnedProcessIdentity | undefined;
+	if (spawnedDetached && typeof child.pid === "number" && child.pid > 0) {
+		const ident = readProcessIdentity(child.pid);
+		workerIdentity = {
+			pid: child.pid,
+			...(ident?.starttime !== undefined ? { starttime: ident.starttime } : {}),
+		};
+	}
 
 	let reqSeq = 0;
 	let streamSeq = 0;
@@ -1273,6 +1360,110 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		terminateInitiated = true;
 		signalChildTree("SIGTERM");
 		armKillGraceTimer();
+	};
+
+	const workerStillOwnsGroup = (): OwnedProcessIdentity | undefined => {
+		if (!spawnedDetached || !workerIdentity) return undefined;
+		const current = readProcessIdentity(workerIdentity.pid);
+		if (!current || current.pgrp !== workerIdentity.pid) return undefined;
+		if (workerIdentity.starttime !== undefined && current.starttime !== workerIdentity.starttime) return undefined;
+		return workerIdentity;
+	};
+
+	// Signal descendants that stayed in the worker's process group. Skip the leader.
+	// Re-check pgrp immediately before kill so a reused pid outside the group is not signaled.
+	const signalOwnedDescendants = (signal: NodeJS.Signals): void => {
+		const identity = workerStillOwnsGroup();
+		if (!identity) return;
+		const pgid = identity.pid;
+		for (const pid of listProcessGroupMembers(pgid)) {
+			if (pid === pgid || pid === process.pid || pid <= 1) continue;
+			const member = readProcessIdentity(pid);
+			if (!member || member.pgrp !== pgid) continue;
+			try {
+				process.kill(pid, signal);
+			} catch {
+				// ignore; do not fall back to a group-wide or unrelated signal
+			}
+		}
+	};
+
+	const reapOwnedDescendants = async (): Promise<void> => {
+		const graceMs = options.terminateGraceMs ?? DEFAULT_TERMINATE_GRACE_MS;
+		signalOwnedDescendants("SIGTERM");
+		await new Promise<void>((resolve) => {
+			const timer = setTimeout(resolve, graceMs);
+			timer.unref?.();
+		});
+		signalOwnedDescendants("SIGKILL");
+	};
+
+	const settleFailedRun = (info: { error: string; failure: RunFailureMetadata }): void => {
+		if (settled || cancelled) return;
+		settled = true;
+		interruptPending = false;
+		phase = "done";
+		activeToolName = undefined;
+		activeScope = undefined;
+		closeAndTerminate();
+		void Promise.all([flushStreamWrites(), buildSettledActivitySummary()])
+			.then(([, activitySummary]) =>
+				options.onSettled?.({
+					status: "failed",
+					output: "",
+					error: info.error,
+					failure: info.failure,
+					...(latestUsage ? { usage: latestUsage } : {}),
+					...(activitySummary ? { activitySummary } : {}),
+					...(sessionFile ? { sessionFile } : {}),
+				}),
+			)
+			.catch(() => undefined);
+	};
+
+	const armMaxTurnsAbort = (): void => {
+		if (maxTurnsExceeded || settled || cancelled) return;
+		maxTurnsExceeded = true;
+		const graceMs = options.terminateGraceMs ?? DEFAULT_TERMINATE_GRACE_MS;
+		void sendCommand({ type: "abort" }, graceMs).catch(() => undefined);
+		const timer = setTimeout(() => {
+			if (settled || cancelled || !alive) return;
+			settleFailedRun({
+				error: `Subagent exceeded maxTurns ceiling (${options.maxTurns} turns) and was aborted.`,
+				failure: failureMetadata({
+					phase: "settled",
+					aborted: true,
+					maxTurnsExceeded: true,
+					stopReason: "aborted",
+				}),
+			});
+		}, graceMs);
+		timer.unref?.();
+	};
+
+	const waitForAbortOutcome = (graceMs: number): Promise<"success" | "rejected" | "unsettled"> => {
+		return new Promise((resolve) => {
+			let done = false;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const finish = (outcome: "success" | "rejected" | "unsettled") => {
+				if (done) return;
+				done = true;
+				if (timer) clearTimeout(timer);
+				resolve(outcome);
+			};
+			timer = setTimeout(() => {
+				finish(!alive || settled || cancelled ? "rejected" : "unsettled");
+			}, graceMs);
+			timer.unref?.();
+			sendCommand({ type: "abort" }, graceMs)
+				.then((res) => {
+					if (!res || res.success === false || !alive) finish("rejected");
+					else finish("success");
+				})
+				.catch(() => {
+					finish(!alive || settled || cancelled ? "rejected" : "unsettled");
+				});
+		});
 	};
 
 	const writeWorkerAuthorizationResponse = (id: string, response: WorkerAuthorizationResponse): void => {
@@ -1678,8 +1869,7 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 				turns > maxTurns &&
 				!maxTurnsExceeded
 			) {
-				maxTurnsExceeded = true;
-				void sendCommand({ type: "abort" }, 1_000).catch(() => undefined);
+				armMaxTurnsAbort();
 			}
 			return;
 		}
@@ -1699,8 +1889,7 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 				const msg = isRecord(record.message) ? record.message : undefined;
 				const stopReason = typeof msg?.stopReason === "string" ? msg.stopReason : undefined;
 				if (toolResults.length > 0 || stopReason === "toolUse") {
-					maxTurnsExceeded = true;
-					void sendCommand({ type: "abort" }, 1_000).catch(() => undefined);
+					armMaxTurnsAbort();
 				}
 			}
 			return;
@@ -2137,11 +2326,35 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		async interrupt() {
 			if (!alive || settled || cancelled) return;
 			interruptPending = true;
+			const graceMs = options.terminateGraceMs ?? DEFAULT_TERMINATE_GRACE_MS;
 			try {
-				await sendCommand({ type: "clear_queue" }).catch(() => undefined);
-				const res = await sendCommand({ type: "abort" });
-				if (res && res.success === false) {
+				await sendCommand({ type: "clear_queue" }, graceMs).catch(() => undefined);
+				if (!alive || settled || cancelled) {
 					interruptPending = false;
+					return;
+				}
+				const outcome = await waitForAbortOutcome(graceMs);
+				if (!alive || settled || cancelled) {
+					interruptPending = false;
+					return;
+				}
+				if (outcome === "unsettled") {
+					interruptPending = false;
+					settleFailedRun({
+						error: "Subagent interrupt did not settle within the terminate grace and was terminated.",
+						failure: failureMetadata({
+							phase: promptAccepted ? "running" : "startup",
+							aborted: true,
+							stopReason: "aborted",
+						}),
+					});
+					return;
+				}
+				if (outcome === "rejected") interruptPending = false;
+				// The worker is still alive (success or rejected abort). Do not kill it.
+				// Reap every other member of its process group, then SIGKILL survivors after the grace.
+				if (spawnedDetached) {
+					await reapOwnedDescendants();
 				}
 			} catch (err) {
 				interruptPending = false;

@@ -22,10 +22,17 @@ When configured:
 - `/review` keeps its interactive target picker (`pr`, `branch`, `commit`, `uncommitted`, `folder`), `REVIEW_GUIDELINES.md` lookup, and rubric prompt assembly, then dispatches an isolated `subagent` with `role: "reviewer"` and read-only tools (`["read", "grep", "find", "ls", "bash"]`) via `orchestrator:subagent-dispatch` (no inline parent `sendUserMessage` or parent-inline fixing loop).
 - Settlement flows through `orchestrator:run-settled`, marking `reviewVerified` automatically when the dispatched `reviewer` completes after the last edit.
 
+## Todo store locking (`.pi/extensions/todos.ts`)
+
+- On Linux, cooperating todo writers serialize each todo id through a stable hidden `.${id}.lock.guard` file locked with util-linux `/usr/bin/flock -n` on an inherited descriptor, paired with the existing process-owned socket guard for same-namespace compatibility. The guard file is never unlinked and is ignored by todo listing; writers in distinct network namespaces on the same host still share exclusion.
+- The dependency is required: if the guard path cannot be opened and verified as a regular file (`O_NOFOLLOW`, non-blocking) or `/usr/bin/flock` cannot establish coordination, the operation fails closed before changing the lock or todo bytes, with no shell or PATH fallback. Other platforms keep the existing process-owned guard.
+
 ## Git checkpoints (`.pi/extensions/git-checkpoint.ts`)
 
 - Captures automatic pre-turn temporary-index unreferenced snapshot commits (`git add -A` + `write-tree` + `commit-tree` via a temporary `GIT_INDEX_FILE`), covering tracked and untracked non-ignored files without touching `HEAD`, branches, `.git/index`, or `git stash`.
 - Keeps up to 20 deduplicated checkpoints in an in-memory per-session ring (cleared on `session_start` and `session_shutdown`).
+- A clean tree records one in-memory baseline when the latest checkpoint does not already record that tree.
+- Automatic capture failure notifies instead of succeeding silently.
 - Provides `/checkpoint [list | save <label> | <label>]`, UI-confirmed `/undo [n]` (restoring via `git checkout <sha> -- :/` against a temporary `GIT_INDEX_FILE`, leaving post-checkpoint untracked files untouched), and a `session_before_fork` restore prompt on `/fork`.
 
 ## Pragmatic Orchestrator delegation (`delegation.ts` / `delegation-runtime.ts`)

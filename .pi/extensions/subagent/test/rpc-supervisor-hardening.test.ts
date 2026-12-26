@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { spawn, type ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
@@ -480,4 +482,374 @@ test("rpc-supervisor aborts on hard ceiling turns > maxTurns and on turn_end wit
 		await rm(dir1, { recursive: true, force: true });
 		await rm(dir2, { recursive: true, force: true });
 	}
+});
+
+const DETACHED_FIXTURE = `
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+
+const mode = process.env.FIXTURE_MODE || "stay";
+const grandchildPidFile = process.env.GRANDCHILD_PID_FILE;
+const workerPidFile = process.env.WORKER_PID_FILE;
+
+fs.writeFileSync(workerPidFile, String(process.pid));
+
+const grandchild = spawn(
+  process.execPath,
+  ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+  { stdio: "ignore" },
+);
+grandchild.unref();
+fs.writeFileSync(grandchildPidFile, String(grandchild.pid));
+
+function emit(record) {
+  process.stdout.write(JSON.stringify(record) + "\\n");
+}
+function respond(id, command, success) {
+  const data = command === "prompt" ? { disposition: "started" } : {};
+  emit({ id, type: "response", command, success, data });
+}
+
+if (mode === "abort-ignore" || mode === "max-turns-ignore") {
+  process.on("SIGTERM", () => {});
+}
+
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  while (true) {
+    const nl = buffer.indexOf("\\n");
+    if (nl === -1) break;
+    const line = buffer.slice(0, nl);
+    buffer = buffer.slice(nl + 1);
+    if (!line.trim()) continue;
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const id = typeof msg.id === "string" ? msg.id : "";
+    if (msg.type === "abort" && (mode === "abort-ignore" || mode === "max-turns-ignore")) {
+      continue;
+    }
+    if (
+      msg.type === "get_state" ||
+      msg.type === "prompt" ||
+      msg.type === "clear_queue" ||
+      msg.type === "abort"
+    ) {
+      respond(id, msg.type, !(msg.type === "abort" && mode === "abort-reject"));
+      if (msg.type === "abort" && mode === "abort-ok") {
+        emit({ type: "agent_settled", aborted: true });
+      }
+    }
+  }
+});
+process.stdin.resume();
+
+if (mode === "max-turns-ignore") {
+  emit({ type: "turn_start" });
+  emit({
+    type: "turn_end",
+    toolResults: [{ toolCallId: "t1" }],
+    message: { role: "assistant", stopReason: "toolUse", content: [] },
+  });
+  emit({ type: "turn_start" });
+}
+
+if (mode === "exit") {
+  setTimeout(() => process.exit(0), 250);
+}
+`;
+
+type DetachedMode = "stay" | "abort-ok" | "abort-ignore" | "abort-reject" | "max-turns-ignore" | "exit";
+
+function isPidAlive(pid: number | undefined): boolean {
+	if (pid === undefined || !Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		return (err as NodeJS.ErrnoException).code !== "ESRCH";
+	}
+}
+
+function pgrpOf(pid: number): number | undefined {
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const end = stat.lastIndexOf(")");
+		if (end < 0) return undefined;
+		const pgrp = Number(stat.slice(end + 2).trim().split(/\s+/)[2]);
+		return Number.isInteger(pgrp) && pgrp > 0 ? pgrp : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function readPidFile(file: string): Promise<number | undefined> {
+	try {
+		const parsed = Number.parseInt((await readFile(file, "utf8")).trim(), 10);
+		return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function killPid(pid: number | undefined, group = false): void {
+	if (pid === undefined || !Number.isInteger(pid) || pid <= 1) return;
+	try {
+		process.kill(group ? -pid : pid, "SIGKILL");
+	} catch {
+		// already gone, or not a group we still own
+	}
+}
+
+/**
+ * Real non-Windows defaultSpawnRpc fixture. The worker is the process-group
+ * leader and forks a sleeper grandchild that stays in that group. An unrelated
+ * sleeper is spawned by the test, outside that group. A fake spawnRpc does not
+ * cover these cases.
+ */
+async function withDetachedDescendants(
+	mode: DetachedMode,
+	fn: (ctx: {
+		dir: string;
+		workerPid: number;
+		grandchildPid: number;
+		unrelatedPid: number;
+		handle: ReturnType<typeof startRpcWorker>;
+	}) => Promise<void>,
+): Promise<void> {
+	if (process.platform === "win32") return;
+	const dir = await mkdtemp(path.join(os.tmpdir(), "rpc-descendants-"));
+	const fixturePath = path.join(dir, "fixture.cjs");
+	const grandchildPidFile = path.join(dir, "grandchild.pid");
+	const workerPidFile = path.join(dir, "worker.pid");
+	let unrelated: ChildProcess | undefined;
+	let workerPid: number | undefined;
+	let grandchildPid: number | undefined;
+	try {
+		await writeFile(fixturePath, DETACHED_FIXTURE, "utf8");
+		unrelated = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], {
+			stdio: "ignore",
+		});
+		const unrelatedPid = unrelated.pid;
+		assert.ok(unrelatedPid && unrelatedPid > 1, "expected the test-spawned unrelated sleeper pid");
+		const handle = startRpcWorker({
+			runId: `run-descendants-${mode}`,
+			runDir: dir,
+			command: process.execPath,
+			args: [fixturePath],
+			cwd: dir,
+			env: {
+				...process.env,
+				FIXTURE_MODE: mode,
+				GRANDCHILD_PID_FILE: grandchildPidFile,
+				WORKER_PID_FILE: workerPidFile,
+			},
+			initialPrompt: "go",
+			maxTurns: mode === "max-turns-ignore" ? 1 : undefined,
+			terminateGraceMs: 100,
+			onSettled: (payload) => {
+				settled = payload;
+			},
+			onUnexpectedExit: () => {
+				unexpectedExit = true;
+			},
+		});
+		let settled: RpcSettledPayload | undefined;
+		let unexpectedExit = false;
+		void settled;
+		void unexpectedExit;
+		await waitFor(async () => {
+			workerPid = await readPidFile(workerPidFile);
+			grandchildPid = await readPidFile(grandchildPidFile);
+			if (!workerPid || !grandchildPid) return false;
+			return (
+				isPidAlive(workerPid) &&
+				isPidAlive(grandchildPid) &&
+				isPidAlive(unrelatedPid) &&
+				pgrpOf(grandchildPid) === workerPid &&
+				pgrpOf(unrelatedPid) !== workerPid
+			);
+		}, 5_000);
+		assert.equal(pgrpOf(grandchildPid!), workerPid, "grandchild must remain in the worker process group");
+		assert.notEqual(pgrpOf(unrelatedPid), workerPid, "unrelated sleeper must be outside the worker process group");
+		await fn({ dir, workerPid: workerPid!, grandchildPid: grandchildPid!, unrelatedPid, handle });
+	} finally {
+		workerPid ??= await readPidFile(workerPidFile);
+		grandchildPid ??= await readPidFile(grandchildPidFile);
+		killPid(grandchildPid);
+		killPid(workerPid);
+		killPid(workerPid, true);
+		killPid(unrelated?.pid);
+		unrelated?.unref();
+		await rm(dir, { recursive: true, force: true });
+	}
+}
+
+test("owned descendants: cancel reaps the grandchild and leaves an unrelated sleeper", async (t) => {
+	if (process.platform === "win32") {
+		t.skip("POSIX process group termination test");
+		return;
+	}
+	await withDetachedDescendants("stay", async ({ workerPid, grandchildPid, unrelatedPid, handle }) => {
+		await handle.cancel();
+		await waitFor(() => !isPidAlive(workerPid) && !isPidAlive(grandchildPid), 5_000);
+		assert.equal(isPidAlive(grandchildPid), false, "cancel() left the owned grandchild alive");
+		assert.equal(isPidAlive(unrelatedPid), true, "cancel() signaled an unrelated sleeper this test spawned");
+	});
+});
+
+test("owned descendants: interrupt after a successful abort reaps the grandchild and leaves the worker", async (t) => {
+	if (process.platform === "win32") {
+		t.skip("POSIX process group termination test");
+		return;
+	}
+	await withDetachedDescendants("abort-ok", async ({ workerPid, grandchildPid, unrelatedPid, handle }) => {
+		await handle.interrupt();
+		await waitFor(() => !isPidAlive(grandchildPid), 5_000);
+		assert.equal(
+			isPidAlive(workerPid),
+			true,
+			"interrupt() killed the worker after abort succeeded; the worker must stay alive",
+		);
+		assert.equal(
+			isPidAlive(grandchildPid),
+			false,
+			"interrupt() only sent abort, so the owned grandchild is still alive after the grace",
+		);
+		assert.equal(isPidAlive(unrelatedPid), true, "interrupt() signaled an unrelated sleeper this test spawned");
+	});
+});
+
+test("owned descendants: interrupt whose abort is rejected reaps the grandchild and leaves the worker", async (t) => {
+	if (process.platform === "win32") {
+		t.skip("POSIX process group termination test");
+		return;
+	}
+	await withDetachedDescendants("abort-reject", async ({ workerPid, grandchildPid, unrelatedPid, handle }) => {
+		await handle.interrupt();
+		await waitFor(() => !isPidAlive(grandchildPid), 5_000);
+		assert.equal(
+			isPidAlive(workerPid),
+			true,
+			"interrupt() killed the worker after a rejected abort; the worker must stay alive",
+		);
+		assert.equal(isPidAlive(grandchildPid), false, "rejected abort left the owned grandchild alive");
+		assert.equal(isPidAlive(unrelatedPid), true, "rejected-abort interrupt signaled an unrelated sleeper");
+	});
+});
+
+test("owned descendants: interrupt whose abort does not settle terminates the worker", async (t) => {
+	if (process.platform === "win32") {
+		t.skip("POSIX process group termination test");
+		return;
+	}
+	await withDetachedDescendants("abort-ignore", async ({ workerPid, grandchildPid, unrelatedPid, handle }) => {
+		const pending = handle.interrupt().catch(() => undefined);
+		const deadline = Date.now() + 4_000;
+		while (Date.now() < deadline && isPidAlive(workerPid)) {
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+		assert.equal(
+			isPidAlive(workerPid),
+			false,
+			"interrupt() whose abort did not settle within the grace left the worker alive",
+		);
+		await waitFor(() => !isPidAlive(grandchildPid), 5_000);
+		assert.equal(isPidAlive(grandchildPid), false, "escalated interrupt left the owned grandchild alive");
+		assert.equal(isPidAlive(unrelatedPid), true, "escalated interrupt signaled an unrelated sleeper");
+		await pending;
+	});
+});
+
+test("owned descendants: max-turns abort ignore reaps worker and grandchild and settles maxTurnsExceeded", async (t) => {
+	if (process.platform === "win32") {
+		t.skip("POSIX process group termination test");
+		return;
+	}
+	const dir = await mkdtemp(path.join(os.tmpdir(), "rpc-max-turns-descendants-"));
+	const fixturePath = path.join(dir, "fixture.cjs");
+	const grandchildPidFile = path.join(dir, "grandchild.pid");
+	const workerPidFile = path.join(dir, "worker.pid");
+	let unrelated: ChildProcess | undefined;
+	let workerPid: number | undefined;
+	let grandchildPid: number | undefined;
+	let settled: RpcSettledPayload | undefined;
+	try {
+		await writeFile(fixturePath, DETACHED_FIXTURE, "utf8");
+		unrelated = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], {
+			stdio: "ignore",
+		});
+		const unrelatedPid = unrelated.pid;
+		assert.ok(unrelatedPid && unrelatedPid > 1, "expected the test-spawned unrelated sleeper pid");
+		startRpcWorker({
+			runId: "run-max-turns-descendants",
+			runDir: dir,
+			command: process.execPath,
+			args: [fixturePath],
+			cwd: dir,
+			env: {
+				...process.env,
+				FIXTURE_MODE: "max-turns-ignore",
+				GRANDCHILD_PID_FILE: grandchildPidFile,
+				WORKER_PID_FILE: workerPidFile,
+			},
+			initialPrompt: "go",
+			maxTurns: 1,
+			terminateGraceMs: 100,
+			onSettled: (payload) => {
+				settled = payload;
+			},
+		});
+		await waitFor(async () => {
+			workerPid = await readPidFile(workerPidFile);
+			grandchildPid = await readPidFile(grandchildPidFile);
+			if (!workerPid || !grandchildPid) return false;
+			return isPidAlive(workerPid) && isPidAlive(grandchildPid) && pgrpOf(grandchildPid) === workerPid;
+		}, 5_000);
+		assert.notEqual(pgrpOf(unrelatedPid), workerPid, "unrelated sleeper must be outside the worker process group");
+		await waitFor(
+			() => settled !== undefined && !isPidAlive(workerPid) && !isPidAlive(grandchildPid),
+			5_000,
+		);
+		assert.equal(settled?.status, "failed");
+		assert.equal(
+			settled?.failure?.maxTurnsExceeded,
+			true,
+			"max-turns path only sent abort and did not settle with maxTurnsExceeded",
+		);
+		assert.match(settled?.error ?? "", /maxTurns ceiling/);
+		assert.equal(isPidAlive(workerPid), false, "max-turns child that ignored abort is still alive after the grace");
+		assert.equal(
+			isPidAlive(grandchildPid),
+			false,
+			"max-turns path only sent abort, so the owned grandchild is still alive after the grace",
+		);
+		assert.equal(isPidAlive(unrelatedPid), true, "max-turns escalation signaled an unrelated sleeper");
+	} finally {
+		workerPid ??= await readPidFile(workerPidFile);
+		grandchildPid ??= await readPidFile(grandchildPidFile);
+		killPid(grandchildPid);
+		killPid(workerPid);
+		killPid(workerPid, true);
+		killPid(unrelated?.pid);
+		unrelated?.unref();
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("owned descendants: child exit reaps the grandchild and leaves an unrelated sleeper", async (t) => {
+	if (process.platform === "win32") {
+		t.skip("POSIX process group termination test");
+		return;
+	}
+	await withDetachedDescendants("exit", async ({ workerPid, grandchildPid, unrelatedPid, handle }) => {
+		await waitFor(() => !handle.alive && !isPidAlive(workerPid) && !isPidAlive(grandchildPid), 5_000);
+		assert.equal(isPidAlive(grandchildPid), false, "child exit left the owned grandchild alive");
+		assert.equal(isPidAlive(unrelatedPid), true, "child-exit cleanup signaled an unrelated sleeper");
+	});
 });

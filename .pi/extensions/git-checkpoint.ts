@@ -107,7 +107,6 @@ export async function captureShadowSnapshot(options: {
 	if (headTreeRes.code !== 0) {
 		return { status: "no-head" };
 	}
-	const headTreeSha = headTreeRes.stdout.trim();
 
 	const gitIndexRes = await runGit(cwd, ["rev-parse", "--git-path", "index"]);
 	if (gitIndexRes.code !== 0) {
@@ -142,10 +141,7 @@ export async function captureShadowSnapshot(options: {
 		}
 		const treeSha = writeTreeRes.stdout.trim();
 
-		if (treeSha === headTreeSha) {
-			return { status: "clean" };
-		}
-
+		// A clean tree is a real commit-tree baseline unless the latest checkpoint already records it.
 		if (lastTreeSha && treeSha === lastTreeSha && lastCheckpoint) {
 			return { status: "duplicate", checkpoint: lastCheckpoint };
 		}
@@ -349,6 +345,20 @@ export function resolveUndoTarget(
 	return { index: parsed, checkpoint: checkpoints[parsed - 1] };
 }
 
+// Duplicate clean turns share their existing baseline checkpoint object. The
+// associations live on that object and are dropped when it leaves the ring.
+const checkpointEntryAliases = new WeakMap<CheckpointEntry, Set<string>>();
+
+function associateCheckpointEntryId(checkpoint: CheckpointEntry, entryId: string | undefined): void {
+	if (!entryId) return;
+	const aliases = checkpointEntryAliases.get(checkpoint);
+	if (aliases) {
+		aliases.add(entryId);
+		return;
+	}
+	checkpointEntryAliases.set(checkpoint, new Set([entryId]));
+}
+
 export function createCheckpointRing(maxSize = MAX_CHECKPOINTS) {
 	const items: CheckpointEntry[] = [];
 	let seq = 0;
@@ -366,19 +376,22 @@ export function createCheckpointRing(maxSize = MAX_CHECKPOINTS) {
 		},
 		push(entry: CheckpointEntry): void {
 			if (items.length >= maxSize) {
-				items.shift();
+				const evicted = items.shift();
+				if (evicted) checkpointEntryAliases.delete(evicted);
 			}
 			items.push(entry);
 		},
 		findByEntryId(entryId: string): CheckpointEntry | undefined {
 			for (let i = items.length - 1; i >= 0; i--) {
-				if (items[i].entryId === entryId) {
-					return items[i];
+				const item = items[i];
+				if (item.entryId === entryId || checkpointEntryAliases.get(item)?.has(entryId)) {
+					return item;
 				}
 			}
 			return undefined;
 		},
 		clear(): void {
+			for (const item of items) checkpointEntryAliases.delete(item);
 			items.length = 0;
 			seq = 0;
 		},
@@ -389,12 +402,136 @@ function getLeafEntryId(ctx: ExtensionContext): string | undefined {
 	return ctx.sessionManager?.getLeafEntry?.()?.id;
 }
 
-export default function (pi: ExtensionAPI) {
+const CHECKPOINT_CAPTURE_FAILED_PREFIX = "Checkpoint capture failed: ";
+
+function formatCheckpointCaptureFailure(errorOrMessage: unknown): string {
+	const message =
+		typeof errorOrMessage === "string"
+			? errorOrMessage
+			: errorOrMessage instanceof Error
+				? errorOrMessage.message
+				: String(errorOrMessage);
+	return `${CHECKPOINT_CAPTURE_FAILED_PREFIX}${message}`;
+}
+
+export default function (pi: ExtensionAPI, capture: typeof captureShadowSnapshot = captureShadowSnapshot) {
 	const ring = createCheckpointRing(MAX_CHECKPOINTS);
 	let currentEntryId: string | undefined;
 
+	const findRetainedCheckpoint = (checkpoint: CheckpointEntry): CheckpointEntry | undefined =>
+		ring.list().find((item) => item === checkpoint) ??
+		ring.list().find((item) => item.id === checkpoint.id && item.sha === checkpoint.sha);
+
+	const associateEntryId = (entryId: string | undefined, checkpoint: CheckpointEntry): boolean => {
+		if (!entryId) return false;
+		const retained = findRetainedCheckpoint(checkpoint);
+		if (!retained) return false;
+		associateCheckpointEntryId(retained, entryId);
+		return true;
+	};
+
+	interface PendingUserAssociation {
+		checkpoint: CheckpointEntry;
+		preLeafId: string | undefined;
+		isDuplicate: boolean;
+	}
+	const pendingAssociations: PendingUserAssociation[] = [];
+
+	const getLeafEntry = (ctx: ExtensionContext): any => {
+		const sessionManager = ctx?.sessionManager as any;
+		const entry = sessionManager?.getLeafEntry?.();
+		if (entry) return entry;
+		const leafId = sessionManager?.getLeafId?.();
+		if (leafId && typeof sessionManager?.getEntry === "function") {
+			return sessionManager.getEntry(leafId);
+		}
+		return undefined;
+	};
+
+	const isUserMessageEntry = (entry: unknown): boolean => {
+		if (!entry || typeof entry !== "object") return false;
+		const candidate = entry as { id?: unknown; type?: unknown; role?: unknown; message?: { role?: unknown } };
+		if (typeof candidate.id !== "string") return false;
+		return candidate.message?.role === "user" || candidate.role === "user";
+	};
+
+	const isSystemMessageEntry = (entry: unknown): boolean => {
+		if (!entry || typeof entry !== "object") return false;
+		const candidate = entry as { id?: unknown; type?: unknown; role?: unknown; message?: { role?: unknown } };
+		if (typeof candidate.id !== "string") return false;
+		return candidate.message?.role === "system" || candidate.role === "system";
+	};
+
+	const getSessionEntry = (ctx: ExtensionContext, entryId: string): any => {
+		const sessionManager = ctx?.sessionManager as any;
+		return typeof sessionManager?.getEntry === "function" ? sessionManager.getEntry(entryId) : undefined;
+	};
+
+	const pendingMatchesUserEntry = (
+		pending: PendingUserAssociation,
+		entryId: string,
+		entry: { parentId?: string | null } | undefined,
+		getEntry: (id: string) => any,
+	): boolean => {
+		if (pending.preLeafId === entryId) return false;
+		if (entry && "parentId" in entry) {
+			const anchor = pending.preLeafId ?? undefined;
+			let parentId = entry.parentId ?? undefined;
+			const visited = new Set<string>();
+			while (true) {
+				if (parentId === anchor) return true;
+				if (parentId === undefined) return anchor === undefined;
+				if (visited.has(parentId)) return false;
+				visited.add(parentId);
+				const parentEntry = getEntry(parentId);
+				if (!isSystemMessageEntry(parentEntry)) return false;
+				parentId = (parentEntry as { parentId?: string | null }).parentId ?? undefined;
+			}
+		}
+		return true;
+	};
+
+	const prunePendingAssociations = () => {
+		for (let i = pendingAssociations.length - 1; i >= 0; i--) {
+			if (!findRetainedCheckpoint(pendingAssociations[i].checkpoint)) {
+				pendingAssociations.splice(i, 1);
+			}
+		}
+	};
+
+	const associatePendingUser = (
+		entryId: string | undefined,
+		entry: { parentId?: string | null; id?: string; role?: unknown; message?: { role?: unknown } } | undefined,
+		getEntry: (id: string) => any,
+	): boolean => {
+		if (!entryId || !isUserMessageEntry(entry)) return false;
+		prunePendingAssociations();
+		for (let i = pendingAssociations.length - 1; i >= 0; i--) {
+			const pending = pendingAssociations[i];
+			if (!pendingMatchesUserEntry(pending, entryId, entry, getEntry)) continue;
+			const retained = findRetainedCheckpoint(pending.checkpoint);
+			if (!retained) continue;
+			// Drop this pending association and older unresolved ones: they belong to
+			// earlier user events and must not later match a different user message.
+			pendingAssociations.splice(0, i + 1);
+			associateCheckpointEntryId(retained, entryId);
+			if (!pending.isDuplicate || !retained.entryId) retained.entryId = entryId;
+			return true;
+		}
+		return false;
+	};
+
+	const syncPendingAssociations = (ctx: ExtensionContext) => {
+		if (pendingAssociations.length === 0) return;
+		const leafEntry = getLeafEntry(ctx);
+		if (isUserMessageEntry(leafEntry)) {
+			associatePendingUser(leafEntry.id, leafEntry, (id) => getSessionEntry(ctx, id));
+		}
+	};
+
 	const resetSessionState = () => {
 		ring.clear();
+		pendingAssociations.length = 0;
 		currentEntryId = undefined;
 	};
 
@@ -406,34 +543,71 @@ export default function (pi: ExtensionAPI) {
 		resetSessionState();
 	});
 
+	const syncPendingEvent = async (_event: unknown, ctx: ExtensionContext) => {
+		syncPendingAssociations(ctx);
+	};
+	pi.on("message_start", syncPendingEvent);
+	pi.on("message_update", syncPendingEvent);
+	pi.on("message_end", syncPendingEvent);
+	pi.on("turn_end", syncPendingEvent);
+	pi.on("agent_end", syncPendingEvent);
+	pi.on("agent_settled", syncPendingEvent);
+
 	pi.on("tool_result", async (_event, ctx) => {
-		const leafId = getLeafEntryId(ctx);
+		syncPendingAssociations(ctx);
+		const leafId = getLeafEntry(ctx)?.id;
 		if (leafId) currentEntryId = leafId;
 	});
 
 	pi.on("turn_start", async (event, ctx) => {
-		const leafId = getLeafEntryId(ctx);
-		if (leafId) currentEntryId = leafId;
+		const leafEntry = getLeafEntry(ctx);
+		const leafId = typeof leafEntry?.id === "string" ? leafEntry.id : undefined;
+		const leafIsUser = isUserMessageEntry(leafEntry);
+		currentEntryId = leafId;
 
 		const latest = ring.latest();
-		await captureShadowSnapshot({
-			cwd: ctx.cwd,
-			label: `turn-${event.turnIndex}`,
-			entryId: currentEntryId,
-			lastTreeSha: latest?.treeSha,
-			lastCheckpoint: latest,
-			nextId: () => ring.nextId(),
-		})
-			.then((res) => {
-				if (res.status === "created") {
-					ring.push(res.checkpoint);
-				}
-			})
-			.catch(() => {});
+		try {
+			const res = await capture({
+				cwd: ctx.cwd,
+				label: `turn-${event.turnIndex}`,
+				entryId: leafIsUser ? undefined : currentEntryId,
+				lastTreeSha: latest?.treeSha,
+				lastCheckpoint: latest,
+				nextId: () => ring.nextId(),
+			});
+			if (res.status === "created") {
+				ring.push(res.checkpoint);
+				if (leafId && !leafIsUser) associateEntryId(leafId, res.checkpoint);
+				pendingAssociations.push({ checkpoint: res.checkpoint, preLeafId: leafId, isDuplicate: false });
+			} else if (res.status === "duplicate") {
+				if (leafId && !leafIsUser) associateEntryId(leafId, res.checkpoint);
+				pendingAssociations.push({ checkpoint: res.checkpoint, preLeafId: leafId, isDuplicate: true });
+			} else if (res.status === "error") {
+				ctx.ui.notify(formatCheckpointCaptureFailure(res.message), "error");
+			}
+		} catch (error) {
+			ctx.ui.notify(formatCheckpointCaptureFailure(error), "error");
+		}
 	});
 
 	pi.on("session_before_fork", async (event, ctx) => {
-		const checkpoint = ring.findByEntryId(event.entryId);
+		let forkEntry: any;
+		if (event.position === "before") {
+			const sessionManager = ctx.sessionManager as any;
+			forkEntry =
+				(typeof sessionManager?.getEntry === "function" && sessionManager.getEntry(event.entryId)) ??
+				(getLeafEntry(ctx)?.id === event.entryId ? getLeafEntry(ctx) : undefined);
+			if (!isUserMessageEntry(forkEntry)) {
+				return;
+			}
+		}
+		syncPendingAssociations(ctx);
+		let checkpoint = ring.findByEntryId(event.entryId);
+		if (!checkpoint && event.position === "before") {
+			if (associatePendingUser(event.entryId, forkEntry, (id) => getSessionEntry(ctx, id))) {
+				checkpoint = ring.findByEntryId(event.entryId);
+			}
+		}
 		if (!checkpoint || !ctx.hasUI) {
 			return;
 		}
@@ -466,14 +640,20 @@ export default function (pi: ExtensionAPI) {
 			if (leafId) currentEntryId = leafId;
 
 			const latest = ring.latest();
-			const res = await captureShadowSnapshot({
-				cwd: ctx.cwd,
-				label: parsed.label,
-				entryId: currentEntryId,
-				lastTreeSha: latest?.treeSha,
-				lastCheckpoint: latest,
-				nextId: () => ring.nextId(),
-			});
+			let res: CaptureResult;
+			try {
+				res = await capture({
+					cwd: ctx.cwd,
+					label: parsed.label,
+					entryId: currentEntryId,
+					lastTreeSha: latest?.treeSha,
+					lastCheckpoint: latest,
+					nextId: () => ring.nextId(),
+				});
+			} catch (error) {
+				ctx.ui.notify(formatCheckpointCaptureFailure(error), "error");
+				return;
+			}
 
 			switch (res.status) {
 				case "created":
@@ -487,6 +667,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify("Working tree is clean — no checkpoint created.", "info");
 					break;
 				case "duplicate":
+					associateEntryId(currentEntryId, res.checkpoint);
 					ctx.ui.notify(
 						`Working tree matches latest checkpoint [${res.checkpoint.id}] — skipped.`,
 						"info",
