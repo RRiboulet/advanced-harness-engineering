@@ -409,6 +409,152 @@ test("review finding identities survive RPC settlement, report parsing, notifica
 	});
 });
 
+test("worker-only credential finding ids stay distinct and secret-free across settlement and ledger reload", async () => {
+	await withHarness(undefined, async (h) => {
+		const appended: Array<{ customType: string; data: unknown }> = [];
+		(h.pi as Record<string, unknown>).appendEntry = (customType: string, data: unknown) => {
+			appended.push({ customType, data });
+		};
+		const secretA = "SYNTHETIC_WORKER_ID_SECRET_A_84d1";
+		const secretB = "SYNTHETIC_WORKER_ID_SECRET_B_2c9f";
+		const secretC = "SYNTHETIC_WORKER_ID_SECRET_C_6a30";
+		const queryAccessId = `finding ?access=${secretA}`;
+		const sessionAssignmentId = `finding session=${secretB}`;
+		const queryCodeId = `finding ?code=${secretC}`;
+		const redactedOrdinaryId = "finding ?access=[redacted]";
+		const findings = [
+			{
+				id: queryAccessId,
+				severity: "P1",
+				summary: "open query access finding",
+				evidence: "src/a.ts:1",
+				revision: "rev-1",
+				disposition: "open",
+			},
+			{
+				id: sessionAssignmentId,
+				severity: "P1",
+				summary: "fixed session assignment finding",
+				evidence: "src/b.ts:2",
+				revision: "rev-1",
+				disposition: "fixed",
+				supportingEvidence: "unit test passed at rev-2",
+			},
+			{
+				id: queryCodeId,
+				severity: "P1",
+				summary: "open query code finding",
+				evidence: "src/c.ts:3",
+				revision: "rev-1",
+				disposition: "open",
+			},
+			{
+				id: redactedOrdinaryId,
+				severity: "P1",
+				summary: "ordinary worker-redacted-shaped finding",
+				evidence: "src/d.ts:4",
+				revision: "rev-1",
+				disposition: "open",
+			},
+		];
+		const output = withEnvelope(
+			report({ status: "blocked", summary: "four findings", revision: "rev-2", findings }),
+			"Review complete.",
+		);
+		let dispatchedRunId: string | undefined;
+		h.pi.events.emit(ORCHESTRATION_EVENTS.subagentDispatch, {
+			task: "Review the change",
+			role: "reviewer",
+			source: "review-command",
+			onDispatched: (res: { ok: boolean; runId?: string }) => {
+				if (res.ok) dispatchedRunId = res.runId;
+			},
+		});
+		await waitFor(() => dispatchedRunId !== undefined);
+		const run = (await h.readRuns()).find((candidate) => candidate.id === dispatchedRunId);
+		assert.ok(run, "review-command dispatch persisted a run");
+
+		await h.completeRun(run, { output });
+		const completed = await waitForRunStatus(h, "completed");
+		const assertDistinctSecretFree = (label: string, value: unknown): void => {
+			const serialized = JSON.stringify(value);
+			for (const secret of [secretA, secretB, secretC]) {
+				assert.equal(serialized.includes(secret), false, `${label} leaked a worker-only secret`);
+			}
+			assert.equal(Array.isArray(value), true, `${label} must keep the findings array`);
+			const entries = value as Array<Record<string, unknown>>;
+			const ids = entries.map((entry) => entry.id as string);
+			assert.equal(entries.length, 4, `${label} must preserve all four findings`);
+			assert.equal(new Set(ids).size, 4, `${label} must preserve four distinct finding identities`);
+			assert.ok(ids.every((id) => typeof id === "string" && id.length <= 256), `${label} must keep bounded string ids`);
+			assert.ok(ids.includes(redactedOrdinaryId), `${label} must retain the ordinary redacted-shaped id`);
+		};
+		assertDistinctSecretFree("completed.report.findings", completed.report?.findings);
+
+		await waitFor(() =>
+			h.events.some(
+				(event) =>
+					event.channel === ORCHESTRATION_EVENTS.runSettled &&
+					(event.data as { runId?: string }).runId === run.id,
+			),
+		);
+		const settled = h.events.find(
+			(event) =>
+				event.channel === ORCHESTRATION_EVENTS.runSettled &&
+				(event.data as { runId?: string }).runId === run.id,
+		);
+		const settledReport = (settled?.data as { report?: { findings?: unknown[]; revision?: string } }).report;
+		assertDistinctSecretFree("run-settled report.findings", settledReport?.findings);
+
+		await waitFor(() => appended.length > 0);
+		const reviewEntry = appended.find((entry) => entry.customType === "subagent-review-result");
+		assert.ok(reviewEntry, "review-command appended its session entry");
+		const entryData = reviewEntry.data as { findings?: unknown[]; changeKey?: string };
+		assertDistinctSecretFree("review session entry findings", entryData.findings);
+
+		const changeKey = reviewChangeKey(run.cwd);
+		let ledger = mergeReviewFindings(
+			[],
+			{
+				status: "blocked",
+				summary: "four findings",
+				findings: settledReport?.findings,
+				revision: settledReport?.revision,
+			},
+			{ changeKey, revision: "rev-2", now: 1, runId: run.id },
+		);
+		assert.equal(ledger.length, 4);
+		assert.equal(new Set(ledger.map((item) => item.id)).size, 4);
+		assert.equal(ledger.some((item) => item.id === redactedOrdinaryId), true);
+		assert.equal(ledger.filter((item) => item.disposition === "open").length, 3);
+		assert.equal(ledger.filter((item) => item.disposition === "fixed").length, 1);
+		assert.equal(hasUnaccountedBlockingFindings(ledger, changeKey), true);
+
+		const persistedEntry = {
+			type: "custom",
+			customType: REVIEW_FINDINGS_ENTRY_TYPE,
+			data: serializeReviewFindings(changeKey, ledger),
+		};
+		for (const secret of [secretA, secretB, secretC]) {
+			assert.equal(JSON.stringify(persistedEntry).includes(secret), false);
+		}
+		const restored = restoreReviewFindings([persistedEntry], changeKey);
+		assert.equal(restored.length, 4);
+		assert.deepEqual(restored.map((item) => item.id).sort(), ledger.map((item) => item.id).sort());
+		assert.equal(restored.filter((item) => item.disposition === "open").length, 3);
+		assert.equal(hasUnaccountedBlockingFindings(restored, changeKey), true);
+
+		const restoredFromEntry = restoreReviewFindings(
+			[{ type: "custom", customType: "subagent-review-result", data: entryData }],
+			changeKey,
+		);
+		assert.equal(restoredFromEntry.length, 4);
+		assert.equal(new Set(restoredFromEntry.map((item) => item.id)).size, 4);
+		assert.equal(restoredFromEntry.filter((item) => item.disposition === "open").length, 3);
+		assert.equal(hasUnaccountedBlockingFindings(restoredFromEntry, changeKey), true);
+	});
+});
+
 test("the report instruction reaches the child's task file, on a launch and on a resume", async () => {
 	// The prompt is the only thing that asks the child for an envelope, so losing it
 	// degrades every report silently. The unit test covers the text; this covers

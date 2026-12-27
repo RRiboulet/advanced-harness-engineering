@@ -91,6 +91,8 @@ export interface RunStartedPayload {
 	role?: string;
 	provider?: string;
 	model?: string;
+	/** Change identity captured at dispatch for review-command runs. */
+	reviewChangeKey?: string;
 	startedAt?: number;
 	at: number;
 }
@@ -352,6 +354,7 @@ export {
 	type PolicyToolCallResult,
 } from "./policy.ts";
 export { ADVISOR_ENTRY_TYPE, redactSecrets, sanitizeStructuredValue } from "./advisor.ts";
+export { isWorkerSecretKey, redactWorkerText, sanitizeWorkerText } from "./worker-redaction.ts";
 export { CapabilityRegistry, createCapabilityRegistry, isCanonicalExactId } from "./capability-registry.ts";
 export {
 	POLICY_FILE_BASENAME,

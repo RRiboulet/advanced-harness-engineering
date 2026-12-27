@@ -10,23 +10,33 @@
 // string, would make every other file's green meaningless.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
 import { createSubagentExtension, type RunRecord } from "../../index.ts";
 import { createRunLifecycleService } from "../../lifecycle.ts";
 import { LIST_DETAIL_BUDGET } from "../../listview.ts";
+import { createNotificationOwner } from "../../notifications.ts";
 import { createRunRegistry } from "../../registry.ts";
 import { createRunLaunchExecutor } from "../../runtime/run-launch-executor.ts";
+import { createRunLaunchService } from "../../runtime/run-launch-service.ts";
 import { createWorkerOwner } from "../../worker-owner.ts";
 import {
 	buildWorkerBriefFromDecision,
 	resolveWorkerLaunchDecision,
 	workerRepoId,
 } from "../../worker-authorization.ts";
-import { ORCHESTRATION_EVENTS, type RunSettledPayload } from "../../../orchestrator/events.ts";
+import {
+	defaultExecutionModeInfo,
+	ORCHESTRATION_EVENTS,
+	reviewChangeKey,
+	type RunStartedPayload,
+	type RunSettledPayload,
+} from "../../../orchestrator/events.ts";
 import { createFakeHost } from "../fake-pi.ts";
 import { waitFor, withEnv, withTempAgentDir } from "../helpers.ts";
 import { createHarness, SESSION_ID, withHarness } from "../support/lifecycle-harness.ts";
@@ -546,4 +556,88 @@ test("SUB17-SEC-05 cancellation during stale-brief rewrite spawns no worker", as
 
 test("SUB17-SEC-05 shutdown during stale-brief rewrite spawns no worker", async () => {
 	await exerciseStaleBriefLaunchRace("shutdown");
+});
+
+test("SUB17-SEC-06 review launch pins the branch before async preparation and sends it on run-started", async () => {
+	await withTempAgentDir(async () => {
+		const repo = await mkdtemp(path.join(tmpdir(), "subagent-review-launch-"));
+		try {
+			const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+			git("init");
+			git("config", "user.email", "test@example.com");
+			git("config", "user.name", "Test");
+			await writeFile(path.join(repo, "a.ts"), "export const a = 1;\n");
+			git("add", "a.ts");
+			git("commit", "-m", "init");
+			git("checkout", "-b", "branch-a");
+			const keyA = reviewChangeKey(repo);
+
+			const registry = createRunRegistry();
+			const emitted: Array<{ channel: string; data: unknown }> = [];
+			const notifications = createNotificationOwner({
+				pi: {
+					events: {
+						emit: (channel: string, data: unknown) => {
+							emitted.push({ channel, data });
+						},
+					},
+				} as never,
+				notifyOnCompletion: true,
+				getRuns: () => registry,
+				persist: async () => undefined,
+				refreshStatusWidget: () => undefined,
+				isShuttingDown: () => false,
+				isWaitComplete: () => false,
+				getSessionContext: () => undefined,
+				sanitizeText: (value) => value,
+				reportSummaryDigestChars: 40,
+				sendMessage: () => undefined,
+				appendEntry: () => undefined,
+			});
+			let keyDuringStart = "";
+			const service = createRunLaunchService({
+				ensureSessionPaths: async () => {
+					// The branch switches after dispatch captured its key but before the
+					// run is admitted or announced.
+					git("checkout", "-b", "branch-b");
+					keyDuringStart = reviewChangeKey(repo);
+				},
+				getSessionRunsDir: () => path.join(repo, ".runs"),
+				getActiveTools: () => ["read"],
+				getThinkingLevel: () => "medium",
+				preparation: {
+					ensureRunDirectories: async () => undefined,
+					prepareHandoffAndBrief: async () => undefined,
+				} as never,
+				registry,
+				notifications,
+				isShuttingDown: () => false,
+				cancelBeforeLaunch: async () => undefined,
+				persist: async () => undefined,
+				drainQueue: async () => undefined,
+				refreshStatusWidget: () => undefined,
+				addCurrentSessionRun: () => undefined,
+				refreshParentExecutionMode: async () => defaultExecutionModeInfo(),
+			});
+
+			const run = await service.launchSingleRun(
+				{ cwd: repo, model: { provider: "example", id: "model" }, isProjectTrusted: () => false } as never,
+				{ task: "Review the branch", cwd: repo, role: "reviewer", source: "review-command" },
+			);
+			const keyB = reviewChangeKey(repo);
+			assert.notEqual(keyDuringStart, keyA);
+			assert.equal(keyDuringStart, keyB);
+			assert.equal(run.reviewChangeKey, keyA, "the run record keeps the dispatch-time branch key");
+			const runStarted = emitted.filter((event) => event.channel === ORCHESTRATION_EVENTS.runStarted);
+			assert.equal(runStarted.length, 1);
+			assert.equal(
+				(runStarted[0]?.data as RunStartedPayload).reviewChangeKey,
+				keyA,
+				"run-started must announce the captured key rather than the later branch",
+			);
+			assert.notEqual((runStarted[0]?.data as RunStartedPayload).reviewChangeKey, keyB);
+		} finally {
+			await rm(repo, { recursive: true, force: true });
+		}
+	});
 });

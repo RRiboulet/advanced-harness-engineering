@@ -399,6 +399,24 @@ test("notification owner dedups completion delivery, pending turn flushes, revie
 	assert.equal(quietRun.status, "completed");
 });
 
+test("notification owner publishes the captured review change key on run started", () => {
+	const { owner, emitted } = createNotificationHarness();
+	const run = makeRun({
+		id: "review-pinned-run",
+		status: "queued",
+		source: "review-command",
+		reviewChangeKey: "pinned-change-key",
+	});
+	owner.publishRunStarted(run);
+	const runStarted = emitted.filter((event) => event.channel === ORCHESTRATION_EVENTS.runStarted);
+	assert.equal(runStarted.length, 1);
+	assert.equal(
+		(runStarted[0]?.data as { reviewChangeKey?: string }).reviewChangeKey,
+		"pinned-change-key",
+		"run-started must carry the dispatch-time change key",
+	);
+});
+
 test("notification owner dedups settlement announcements, snapshots and resets a run announcement", () => {
 	const { owner, runs, emitted, state } = createNotificationHarness();
 	const completed = makeRun({ id: "announced-run", status: "completed", finishedAt: 20 });

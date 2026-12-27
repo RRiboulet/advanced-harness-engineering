@@ -4991,6 +4991,7 @@ export function recordRunStarted(state: DelegationState, payload: RunStartedPayl
 				}
 			}
 			const dispatchChangeKey =
+				(hasNonEmptyString(payload.reviewChangeKey) ? payload.reviewChangeKey.trim() : "") ||
 				pendingChangeKey ||
 				(hasNonEmptyString(payload.cwd) ? reviewChangeKeyFor(payload.cwd) : "");
 			if (dispatchChangeKey) {

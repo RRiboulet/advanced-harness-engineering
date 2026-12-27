@@ -6831,3 +6831,78 @@ test("R9 runtime: settling an A reviewer after a switch restores persisted branc
 	});
 });
 
+test("R9 runtime: runStarted reviewChangeKey pins settlement to the dispatch branch after a branch switch", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "ignore" });
+		git("init");
+		git("config", "user.email", "test@example.com");
+		git("config", "user.name", "Test");
+		await writeFile(path.join(cwd, "app.ts"), "export const value = 1;\n");
+		git("add", "app.ts");
+		git("commit", "-m", "init");
+		git("checkout", "-b", "branch-a");
+		const keyA = reviewChangeKey(cwd);
+		git("checkout", "-b", "branch-b");
+		const keyB = reviewChangeKey(cwd);
+		assert.notEqual(keyA, keyB);
+
+		const branch: Record<string, unknown>[] = [];
+		const host = await startRuntimeHost(cwd, {
+			branch,
+			activeTools: ["read", "edit", "write", "bash", "subagent"],
+		});
+		await startPrompt(host, "Implement and review src/app.ts");
+
+		const now = Date.now();
+		// The dispatch captured branch A before asynchronous preparation; by the
+		// time run-started arrives the worktree is already on branch B.
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runStarted, {
+			runId: "rev-pinned-branch-a",
+			status: "running",
+			role: "reviewer",
+			cwd,
+			reviewChangeKey: keyA,
+			at: now,
+		});
+		assert.equal(reviewChangeKey(cwd), keyB);
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "rev-pinned-branch-a",
+			role: "reviewer",
+			status: "completed",
+			cwd,
+			startedAt: now,
+			finishedAt: now + 10,
+			report: {
+				status: "blocked",
+				summary: "Branch A blocker",
+				revision: "rev-a",
+				findings: [{
+					id: "A-PINNED-P1",
+					severity: "P1",
+					summary: "Branch A pinned blocker",
+					evidence: "app.ts:1",
+					revision: "rev-a",
+					disposition: "open",
+				}],
+			},
+		});
+
+		const ledgerEntries = branch.filter(
+			(entry) => entry.customType === REVIEW_FINDINGS_ENTRY_TYPE,
+		);
+		const entryA = ledgerEntries.find(
+			(entry) => (entry.data as { changeKey?: string }).changeKey === keyA,
+		);
+		assert.ok(entryA, "review ledger must persist the finding against the dispatch branch");
+		assert.match(JSON.stringify(entryA.data), /A-PINNED-P1/);
+		const entryB = ledgerEntries.find(
+			(entry) => (entry.data as { changeKey?: string }).changeKey === keyB,
+		);
+		assert.equal(
+			JSON.stringify(entryB?.data ?? {}).includes("A-PINNED-P1"),
+			false,
+			"settlement branch must not receive the dispatch branch's finding",
+		);
+	});
+});
+

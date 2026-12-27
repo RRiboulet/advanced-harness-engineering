@@ -17,6 +17,7 @@ import { existsSync } from "node:fs";
 import * as path from "node:path";
 
 import { redactSecrets } from "./advisor.ts";
+import { sanitizeWorkerText } from "./worker-redaction.ts";
 
 export const REVIEW_FINDINGS_ENTRY_TYPE = "orchestrator-review-findings";
 export const REVIEW_FINDINGS_VERSION = 1;
@@ -112,13 +113,16 @@ const TRANSFORMED_FINDING_ID_PATTERN = /^finding-id-sha256-[0-9a-f]{64}$/;
 /**
  * Preserve an ordinary id verbatim, but derive a stable, secret-free,
  * collision-resistant id whenever redaction or truncation would change it.
+ * The redaction check applies the complete downstream worker-context policy,
+ * not only the shared text redactor, so worker-only credential shapes cannot
+ * collapse distinct ids before this boundary hashes them.
  * Earlier transformed ids round-trip unchanged so reload/update is idempotent.
  */
 function sanitizeFindingId(value: unknown): string {
 	const raw = asString(value);
 	if (!raw) return "";
 	if (TRANSFORMED_FINDING_ID_PATTERN.test(raw)) return raw;
-	const bounded = boundText(redactSecrets(raw), MAX_REVIEW_FINDING_ID_CHARS);
+	const bounded = boundText(sanitizeWorkerText(raw), MAX_REVIEW_FINDING_ID_CHARS);
 	if (bounded === raw && !raw.startsWith(TRANSFORMED_FINDING_ID_PREFIX)) return raw;
 	const digest = createHash("sha256").update("review-finding-id\0").update(raw).digest("hex");
 	return `${TRANSFORMED_FINDING_ID_PREFIX}${digest}`;

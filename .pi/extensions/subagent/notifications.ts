@@ -288,6 +288,7 @@ export function createNotificationOwner(options: NotificationOwnerOptions): Noti
 				...(run.role ? { role: run.role } : {}),
 				...(run.provider ? { provider: run.provider } : {}),
 				...(run.model ? { model: run.model } : {}),
+				...(run.reviewChangeKey ? { reviewChangeKey: run.reviewChangeKey } : {}),
 				...(startedAt !== undefined ? { startedAt } : {}),
 				at: run.createdAt ?? Date.now(),
 			});
