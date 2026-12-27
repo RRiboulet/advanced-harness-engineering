@@ -1,5 +1,9 @@
 ## Unreleased
 
+Added:
+
+- `/onboarding` extension: themed keyboard TUI dashboard and targeted native-prompt commands (`status`, `doctor`, `models`, `delegation`, `integrations`, `preferences`), dynamic registry model grouping, delegation role editing for all six roles, supported preference editing, guided integration checks with explicit consent before network actions, and safe preview/confirm/backup/atomic writes. Startup reminders are TUI-only, respect cooldown/skip/resume/dismissal, and read the fresh-install `onboarding.json` marker created by `scripts/bootstrap.sh`.
+
 ## v5.0.0 — 2026-12-23
 
 Added:

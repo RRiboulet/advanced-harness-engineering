@@ -2,7 +2,7 @@
 
 Harness engineering setup for the **`pi` coding agent**, hosted at `https://github.com/RRiboulet/advanced-harness-engineering`.
 
-This repository provides **31 canonical Agent Skills** ([`skills/`](skills/)), **10 `pi` extensions** (`.pi/extensions/`), and devcontainer/worktree isolation tooling (`bin/`, [`.devcontainer/`](.devcontainer/devcontainer.json)).
+This repository provides **31 canonical Agent Skills** ([`skills/`](skills/)), **11 `pi` extensions** (`.pi/extensions/`), and devcontainer/worktree isolation tooling (`bin/`, [`.devcontainer/`](.devcontainer/devcontainer.json)).
 
 ---
 
@@ -37,7 +37,16 @@ Pi discovers project extensions from `.pi/extensions/` and skills from `.pi/skil
 bash scripts/install.sh --instructions-only ~/.pi/agent/AGENTS.md
 ```
 
-- [`package.json`](package.json) declares all 10 entry points in `.pi/extensions/` and all 31 skills in `skills/`.
+### Assisted bootstrap and `/onboarding`
+
+For a fresh host, `scripts/bootstrap.sh` runs from a local checkout on Linux, macOS, WSL2 or devcontainers (there is no native Windows/PowerShell bootstrap and no remote installer pipeline). It inspects readiness without writing (`--check`, or `--json`), offers safe approved install actions with explicit confirmation, never downloads or executes a remote shell installer, and creates `<active-agent-dir>/onboarding.json` (mode `0600`, `status: "pending"`) only after a verified fresh harness install from this checkout. Missing prerequisite tools get manual guidance; linked-worktree or duplicate registrations are reported as conflicts rather than replaced. Existing installations without that file stay silent and are never backfilled. Inside Pi's TUI, `/onboarding [status|doctor|models|delegation|integrations|preferences]` opens the guided dashboard or targeted setup prompts; see [`docs/harness/onboarding.md`](docs/harness/onboarding.md) for scope/override rules, backups, integration consent, and startup behavior.
+
+```bash
+bash scripts/bootstrap.sh --check
+bash scripts/bootstrap.sh
+```
+
+- [`package.json`](package.json) declares all 11 entry points in `.pi/extensions/` and all 31 skills in `skills/`.
 - Use `--instructions-only` (rather than `--instructions`) so `scripts/install.sh` does not also link skills into `~/.agents/skills/`, which would collide with `pi install`.
 - **Isolated checkouts and linked worktrees:** Never combine a `git:` install with a working checkout of this repo—`pi` treats duplicate tool registration as a hard load error. See [One copy of the extensions, never two](#one-copy-of-the-extensions-never-two) below.
 
@@ -85,9 +94,9 @@ in-your-own-words ──► grilling (if coupled decisions remain)
 
 | Path | What it is |
 |---|---|
-| `docs/harness/` | `pi` deep dives: [`branches.md`](docs/harness/branches.md), [`extensions.md`](docs/harness/extensions.md), [`github-auth.md`](docs/harness/github-auth.md), [`pi-local-setup.md`](docs/harness/pi-local-setup.md), [`reviews.md`](docs/harness/reviews.md), [`skills.md`](docs/harness/skills.md), [`subagents.md`](docs/harness/subagents.md), [`testing.md`](docs/harness/testing.md), [`workflow-schema.md`](docs/harness/workflow-schema.md) |
+| `docs/harness/` | `pi` deep dives: [`branches.md`](docs/harness/branches.md), [`extensions.md`](docs/harness/extensions.md), [`github-auth.md`](docs/harness/github-auth.md), [`onboarding.md`](docs/harness/onboarding.md), [`pi-local-setup.md`](docs/harness/pi-local-setup.md), [`reviews.md`](docs/harness/reviews.md), [`skills.md`](docs/harness/skills.md), [`subagents.md`](docs/harness/subagents.md), [`testing.md`](docs/harness/testing.md), [`workflow-schema.md`](docs/harness/workflow-schema.md) |
 | [`skills/`](skills/) | 31 canonical Agent Skills (15 user-invoked, 16 model-invoked) |
-| `.pi/extensions/` | 10 `pi` extensions: `web-search`, `subagent`, `orchestrator`, `rtk`, `review`, `todos`, `jira`, `session-cost`, `mcp-servers`, `git-checkpoint` (file-level `/checkpoint`, `/undo`, and `/fork` restore) |
+| `.pi/extensions/` | 11 `pi` extensions: `web-search`, `subagent`, `orchestrator`, `onboarding` (`/onboarding` guided setup), `rtk`, `review`, `todos`, `jira`, `session-cost`, `mcp-servers`, `git-checkpoint` (file-level `/checkpoint`, `/undo`, and `/fork` restore) |
 | [`.pi/settings.json`](.pi/settings.json) | Default `pi` tool config (`+codemode`, `codemode.mode: "on"`) |
 | [`instructions/AGENTS.md`](instructions/AGENTS.md) | Shared global instruction snippet injected by `scripts/install.sh --instructions-only` |
 | `bin/` | Host & container wrappers: [`devc`](bin/devc), [`pi-agent-dir`](bin/pi-agent-dir), [`pi-wrapped`](bin/pi-wrapped) |
@@ -139,6 +148,8 @@ chmod 600 "$JIRA_TOKEN_FILE" # after saving the single-line PAT in that file
 ```
 
 `JIRA_TOKEN_FILE` defaults to `/run/secrets/jira_token` when unset. There is no default Jira host: if `JIRA_BASE_URL` is absent or blank, a tool returns a configuration error before reading the token or making a request. Other extensions continue to load normally.
+
+`/onboarding integrations` requires an `https://` `JIRA_BASE_URL` (plaintext `http://` is refused without reading the token or making a request) and shows the sanitized destination origin before its consent-gated authenticated GET to `rest/api/3/myself`. Only the HTTP status is reported; the token is never printed or stored. The check is optional and never runs automatically.
 
 ## Verification & Tests
 
