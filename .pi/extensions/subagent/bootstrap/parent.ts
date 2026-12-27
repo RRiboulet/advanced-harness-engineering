@@ -9,27 +9,25 @@
 
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import type { CapabilityRegistry, SkillRegistry, WorkerPolicySyncHandler } from "../../orchestrator/events.ts";
 import type { SubagentCommandRuntime } from "../adapters/command-runtime.ts";
 import { createSubagentTool } from "../adapters/subagent-tool.ts";
 import { createInspectorCoordinator } from "../composition/inspector-coordinator.ts";
+import type { SubagentExtensionDeps, SubagentTestHooks } from "../composition/parent-contracts.ts";
 import { registerParentCommands } from "../composition/parent-commands.ts";
 import { registerParentRenderers } from "../composition/parent-renderers.ts";
 import { createParentToolRuntime } from "../composition/parent-tool-runtime.ts";
 import { readParentConfiguration } from "../configuration.ts";
 import { sanitizeRunText } from "../domain/run-text.ts";
-import type { ChildResult, DeliveryState, RunRecord, RunStatus } from "../domain/run.ts";
+import type { RunRecord } from "../domain/run.ts";
 import { createRunLifecycleService } from "../lifecycle.ts";
 import { createNotificationOwner } from "../notifications.ts";
 import { createPersistenceCoordinator } from "../persistence/coordinator.ts";
 import { createPlanExecution } from "../planning-execution.ts";
-import type { PlanRecord } from "../plan.ts";
 import { createStatusWidgetController } from "../presentation/status-widget-controller.ts";
 import { REPORT_SUMMARY_DIGEST_CHARS } from "../presentation/run-view.ts";
 import { createWaitAbortMessages } from "../presentation/wait-abort-messages.ts";
 import { createRunRegistry } from "../registry.ts";
-import type { ParentTakeoverHandler } from "../recovery.ts";
-import type { RpcSupervisorOptions, RpcWorkerUiHooks, SpawnRpcFn } from "../rpc-supervisor.ts";
+import type { SpawnRpcFn } from "../rpc-supervisor.ts";
 import { createRunCancellation } from "../runtime/run-cancellation.ts";
 import { createCleanOperations } from "../runtime/clean-operations.ts";
 import { registerDispatchEvents } from "../runtime/dispatch-events.ts";
@@ -57,50 +55,11 @@ import { createParentSessionCoordinator } from "../runtime/session-coordinator.t
 import { createRunStreamSubscriptions } from "../runtime/stream-subscriptions.ts";
 import { createWaiterOwner } from "../waiters.ts";
 import { createWorkerOwner } from "../worker-owner.ts";
-import type { WorkerAuthorizationHandler } from "../worker-authorization.ts";
+
+export type { SubagentExtensionDeps, SubagentTestHooks } from "../composition/parent-contracts.ts";
 
 const SUBAGENT_DESCRIPTION =
 	"Start a non-blocking delegated RPC subagent (max 8, parent model by default). Pass task or tasks[] plan (dependsOn, failurePolicy: continue/stop, retryLimit), handoff (standalone|lineage|fork), role (explore|research|oracle|coder|reviewer|security-reviewer). Wait once via subagent_wait.";
-
-export interface SubagentTestHooks {
-	finalizeRun: (run: RunRecord, result: ChildResult) => Promise<void>;
-	notifyCompletion: (run: RunRecord, options?: { wakeClaimed?: boolean }) => Promise<void>;
-	runs: Map<string, RunRecord>;
-	plans: Map<string, PlanRecord>;
-	ensureSessionPaths: (ctx: ExtensionContext) => Promise<void>;
-}
-
-export interface SubagentExtensionDeps {
-	/** Authoritative typed skill catalog; production defaults to discovered exact files. */
-	skillRegistry?: SkillRegistry;
-	/** Shared typed capability registry; extensions may supply distributed fixture descriptors/classifiers. */
-	capabilityRegistry?: CapabilityRegistry;
-	spawnRpc?: SpawnRpcFn;
-	/** Test seam forwarded to the RPC supervisor for detached process ownership. */
-	processHost?: RpcSupervisorOptions["processHost"];
-	/** Test seam forwarded to the RPC supervisor to force detached process ownership. */
-	detachedProcessGroup?: RpcSupervisorOptions["detachedProcessGroup"];
-	uiHooks?: RpcWorkerUiHooks;
-	/**
-	 * Connected parent policy/UI handler for protected worker grants. Without
-	 * this, worker authorization fails closed instead of using a generic prompt;
-	 * orchestrator parent integration must supply the handler.
-	 */
-	authorizeWorker?: WorkerAuthorizationHandler;
-	/** Optional injected parent live policy channel handler; production uses the shared event bus. */
-	syncWorkerPolicy?: WorkerPolicySyncHandler;
-	/** Deterministic fault-injection seam for usage capture failures. */
-	captureRunUsage?: (run: RunRecord) => Promise<void>;
-	/**
-	 * Trusted parent takeover executor, invoked exactly once only after explicit
-	 * user consent when bounded launch/unavailability recovery is exhausted.
-	 */
-	parentTakeover?: ParentTakeoverHandler;
-	/** Standalone-run automatic recovery retry bound (default 0; plans use retries/retryLimit). */
-	workerRecoveryRetryLimit?: number;
-	attachAndExit?: (target: string) => never;
-	onTestHooks?: (hooks: SubagentTestHooks) => void;
-}
 
 export function registerParentExtension(
 	pi: ExtensionAPI,

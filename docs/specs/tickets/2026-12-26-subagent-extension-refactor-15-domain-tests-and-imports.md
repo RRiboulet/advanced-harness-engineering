@@ -36,7 +36,7 @@ No changes to unrelated repository/harness checks. Do not delete any public fact
 - [x] Equivalent assertions are preserved in moved subagent tests; unrelated harness checks are untouched.
 - [x] The default **Suite** command discovers every moved case, and its case inventory is compared with SUB-01 with moves/additions explicitly accounted for and no lost coverage.
 - [x] R1 evidence shows affected boundaries were characterized before test/code moves and a passing integration path remained throughout.
-- [ ] **Gate** passes on the moved tree.
+- [x] **Gate** passes on the moved tree (closed by SUB-16/SUB-17 integrated final Gate; SUB-15's own attempt timed out at the 240s cap under host contention and no check was weakened).
 
 ## Validation
 

@@ -41,7 +41,7 @@ corresponding pattern or update the checker and this document together.
 | `presentation` | `cards.ts`, `inspector.ts`, `widget.ts`, `listview.ts`, `tui-format.ts`, `status.ts`, `attach-cli.ts`, `presentation/*` (including `run-view.ts`, `status-widget-controller.ts`, `wait-abort-messages.ts`), `views/*` | `contracts`, `domain`, `presentation` |
 | `runtime` | `configuration.ts`, `lifecycle*.ts`, `lifecycle/*`, `schedul*.ts` (including `scheduler.ts`), `scheduling/*`, `queue*.ts`, `runtime*.ts`, `runtime/*`, `registry*.ts`, `planning-execution.ts`, `worker-owner.ts`, `waiter*.ts`, `notification*.ts`, and unclassified modules (including `worker-options.ts`, `worker-skills.ts`) | `contracts`, `domain`, `infrastructure`, `runtime` |
 | `adapters` | `tools*.ts`, `tool-*.ts`, `adapter*.ts`, `adapters/*`, `commands*.ts` | `contracts`, `domain`, `presentation`, `runtime`, `adapters` |
-| `composition` | `index.ts`, `bootstrap*.ts` (including `bootstrap/child.ts` and `bootstrap/parent.ts`), `composition*.ts`, `extension*.ts`, `register*.ts`, `bootstrap/*`, `composition/*` (including `compatibility.ts`, `inspector-coordinator.ts`, `parent-commands.ts`, `parent-renderers.ts`, `parent-tool-runtime.ts`) | all domains |
+| `composition` | `index.ts`, `bootstrap*.ts` (including `bootstrap/child.ts` and `bootstrap/parent.ts`), `composition*.ts`, `extension*.ts`, `register*.ts`, `bootstrap/*`, `composition/*` (including `compatibility.ts`, `inspector-coordinator.ts`, `parent-commands.ts`, `parent-contracts.ts`, `parent-renderers.ts`, `parent-tool-runtime.ts`) | all domains |
 
 Special rules:
 
@@ -63,7 +63,7 @@ Special rules:
   `../orchestrator/skipped-tests.ts` helper) are not subagent-internal edges.
 
 Current baseline exceptions: **none**; `tools/subagent-architecture.baseline.json`
-has an empty `entries` array. The production graph has 102 files, 411 internal
+has an empty `entries` array. The production graph has 103 files, 416 internal
 edges, zero import cycles, zero entry-point imports, zero forbidden domain edges
 and zero directly detected lifecycle/planning writes outside their owners.
 
@@ -110,11 +110,14 @@ worker-startup fixture is imported from `test/support/`.
   construction-time configuration, constructs one instance of each owner below,
   registers renderers/events/tools/commands and exposes compatibility test
   hooks. It owns no mutable runtime collections and defines no runtime helpers.
-  `bootstrap/child.ts` owns the worker-only registration path (enforcement,
-  context-delta runtime, launch environment cleanup, per-child delta and
-  consumed-grant records). `composition/compatibility.ts` owns the `__test__`
-  object; `composition/inspector-coordinator.ts` owns the active/suspended
-  inspector and worker-UI prompt lock/release state; `composition/parent-commands.ts`,
+  `composition/parent-contracts.ts` owns the public `SubagentExtensionDeps` and
+  `SubagentTestHooks` composition contracts, re-exported through
+  `bootstrap/parent.ts` and `index.ts`. `bootstrap/child.ts` owns the
+  worker-only registration path (enforcement, context-delta runtime, launch
+  environment cleanup, per-child delta and consumed-grant records).
+  `composition/compatibility.ts` owns the `__test__` object;
+  `composition/inspector-coordinator.ts` owns the active/suspended inspector and
+  worker-UI prompt lock/release state; `composition/parent-commands.ts`,
   `composition/parent-renderers.ts` and `composition/parent-tool-runtime.ts`
   register the thin command/shortcut, renderer and tool adapters.
 - **RPC contract and owners** — `contracts/rpc.ts` owns the serializable
@@ -407,26 +410,28 @@ accepted exception is documented with its cohesive responsibility:
 | `inspector.ts` | 983 | Accepted exception — live overlay component, transcript accumulation/formatting and inspector attachment UI; one presentation owner. |
 | `plan.ts` | 952 | Accepted exception — pure dependency-plan contract, readiness/settlement/retry/cancel/reconciliation rules; one planning domain owner. |
 | `attach-cli.ts` | 824 | Accepted exception — attach CLI tail/stream reader and transcript rendering; one CLI/presentation owner. |
-| `report.ts` | 759 | Accepted exception — child report envelope parsing, validation, bounded head/artifact writing and prompt formulation; one report domain owner. |
+| `report.ts` | 839 | Accepted exception — child report envelope parsing, validation, finding-id canonicalization, bounded head/artifact writing and prompt formulation; one report domain owner. |
 | `usage.ts` | 632 | Accepted exception — session JSONL usage parsing, accumulation, attribution and formatting; one usage domain owner. |
 | `cards.ts` | 608 | Accepted exception — lifecycle call/result cards and TUI formatting; one presentation owner. |
 | `bootstrap/child.ts` | 573 | Accepted exception — worker-only registration, policy enforcement, loop/context-delta runtime and launch cleanup; one child bootstrap owner. |
-| `handoff.ts` | 516 | Accepted exception — handoff argv/session-seed contracts and mode helpers; one handoff domain owner. |
+| `handoff.ts` | 515 | Accepted exception — handoff argv/session-seed contracts and mode helpers; one handoff domain owner. |
 | `configuration.ts` | 511 | Accepted exception — environment/config parsing, model selection precedence and worker-extension plan; one configuration owner. |
 
-The recursive production line-count report excluding `test/` covers 102 files
-and 21,725 lines. The table above contains every file over the 500-line review
+The recursive production line-count report excluding `test/` covers 103 files
+and 21,784 lines. The table above contains every file over the 500-line review
 threshold; all nine have a recorded disposition and cohesive-owner rationale.
 The remaining files over the 300-line target and below the review threshold
-are `bootstrap/parent.ts` (499), `worker-authorization.ts` (487), `recovery.ts`
-(467), `status.ts` (467), `presentation/status-widget-controller.ts` (463),
-`runtime/parent-takeover.ts` (461), `rpc/worker-coordinator.ts` (440),
-`worker-brief.ts` (422), `domain/worker-launch.ts` (413), `notifications.ts`
-(374), `rpc/shell-mutation-paths.ts` (369), `rpc/owned-termination.ts` (343),
-`rpc/worker-security-channel.ts` (330), `presentation/run-view.ts` (320),
-`rpc/process-lifetime.ts` (312), `planning-execution.ts` (310), `worker-skills.ts`
-(310) and `rpc/message-handler.ts` (301). Each is a single cohesion-scoped
-owner; no production file is a replacement factory or shared mutable context.
+are `worker-authorization.ts` (487), `recovery.ts` (467), `status.ts` (467),
+`presentation/status-widget-controller.ts` (463), `runtime/parent-takeover.ts`
+(461), `bootstrap/parent.ts` (459), `rpc/worker-coordinator.ts` (440),
+`domain/worker-launch.ts` (413), `notifications.ts` (379),
+`rpc/shell-mutation-paths.ts` (369), `worker-brief.ts` (361),
+`rpc/owned-termination.ts` (343), `rpc/worker-security-channel.ts` (330),
+`presentation/run-view.ts` (320), `rpc/process-lifetime.ts` (312),
+`worker-skills.ts` (310), `planning-execution.ts` (310) and
+`rpc/message-handler.ts` (301). Each is a single cohesion-scoped owner; no
+production file is a replacement factory or shared mutable context. The new
+`composition/parent-contracts.ts` is 50 lines of composition contracts.
 `index.ts` remains a 91-line composition entry.
 
 ## Test layout and paths
