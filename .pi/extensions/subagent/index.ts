@@ -236,13 +236,18 @@ import {
 	type WorkerLaunchScope,
 } from "./handoff.ts";
 import { sanitizeWorkerContext } from "./worker-brief.ts";
-import type {
-	ChildResult,
-	DeliveryState,
-	RunActivity,
-	RunRecord,
-	RunStatus,
+import {
+	holdsChild,
+	isTerminal,
+	type ChildResult,
+	type DeliveryState,
+	type RunActivity,
+	type RunRecord,
+	type RunStatus,
 } from "./domain/run.ts";
+import { createRunLifecycleService } from "./lifecycle.ts";
+import { createRunRegistry } from "./registry.ts";
+import { createWorkerOwner, runDirOwnsLiveTranscript } from "./worker-owner.ts";
 import {
 	defaultSpawnRpc,
 	startRpcWorker,
@@ -273,8 +278,6 @@ import {
 	classifyStatus,
 	createStatusState,
 	formatElapsedDuration,
-	holdsChild,
-	isTerminal,
 	observeStatus,
 	showsPane,
 	statusDetail,
@@ -1031,29 +1034,6 @@ async function prepareHandoffSession(run: RunRecord, ctx: ExtensionContext): Pro
 	run.usageFromLine = 1 + forked.inheritedEntries; // header + inherited entries
 }
 
-/**
- * True when `run`'s run directory still contains the session file of some other
- * run that is still in flight.
- *
- * `subagent_resume` allocates a fresh run dir but keeps the ancestor's
- * transcript, so the file outliving its own directory is normal, and deleting
- * that directory is destructive to whoever still holds it.
- */
-function runDirOwnsLiveTranscript(run: RunRecord, runs: ReadonlyMap<string, RunRecord> | Iterable<RunRecord>): boolean {
-	if (!run.runDir) return false;
-	const candidates = runs instanceof Map ? runs.values() : runs;
-	for (const other of candidates) {
-		if (other.id === run.id) continue;
-		// holdsChild, not !isTerminal: an interrupted run's child is still alive
-		// and still holds its transcript open, so its run dir is just as load
-		// bearing as a running one's.
-		if (!holdsChild(other.status)) continue;
-		if (!other.sessionFile) continue;
-		if (isSameOrDescendant(run.runDir, other.sessionFile)) return true;
-	}
-	return false;
-}
-
 function textFromAssistant(message: Record<string, unknown>): string {
 	const content = message.content;
 	if (typeof content === "string") return content;
@@ -1604,10 +1584,12 @@ function registerParentExtension(
 		toolStallAfterMs,
 	} = readParentConfiguration();
 
-	const runs = new Map<string, RunRecord>();
+	const registry = createRunRegistry();
+	const runs = registry;
+	const lifecycle = createRunLifecycleService();
+	const workerOwner = createWorkerOwner(registry);
 	/** Immutable launch decisions prepared with each brief; consumed once at launch. */
 	const preparedWorkerLaunchDecisions = new Map<string, WorkerLaunchDecision>();
-	const rpcHandles = new Map<string, RpcWorkerHandle>();
 	const streamSubscribers = new Map<string, Set<(event: RpcStreamEvent) => void>>();
 	const subscribeRunStream = (runId: string, listener: (event: RpcStreamEvent) => void): (() => void) => {
 		let set = streamSubscribers.get(runId);
@@ -1626,7 +1608,7 @@ function registerParentExtension(
 		if (res && res.success === false) {
 			throw new Error(res.error ?? "RPC prompt failed");
 		}
-		run.status = "running";
+		if (!lifecycle.resumeInterrupted(run)) return;
 		announcedRuns.delete(run.id);
 		await persist();
 		// The interrupt's settlement removed this run from the parent's live set.
@@ -1636,7 +1618,7 @@ function registerParentExtension(
 		refreshStatusWidget();
 	};
 	const steerRun = async (runId: string, message: string): Promise<boolean> => {
-		const handle = rpcHandles.get(runId);
+		const handle = workerOwner.getHandle(runId);
 		if (!handle || !handle.alive) return false;
 		const run = runs.get(runId);
 		if (run?.status === "interrupted") {
@@ -1647,7 +1629,7 @@ function registerParentExtension(
 		return true;
 	};
 	const followUpRun = async (runId: string, message: string): Promise<boolean> => {
-		const handle = rpcHandles.get(runId);
+		const handle = workerOwner.getHandle(runId);
 		if (!handle || !handle.alive) return false;
 		const run = runs.get(runId);
 		if (run?.status === "interrupted") {
@@ -1704,7 +1686,7 @@ function registerParentExtension(
 			subscribeStream: subscribeRunStream,
 			onSteer: steerRun,
 			onAbort: async (id) => {
-				const handle = rpcHandles.get(id);
+				const handle = workerOwner.getHandle(id);
 				if (!handle || !handle.alive) return false;
 				await handle.interrupt();
 				return true;
@@ -1872,16 +1854,6 @@ function registerParentExtension(
 	 */
 	const announcedRuns = new Set<string>();
 	/**
-	 * Session files a resume has claimed but not yet registered a run for.
-	 *
-	 * A resume does I/O (`mkdir`, `countSessionLines`) between the "is another
-	 * resume in flight" scan and the new run landing in `runs`, so two calls fired
-	 * without awaiting each other could both pass that scan. The claim is added and
-	 * removed around that window; once the run is registered the ordinary scan sees
-	 * it.
-	 */
-	const reservedResumes = new Set<string>();
-	/**
 	 * Resolvers for pending `subagent_wait` calls (local patch 19), keyed by run id.
 	 *
 	 * The settle watcher is the extension's only poll loop; a wait adds none. These
@@ -1984,7 +1956,7 @@ function registerParentExtension(
 	};
 
 	const releaseUnsettledClaim = (run: RunRecord): void => {
-		if (isTerminal(run.status) || run.deliveryState !== "wait_claimed") return;
+		if (lifecycle.isWaitComplete(run) || run.deliveryState !== "wait_claimed") return;
 		const heldByRunWaiter = (settleWaiters.get(run.id)?.size ?? 0) > 0;
 		const heldByPlanWaiter = run.planId ? (planWaiters.get(run.planId)?.size ?? 0) > 0 : false;
 		if (!heldByRunWaiter && !heldByPlanWaiter) {
@@ -1993,7 +1965,7 @@ function registerParentExtension(
 	};
 
 	const releaseSettledClaimOnAbort = (run: RunRecord): void => {
-		if (!isTerminal(run.status) || run.deliveryState !== "wait_claimed") return;
+		if (!lifecycle.isWaitComplete(run) || run.deliveryState !== "wait_claimed") return;
 		const heldByRunWaiter = (settleWaiters.get(run.id)?.size ?? 0) > 0;
 		const heldByPlanWaiter = run.planId ? (planWaiters.get(run.planId)?.size ?? 0) > 0 : false;
 		if (!heldByRunWaiter && !heldByPlanWaiter) {
@@ -2003,7 +1975,7 @@ function registerParentExtension(
 	};
 
 	const consumeSettledRun = (run: RunRecord): boolean => {
-		if (!isTerminal(run.status) || run.deliveryState === "consumed") return false;
+		if (!lifecycle.isWaitComplete(run) || run.deliveryState === "consumed") return false;
 		run.deliveryState = "consumed";
 		return true;
 	};
@@ -2017,7 +1989,7 @@ function registerParentExtension(
 	};
 
 	const formatRunsAbortMessage = (targets: RunRecord[]): string => {
-		const activeRuns = targets.filter((run) => !isTerminal(run.status));
+		const activeRuns = targets.filter((run) => !lifecycle.isWaitComplete(run));
 		if (activeRuns.length === 0) return "Subagent wait aborted.";
 		return [
 			"Subagent wait aborted.",
@@ -2034,14 +2006,14 @@ function registerParentExtension(
 			for (const runId of step.runIds) {
 				if (seen.has(runId)) continue;
 				const run = runs.get(runId);
-				if (run && !isTerminal(run.status)) {
+				if (run && !lifecycle.isWaitComplete(run)) {
 					seen.add(runId);
 					activeRuns.push({ run, stepId: step.id });
 				}
 			}
 		}
 		for (const run of runs.values()) {
-			if (run.planId === plan.id && !seen.has(run.id) && !isTerminal(run.status)) {
+			if (run.planId === plan.id && !seen.has(run.id) && !lifecycle.isWaitComplete(run)) {
 				seen.add(run.id);
 				activeRuns.push({ run });
 			}
@@ -2141,7 +2113,7 @@ function registerParentExtension(
 	): Promise<{ timedOut: boolean; ended: boolean }> =>
 		new Promise<{ timedOut: boolean; ended: boolean }>((resolve, reject) => {
 			for (const run of targets) claimRunForWait(run);
-			const pending = new Set(targets.filter((run) => !isTerminal(run.status)));
+			const pending = new Set(targets.filter((run) => !lifecycle.isWaitComplete(run)));
 			if (pending.size === 0) return resolve({ timedOut: false, ended: false });
 			let settled = false;
 			const registered = new Map<string, (run: RunRecord) => void>();
@@ -2207,7 +2179,7 @@ function registerParentExtension(
 	 * shutdown. Without the same check inside the finalisers, a cancelled run is
 	 * flipped back to completed/failed, persisted and announced a second time.
 	 */
-	const isSettledRun = (run: RunRecord): boolean => isTerminal(run.status) && !holdsChild(run.status);
+	const isSettledRun = (run: RunRecord): boolean => lifecycle.isSettled(run);
 	// Set by session_shutdown. The watcher deletes its own timer from the map at
 	// the start of a tick and re-arms one at the end, so a tick already in flight
 	// when shutdown clears the map would otherwise re-arm a timer nothing will
@@ -2249,15 +2221,7 @@ function registerParentExtension(
 	});
 	const persist = (): Promise<void> => persistence.persist();
 
-	const activeCount = (): number => {
-		let count = 0;
-		for (const run of runs.values()) {
-			// An interrupted run still holds a child process, so it keeps its slot.
-			// `queued` is excluded because drainQueue gates on this number.
-			if (run.status === "running" || run.status === "interrupted") count++;
-		}
-		return count;
-	};
+	const activeCount = (): number => workerOwner.activeSlotCount();
 
 	const formatCompactReportDigest = (run: RunRecord): string[] => {
 		const lines: string[] = [];
@@ -2995,10 +2959,10 @@ function registerParentExtension(
 	});
 
 	const markRunFailedOnRecoverySetup = (run: RunRecord, message: string): void => {
-		run.status = "failed";
+		if (!lifecycle.fail(run)) return;
 		run.error = sanitizeRunText(message);
 		run.finishedAt = Date.now();
-		runs.set(run.id, run);
+		registry.register(run);
 		publishRunSettled(run);
 		notifyWaiters(run);
 		void persist();
@@ -3191,7 +3155,7 @@ function registerParentExtension(
 		// the display cap; the record keeps only a bounded head and the pointer.
 		run.report = await publishRunReport(run, reportText, resolveChildReport(result.report, sanitizeRunText(result.output)));
 		if (isSettledRun(run)) return;
-		run.status = result.status === "completed" ? "completed" : "failed";
+		if (!lifecycle.settle(run, result.status === "completed" ? "completed" : "failed")) return;
 		await settleRun(run);
 		notifyWaiters(run);
 		if (run.status === "failed") {
@@ -3213,7 +3177,9 @@ function registerParentExtension(
 		// pointer. persist() runs once, inside settleRun, after capture.
 		await captureRunUsage(run);
 		const safeMessage = sanitizeRunText(message);
-		run.status = "failed";
+		// Cancellation (or another terminal transition) can win during usage
+		// capture; a rejected failure transition must stop all stale settlement.
+		if (!lifecycle.fail(run)) return;
 		run.interruptRequestedAt = undefined;
 		run.error = safeMessage;
 		run.finishedAt = Date.now();
@@ -3706,7 +3672,7 @@ const installWidget = (): void => {
 	 */
 	const cancelBeforeLaunch = async (run: RunRecord): Promise<void> => {
 		if (run.status === "cancelled") return;
-		run.status = "cancelled";
+		if (!lifecycle.cancel(run)) return;
 		run.finishedAt = Date.now();
 		run.error ??= "Cancelled: session shut down before launch.";
 		publishRunSettled(run);
@@ -3894,7 +3860,7 @@ const installWidget = (): void => {
 						}
 					},
 					onSettled: async (payload) => {
-						rpcHandles.delete(run.id);
+						workerOwner.detach(run.id);
 						if (payload.sessionFile && !run.sessionFile) run.sessionFile = payload.sessionFile;
 						if (payload.usage) run.usage = payload.usage;
 						if (payload.activitySummary) run.activitySummary = payload.activitySummary;
@@ -3924,7 +3890,7 @@ const installWidget = (): void => {
 							run.activity.toolName !== undefined ||
 							run.activity.scope !== undefined
 						) {
-							const snap = rpcHandles.get(run.id)?.getSnapshot();
+							const snap = workerOwner.getHandle(run.id)?.getSnapshot();
 							run.activity = {
 								phase: "waiting",
 								scope: undefined,
@@ -3936,7 +3902,7 @@ const installWidget = (): void => {
 						}
 						// Enter interrupted synchronously before async usage capture so an
 						// interrupt confirmation or resume cannot race a late status write.
-						run.status = "interrupted";
+						if (!lifecycle.interrupt(run)) return;
 						run.interruptedAt = Date.now();
 						run.interrupts = (run.interrupts ?? 0) + 1;
 						run.interruptRequestedAt = undefined;
@@ -3954,7 +3920,7 @@ const installWidget = (): void => {
 						refreshStatusWidget();
 					},
 					onUnexpectedExit: async ({ code, signal, stderrTail, usage, activitySummary, failure }) => {
-						rpcHandles.delete(run.id);
+						workerOwner.detach(run.id);
 						if (usage) run.usage = usage;
 						if (activitySummary) run.activitySummary = activitySummary;
 						const detail = sanitizeRunText(`Subagent RPC process exited before settling (code=${code ?? "null"}, signal=${signal ?? "null"})${stderrTail ? `:\n${stderrTail}` : "."}`);
@@ -3972,9 +3938,9 @@ const installWidget = (): void => {
 					},
 				});
 
-				if (!isTerminal(run.status)) {
-					rpcHandles.set(run.id, handle);
-					run.status = "running";
+				if (!lifecycle.isWaitComplete(run)) {
+					workerOwner.attach(run.id, handle);
+					lifecycle.start(run);
 					run.startedAt = Date.now();
 					await persist();
 				} else {
@@ -3982,9 +3948,8 @@ const installWidget = (): void => {
 				}
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
-				const handle = rpcHandles.get(run.id);
+				const handle = workerOwner.detach(run.id);
 				if (handle) {
-					rpcHandles.delete(run.id);
 					await handle.cancel().catch(() => undefined);
 				}
 				const nonRetryable = Boolean(
@@ -4014,7 +3979,7 @@ const installWidget = (): void => {
 				while (!shuttingDown && activeCount() < maxConcurrent) {
 					const next = [...runs.values()].find((run) => run.status === "queued");
 					if (!next) break;
-					next.status = "running";
+					lifecycle.start(next);
 					next.startedAt = Date.now();
 					launching.add(next.id);
 					admitted.push(next);
@@ -4044,11 +4009,11 @@ const installWidget = (): void => {
 
 	const startRun = async (run: RunRecord): Promise<void> => {
 		if (shuttingDown) {
-			runs.set(run.id, run);
+			registry.register(run);
 			await cancelBeforeLaunch(run);
 			return;
 		}
-		runs.set(run.id, run);
+		registry.register(run);
 		currentSessionRunIds.add(run.id);
 		// Announced before the queue admits it: the parent's live set must include a
 		// run from the moment the tool returned its id, queued or not.
@@ -4434,10 +4399,10 @@ const installWidget = (): void => {
 								? "Cancelled: session shut down before the step launched."
 								: "Cancelled: the plan was cancelled before the step launched.";
 				}
-				run.status = "cancelled";
+				lifecycle.cancel(run);
 				run.finishedAt = Date.now();
 				run.error = run.error ?? step.error ?? plan.reason ?? "Cancelled before launch.";
-				runs.set(run.id, run);
+				registry.register(run);
 				publishRunSettled(run);
 				notifyWaiters(run);
 				if (!shuttingDown && plan.status === "running") {
@@ -4496,7 +4461,7 @@ const installWidget = (): void => {
 		if (!run || (run.status !== "queued" && !launching.has(run.id))) return;
 		step.status = "cancelled";
 		step.finishedAt = Date.now();
-		run.status = "cancelled";
+		lifecycle.cancel(run);
 		run.finishedAt = Date.now();
 		run.error = run.error ?? reason;
 		// A queued run is live to a parked parent too: abandoning it is terminal.
@@ -4617,14 +4582,13 @@ const installWidget = (): void => {
 	 * idempotent cascade cannot report work it did not do.
 	 */
 	const cancelRunRecord = async (run: RunRecord, reason?: string): Promise<boolean> => {
-		if (isTerminal(run.status) && !holdsChild(run.status)) return false;
+		if (isSettledRun(run)) return false;
 		run.interruptRequestedAt = undefined;
-		const rpcHandle = rpcHandles.get(run.id);
+		const rpcHandle = workerOwner.detach(run.id);
 		if (rpcHandle) {
-			rpcHandles.delete(run.id);
 			await rpcHandle.cancel().catch(() => undefined);
 		}
-		run.status = "cancelled";
+		if (!lifecycle.cancel(run)) return false;
 		run.finishedAt = Date.now();
 		if (reason) run.error ??= reason;
 		// A cancelled run is very often one that had already spent real tokens;
@@ -4692,18 +4656,18 @@ const installWidget = (): void => {
 				if (run.rpcTerminatedOnShutdown) {
 					delete run.rpcTerminatedOnShutdown;
 					if (run.status === "running") {
-						run.status = "failed";
+						lifecycle.fail(run);
 						run.error ??= "Parent session ended while child was running.";
 						run.finishedAt ??= Date.now();
 						mutated = true;
 					} else if (run.status === "interrupted") {
-						run.status = "cancelled";
+						lifecycle.cancel(run);
 						run.finishedAt ??= Date.now();
 						mutated = true;
 					}
 				}
 				updateAttachCommand(run);
-				runs.set(run.id, run);
+				registry.register(run);
 				return mutated;
 			},
 			reconcile: reconcileLoadedPlans,
@@ -4875,7 +4839,7 @@ const installWidget = (): void => {
 		// Per-session scratch: a reload builds a fresh closure, so this is belt and
 		// braces, but it keeps the one piece of in-flight resume state from outliving
 		// the session if the closure is ever reused.
-		reservedResumes.clear();
+		workerOwner.clearTranscriptClaims();
 		statusUi = undefined;
 		// Wait for any in-flight queue drain / launchRun to observe `shuttingDown`
 		// and release its `launching` entries before we cancel remaining queued runs
@@ -4886,18 +4850,18 @@ const installWidget = (): void => {
 		for (const run of runs.values()) {
 			if (run.status === "queued" || launching.has(run.id)) {
 				await cancelBeforeLaunch(run);
-			} else if (killOnShutdown && holdsChild(run.status)) {
-				run.status = "cancelled";
+			} else if (killOnShutdown && workerOwner.holdsWorker(run)) {
+				lifecycle.cancel(run);
 				run.finishedAt = Date.now();
 				await captureRunUsage(run);
 				publishRunSettled(run);
 				notifyWaiters(run);
 			}
 		}
-		for (const [id, handle] of [...rpcHandles.entries()]) {
-			rpcHandles.delete(id);
+		for (const [id, handle] of [...workerOwner.handleEntries()]) {
+			workerOwner.detach(id);
 			const run = runs.get(id);
-			if (run && holdsChild(run.status)) {
+			if (run && workerOwner.holdsWorker(run)) {
 				run.rpcTerminatedOnShutdown = true;
 			}
 			await handle.cancel().catch(() => undefined);
@@ -4922,7 +4886,7 @@ const installWidget = (): void => {
 	deps.onTestHooks?.({
 		finalizeRun,
 		notifyCompletion,
-		runs,
+		runs: registry.records,
 		plans,
 		ensureSessionPaths,
 	});
@@ -5284,7 +5248,7 @@ const installWidget = (): void => {
 						await persist();
 						refreshStatusWidget();
 					}
-					const pendingRuns = targets.filter((run) => !isTerminal(run.status));
+					const pendingRuns = targets.filter((run) => !lifecycle.isWaitComplete(run));
 					const pendingDetails = pendingRuns
 						.map((run) => {
 							const elapsedText = formatDuration(run.startedAt ?? run.createdAt) ?? "0s";
@@ -5525,7 +5489,7 @@ const installWidget = (): void => {
 				// An interrupted run is terminal but still owns a live child, so cancel
 				// must keep working for it: cancelling is how an interrupted child is
 				// finally released.
-				if (isTerminal(run.status) && !holdsChild(run.status)) {
+				if (isSettledRun(run)) {
 					return { content: [{ type: "text", text: `Subagent ${id} is already ${run.status}.` }], details: run };
 				}
 				await cancelRunRecord(run);
@@ -5580,7 +5544,7 @@ const installWidget = (): void => {
 				// isTerminal && !holdsChild: a completed, failed or cancelled run has no
 				// child left to steer. An interrupted one does, so abort can be sent again
 				// (the child may have been steered and started working again).
-				if (isTerminal(run.status) && !holdsChild(run.status)) {
+				if (isSettledRun(run)) {
 					return { content: [{ type: "text", text: `Subagent ${id} is already ${run.status}.` }], details: run };
 				}
 
@@ -5589,14 +5553,14 @@ const installWidget = (): void => {
 				run.interruptRequestedAt = Date.now();
 				await persist();
 
-				const rpcHandle = rpcHandles.get(run.id);
+				const rpcHandle = workerOwner.getHandle(run.id);
 				if (rpcHandle) {
 					await rpcHandle.interrupt();
 					const deadline = Date.now() + interruptConfirmMs;
 					const interruptConfirmed = (): boolean =>
 						(run.interrupts ?? 0) > baseline.interrupts || (run.interruptedAt ?? 0) > baseline.at;
 					while (Date.now() < deadline) {
-						if (interruptConfirmed() || (isTerminal(run.status) && !holdsChild(run.status))) break;
+						if (interruptConfirmed() || isSettledRun(run)) break;
 						if (signal?.aborted) break;
 						await abortableDelay(Math.min(INTERRUPT_POLL_MS, Math.max(10, deadline - Date.now())), signal);
 					}
@@ -5647,7 +5611,7 @@ const installWidget = (): void => {
 							(plans.has(id) ? ". That is a plan id: resume an individual step run id instead." : ""),
 					);
 				}
-				if (holdsChild(previous.status)) {
+				if (workerOwner.holdsWorker(previous)) {
 					if (params.mode === "follow_up") {
 						const sent = await followUpRun(previous.id, message);
 						if (!sent) {
@@ -5700,10 +5664,7 @@ const installWidget = (): void => {
 				// of the same transcript from both passing the guard above. Two pi
 				// processes appending to one JSONL produce interleaved branches and
 				// scrambled usage baselines, so refuse while one is still in flight.
-				const concurrent = [...runs.values()].find(
-					(candidate) =>
-						candidate.id !== previous.id && holdsChild(candidate.status) && candidate.sessionFile === sessionFile,
-				);
+				const concurrent = workerOwner.findTranscriptUser(sessionFile, previous.id);
 				if (concurrent) {
 					throw new Error(
 						`Run ${concurrent.id} is already using this session file (${concurrent.status}). ` +
@@ -5716,13 +5677,12 @@ const installWidget = (): void => {
 				// second resume fired without awaiting this one would pass the same scan.
 				// Claim the transcript synchronously — no await between the check and the
 				// add — and release it once the run is registered, where the scan sees it.
-				if (reservedResumes.has(sessionFile)) {
+				if (!workerOwner.claimTranscript(sessionFile)) {
 					throw new Error(
 						`Another resume of session file ${sessionFile} is already starting. ` +
 							`Wait for it to launch, then resume it instead of ${previous.id}.`,
 					);
 				}
-				reservedResumes.add(sessionFile);
 				try {
 					const id = randomUUID();
 					const runDir = path.join(persistence.sessionRunsDir, id);
@@ -5836,7 +5796,7 @@ const installWidget = (): void => {
 				} finally {
 					// `startRun` has registered the run, so the ordinary scan sees it now;
 					// the claim has done its job either way.
-					reservedResumes.delete(sessionFile);
+					workerOwner.releaseTranscript(sessionFile);
 				}
 			},
 			renderCall(args, theme) {
@@ -5914,7 +5874,7 @@ const installWidget = (): void => {
 				for (const run of targets) {
 					// holdsChild, not !isTerminal: cleaning up must never kill an
 					// interrupted run's child, which still holds the resumable session.
-					if (holdsChild(run.status)) {
+					if (workerOwner.holdsWorker(run)) {
 						skipped++;
 						continue;
 					}
@@ -5927,7 +5887,7 @@ const installWidget = (): void => {
 					// may still be running. pi holds the descriptor open, so the child
 					// would keep writing to an unlinked inode and lose every entry
 					// silently. Leave the dir alone and say so.
-					if (deleteFiles && run.runDir && runDirOwnsLiveTranscript(run, targets)) {
+					if (deleteFiles && run.runDir && workerOwner.runDirOwnsLiveTranscript(run, targets)) {
 						retained.push(run.id);
 						skipped++;
 						continue;
@@ -5943,7 +5903,7 @@ const installWidget = (): void => {
 						await rm(run.runDir, { recursive: true, force: true }).catch(() => undefined);
 						deleted++;
 						if (runs.get(run.id) === run) {
-							runs.delete(run.id);
+							registry.delete(run.id);
 						} else {
 							const origin = runOrigin.get(run);
 							if (origin) foreignRemovedIds.get(origin)?.add(run.id);

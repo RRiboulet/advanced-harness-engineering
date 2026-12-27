@@ -77,6 +77,64 @@ test("a cancel that lands before or during child exit is not overwritten by fail
 	});
 });
 
+test("a cancel during failure usage capture is not overwritten by stale failure settlement", async () => {
+	let liveRuns: Map<string, RunRecord> | undefined;
+	let captureStarted!: () => void;
+	const firstCaptureStarted = new Promise<void>((resolve) => {
+		captureStarted = resolve;
+	});
+	let releaseCapture!: () => void;
+	const captureGate = new Promise<void>((resolve) => {
+		releaseCapture = resolve;
+	});
+	let captureCount = 0;
+
+	await withHarness(
+		{
+			extensionDeps: {
+				captureRunUsage: async () => {
+					captureCount += 1;
+					if (captureCount === 1) {
+						captureStarted();
+						await captureGate;
+					}
+				},
+				onTestHooks: (hooks) => {
+					liveRuns = hooks.runs;
+				},
+			},
+		},
+		async (h) => {
+			const run = (await h.call("subagent", { task: "cancelled during failure capture" })).details as unknown as RunRecord;
+			const child = await h.waitForChild(run.id);
+			child.exitWith(1);
+
+			await firstCaptureStarted;
+			assert.equal(captureCount, 1, "the unexpected exit starts the first usage capture");
+
+			// Cancel while markRunFailed is blocked in its usage capture.
+			await h.call("subagent_cancel", { id: run.id });
+			assert.equal(captureCount, 2, "cancellation performs its own usage capture");
+			const cancelled = liveRuns?.get(run.id);
+			assert.ok(cancelled);
+			const cancelledFinishedAt = cancelled.finishedAt;
+			assert.equal(cancelled.status, "cancelled");
+			assert.equal(cancelled.error, undefined);
+
+			releaseCapture();
+			// Drain the microtask chain (gate -> captureRunUsage -> markRunFailed): the
+			// stale continuation mutates synchronously before its first await.
+			await new Promise<void>((resolve) => setImmediate(resolve));
+
+			assert.equal(cancelled.status, "cancelled", "a stale failure transition must not change status");
+			assert.equal(cancelled.error, undefined, "a stale failure must not overwrite the cancellation error");
+			assert.equal(cancelled.finishedAt, cancelledFinishedAt, "a stale failure must not rewrite finishedAt");
+			assert.equal(cancelled.failure, undefined, "a stale failure must not attach failure metadata");
+			assert.equal(cancelled.report, undefined, "a stale failure must not publish a failure report");
+		},
+	);
+});
+
 test("an interrupted run fails when its RPC child exits unexpectedly", async () => {
 	await withHarness(undefined, async (h) => {
 		const run = (await h.call("subagent", { task: "interrupted then dies" })).details as unknown as RunRecord;
