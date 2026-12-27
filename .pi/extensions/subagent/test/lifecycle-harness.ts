@@ -63,6 +63,8 @@ export interface Harness {
 	statuses: Map<string, string>;
 	/** Every ctx.ui.setStatus call, in order. */
 	statusCalls: { key: string; text: string | undefined }[];
+	/** Registered commands. */
+	commands: Map<string, { description?: string; handler: (args: string, ctx: unknown) => Promise<void> | void }>;
 	/** Registered keyboard shortcuts. */
 	shortcuts: Map<string, { description?: string; handler: (ctx: unknown) => Promise<void> | void }>;
 	/** Invoke a registered shortcut with the harness ctx. */
@@ -161,7 +163,7 @@ function extractRunIdFromArgs(args: string[]): string | undefined {
 
 export async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
 	const tools = new Map<string, Record<string, unknown>>();
-	const commands = new Map<string, unknown>();
+	const commands = new Map<string, { description?: string; handler: (args: string, ctx: unknown) => Promise<void> | void }>();
 	const shortcuts = new Map<string, { description?: string; handler: (ctx: unknown) => Promise<void> | void }>();
 	const handlers = new Map<string, ((...args: unknown[]) => unknown)[]>();
 	const execCalls: { command: string; args: string[]; options?: Record<string, unknown> }[] = [];
@@ -240,7 +242,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 
 	const pi = {
 		registerFlag: () => undefined,
-		registerCommand: (name: string, definition: unknown) => {
+		registerCommand: (name: string, definition: { description?: string; handler: (args: string, ctx: unknown) => Promise<void> | void }) => {
 			commands.set(name, definition);
 		},
 		registerShortcut: (
@@ -500,6 +502,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		confirmCalls,
 		statuses,
 		statusCalls,
+		commands,
 		shortcuts,
 		triggerShortcut: async (key: string) => {
 			const def = shortcuts.get(key);

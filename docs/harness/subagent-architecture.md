@@ -60,11 +60,14 @@ Special rules:
   (`../orchestrator/events.ts`, plus the existing pure
   `../orchestrator/skipped-tests.ts` helper) are not subagent-internal edges.
 
-Current baseline exceptions: **zero after SUB-11** (held through SUB-12). SUB-09 moved every
+Current baseline exceptions: **zero after SUB-11** (held through SUB-13). SUB-09 moved every
 run-status transition into the lifecycle owner (`lifecycle.ts`), and SUB-11
 moved the last two direct plan-step-status writes out of `index.ts` into
-`plan.ts` (`cancelPreparedPlanStep` and `abandonQueuedPlanStep`). The baseline
-file is now empty; any new violation fails.
+`plan.ts` (`cancelPreparedPlanStep` and `abandonQueuedPlanStep`). SUB-13 moved
+the tool, management-tool, command and shortcut handlers into `adapters/*`
+behind narrow runtime-operation contracts; the new edges stay within the
+allowed adapters layer and add no violations. The baseline file is now empty;
+any new violation fails.
 
 SUB-03 removed the earlier `cards.ts -> index.ts` type-only cycle/entry import
 and the `attach-cli.ts`/`inspector.ts -> rpc-supervisor.ts` type-only
@@ -192,6 +195,19 @@ owners below.
   delta and consumed-grant records); `index.ts` owns parent registration and the
   shared attach-flag/selection entry. Child selection happens when the factory
   runs, preserving environment-read timing.
+- **Tool and command adapters** — `adapters/tool-runtime.ts` owns the narrow
+  `SubagentToolRuntime` contract and its outcome shapes. The tool definitions
+  live in `adapters/subagent-tool.ts`, `adapters/wait-tool.ts`,
+  `adapters/status-tool.ts`, `adapters/cancel-tool.ts`,
+  `adapters/interrupt-tool.ts`, `adapters/resume-tool.ts` and
+  `adapters/clean-tool.ts`, composed by `adapters/management-tools.ts`; they
+  validate/translate parameters and render read-only views or outcomes, and
+  never schedule, persist, mutate run/plan status or install TUI components.
+  `adapters/command-runtime.ts` owns the narrower `SubagentCommandRuntime`
+  contract used by `adapters/commands.ts` for `/subagent-inspect` and `alt+s`.
+  `index.ts` implements both runtime objects over the existing owners and
+  registers the resulting definitions; the registered tool names, descriptions,
+  schemas, management exposure, commands and shortcuts remain unchanged.
 
 ## Mutable collection ownership
 
@@ -241,6 +257,13 @@ collections not yet handed to a named owner below:
   dir, legacy/canonical index paths, the one-shot reload latch and GC of
   expired session directories. Transcript occupancy and resume claims are
   owned by `worker-owner.ts`.
+- **Tool/command adapters** (`adapters/*`): no mutable runtime collections or
+  module-level state. They receive read-only snapshots/outcome records and call
+  injected runtime operations; runtime objects implemented in `index.ts` keep
+  the existing ownership of `runs`, `plans`, persistence, scheduling, waiters,
+  notifications, worker handles and widget/inspector state. Command/shortcut
+  selection uses a read-only copy of run records and routes the action through
+  `openInspector`.
 - **RPC worker ownership** (`rpc/worker-coordinator.ts` composition): each
   worker instance owns its state through narrow owners rather than a shared
   bag: `rpc/process-lifetime.ts` owns the child handle, owned-process tracker

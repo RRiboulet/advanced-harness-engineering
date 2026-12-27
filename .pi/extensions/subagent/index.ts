@@ -218,7 +218,6 @@ import {
 	openSubagentInspector,
 	type InspectorScrollState,
 } from "./inspector.ts";
-import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	buildChildRpcPiArgs,
 	countSessionLines,
@@ -271,16 +270,13 @@ import {
 	truncateHead,
 	type ExtensionAPI,
 	type ExtensionContext,
-	type ToolDefinition,
 	type ToolExposure,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
 import {
 	advanceStatusState,
 	classifyStatus,
 	createStatusState,
-	formatElapsedDuration,
 	observeStatus,
 	showsPane,
 	statusDetail,
@@ -291,15 +287,17 @@ import {
 	type SubagentStatusState,
 } from "./status.ts";
 import { createStatusWidget, type PlanHeaderSummary, type StatusRow } from "./widget.ts";
-import { renderLifecycleCall, renderLifecycleResult } from "./cards.ts";
+import { createSubagentCommandAdapters } from "./adapters/commands.ts";
+import type { SubagentCommandRuntime } from "./adapters/command-runtime.ts";
+import { createManagementToolDefinitions } from "./adapters/management-tools.ts";
+import { createSubagentTool } from "./adapters/subagent-tool.ts";
+import type { SubagentToolRuntime } from "./adapters/tool-runtime.ts";
 import { registerChildExtension } from "./bootstrap/child.ts";
 import {
 	REPORT_SUMMARY_DIGEST_CHARS,
 	formatActivity,
 	formatDuration,
 	listRow,
-	planListRow,
-	planSummary,
 	runSummary,
 	truncateToolText,
 } from "./presentation/run-view.ts";
@@ -317,7 +315,6 @@ import {
 	type ReportHead,
 	type RunReport,
 } from "./report.ts";
-import { MAX_RECENT_SETTLED, renderRunList, type ListRow } from "./listview.ts";
 import {
 	buildPlan,
 	cancelPlan,
@@ -404,7 +401,6 @@ import {
 	type WorkerLaunchRecord,
 } from "./worker-authorization.ts";
 import {
-	ALL_CAPABILITIES,
 	CONTEXT_DELTA_KINDS,
 	LOOP_BLOCKS_PER_TURN,
 	REJECTION_LOG_ENTRY_TYPE,
@@ -503,9 +499,6 @@ const DEFAULT_WAIT_TIMEOUT_MS = 600_000;
 const WIDGET_KEY = "subagent-status";
 /** Poll cadence while waiting for a child to confirm an interrupt. */
 const INTERRUPT_POLL_MS = 100;
-const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-/** Selectable handoff modes for the `subagent` tool; `resume` is not selectable. */
-const HANDOFF_MODES = ["standalone", "lineage", "fork"] as const;
 const EXTENSION_PATH = fileURLToPath(import.meta.url);
 const PARENT_TAKEOVER_OPTIONS = ["Allow parent takeover", "Deny"] as const;
 
@@ -1734,77 +1727,15 @@ function registerParentExtension(
 		},
 	};
 
-	pi.registerCommand("subagent-inspect", {
-		description: "Open the live in-process inspector overlay for a subagent run",
-		handler: async (args, ctx) => {
-			if (ctx.mode !== "tui" || !ctx.hasUI) {
-				ctx.ui.notify("subagent-inspect requires interactive TUI mode.", "error");
-				return;
-			}
-			const query = (args ?? "").trim();
-			const allRuns = [...runs.values()].sort((a, b) => b.createdAt - a.createdAt);
-			if (allRuns.length === 0) {
-				ctx.ui.notify("No subagent runs found.", "info");
-				return;
-			}
-			let targetId: string | undefined;
-			if (query) {
-				const q = query.toLowerCase();
-				const exact = allRuns.find((r) => r.id.toLowerCase() === q);
-				if (exact) {
-					targetId = exact.id;
-				} else {
-					const prefixMatches = allRuns.filter((r) => r.id.toLowerCase().startsWith(q));
-					if (prefixMatches.length === 1) {
-						targetId = prefixMatches[0]!.id;
-					} else if (prefixMatches.length > 1) {
-						ctx.ui.notify(`Ambiguous run id prefix '${query}'.`, "warning");
-						return;
-					} else {
-						ctx.ui.notify(`Subagent run '${query}' not found.`, "warning");
-						return;
-					}
-				}
-			} else if (allRuns.length === 1) {
-				targetId = allRuns[0]!.id;
-			} else {
-				const liveRuns = allRuns.filter((r) => holdsChild(r.status));
-				const recentSettledRuns = allRuns
-					.filter((r) => !holdsChild(r.status))
-					.sort((a, b) => (b.finishedAt ?? b.createdAt) - (a.finishedAt ?? a.createdAt))
-					.slice(0, MAX_RECENT_SETTLED);
-				const pickerRuns = [...liveRuns, ...recentSettledRuns];
-				const labels = pickerRuns.map(
-					(r) => `${r.id.slice(0, 8)} [${r.status}] ${r.role ?? "worker"} — ${r.task.replace(/\s+/g, " ").trim().slice(0, 60)}`,
-				);
-				const chosen = await ctx.ui.select("Inspect subagent run", labels);
-				if (!chosen) return;
-				const idx = labels.indexOf(chosen);
-				if (idx >= 0) targetId = pickerRuns[idx]!.id;
-			}
-			if (targetId) {
-				await openInspectorForRun(targetId);
-			}
-		},
-	});
-
-	pi.registerShortcut?.("alt+s", {
-		description: "Open the subagent inspector on the highest-priority run",
-		handler: async (ctx) => {
-			if (ctx.mode !== "tui" || !ctx.hasUI || shuttingDown) return;
-			const target = highestPriorityRun(Date.now());
-			if (!target) {
-				ctx.ui.notify("No subagent runs found.", "info");
-				return;
-			}
-			void openInspectorForRun(target.id).catch((error) => {
-				ctx.ui.notify(
-					`Could not open inspector: ${error instanceof Error ? error.message : String(error)}`,
-					"error",
-				);
-			});
-		},
-	});
+	const commandRuntime: SubagentCommandRuntime = {
+		runs: () => [...runs.values()],
+		openInspector: (runId) => openInspectorForRun(runId),
+		highestPriorityRun: () => highestPriorityRun(Date.now()),
+		isShuttingDown: () => shuttingDown,
+	};
+	const commandAdapters = createSubagentCommandAdapters(commandRuntime);
+	pi.registerCommand(commandAdapters.command.name, commandAdapters.command.definition);
+	pi.registerShortcut?.(commandAdapters.shortcut.key, commandAdapters.shortcut.definition);
 	/**
 	 * Dependency plans, persisted BESIDE the runs they reference.
 	 *
@@ -4156,65 +4087,9 @@ const installWidget = (): void => {
 		ensureSessionPaths,
 	});
 
-	/**
-	 * Per-step shape shared by the fan-out surface.
-	 *
-	 * `tasks` is the ONE plan shape: an item with no `dependsOn` is a fan-out
-	 * step with no edges, so a plain fan-out and a dependency graph take the same
-	 * validation path and produce the same plan record. The top-level `task`
-	 * parameter is retained as sugar for a one-step plan because it is the
-	 * standalone contract existing callers already use; the two are mutually
-	 * exclusive.
-	 */
-	const stepParameters = Type.Object({
-		id: Type.Optional(Type.String()),
-		task: Type.String(),
-		cwd: Type.Optional(Type.String()),
-		provider: Type.Optional(Type.String()),
-		model: Type.Optional(Type.String()),
-		thinking: Type.Optional(StringEnum(THINKING_LEVELS)),
-		handoff: Type.Optional(StringEnum(HANDOFF_MODES)),
-		role: Type.Optional(Type.String()),
-		tools: Type.Optional(Type.Array(Type.String())),
-		skills: Type.Optional(Type.Array(Type.String())),
-		capabilities: Type.Optional(Type.Array(StringEnum(ALL_CAPABILITIES))),
-		maxTurns: Type.Optional(Type.Integer({ minimum: 1 })),
-		dependsOn: Type.Optional(Type.Array(Type.String())),
-		retries: Type.Optional(Type.Integer({ minimum: 0 })),
-	});
-
-	pi.registerTool({
-		name: "subagent",
-		label: "Subagent",
-		description: SUBAGENT_DESCRIPTION,
-		promptSnippet: "Start delegated, non-blocking, RPC-supervised Pi subagents (one or a dependency plan)",
-		promptGuidelines: [
-			"Wait once via subagent_wait({ id | ids | plan }); interrupt keeps slot, cancel stops.",
-		],
-		parameters: Type.Object({
-			// The standalone contract. Kept optional because a fan-out request
-			// supplies `tasks` instead; exactly one of the two is accepted.
-			task: Type.Optional(Type.String()),
-			cwd: Type.Optional(Type.String()),
-			provider: Type.Optional(Type.String()),
-			model: Type.Optional(Type.String()),
-			thinking: Type.Optional(StringEnum(THINKING_LEVELS)),
-			handoff: Type.Optional(StringEnum(HANDOFF_MODES)),
-			role: Type.Optional(Type.String()),
-			tools: Type.Optional(Type.Array(Type.String())),
-			skills: Type.Optional(Type.Array(Type.String())),
-			capabilities: Type.Optional(Type.Array(StringEnum(ALL_CAPABILITIES))),
-			maxTurns: Type.Optional(Type.Integer({ minimum: 1 })),
-			retries: Type.Optional(Type.Integer({ minimum: 0 })),
-			tasks: Type.Optional(Type.Array(stepParameters)),
-			failurePolicy: Type.Optional(StringEnum(["stop", "continue"] as const)),
-			retryLimit: Type.Optional(Type.Integer({ minimum: 0 })),
-		}),
-
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			if (signal?.aborted) throw new Error("Subagent aborted.");
+	const toolRuntime: SubagentToolRuntime = {
+		async launch(params, ctx) {
 			await ensureSessionPaths(ctx);
-
 			if (params.tasks !== undefined) {
 				if (params.task !== undefined) throw new Error("Pass either `task` (one run) or `tasks` (a fan-out/plan), not both.");
 
@@ -4248,7 +4123,7 @@ const installWidget = (): void => {
 					);
 					specs.push({
 						id: item.id,
-						task: item.task,
+						task: item.task as string,
 						cwd,
 						provider: selectedModel.provider,
 						model: selectedModel.model,
@@ -4280,31 +4155,12 @@ const installWidget = (): void => {
 				await planExecution.launchReadySteps(plan);
 				await persist();
 
-				const lines = [
-					`Plan ${plan.id} started: ${plan.steps.length} step(s), policy ${plan.policy}` +
-						`${plan.steps.some((step) => step.retries > 0) ? `, retry cap ${Math.max(...plan.steps.map((step) => step.retries))}` : ""}.`,
-				];
-				for (const [index, step] of plan.steps.entries()) {
-					const runId = step.runIds.at(-1);
-					const state =
-						step.status === "pending"
-							? `pending (waits for ${step.dependsOn.join(", ")})`
-							: `${step.status}${step.attempts > 1 ? ` attempt ${step.attempts}/${step.retries + 1}` : ""}`;
-					lines.push(`  ${index + 1}. ${step.id}  ${runId ?? "—"}  ${state}`);
-				}
 				const ordered = plan.steps
 					.map((step) => step.runIds.at(-1))
 					.filter((id): id is string => Boolean(id))
 					.map((id) => runs.get(id))
 					.filter((run): run is RunRecord => Boolean(run));
-				// The plan id, not the first wave's run ids: a dependency plan's later
-				// steps have no run yet, so no list of ids can cover the whole thing
-				// (finding 3 from ticket 05).
-				lines.push(
-					`Wait: call subagent_wait({ plan: "${plan.id}" }) once — it returns when every step is over, with each step's status and run id.`,
-				);
-				lines.push(`Inspect or cancel the whole plan with subagent_status({ id }) and subagent_cancel({ id }) on the plan id.`);
-				return { content: [{ type: "text", text: lines.join("\n") }], details: { plan, runs: ordered } };
+				return { kind: "plan", plan, runs: ordered };
 			}
 
 			const run = await launchSingleRun(ctx, {
@@ -4321,895 +4177,537 @@ const installWidget = (): void => {
 				maxTurns: params.maxTurns,
 				retries: params.retries,
 			});
-			const id = run.id;
-
-			const queued = run.status === "queued";
-			const text = [
-				queued
-					? `Subagent ${id} queued (${activeCount()}/${maxConcurrent} active; an interrupted run counts as active until it is cancelled).`
-					: `Subagent ${id} started.`,
-				`Model: ${run.provider}/${run.model} (${run.thinking})`,
-				`Attach: ${run.attachCommand}`,
-				`Wait: call subagent_wait({ id: "${id}" }) once to collect the result`,
-			].join("\n");
-			return { content: [{ type: "text", text }], details: run };
+			return { kind: "run", run, activeCount: activeCount(), maxConcurrent };
 		},
 
-		/**
-		 * Add the "the other subagent tools are hidden" note only when they are.
-		 *
-		 * It is 360 bytes of system prompt per request, and it is a lie in a session
-		 * that never enabled codemode or tool_search — where those tools are declared
-		 * like any other. pi calls this whenever the active tool set changes, so it
-		 * also keeps itself correct if `/tools` turns discovery on mid-session.
-		 */
-		prepareLoadout(loadout) {
-			if (loadout.getExposure("subagent_status") !== "codemode") return undefined;
-			const tool = loadout.declared.find((entry) => entry.name === "subagent");
-			const description = tool?.description ?? SUBAGENT_DESCRIPTION;
+		async wait(params, ctx, signal) {
+			await ensureSessionPaths(ctx);
+			const given = [params.id, params.plan, params.ids].filter((value) => value !== undefined).length;
+			if (given > 1) {
+				throw new Error("subagent_wait takes either id or ids, not both — or plan on its own.");
+			}
+			const timeoutMs = resolveWaitTimeout(params.timeoutMs);
+			const nextTimeoutMs = timeoutMs < 1_800_000 ? 1_800_000 : Math.min(timeoutMs * 2, 2_147_483_647);
+			const planRefFromId =
+				params.id !== undefined &&
+				params.plan === undefined &&
+				/\s/.test(params.id.trim()) &&
+				(/\bPlan\s+[^\s:]+\s+started\b/.test(params.id) ||
+					/subagent_wait\(\{\s*plan:\s*["'][^"'\s]+["']/.test(params.id))
+					? resolveSubagentWaitRef(params.id, "plan")
+					: undefined;
+			const barePlanIdFromId = (() => {
+				if (params.id === undefined || params.plan !== undefined || planRefFromId !== undefined) return undefined;
+				const resolved = resolveSubagentWaitRef(params.id, "run");
+				return !runs.has(resolved) && plans.has(resolved) ? resolved : undefined;
+			})();
+			const effectivePlanRaw = params.plan ?? planRefFromId ?? barePlanIdFromId;
+			if (effectivePlanRaw !== undefined) {
+				const id = resolveSubagentWaitRef(effectivePlanRaw, "plan");
+				const plan = plans.get(id);
+				if (!plan) throw new Error(`Unknown subagent plan: ${id}`);
+				const { timedOut, ended } = await waiters.waitForPlanSettled(plan, timeoutMs, signal);
+				let consumedAny = false;
+				for (const run of runs.values()) {
+					if (run.planId === plan.id && notifications.consumeSettledRun(run)) consumedAny = true;
+				}
+				if (consumedAny) {
+					await persist();
+					refreshStatusWidget();
+				}
+				syncPlanUsageFromRuns(plan);
+				const planRuns = collectPlanRuns(plan);
+				const runsById = new Map(runs);
+				return {
+					kind: "plan",
+					resolvedId: id,
+					plan,
+					runs: planRuns,
+					runsById,
+					timedOut,
+					ended,
+					timeoutMs,
+					nextTimeoutMs,
+				};
+			}
+			if (params.id !== undefined) {
+				const id = resolveSubagentWaitRef(params.id, "run");
+				const run = runs.get(id);
+				if (!run) throw new Error(`Unknown subagent run: ${id}`);
+				const { timedOut, ended } = await waiters.waitForRunsSettled([run], timeoutMs, signal);
+				if (notifications.consumeSettledRun(run)) {
+					await persist();
+					refreshStatusWidget();
+				}
+				return { kind: "run", resolvedId: id, run, timedOut, ended, timeoutMs, nextTimeoutMs };
+			}
+			if (params.ids !== undefined) {
+				const ids = params.ids.map((value) => resolveSubagentWaitRef(value, "run"));
+				if (ids.length === 0) throw new Error("subagent_wait needs at least one id in ids.");
+				const targets: RunRecord[] = [];
+				for (const id of ids) {
+					const run = runs.get(id);
+					if (!run) {
+						throw new Error(
+							`Unknown subagent run: ${id}` +
+								(plans.has(id) ? ". That is a plan id: pass it as plan to wait for the whole plan." : ""),
+						);
+					}
+					targets.push(run);
+				}
+				const { timedOut, ended } = await waiters.waitForRunsSettled(targets, timeoutMs, signal);
+				let consumedAny = false;
+				for (const run of targets) {
+					if (notifications.consumeSettledRun(run)) consumedAny = true;
+				}
+				if (consumedAny) {
+					await persist();
+					refreshStatusWidget();
+				}
+				const pendingRuns = targets.filter((run) => !lifecycle.isWaitComplete(run));
+				return { kind: "runs", runs: targets, pendingRuns, timedOut, ended, timeoutMs, nextTimeoutMs };
+			}
+			throw new Error("subagent_wait needs an id or a list of ids, or plan.");
+		},
+
+		async inspectStatus(rawId, ctx) {
+			await ensureSessionPaths(ctx);
+			const run = runs.get(resolveSubagentWaitRef(rawId, "run"));
+			if (run) {
+				if (notifications.consumeSettledRun(run)) {
+					await persist();
+					refreshStatusWidget();
+				}
+				return { kind: "run", run };
+			}
+			const plan = plans.get(resolveSubagentWaitRef(rawId, "plan"));
+			if (plan) {
+				let consumedAny = false;
+				for (const step of plan.steps) {
+					const runId = step.runIds.at(-1);
+					const stepRun = runId ? runs.get(runId) : undefined;
+					if (stepRun && notifications.consumeSettledRun(stepRun)) consumedAny = true;
+				}
+				if (consumedAny) {
+					await persist();
+					refreshStatusWidget();
+				}
+				syncPlanUsageFromRuns(plan);
+				return { kind: "plan", plan, runs: collectPlanRuns(plan), runsById: new Map(runs) };
+			}
+			throw new Error(`Unknown subagent run or plan: ${rawId}`);
+		},
+
+		async listStatus(ctx) {
+			await ensureSessionPaths(ctx);
+			const runsArray = [...runs.values()].sort((a, b) => a.createdAt - b.createdAt);
+			const plansArray = [...plans.values()].sort((a, b) => a.createdAt - b.createdAt);
+			if (runsArray.length === 0 && plansArray.length === 0) {
+				return { kind: "empty" };
+			}
+			for (const plan of plansArray) syncPlanUsageFromRuns(plan);
+			return { kind: "list", runs: runsArray, plans: plansArray, runsById: new Map(runs) };
+		},
+
+		async cancel(rawId, ctx) {
+			await ensureSessionPaths(ctx);
+			const planId = resolveSubagentWaitRef(rawId, "plan");
+			const plan = plans.get(planId);
+			if (plan) {
+				const cancelled = cancelPlan(plan, "Cancelled: the plan was cancelled by subagent_cancel.");
+				if (!cancelled.changed) {
+					return {
+						kind: "plan",
+						resolvedId: planId,
+						plan,
+						runs: collectPlanRuns(plan),
+						changed: false,
+						liveNotes: [],
+						dropped: [],
+						kept: [],
+					};
+				}
+				const dropped = cancelled.cancelled.filter((stepId) => !cancelled.live.includes(stepId));
+				const kept = plan.steps.filter((step) => step.status === "completed" || step.status === "failed").map((step) => step.id);
+				const cancelledRuns: RunRecord[] = [];
+				const liveNotes: string[] = [];
+				for (const stepId of cancelled.live) {
+					const runId = plan.steps.find((step) => step.id === stepId)?.runIds.at(-1);
+					const run = runId ? runs.get(runId) : undefined;
+					liveNotes.push(`${stepId} (${runId ?? "no run"})`);
+					if (run && (await cancelRunRecord(run, `Cancelled: plan ${plan.id} was cancelled.`))) cancelledRuns.push(run);
+				}
+				await persist();
+				notifications.publishPlanSettled(plan);
+				for (const run of cancelledRuns) waiters.notifyRunWaiters(run);
+				waiters.notifyPlanWaiters(plan);
+				refreshStatusWidget();
+				void drainQueue();
+				return {
+					kind: "plan",
+					resolvedId: planId,
+					plan,
+					runs: collectPlanRuns(plan),
+					changed: true,
+					liveNotes,
+					dropped,
+					kept,
+				};
+			}
+
+			const id = resolveSubagentWaitRef(rawId, "run");
+			const run = runs.get(id);
+			if (!run) throw new Error(`Unknown subagent run: ${id}`);
+			if (isSettledRun(run)) {
+				return { kind: "run", id, run, already: true };
+			}
+			await cancelRunRecord(run);
+			await persist();
+			waiters.notifyRunWaiters(run);
+			const advance = await planExecution.advanceForRun(run);
+			refreshStatusWidget();
+			void drainQueue();
+			const parentPlan = run.planId ? plans.get(run.planId) : undefined;
 			return {
-				descriptions: {
-					subagent: `${description} The other subagent tools (subagent_wait, subagent_status, subagent_cancel, subagent_interrupt, subagent_resume, subagent_clean) are not declared while \`codemode\` or \`tool_search\` is active: reach them with tool_search, or tools.<name>(...) in a codemode script.`,
-				},
+				kind: "run",
+				id,
+				run,
+				already: false,
+				...(parentPlan ? { parentPlan } : {}),
+				...(advance ? { advance: { changed: advance.changed, cancelled: advance.cancelled } } : {}),
 			};
 		},
 
-		renderCall(args, theme) {
-			return renderLifecycleCall("subagent", args as Record<string, unknown>, theme);
+		async interrupt(rawId, ctx, signal) {
+			await ensureSessionPaths(ctx);
+			const id = resolveSubagentWaitRef(rawId, "run");
+			const run = runs.get(id);
+			if (!run) throw new Error(`Unknown subagent run: ${id}`);
+			if (run.status === "queued") {
+				throw new Error(
+					`Subagent ${id} has not started yet, so there is no turn to interrupt. ` +
+						`Use subagent_cancel to drop it from the queue.`,
+				);
+			}
+			if (isSettledRun(run)) {
+				return { kind: "already", id, run };
+			}
+
+			const baseline = { interrupts: run.interrupts ?? 0, at: run.interruptedAt ?? 0 };
+			run.interruptRequestedAt = Date.now();
+			await persist();
+
+			const rpcHandle = workerOwner.getHandle(run.id);
+			if (rpcHandle) {
+				await rpcHandle.interrupt();
+				const deadline = Date.now() + interruptConfirmMs;
+				const interruptConfirmed = (): boolean =>
+					(run.interrupts ?? 0) > baseline.interrupts || (run.interruptedAt ?? 0) > baseline.at;
+				while (Date.now() < deadline) {
+					if (interruptConfirmed() || isSettledRun(run)) break;
+					if (signal?.aborted) break;
+					await abortableDelay(Math.min(INTERRUPT_POLL_MS, Math.max(10, deadline - Date.now())), signal);
+				}
+				return {
+					kind: "requested",
+					id,
+					run,
+					confirmed: run.status === "interrupted" && interruptConfirmed(),
+				};
+			}
+			return { kind: "no-rpc", id, run };
 		},
 
-		renderResult(result, options, theme) {
-			return renderLifecycleResult(result, options, theme);
+		async resume(params, ctx) {
+			await ensureSessionPaths(ctx);
+			const message = params.message.trim();
+			if (!message) throw new Error("Resume message must not be empty.");
+			const id = resolveSubagentWaitRef(params.id, "run");
+			const previous = runs.get(id);
+			if (!previous) {
+				throw new Error(
+					`Unknown subagent run: ${id}` +
+						(plans.has(id) ? ". That is a plan id: resume an individual step run id instead." : ""),
+				);
+			}
+			if (workerOwner.holdsWorker(previous)) {
+				if (params.mode === "follow_up") {
+					const sent = await followUpRun(previous.id, message);
+					if (!sent) {
+						throw new Error(`Subagent ${previous.id} (${previous.status}) does not have an active RPC worker.`);
+					}
+					return { kind: "live_follow_up", run: previous };
+				}
+				if (params.mode === "steer") {
+					const sent = await steerRun(previous.id, message);
+					if (!sent) {
+						throw new Error(`Subagent ${previous.id} (${previous.status}) does not have an active RPC worker.`);
+					}
+					return { kind: "live_steer", run: previous };
+				}
+				return { kind: "live_refusal", run: previous };
+			}
+
+			// The transcript outlives the tmux session, so the conversation is
+			// still there. If it is not, fail loudly instead of letting pi
+			// silently open an empty session.
+			const sessionFile = requireExistingSession(previous.sessionFile, previous.id);
+
+			// A finished run stays terminal forever, so nothing stops two resumes
+			// of the same transcript from both passing the guard above. Two pi
+			// processes appending to one JSONL produce interleaved branches and
+			// scrambled usage baselines, so refuse while one is still in flight.
+			const concurrent = workerOwner.findTranscriptUser(sessionFile, previous.id);
+			if (concurrent) {
+				throw new Error(
+					`Run ${concurrent.id} is already using this session file (${concurrent.status}). ` +
+						`Wait for it to finish, or resume it instead of ${previous.id}.`,
+				);
+			}
+
+			// The scan above only sees runs that have ALREADY registered. The work
+			// below (mkdir, countSessionLines) awaits before the new run lands, so a
+			// second resume fired without awaiting this one would pass the same scan.
+			// Claim the transcript synchronously — no await between the check and the
+			// add — and release it once the run is registered, where the scan sees it.
+			if (!workerOwner.claimTranscript(sessionFile)) {
+				throw new Error(
+					`Another resume of session file ${sessionFile} is already starting. ` +
+						`Wait for it to launch, then resume it instead of ${previous.id}.`,
+				);
+			}
+			try {
+				const newId = randomUUID();
+				const runDir = path.join(persistence.sessionRunsDir, newId);
+				const tmuxSession = tmuxSessionName(newId);
+				const parentMode = await refreshParentExecutionMode(ctx);
+				const executionMode =
+					parentMode.modeSource === "explicit"
+						? parentMode.mode
+						: previous.executionMode ?? workerExecutionMode(previous.role);
+				const executionModeSource: AuthorizationContext["modeSource"] =
+					parentMode.modeSource === "explicit"
+						? "explicit"
+						: previous.executionModeSource ??
+							workerDefaultModeSource(previous.role, executionMode);
+				const resumedSelection = resolveWorkerSkills(previous.role, previous.skills, previous.cwd, {
+					registry: deps.skillRegistry,
+					mode: executionMode,
+				});
+				const resumedSkills = resumedSelection.paths;
+				const activeTools = getActiveToolsForWorkerBrief();
+				const previousProfile = resolveRecordedWorkerProfile(previous, ctx.sessionManager.getSessionId());
+				const previousTools = resolveRecordedRunTools(previous, previousProfile.trustedBrief, activeTools);
+				const previousCapabilities = resolveRecordedRunCapabilities(previous, previousProfile.trustedBrief);
+				const tools = capWorkerToolsForRole(
+					resolveWorkerTools(previousTools, {
+						activeTools,
+						cwd: previous.cwd,
+						trusted: previous.trusted,
+					}),
+					previous.role,
+				);
+				const run: RunRecord = {
+					...previous,
+					tools,
+					...(previous.capabilities !== undefined
+						? { capabilities: previousCapabilities as Capability[] }
+						: {}),
+					...(resumedSkills ? { skills: resumedSkills } : { skills: undefined }),
+					eligibleSkills: resumedSelection.eligibleSkillIds,
+					executionMode,
+					executionModeSource,
+					id: newId,
+					// The follow-up becomes this attempt's task; the original stays on the
+					// ancestor record, which `resumeOf` points at. Appending instead
+					// would grow the field without bound across attempts.
+					task: sanitizeRunText(message),
+					tmuxSession,
+					tmuxTarget: `${tmuxSession}:0.0`,
+					attachCommand: "",
+					runDir,
+					resultPath: path.join(runDir, "result.json"),
+					status: "queued",
+					deliveryState: "unconsumed",
+					createdAt: Date.now(),
+					startedAt: undefined,
+					finishedAt: undefined,
+					pane: undefined,
+					output: undefined,
+					// The ancestor's artifact belongs to the ancestor's run dir and
+					// describes the ancestor's answer; inheriting it would report a
+					// previous attempt's report as this one's from the moment it is
+					// queued, and keep it if this attempt is cancelled.
+					report: undefined,
+					error: undefined,
+					usage: undefined,
+					activity: undefined,
+					activitySummary: undefined,
+					// Interrupt history belongs to the run that owns it: a fresh child was
+					// never sent an Escape, and inheriting the counters would make
+					// subagent_status report an interrupt for an attempt that had none.
+					interrupts: undefined,
+					interruptedAt: undefined,
+					interruptRequestedAt: undefined,
+					// A pending question belongs to the attempt that asked it: this attempt
+					// gets a fresh channel, so inheriting one would report a blocked run that
+					// is not blocked and point subagent_answer at a dead request.
+					mode: "resume",
+					workerBrief: undefined,
+					inheritanceJustification: undefined,
+					failure: undefined,
+					recovery: undefined,
+					resumeOf: previous.id,
+					attempt: (previous.attempt ?? 1) + 1,
+					planId: undefined,
+					stepId: undefined,
+					sessionFile,
+				};
+				updateAttachCommand(run);
+
+				await mkdir(runDir, { recursive: true, mode: 0o700 });
+				await mkdir(path.join(runDir, "session"), { recursive: true, mode: 0o700 });
+				await writeRunWorkerBrief(
+					run,
+					ctx,
+					activeTools,
+					deps.capabilityRegistry,
+					preparedWorkerLaunchDecisions,
+				);
+				// Only the child's new turns are charged to this attempt.
+				run.usageFromLine = await countSessionLines(sessionFile);
+
+				await startRun(run);
+				return { kind: "resumed", previous, run, sanitizedMessage: sanitizeRunText(message) };
+			} finally {
+				// `startRun` has registered the run, so the ordinary scan sees it now;
+				// the claim has done its job either way.
+				workerOwner.releaseTranscript(sessionFile);
+			}
 		},
-	});
+
+		async clean(params, ctx) {
+			await ensureSessionPaths(ctx);
+			const deleteFiles = params.delete_files ?? false;
+			const cutoff = Date.now() - (params.older_than_hours ?? 0) * 3_600_000;
+
+			const targets: RunRecord[] = [...runs.values()];
+			const seenIds = new Set<string>(targets.map((r) => r.id));
+			const foreignRemovedIds = new Map<string, Set<string>>();
+			const runOrigin = new Map<RunRecord, string>();
+
+			if (params.all_sessions) {
+				const seenSessions = new Set<string>();
+				for (const rootDir of [RUNS_DIR, LEGACY_RUNS_DIR]) {
+					const root = path.join(getAgentDir(), rootDir);
+					let dirs: Dirent[] = [];
+					try {
+						dirs = await readdir(root, { withFileTypes: true });
+					} catch {
+						dirs = [];
+					}
+					for (const entry of dirs) {
+						if (!entry.isDirectory() || entry.name === persistence.sessionId) continue;
+						if (rootDir === LEGACY_RUNS_DIR && seenSessions.has(entry.name)) continue;
+						const indexPath = path.join(root, entry.name, "runs.json");
+						if (rootDir === RUNS_DIR && existsSync(indexPath)) {
+							seenSessions.add(entry.name);
+						}
+						try {
+							const parsed = JSON.parse(await readFile(indexPath, "utf8")) as unknown;
+							if (!Array.isArray(parsed)) continue;
+							const foreignRuns = parsed.filter(
+								(run): run is RunRecord => Boolean(run && typeof run === "object" && (run as RunRecord).id),
+							);
+							foreignRemovedIds.set(indexPath, new Set());
+							for (const run of foreignRuns) {
+								if (seenIds.has(run.id)) continue;
+								seenIds.add(run.id);
+								targets.push(run);
+								runOrigin.set(run, indexPath);
+							}
+						} catch {
+							// No index for this directory.
+						}
+					}
+				}
+			}
+
+			let killed = 0;
+			let deleted = 0;
+			let skipped = 0;
+			let deletedTranscripts = 0;
+			const retained: string[] = [];
+			for (const run of targets) {
+				// holdsChild, not !isTerminal: cleaning up must never kill an
+				// interrupted run's child, which still holds the resumable session.
+				if (workerOwner.holdsWorker(run)) {
+					skipped++;
+					continue;
+				}
+				if (run.finishedAt && run.finishedAt > cutoff) {
+					skipped++;
+					continue;
+				}
+				// A resumed run keeps its transcript in its ANCESTOR's run dir, so
+				// deleting that dir would pull the file out from under a run that
+				// may still be running. pi holds the descriptor open, so the child
+				// would keep writing to an unlinked inode and lose every entry
+				// silently. Leave the dir alone and say so.
+				if (deleteFiles && run.runDir && workerOwner.runDirOwnsLiveTranscript(run, targets)) {
+					retained.push(run.id);
+					skipped++;
+					continue;
+				}
+				killed++;
+				if (deleteFiles && run.runDir) {
+					// Normally the transcript outlives the run and stays resumable.
+					// Deleting the run dir destroys it, so say so rather than losing
+					// a conversation the user may still want to resume.
+					if (run.sessionFile && existsSync(run.sessionFile) && isSameOrDescendant(run.runDir, run.sessionFile)) {
+						deletedTranscripts++;
+					}
+					await rm(run.runDir, { recursive: true, force: true }).catch(() => undefined);
+					deleted++;
+					if (runs.get(run.id) === run) {
+						registry.delete(run.id);
+					} else {
+						const origin = runOrigin.get(run);
+						if (origin) foreignRemovedIds.get(origin)?.add(run.id);
+					}
+				}
+			}
+			if (deleteFiles) {
+				await persist();
+				for (const [indexPath, removedIds] of foreignRemovedIds) {
+					if (removedIds.size === 0) continue;
+					try {
+						const parsed = JSON.parse(await readFile(indexPath, "utf8")) as unknown;
+						if (!Array.isArray(parsed)) continue;
+						const freshRuns = parsed.filter(
+							(run): run is RunRecord => Boolean(run && typeof run === "object" && (run as RunRecord).id),
+						);
+						const remaining = freshRuns.filter((run) => !removedIds.has(run.id));
+						await persistence.writeIndex(indexPath, remaining);
+					} catch (error) {
+						const code = (error as NodeJS.ErrnoException | undefined)?.code;
+						if (code === "ENOENT") continue;
+						console.error(
+							`[subagent] Failed to persist cleaned runs to ${indexPath}: ${error instanceof Error ? error.message : String(error)}`,
+						);
+					}
+				}
+			}
+			return { deleteFiles, killed, deleted, skipped, deletedTranscripts, retained };
+		},
+	};
+
+	pi.registerTool(createSubagentTool(toolRuntime, SUBAGENT_DESCRIPTION));
 
 	// The management tools, registered by `registerManagementTools` once the
 	// runtime is bound and their exposure is known. `subagent` above is not: it is
 	// the entry point, and it stays declared.
-	const managementToolDefinitions: ToolDefinition[] = [
-		{
-			name: "subagent_wait",
-			label: "Subagent Wait",
-			description:
-				"subagent_wait blocks once for run(s) or a plan to settle (use instead of polling subagent_status). Pass a larger timeoutMs (e.g. 1800000) for long builds or deploys. Returns report-first summary, or state+pane on timeout.",
-			promptSnippet: "Wait once for a subagent run or a whole plan to settle and collect its result",
-			parameters: Type.Object({
-				id: Type.Optional(Type.String({ description: "Run id (or the string returned by subagent())." })),
-				plan: Type.Optional(Type.String({ description: "Plan id (all waves; or the string returned by subagent())." })),
-				ids: Type.Optional(Type.Array(Type.String(), { description: "Run ids (or strings returned by subagent())." })),
-				timeoutMs: Type.Optional(
-					Type.Number({ description: "Default 600000; pass a larger timeoutMs (e.g. 1800000) for long builds or deploys." }),
-				),
-				includeOutput: Type.Optional(Type.Boolean()),
-				includePane: Type.Optional(Type.Boolean()),
-			}),
-
-			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-				await ensureSessionPaths(ctx);
-				const given = [params.id, params.plan, params.ids].filter((value) => value !== undefined).length;
-				if (given > 1) {
-					throw new Error("subagent_wait takes either id or ids, not both — or plan on its own.");
-				}
-				const timeoutMs = resolveWaitTimeout(params.timeoutMs);
-				const nextTimeoutMs = timeoutMs < 1_800_000 ? 1_800_000 : Math.min(timeoutMs * 2, 2_147_483_647);
-				const includeOutput = params.includeOutput ?? false;
-				const planRefFromId =
-					params.id !== undefined &&
-					params.plan === undefined &&
-					/\s/.test(params.id.trim()) &&
-					(/\bPlan\s+[^\s:]+\s+started\b/.test(params.id) ||
-						/subagent_wait\(\{\s*plan:\s*["'][^"'\s]+["']/.test(params.id))
-						? resolveSubagentWaitRef(params.id, "plan")
-						: undefined;
-				const barePlanIdFromId = (() => {
-					if (params.id === undefined || params.plan !== undefined || planRefFromId !== undefined) return undefined;
-					const resolved = resolveSubagentWaitRef(params.id, "run");
-					return !runs.has(resolved) && plans.has(resolved) ? resolved : undefined;
-				})();
-				const effectivePlanRaw = params.plan ?? planRefFromId ?? barePlanIdFromId;
-				if (effectivePlanRaw !== undefined) {
-					const id = resolveSubagentWaitRef(effectivePlanRaw, "plan");
-					const plan = plans.get(id);
-					if (!plan) throw new Error(`Unknown subagent plan: ${id}`);
-					const { timedOut, ended } = await waiters.waitForPlanSettled(plan, timeoutMs, signal);
-					let consumedAny = false;
-					for (const run of runs.values()) {
-						if (run.planId === plan.id && notifications.consumeSettledRun(run)) consumedAny = true;
-					}
-					if (consumedAny) {
-						await persist();
-						refreshStatusWidget();
-					}
-					const pending = plan.steps.filter((step) => step.status === "running" || step.status === "pending").length;
-					const elapsedText = formatDuration(plan.createdAt) ?? "0s";
-					const liveStepPhases = plan.steps
-						.filter((step) => step.status === "running" || step.status === "pending")
-						.map((step) => {
-							const runId = step.runIds.at(-1);
-							const stepRun = runId ? runs.get(runId) : undefined;
-							const phase =
-								(stepRun && holdsChild(stepRun.status) ? formatActivity(stepRun.activity) : undefined) ??
-								stepRun?.status ??
-								step.status;
-							const turnCount = stepRun?.activity?.turns ?? stepRun?.usage?.turns ?? 0;
-							return `${step.id}: ${phase} (turn ${turnCount})`;
-						})
-						.join(", ");
-					syncPlanUsageFromRuns(plan);
-					const lines = [
-						ended
-							? `Session ended before plan ${id} finished (status: ${plan.status}, ${pending} step(s) still live). The plan is persisted: reload this session and it resumes at the first unfinished step.`
-							: timedOut
-								? `Plan ${id} did not finish within ${timeoutMs}ms (status: ${plan.status}, elapsed: ${elapsedText}, ${pending} step(s) still live${liveStepPhases ? `: ${liveStepPhases}` : ""}). It keeps running; to keep waiting, call subagent_wait({ plan: "${id}", timeoutMs: ${nextTimeoutMs} }), or inspect it with subagent_status({ id: "${id}" }).`
-								: `Plan ${id} finished: ${plan.status}.`,
-						"",
-						planSummary(plan, runs),
-					];
-					for (const step of plan.steps) {
-						const runId = step.runIds.at(-1);
-						const stepRun = runId ? runs.get(runId) : undefined;
-						if (stepRun) {
-							lines.push(
-								"",
-								runSummary(stepRun, {
-									pane: params.includePane ?? showsPane(stepRun.status),
-									output: includeOutput,
-								}),
-							);
-						}
-					}
-					return {
-						content: [{ type: "text", text: lines.join("\n") }],
-						details: { plan, runs: collectPlanRuns(plan), timedOut, ended, status: plan.status },
-					};
-				}
-				if (params.id !== undefined) {
-					const id = resolveSubagentWaitRef(params.id, "run");
-					const run = runs.get(id);
-					if (!run) throw new Error(`Unknown subagent run: ${id}`);
-					const { timedOut, ended } = await waiters.waitForRunsSettled([run], timeoutMs, signal);
-					if (notifications.consumeSettledRun(run)) {
-						await persist();
-						refreshStatusWidget();
-					}
-					const summary = runSummary(run, {
-						pane: params.includePane ?? showsPane(run.status),
-						output: includeOutput,
-					});
-					const elapsedText = formatDuration(run.startedAt ?? run.createdAt) ?? "0s";
-					const livePhase = (holdsChild(run.status) ? formatActivity(run.activity) : undefined) ?? run.status;
-					const turnCount = run.activity?.turns ?? run.usage?.turns ?? 0;
-					const text = ended
-						? `Session ended before subagent ${id.slice(0, 8)} settled (status: ${run.status}). The run was not completed; its transcript is preserved.\n\n${summary}`
-						: timedOut
-							? `Subagent ${id.slice(0, 8)} did not settle within ${timeoutMs}ms (status: ${run.status}) — elapsed: ${elapsedText}, turn ${turnCount}, phase: ${livePhase}. To keep waiting, call subagent_wait({ id: "${id}", timeoutMs: ${nextTimeoutMs} }).\n\n${summary}`
-							: summary;
-					return { content: [{ type: "text", text }], details: { runs: [run], timedOut, ended } };
-				}
-				if (params.ids !== undefined) {
-					const ids = params.ids.map((value) => resolveSubagentWaitRef(value, "run"));
-					if (ids.length === 0) throw new Error("subagent_wait needs at least one id in ids.");
-					const targets: RunRecord[] = [];
-					for (const id of ids) {
-						const run = runs.get(id);
-						if (!run) {
-							throw new Error(
-								`Unknown subagent run: ${id}` +
-									(plans.has(id) ? ". That is a plan id: pass it as plan to wait for the whole plan." : ""),
-							);
-						}
-						targets.push(run);
-					}
-					const { timedOut, ended } = await waiters.waitForRunsSettled(targets, timeoutMs, signal);
-					let consumedAny = false;
-					for (const run of targets) {
-						if (notifications.consumeSettledRun(run)) consumedAny = true;
-					}
-					if (consumedAny) {
-						await persist();
-						refreshStatusWidget();
-					}
-					const pendingRuns = targets.filter((run) => !lifecycle.isWaitComplete(run));
-					const pendingDetails = pendingRuns
-						.map((run) => {
-							const elapsedText = formatDuration(run.startedAt ?? run.createdAt) ?? "0s";
-							const phase = (holdsChild(run.status) ? formatActivity(run.activity) : undefined) ?? run.status;
-							const turnCount = run.activity?.turns ?? run.usage?.turns ?? 0;
-							return `${run.id.slice(0, 8)}: ${phase}, turn ${turnCount}, elapsed ${elapsedText}`;
-						})
-						.join("; ");
-					const lines = [
-						ended
-							? `Session ended before all runs settled: ${targets.length - pendingRuns.length} of ${targets.length} settled, ${pendingRuns.length} still ${pendingRuns.map((run) => run.status).join(", ")}. Not completed; the transcript is preserved.`
-							: timedOut
-								? `Timed out after ${timeoutMs}ms: ${targets.length - pendingRuns.length} of ${targets.length} run(s) settled, ${pendingRuns.length} still ${pendingRuns.map((run) => run.status).join(", ")} (${pendingDetails}). To keep waiting, call subagent_wait({ ids: ${JSON.stringify(pendingRuns.map((r) => r.id))}, timeoutMs: ${nextTimeoutMs} }).`
-								: `All ${targets.length} run(s) settled.`,
-					];
-					for (const run of targets) {
-						// A settled run's pane is a dead TUI frame (spinner remnants and
-						// stale text), not a result: only a run whose child is still alive
-						// gets a pane by default (`showsPane`), unless includePane is set.
-						lines.push(
-							"",
-							runSummary(run, {
-								pane: params.includePane ?? showsPane(run.status),
-								output: includeOutput,
-							}),
-						);
-					}
-					return { content: [{ type: "text", text: lines.join("\n") }], details: { runs: targets, timedOut, ended } };
-				}
-				throw new Error("subagent_wait needs an id or a list of ids, or plan.");
-			},
-			renderCall(args, theme) {
-				return renderLifecycleCall("subagent_wait", args as Record<string, unknown>, theme);
-			},
-			renderResult(result, options, theme) {
-				return renderLifecycleResult(result, options, theme);
-			},
-		},
-
-		{
-			name: "subagent_status",
-			label: "Subagent Status",
-			description:
-				"Inspect live run/plan state or list all (report-first when settled; non-blocking). Use subagent_wait to wait.",
-			promptSnippet: "Inspect non-blocking subagent runs, plans and their output",
-			parameters: Type.Object({
-				id: Type.Optional(Type.String({ description: "Run/plan id (omit to list)." })),
-				include_output: Type.Optional(Type.Boolean()),
-				includeOutput: Type.Optional(Type.Boolean()),
-				includePane: Type.Optional(Type.Boolean()),
-				compact: Type.Optional(Type.Boolean({ description: "1-line list rows." })),
-			}),
-
-			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				await ensureSessionPaths(ctx);
-				const includeOutput = params.includeOutput ?? params.include_output ?? false;
-				const runsArray = [...runs.values()].sort((a, b) => a.createdAt - b.createdAt);
-				const plansArray = [...plans.values()].sort((a, b) => a.createdAt - b.createdAt);
-				if (params.id) {
-					const run = runs.get(resolveSubagentWaitRef(params.id, "run"));
-					if (run) {
-						if (notifications.consumeSettledRun(run)) {
-							await persist();
-							refreshStatusWidget();
-						}
-						return {
-							content: [
-								{
-									type: "text",
-									text: runSummary(run, {
-										pane: params.includePane ?? showsPane(run.status),
-										output: includeOutput,
-									}),
-								},
-							],
-							details: { runs: [run] },
-						};
-					}
-					// The same tool inspects a plan by id: the plan IS the record for its steps,
-					// and making a caller guess that step runs are the only handle would hide
-					// exactly the status this ticket is about.
-					const plan = plans.get(resolveSubagentWaitRef(params.id, "plan"));
-					if (plan) {
-						let consumedAny = false;
-						for (const step of plan.steps) {
-							const runId = step.runIds.at(-1);
-							const stepRun = runId ? runs.get(runId) : undefined;
-							if (stepRun && notifications.consumeSettledRun(stepRun)) consumedAny = true;
-						}
-						if (consumedAny) {
-							await persist();
-							refreshStatusWidget();
-						}
-						syncPlanUsageFromRuns(plan);
-						const lines = [planSummary(plan, runs)];
-						if (includeOutput || params.includePane === true) {
-							for (const step of plan.steps) {
-								const runId = step.runIds.at(-1);
-								const stepRun = runId ? runs.get(runId) : undefined;
-								if (stepRun) {
-									lines.push(
-										"",
-										runSummary(stepRun, {
-											pane: params.includePane ?? showsPane(stepRun.status),
-											output: includeOutput,
-										}),
-									);
-								}
-							}
-						}
-						return { content: [{ type: "text", text: lines.join("\n") }], details: { plan, runs: collectPlanRuns(plan) } };
-					}
-					throw new Error(`Unknown subagent run or plan: ${params.id}`);
-				}
-				if (runsArray.length === 0 && plansArray.length === 0) {
-					return { content: [{ type: "text", text: "No subagent runs in this session." }], details: { runs: [], plans: [] } };
-				}
-				// The budget spans the WHOLE list (see listview.ts): without it a poll
-				// pays PANE_PREVIEW_LINES for every live run, which at four concurrent
-				// runs is most of the payload and says little a status line does not.
-				// `compact` drops the detail blocks entirely.
-				//
-				// A plan and its steps are ONE row, not one row per step: a ten-step plan
-				// must not spend the budget ten times (R25), and the plan block names
-				// every step's latest run id, so no run becomes unreachable. A run whose
-				// plan is gone (or whose plan file was pruned) stays a row of its own.
-				for (const plan of plansArray) syncPlanUsageFromRuns(plan);
-				const planIds = new Set(plansArray.map((plan) => plan.id));
-				const stepRuns = runsArray.filter((run) => run.planId !== undefined && planIds.has(run.planId));
-				const entries: (ListRow & { run?: RunRecord; plan?: PlanRecord })[] = [
-					...runsArray
-						.filter((run) => !(run.planId !== undefined && planIds.has(run.planId)))
-						.map((run) => ({ ...listRow(run), run })),
-					...plansArray.map((plan) => ({ ...planListRow(plan, runs), plan })),
-				].sort((a, b) => a.createdAt - b.createdAt);
-				const text = renderRunList({
-					runs: entries,
-					compact: params.compact === true,
-					renderDetail: (entry) => {
-						if (entry.plan) return planSummary(entry.plan, runs);
-						const run = entry.run as RunRecord;
-						// An interrupted run has no final output yet but its pane is the
-						// only view of the child's prompt, so it is shown like a running one.
-						const live = showsPane(run.status);
-						return runSummary(run, {
-							pane: params.includePane ?? live,
-							output: includeOutput,
-						});
-					},
-					// A bound that silently withholds an answer is worse than a big one: a
-					// model that cannot tell "left out" from "there is none" will not go and
-					// ask. Only include_output can be withheld this way, so only it needs
-					// saying; the pane is a nicety the caller did not ask for by name.
-					omittedNote: (omitted) => {
-						const withheld = omitted.filter((entry) => entry.run && !showsPane(entry.run.status) && entry.run.output !== undefined);
-						const notes: string[] = [];
-						if (withheld.length > 0) {
-							notes.push(
-								`${withheld.length} finished run(s) have output that this list's detail budget left out. ` +
-									`Call subagent_status({ id }) for each; omit include_output to see status only.`,
-							);
-						}
-						// Plan steps are folded into their plan's row, so `include_output` cannot
-						// reach them from here. Say where they went rather than dropping them
-						// silently — the plan block in compact/detail form never carries output.
-						const folded = includeOutput ? stepRuns.filter((run) => run.output !== undefined) : [];
-						if (folded.length > 0) {
-							notes.push(
-								`${folded.length} plan step run(s) are folded into their plan's row; ` +
-									`inspect the plan by id to see each step's run id, then inspect that run by id.`,
-							);
-						}
-						return notes.length > 0 ? notes.join("\n") : undefined;
-					},
-				});
-				return { content: [{ type: "text", text }], details: { runs: runsArray, plans: plansArray } };
-			},
-			renderCall(args, theme) {
-				return renderLifecycleCall("subagent_status", args as Record<string, unknown>, theme);
-			},
-			renderResult(result, options, theme) {
-				return renderLifecycleResult(result, options, theme);
-			},
-		},
-
-		{
-			name: "subagent_cancel",
-			label: "Subagent Cancel",
-			description:
-				"Cancel an RPC subagent run or plan by id (`continue` cancels dependents; `stop` halts plan).",
-			promptSnippet: "Cancel a running non-blocking subagent or a whole plan",
-			parameters: Type.Object({
-				id: Type.String({ description: "Run or plan id." }),
-			}),
-
-			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				await ensureSessionPaths(ctx);
-				const planId = resolveSubagentWaitRef(params.id, "plan");
-				const plan = plans.get(planId);
-				if (plan) {
-					const cancelled = cancelPlan(plan, "Cancelled: the plan was cancelled by subagent_cancel.");
-					if (!cancelled.changed) {
-						return {
-							content: [{ type: "text", text: `Plan ${planId} is already ${plan.status}.` }],
-							details: { plan, runs: collectPlanRuns(plan) },
-						};
-					}
-					const dropped = cancelled.cancelled.filter((stepId) => !cancelled.live.includes(stepId));
-					const kept = plan.steps.filter((step) => step.status === "completed" || step.status === "failed").map((step) => step.id);
-					const cancelledRuns: RunRecord[] = [];
-					const liveNotes: string[] = [];
-					for (const stepId of cancelled.live) {
-						const runId = plan.steps.find((step) => step.id === stepId)?.runIds.at(-1);
-						const run = runId ? runs.get(runId) : undefined;
-						liveNotes.push(`${stepId} (${runId ?? "no run"})`);
-						if (run && (await cancelRunRecord(run, `Cancelled: plan ${plan.id} was cancelled.`))) cancelledRuns.push(run);
-					}
-					await persist();
-					notifications.publishPlanSettled(plan);
-					for (const run of cancelledRuns) waiters.notifyRunWaiters(run);
-					waiters.notifyPlanWaiters(plan);
-					refreshStatusWidget();
-					void drainQueue();
-					const lines = [
-						plan.status === "cancelled"
-							? `Plan ${planId} cancelled.`
-							: `Plan ${planId} was already ${plan.status}; released the children it still owned.`,
-						`  live steps cancelled: ${liveNotes.join(", ") || "none"}`,
-						`  not started, cancelled: ${dropped.join(", ") || "none"}`,
-						`  kept with their records: ${kept.join(", ") || "none"}`,
-					];
-					return { content: [{ type: "text", text: lines.join("\n") }], details: { plan, runs: collectPlanRuns(plan) } };
-				}
-
-				const id = resolveSubagentWaitRef(params.id, "run");
-				const run = runs.get(id);
-				if (!run) throw new Error(`Unknown subagent run: ${id}`);
-				// An interrupted run is terminal but still owns a live child, so cancel
-				// must keep working for it: cancelling is how an interrupted child is
-				// finally released.
-				if (isSettledRun(run)) {
-					return { content: [{ type: "text", text: `Subagent ${id} is already ${run.status}.` }], details: run };
-				}
-				await cancelRunRecord(run);
-				await persist();
-				waiters.notifyRunWaiters(run);
-				// The cancel path is the second place that knows a step ended: settle it,
-				// or a plan whose only step was cancelled waits forever for a result that
-				// will never exist.
-				const advance = await planExecution.advanceForRun(run);
-				refreshStatusWidget();
-				void drainQueue();
-				const lines = [`Subagent ${id} cancelled.`];
-				const parentPlan = run.planId ? plans.get(run.planId) : undefined;
-				if (advance?.changed && parentPlan) {
-					lines.push(`Plan ${parentPlan.id} step "${run.stepId}": cancelled.`);
-					if (advance.cancelled.length > 0) {
-						lines.push(`Also cancelled, because they can never run now: ${advance.cancelled.join(", ")}.`);
-					}
-					lines.push(`Plan status: ${parentPlan.status}${parentPlan.reason ? ` — ${parentPlan.reason}` : ""}.`);
-				}
-				return { content: [{ type: "text", text: lines.join("\n") }], details: run };
-			},
-			renderCall(args, theme) {
-				return renderLifecycleCall("subagent_cancel", args as Record<string, unknown>, theme);
-			},
-			renderResult(result, options, theme) {
-				return renderLifecycleResult(result, options, theme);
-			},
-		},
-
-		{
-			name: "subagent_interrupt",
-			label: "Subagent Interrupt",
-			description:
-				"Send an RPC abort to stop the current turn while keeping the child/transcript alive (holds slot until subagent_cancel).",
-			promptSnippet: "Abort a running subagent's turn while keeping the child alive",
-			parameters: Type.Object({
-				id: Type.String({ description: "Run id." }),
-			}),
-
-			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-				await ensureSessionPaths(ctx);
-				const id = resolveSubagentWaitRef(params.id, "run");
-				const run = runs.get(id);
-				if (!run) throw new Error(`Unknown subagent run: ${id}`);
-				if (run.status === "queued") {
-					throw new Error(
-						`Subagent ${id} has not started yet, so there is no turn to interrupt. ` +
-							`Use subagent_cancel to drop it from the queue.`,
-					);
-				}
-				// isTerminal && !holdsChild: a completed, failed or cancelled run has no
-				// child left to steer. An interrupted one does, so abort can be sent again
-				// (the child may have been steered and started working again).
-				if (isSettledRun(run)) {
-					return { content: [{ type: "text", text: `Subagent ${id} is already ${run.status}.` }], details: run };
-				}
-
-				const baseline = { interrupts: run.interrupts ?? 0, at: run.interruptedAt ?? 0 };
-
-				run.interruptRequestedAt = Date.now();
-				await persist();
-
-				const rpcHandle = workerOwner.getHandle(run.id);
-				if (rpcHandle) {
-					await rpcHandle.interrupt();
-					const deadline = Date.now() + interruptConfirmMs;
-					const interruptConfirmed = (): boolean =>
-						(run.interrupts ?? 0) > baseline.interrupts || (run.interruptedAt ?? 0) > baseline.at;
-					while (Date.now() < deadline) {
-						if (interruptConfirmed() || isSettledRun(run)) break;
-						if (signal?.aborted) break;
-						await abortableDelay(Math.min(INTERRUPT_POLL_MS, Math.max(10, deadline - Date.now())), signal);
-					}
-					const lines =
-						run.status === "interrupted" && interruptConfirmed()
-							? [
-									`Subagent ${id} interrupted.`,
-									"The child aborted its current turn and is idle; its session file is intact.",
-									`Next: subagent_cancel to stop it, or steer it via RPC. It still holds its concurrency slot until then.`,
-								]
-							: [
-									`Interrupt requested for subagent ${id} (current status: ${run.status}).`,
-								];
-					return { content: [{ type: "text", text: lines.join("\n") }], details: run };
-				}
-
-				return { content: [{ type: "text", text: `Subagent ${id} has no live RPC process.` }], details: run };
-			},
-			renderCall(args, theme) {
-				return renderLifecycleCall("subagent_interrupt", args as Record<string, unknown>, theme);
-			},
-			renderResult(result, options, theme) {
-				return renderLifecycleResult(result, options, theme);
-			},
-		},
-
-		{
-			name: "subagent_resume",
-			label: "Subagent Resume",
-			description:
-				'Continue a finished/cancelled subagent transcript, or deliver a follow-up/steer to a live RPC worker when mode is set. Pass id (run id, not a plan id) and message (follow-up prompt — parameter name is message, not "prompt").',
-			promptSnippet: "Continue a finished subagent conversation or message a live RPC worker",
-			parameters: Type.Object({
-				id: Type.String({ description: "Run id (individual step run id, not a plan id)." }),
-				message: Type.String({ description: 'Follow-up prompt (parameter name is message, not "prompt").' }),
-				mode: Type.Optional(StringEnum(["follow_up", "steer"] as const)),
-			}),
-
-			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				await ensureSessionPaths(ctx);
-				const message = params.message.trim();
-				if (!message) throw new Error("Resume message must not be empty.");
-				const id = resolveSubagentWaitRef(params.id, "run");
-				const previous = runs.get(id);
-				if (!previous) {
-					throw new Error(
-						`Unknown subagent run: ${id}` +
-							(plans.has(id) ? ". That is a plan id: resume an individual step run id instead." : ""),
-					);
-				}
-				if (workerOwner.holdsWorker(previous)) {
-					if (params.mode === "follow_up") {
-						const sent = await followUpRun(previous.id, message);
-						if (!sent) {
-							throw new Error(`Subagent ${previous.id} (${previous.status}) does not have an active RPC worker.`);
-						}
-						return {
-							content: [
-								{
-									type: "text",
-									text: `Sent follow-up message to live subagent ${previous.id} (${previous.status}).`,
-								},
-							],
-							details: previous,
-						};
-					}
-					if (params.mode === "steer") {
-						const sent = await steerRun(previous.id, message);
-						if (!sent) {
-							throw new Error(`Subagent ${previous.id} (${previous.status}) does not have an active RPC worker.`);
-						}
-						return {
-							content: [
-								{
-									type: "text",
-									text: `Sent steer message to live subagent ${previous.id} (${previous.status}).`,
-								},
-							],
-							details: previous,
-						};
-					}
-					return {
-						content: [
-							{
-								type: "text",
-								text:
-									`Subagent ${previous.id} still has a live child (${previous.status}); a second pi process would append to the same transcript. ` +
-									`Attach (${previous.attachCommand}) and type the follow-up there, or pass mode: "follow_up" | "steer", or subagent_cancel the run first and then resume it.`,
-							},
-						],
-						details: previous,
-					};
-				}
-
-				// The transcript outlives the tmux session, so the conversation is
-				// still there. If it is not, fail loudly instead of letting pi
-				// silently open an empty session.
-				const sessionFile = requireExistingSession(previous.sessionFile, previous.id);
-
-				// A finished run stays terminal forever, so nothing stops two resumes
-				// of the same transcript from both passing the guard above. Two pi
-				// processes appending to one JSONL produce interleaved branches and
-				// scrambled usage baselines, so refuse while one is still in flight.
-				const concurrent = workerOwner.findTranscriptUser(sessionFile, previous.id);
-				if (concurrent) {
-					throw new Error(
-						`Run ${concurrent.id} is already using this session file (${concurrent.status}). ` +
-							`Wait for it to finish, or resume it instead of ${previous.id}.`,
-					);
-				}
-
-				// The scan above only sees runs that have ALREADY registered. The work
-				// below (mkdir, countSessionLines) awaits before the new run lands, so a
-				// second resume fired without awaiting this one would pass the same scan.
-				// Claim the transcript synchronously — no await between the check and the
-				// add — and release it once the run is registered, where the scan sees it.
-				if (!workerOwner.claimTranscript(sessionFile)) {
-					throw new Error(
-						`Another resume of session file ${sessionFile} is already starting. ` +
-							`Wait for it to launch, then resume it instead of ${previous.id}.`,
-					);
-				}
-				try {
-					const id = randomUUID();
-					const runDir = path.join(persistence.sessionRunsDir, id);
-					const tmuxSession = tmuxSessionName(id);
-					const parentMode = await refreshParentExecutionMode(ctx);
-					const executionMode =
-						parentMode.modeSource === "explicit"
-							? parentMode.mode
-							: previous.executionMode ?? workerExecutionMode(previous.role);
-					const executionModeSource: AuthorizationContext["modeSource"] =
-						parentMode.modeSource === "explicit"
-							? "explicit"
-							: previous.executionModeSource ??
-								workerDefaultModeSource(previous.role, executionMode);
-					const resumedSelection = resolveWorkerSkills(previous.role, previous.skills, previous.cwd, {
-						registry: deps.skillRegistry,
-						mode: executionMode,
-					});
-					const resumedSkills = resumedSelection.paths;
-					const activeTools = getActiveToolsForWorkerBrief();
-					const previousProfile = resolveRecordedWorkerProfile(previous, ctx.sessionManager.getSessionId());
-					const previousTools = resolveRecordedRunTools(previous, previousProfile.trustedBrief, activeTools);
-					const previousCapabilities = resolveRecordedRunCapabilities(previous, previousProfile.trustedBrief);
-					const tools = capWorkerToolsForRole(
-						resolveWorkerTools(previousTools, {
-							activeTools,
-							cwd: previous.cwd,
-							trusted: previous.trusted,
-						}),
-						previous.role,
-					);
-					const run: RunRecord = {
-						...previous,
-						tools,
-						...(previous.capabilities !== undefined
-							? { capabilities: previousCapabilities as Capability[] }
-							: {}),
-						...(resumedSkills ? { skills: resumedSkills } : { skills: undefined }),
-						eligibleSkills: resumedSelection.eligibleSkillIds,
-						executionMode,
-						executionModeSource,
-						id,
-						// The follow-up becomes this attempt's task; the original stays on the
-						// ancestor record, which `resumeOf` points at. Appending instead
-						// would grow the field without bound across attempts.
-						task: sanitizeRunText(message),
-						tmuxSession,
-						tmuxTarget: `${tmuxSession}:0.0`,
-						attachCommand: "",
-						runDir,
-						resultPath: path.join(runDir, "result.json"),
-						status: "queued",
-						deliveryState: "unconsumed",
-						createdAt: Date.now(),
-						startedAt: undefined,
-						finishedAt: undefined,
-						pane: undefined,
-						output: undefined,
-						// The ancestor's artifact belongs to the ancestor's run dir and
-						// describes the ancestor's answer; inheriting it would report a
-						// previous attempt's report as this one's from the moment it is
-						// queued, and keep it if this attempt is cancelled.
-						report: undefined,
-						error: undefined,
-						usage: undefined,
-						activity: undefined,
-						activitySummary: undefined,
-						// Interrupt history belongs to the run that owns it: a fresh child was
-						// never sent an Escape, and inheriting the counters would make
-						// subagent_status report an interrupt for an attempt that had none.
-						interrupts: undefined,
-						interruptedAt: undefined,
-						interruptRequestedAt: undefined,
-						// A pending question belongs to the attempt that asked it: this attempt
-						// gets a fresh channel, so inheriting one would report a blocked run that
-						// is not blocked and point subagent_answer at a dead request.
-						mode: "resume",
-						workerBrief: undefined,
-						inheritanceJustification: undefined,
-						failure: undefined,
-						recovery: undefined,
-						resumeOf: previous.id,
-						attempt: (previous.attempt ?? 1) + 1,
-						planId: undefined,
-						stepId: undefined,
-						sessionFile,
-					};
-					updateAttachCommand(run);
-
-					await mkdir(runDir, { recursive: true, mode: 0o700 });
-					await mkdir(path.join(runDir, "session"), { recursive: true, mode: 0o700 });
-					await writeRunWorkerBrief(
-						run,
-						ctx,
-						activeTools,
-						deps.capabilityRegistry,
-						preparedWorkerLaunchDecisions,
-					);
-					// Only the child's new turns are charged to this attempt.
-					run.usageFromLine = await countSessionLines(sessionFile);
-
-					await startRun(run);
-
-					const lines = [
-						`Resumed subagent ${previous.id} as ${id} (attempt ${run.attempt}).`,
-						`Follow-up: ${sanitizeRunText(message).split("\n", 1)[0] ?? sanitizeRunText(message)}`,
-						`Session: ${sessionFile}`,
-						`Attach: ${run.attachCommand}`,
-					];
-					return { content: [{ type: "text", text: lines.join("\n") }], details: run };
-				} finally {
-					// `startRun` has registered the run, so the ordinary scan sees it now;
-					// the claim has done its job either way.
-					workerOwner.releaseTranscript(sessionFile);
-				}
-			},
-			renderCall(args, theme) {
-				return renderLifecycleCall("subagent_resume", args as Record<string, unknown>, theme);
-			},
-			renderResult(result, options, theme) {
-				return renderLifecycleResult(result, options, theme);
-			},
-		},
-
-		{
-			name: "subagent_clean",
-			label: "Subagent Clean",
-			description:
-				"Clean up settled subagent runs and optionally delete run dirs.",
-			promptSnippet: "Clean up settled subagent runs and run directories",
-			parameters: Type.Object({
-				all_sessions: Type.Optional(Type.Boolean()),
-				delete_files: Type.Optional(Type.Boolean()),
-				older_than_hours: Type.Optional(Type.Number()),
-			}),
-
-			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				await ensureSessionPaths(ctx);
-				const deleteFiles = params.delete_files ?? false;
-				const cutoff = Date.now() - (params.older_than_hours ?? 0) * 3_600_000;
-
-				const targets: RunRecord[] = [...runs.values()];
-				const seenIds = new Set<string>(targets.map((r) => r.id));
-				const foreignRemovedIds = new Map<string, Set<string>>();
-				const runOrigin = new Map<RunRecord, string>();
-
-				if (params.all_sessions) {
-					const seenSessions = new Set<string>();
-					for (const rootDir of [RUNS_DIR, LEGACY_RUNS_DIR]) {
-						const root = path.join(getAgentDir(), rootDir);
-						let dirs: Dirent[] = [];
-						try {
-							dirs = await readdir(root, { withFileTypes: true });
-						} catch {
-							dirs = [];
-						}
-						for (const entry of dirs) {
-							if (!entry.isDirectory() || entry.name === persistence.sessionId) continue;
-							if (rootDir === LEGACY_RUNS_DIR && seenSessions.has(entry.name)) continue;
-							const indexPath = path.join(root, entry.name, "runs.json");
-							if (rootDir === RUNS_DIR && existsSync(indexPath)) {
-								seenSessions.add(entry.name);
-							}
-							try {
-								const parsed = JSON.parse(await readFile(indexPath, "utf8")) as unknown;
-								if (!Array.isArray(parsed)) continue;
-								const foreignRuns = parsed.filter(
-									(run): run is RunRecord => Boolean(run && typeof run === "object" && (run as RunRecord).id),
-								);
-								foreignRemovedIds.set(indexPath, new Set());
-								for (const run of foreignRuns) {
-									if (seenIds.has(run.id)) continue;
-									seenIds.add(run.id);
-									targets.push(run);
-									runOrigin.set(run, indexPath);
-								}
-							} catch {
-								// No index for this directory.
-							}
-						}
-					}
-				}
-
-				let killed = 0;
-				let deleted = 0;
-				let skipped = 0;
-				let deletedTranscripts = 0;
-				const retained: string[] = [];
-				for (const run of targets) {
-					// holdsChild, not !isTerminal: cleaning up must never kill an
-					// interrupted run's child, which still holds the resumable session.
-					if (workerOwner.holdsWorker(run)) {
-						skipped++;
-						continue;
-					}
-					if (run.finishedAt && run.finishedAt > cutoff) {
-						skipped++;
-						continue;
-					}
-					// A resumed run keeps its transcript in its ANCESTOR's run dir, so
-					// deleting that dir would pull the file out from under a run that
-					// may still be running. pi holds the descriptor open, so the child
-					// would keep writing to an unlinked inode and lose every entry
-					// silently. Leave the dir alone and say so.
-					if (deleteFiles && run.runDir && workerOwner.runDirOwnsLiveTranscript(run, targets)) {
-						retained.push(run.id);
-						skipped++;
-						continue;
-					}
-					killed++;
-					if (deleteFiles && run.runDir) {
-						// Normally the transcript outlives the run and stays resumable.
-						// Deleting the run dir destroys it, so say so rather than losing
-						// a conversation the user may still want to resume.
-						if (run.sessionFile && existsSync(run.sessionFile) && isSameOrDescendant(run.runDir, run.sessionFile)) {
-							deletedTranscripts++;
-						}
-						await rm(run.runDir, { recursive: true, force: true }).catch(() => undefined);
-						deleted++;
-						if (runs.get(run.id) === run) {
-							registry.delete(run.id);
-						} else {
-							const origin = runOrigin.get(run);
-							if (origin) foreignRemovedIds.get(origin)?.add(run.id);
-						}
-					}
-				}
-				if (deleteFiles) {
-					await persist();
-					for (const [indexPath, removedIds] of foreignRemovedIds) {
-						if (removedIds.size === 0) continue;
-						try {
-							const parsed = JSON.parse(await readFile(indexPath, "utf8")) as unknown;
-							if (!Array.isArray(parsed)) continue;
-							const freshRuns = parsed.filter(
-								(run): run is RunRecord => Boolean(run && typeof run === "object" && (run as RunRecord).id),
-							);
-							const remaining = freshRuns.filter((run) => !removedIds.has(run.id));
-							await persistence.writeIndex(indexPath, remaining);
-						} catch (error) {
-							const code = (error as NodeJS.ErrnoException | undefined)?.code;
-							if (code === "ENOENT") continue;
-							console.error(
-								`[subagent] Failed to persist cleaned runs to ${indexPath}: ${error instanceof Error ? error.message : String(error)}`,
-							);
-						}
-					}
-				}
-				const summary = [`Cleaned ${killed} settled run(s), deleted ${deleted} run dir(s), skipped ${skipped}.`];
-				if (deleteFiles && deletedTranscripts > 0) {
-					summary.push(
-						`Also deleted ${deletedTranscripts} child session transcript(s); those runs can no longer be resumed.`,
-					);
-				}
-				if (retained.length > 0) {
-					summary.push(
-						`Kept ${retained.length} run dir(s) that still hold the session file of a live run: ${retained.join(", ")}.`,
-					);
-				}
-				return {
-					content: [{ type: "text", text: summary.join("\n") }],
-					details: { killed, deleted, skipped, deletedTranscripts },
-				};
-			},
-		},
-	];
+	const managementToolDefinitions = createManagementToolDefinitions(toolRuntime);
 }
 
 // Internals exposed for unit tests. See local patch 9 in the header comment.
