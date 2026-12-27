@@ -10,6 +10,22 @@ node tools/branch-base.mjs
 
 Feature/release workflows, `GH_TOKEN` auth (`docs/harness/github-auth.md`), and manual base checks: `docs/harness/branches.md`.
 
+## Product direction
+
+This harness optimizes for efficient, reliable software development and effortless onboarding. Before proposing substantial features or architectural changes, consult [`ROADMAP.md`](ROADMAP.md) and [`docs/strategy/vision.md`](docs/strategy/vision.md).
+
+Design principles:
+
+- Make simple tasks simple and complex tasks possible.
+- Prefer adaptive execution over mandatory orchestration.
+- Minimize unnecessary context, tool calls and worker launches.
+- Preserve security, correctness and verification guarantees.
+- Prefer measurable improvements over additional abstractions.
+- Expose advanced capabilities progressively.
+- Measure success by cost and time per accepted, verified change.
+
+Link relevant specifications to their roadmap initiative. Update roadmap status when completing an initiative.
+
 ## Layout, extensions, and settings
 
 - `skills/` — **31 canonical Agent Skills** (15 user-invoked, 16 model-invoked), listed in `package.json`'s `pi.skills` (routing snippet in `instructions/AGENTS.md`).
