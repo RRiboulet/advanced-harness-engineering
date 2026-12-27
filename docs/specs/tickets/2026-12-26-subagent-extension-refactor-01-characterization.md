@@ -9,7 +9,7 @@ blocked-by: []
 **Parent:** [Refactor the subagent extension without changing its behavior](../2026-12-26-subagent-extension-refactor.md)
 **Requirements:** R1
 **Blocked by:** None
-**Status:** ready
+**Status:** done
 
 ## What to build
 
