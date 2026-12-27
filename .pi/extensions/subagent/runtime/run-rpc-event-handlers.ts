@@ -33,6 +33,8 @@ export interface RpcRunEventHandlerOptions {
 	notifications: NotificationOwner;
 	waiters: WaiterOwner;
 	persist(): Promise<void>;
+	/** Suppresses post-shutdown cleanup writes that could overwrite a reloaded instance. */
+	isShuttingDown?: () => boolean;
 	streamSubscriptions: RunStreamSubscriptions;
 	observeRunStatus(run: RunRecord, observation: RunActivityObservation): void;
 	forgetRunStatus(runId: string): void;
@@ -67,7 +69,7 @@ export function createRpcRunEventHandlers(
 			);
 			if (!duplicate) {
 				run.cleanupIncomplete = [...existing, entry].slice(-8);
-				void options.persist();
+				if (!options.isShuttingDown?.()) void options.persist();
 			}
 			options.notifications.notifyOperationalWarning(
 				`Subagent ${info.runId} cleanup incomplete during ${info.phase}${signal}${pids}: ${info.reason}`,

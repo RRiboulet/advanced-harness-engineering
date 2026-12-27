@@ -125,6 +125,13 @@ export function createRunLaunchExecutor(options: RunLaunchExecutorOptions): RunL
 			if (!workerBriefMatchesDecision(run.workerBrief, launchDecision)) {
 				run.workerBrief = buildWorkerBriefFromDecision(launchDecision);
 				await options.preparation.writeBrief(run, launchContext, activeTools);
+				// The brief rewrite awaits filesystem writes; cancellation or shutdown can
+				// arrive in that window and must win before the child is spawned.
+				if (run.status === "cancelled") return;
+				if (options.isShuttingDown()) {
+					await options.cancelBeforeLaunch(run);
+					return;
+				}
 			}
 			const initialPrompt = buildChildTaskPrompt(run.workerBrief);
 			const launchTools = [...launchDecision.permissions.tools];

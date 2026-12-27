@@ -221,3 +221,108 @@ test("worker settling during session_shutdown does not trigger a follow-up turn"
 		assert.equal(h.messages.length, 0, "notifyCompletion must not trigger a follow-up turn during shutdown");
 	});
 });
+
+function createShutdownRaceProcessHost() {
+	const procs = new Map<number, { pgrp: number; starttime?: number }>();
+	const signals: { pid: number; signal: NodeJS.Signals }[] = [];
+	return {
+		procs,
+		signals,
+		host: {
+			readIdentity(pid: number) {
+				const identity = procs.get(pid);
+				return identity ? { ...identity } : undefined;
+			},
+			listGroupMembers(pgid: number) {
+				return [...procs.entries()]
+					.filter(([, identity]) => identity.pgrp === pgid)
+					.map(([pid]) => pid);
+			},
+			signal(pid: number, signal: NodeJS.Signals) {
+				if (!procs.has(pid)) {
+					const error = new Error(`ESRCH ${pid}`) as NodeJS.ErrnoException;
+					error.code = "ESRCH";
+					throw error;
+				}
+				signals.push({ pid, signal });
+			},
+		},
+	};
+}
+
+test("SUB17-SEC-01 delayed cleanup diagnostics cannot overwrite a reloaded session's indexes", async () => {
+	await withTempAgentDir(async () => {
+		const fake = createShutdownRaceProcessHost();
+		const first = await createHarness({
+			extensionDeps: {
+				detachedProcessGroup: true,
+				processHost: fake.host,
+			},
+			onSpawnRpc: (_options, child) => {
+				fake.procs.set(child.pid, { pgrp: child.pid, starttime: 100 });
+				fake.procs.set(child.pid + 1, { pgrp: child.pid, starttime: 101 });
+				return child;
+			},
+		});
+		let oldChild: Awaited<ReturnType<typeof first.waitForChild>> | undefined;
+		let second: Awaited<ReturnType<typeof createHarness>> | undefined;
+		try {
+			const oldRun = (await first.call("subagent", { task: "old cleanup owner" })).details as unknown as RunRecord;
+			oldChild = await first.waitForChild(oldRun.id);
+			await first.shutdown();
+
+			second = await createHarness({ maxConcurrent: "4" });
+			const planResult = await second.call("subagent", {
+				tasks: [{ id: "new-step", task: "new run after reload" }],
+			});
+			const plan = (planResult.details as { plan?: { id: string } }).plan;
+			assert.ok(plan, "new instance created a plan");
+			const expectedRuns = await second.readRuns();
+			const newRunId = expectedRuns.find((run) => run.task === "new run after reload")?.id;
+			assert.ok(newRunId, "new instance persisted its run");
+			assert.deepEqual((await second.readPlans()).map((entry) => entry.id), [plan.id]);
+
+			// Change the old worker's descendant identity so releasing its exit event
+			// produces a delayed cleanup-incomplete diagnostic through the old instance.
+			fake.procs.set(oldChild.pid + 1, { pgrp: oldChild.pid, starttime: 999 });
+			oldChild.exitWith(0);
+			await waitFor(
+				() => first.notifications.some((entry) => /cleanup incomplete/i.test(entry.message)),
+				2_000,
+			);
+
+			// Give the stale callback's persistence chain time to land if it still writes.
+			const deadline = Date.now() + 250;
+			while (Date.now() < deadline) {
+				const currentRuns = await second.readRuns();
+				const currentPlans = await second.readPlans();
+				if (!currentRuns.some((run) => run.id === newRunId) || !currentPlans.some((entry) => entry.id === plan.id)) {
+					break;
+				}
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+
+			const finalRuns = await second.readRuns();
+			const finalPlans = await second.readPlans();
+			assert.deepEqual(
+				finalRuns.map((run) => run.id).sort(),
+				expectedRuns.map((run) => run.id).sort(),
+				"stale cleanup persistence must not drop the new instance's runs",
+			);
+			assert.deepEqual(
+				finalPlans.map((entry) => entry.id),
+				[plan.id],
+				"stale cleanup persistence must not replace the new instance's plans",
+			);
+			assert.equal(
+				finalRuns.find((run) => run.id === oldRun.id)?.status,
+				"failed",
+				"the reloaded old run keeps its normalized state",
+			);
+		} finally {
+			oldChild?.exitWith(0);
+			await second?.shutdown();
+			await first.shutdown();
+		}
+	});
+});

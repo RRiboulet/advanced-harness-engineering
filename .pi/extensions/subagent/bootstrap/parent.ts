@@ -319,6 +319,7 @@ export function registerParentExtension(
 		notifications,
 		waiters,
 		persist,
+		isShuttingDown: () => session.isShuttingDown(),
 		streamSubscriptions,
 		observeRunStatus: (run: RunRecord, observation: import("../runtime/run-rpc-event-handlers.ts").RunActivityObservation) =>
 			statusWidget.observeRunStatus(run, observation),

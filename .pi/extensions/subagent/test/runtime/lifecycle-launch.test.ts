@@ -11,16 +11,26 @@
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { test } from "node:test";
 
 import { createSubagentExtension, type RunRecord } from "../../index.ts";
+import { createRunLifecycleService } from "../../lifecycle.ts";
 import { LIST_DETAIL_BUDGET } from "../../listview.ts";
+import { createRunRegistry } from "../../registry.ts";
+import { createRunLaunchExecutor } from "../../runtime/run-launch-executor.ts";
+import { createWorkerOwner } from "../../worker-owner.ts";
+import {
+	buildWorkerBriefFromDecision,
+	resolveWorkerLaunchDecision,
+	workerRepoId,
+} from "../../worker-authorization.ts";
 import { ORCHESTRATION_EVENTS, type RunSettledPayload } from "../../../orchestrator/events.ts";
 import { createFakeHost } from "../fake-pi.ts";
 import { waitFor, withEnv, withTempAgentDir } from "../helpers.ts";
 import { createHarness, SESSION_ID, withHarness } from "../support/lifecycle-harness.ts";
+import { FakeRpcChild } from "../support/rpc-harness.ts";
 
 test("the harness exercises the parent branch even inside a pi subagent child", async () => {
 	// This guards the harness, not the extension: createHarness clears
@@ -402,4 +412,138 @@ test("session_shutdown during drainQueue admission cancels admitted runs without
 			"admitted run must be cancelled rather than left as a phantom running record",
 		);
 	});
+});
+
+function raceDecision(run: RunRecord, tools: readonly string[]) {
+	const repoId = workerRepoId(run.cwd);
+	return resolveWorkerLaunchDecision({
+		parentSessionId: SESSION_ID,
+		workerId: run.id,
+		runId: run.id,
+		taskId: run.id,
+		repoId,
+		briefRepoId: repoId,
+		role: "coder",
+		mode: "implement",
+		modeSource: "none",
+		requestedTools: tools,
+		capabilityCeiling: [],
+		policyVersion: 1,
+		briefInputs: {
+			task: run.task,
+			artifactScope: ["."],
+			eligibleSkills: [],
+			inputs: {},
+			completionCriteria: ["Complete the bounded task."],
+			verificationCriteria: ["Run focused verification."],
+			handoff: { mode: "standalone" },
+		},
+	});
+}
+
+async function exerciseStaleBriefLaunchRace(mode: "cancel" | "shutdown"): Promise<void> {
+	await withTempAgentDir(async (agentDir) => {
+		const runDir = path.join(agentDir, "run-race");
+		await mkdir(runDir, { recursive: true });
+		const run: RunRecord = {
+			id: "run-stale-brief-race",
+			task: "stale brief launch race",
+			cwd: process.cwd(),
+			provider: "example",
+			model: "parent/model",
+			thinking: "medium",
+			tmuxSession: "pi-agent-run-stale-brief-race",
+			tmuxTarget: "pi-agent-run-stale-brief-race:0.0",
+			attachCommand: "",
+			runDir,
+			resultPath: path.join(runDir, "result.json"),
+			trusted: true,
+			status: "running",
+			createdAt: 1,
+			mode: "standalone",
+			attempt: 1,
+			role: "coder",
+			tools: ["read"],
+			capabilities: [],
+			eligibleSkills: [],
+			executionMode: "implement",
+			executionModeSource: "none",
+		};
+		const decision = raceDecision(run, ["read"]);
+		run.workerBrief = buildWorkerBriefFromDecision(raceDecision(run, ["read", "write"]));
+
+		let enteredResolve!: () => void;
+		const entered = new Promise<void>((resolve) => {
+			enteredResolve = resolve;
+		});
+		let releaseResolve!: () => void;
+		const release = new Promise<void>((resolve) => {
+			releaseResolve = resolve;
+		});
+		let spawnCalls = 0;
+		let shuttingDown = false;
+		let cancelledBeforeLaunch = 0;
+		const lifecycle = createRunLifecycleService();
+		const registry = createRunRegistry();
+		registry.register(run);
+		const workerOwner = createWorkerOwner(registry);
+		const executor = createRunLaunchExecutor({
+			pi: {} as never,
+			spawnRpc: () => {
+				spawnCalls += 1;
+				return new FakeRpcChild({
+					sessionFile: path.join(runDir, "session.jsonl"),
+					sessionId: run.id,
+				});
+			},
+			uiHooks: {},
+			getSessionContext: () => ({ sessionManager: { getSessionId: () => SESSION_ID } }) as never,
+			isShuttingDown: () => shuttingDown,
+			getActiveTools: () => ["read", "write"],
+			preparation: {
+				ensureRunDirectories: async () => undefined,
+				buildBrief: () => run.workerBrief!,
+				consumeLaunchDecision: () => decision,
+				writeBrief: async () => {
+					enteredResolve();
+					await release;
+				},
+				prepareHandoffAndBrief: async () => undefined,
+			},
+			workerOwner,
+			lifecycle,
+			notifications: {
+				notifyOperationalWarning: () => undefined,
+				publishRunSettled: () => undefined,
+			} as never,
+			persist: async () => undefined,
+			cancelBeforeLaunch: async (candidate) => {
+				cancelledBeforeLaunch += 1;
+				lifecycle.cancel(candidate);
+			},
+			markRunFailed: async () => undefined,
+			getHandlers: () => ({}) as never,
+		});
+
+		const launching = executor.launchRun(run);
+		await entered;
+		if (mode === "cancel") lifecycle.cancel(run);
+		else shuttingDown = true;
+		releaseResolve();
+		await launching;
+
+		assert.equal(spawnCalls, 0, `${mode} during stale-brief rewrite must not spawn a worker`);
+		if (mode === "shutdown") {
+			assert.equal(cancelledBeforeLaunch, 1, "shutdown cancels the admitted run before spawn");
+			assert.equal(run.status, "cancelled");
+		}
+	});
+}
+
+test("SUB17-SEC-05 cancellation during stale-brief rewrite spawns no worker", async () => {
+	await exerciseStaleBriefLaunchRace("cancel");
+});
+
+test("SUB17-SEC-05 shutdown during stale-brief rewrite spawns no worker", async () => {
+	await exerciseStaleBriefLaunchRace("shutdown");
 });
