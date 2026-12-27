@@ -112,3 +112,11 @@ Verification commands from the repository root:
 ## Open risks and decisions
 
 The approved outcomes are fixed. Implementation must establish the actual source of stale paths, rejection and attribution errors before changing policy. Process identity support differs by platform; document unsupported guarantees rather than testing against real unrelated groups. Concurrent work can invalidate source snapshots, so run mutation checks in isolation. If a platform cannot meet a safety criterion, return for a scope decision rather than relaxing it silently.
+
+## Implementation checkpoint (2026-12-27)
+
+R1–R12 are implemented on draft PR branch `fix/pi-reliability-and-subagent-refactor`, based on `origin/dev` at `d6ea6ca106517fd7d0fabf7b7663773eef223ec6`. The branch also carries the concurrent subagent refactor through SUB-08; continue that work from [its checkpoint](2026-12-26-subagent-extension-refactor.md), not from an older checkout.
+
+Post-review corrections cover untrusted direct-bypass flags, negated and unverified model selection, installer instruction identity before validation, private staging ownership from creation, fresh-review versus replay finding reopening, quote-aware shell attribution, incomplete descendant cleanup warnings, and scoped takeover delivery. The latest scoped regression command (`takeover-scoped-delivery`, `retro-07`, `retro-04`, `review-continuity`) passed 49/49. Earlier focused runs showed 393/393 across installer, review, lifecycle, delegation, startup and gate suites; those runs predate the latest fixes and must not be cited as integrated evidence.
+
+A new session can resume from [retro-13](tickets/2026-12-26-pi-session-retro-13-integration-closeout.md). The branch base and diff are clean, but full fresh/cached quality gates and final delta re-review remain outstanding; do not treat focused green tests or this draft as completed verification.
