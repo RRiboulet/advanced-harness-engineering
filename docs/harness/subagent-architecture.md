@@ -60,7 +60,7 @@ Special rules:
   (`../orchestrator/events.ts`, plus the existing pure
   `../orchestrator/skipped-tests.ts` helper) are not subagent-internal edges.
 
-Current baseline exceptions: **zero after SUB-11**. SUB-09 moved every
+Current baseline exceptions: **zero after SUB-11** (held through SUB-12). SUB-09 moved every
 run-status transition into the lifecycle owner (`lifecycle.ts`), and SUB-11
 moved the last two direct plan-step-status writes out of `index.ts` into
 `plan.ts` (`cancelPreparedPlanStep` and `abandonQueuedPlanStep`). The baseline
@@ -73,11 +73,38 @@ owners below.
 
 ## Domain contracts and named owners
 
-- **RPC contract** — `contracts/rpc.ts` owns the serializable `RpcStreamEvent`
-  and activity phase/scope contracts. `rpc-supervisor.ts` owns transport,
-  process lifetime and settlement and re-exports the contract types for
-  compatibility; presentation (`attach-cli.ts`, `inspector.ts`) imports only the
-  contract.
+- **RPC contract and owners** — `contracts/rpc.ts` owns the serializable
+  `RpcStreamEvent` and activity phase/scope contracts; presentation
+  (`attach-cli.ts`, `inspector.ts`) imports only the contract.
+  `rpc-supervisor.ts` is the compatibility facade re-exporting the original
+  public types, `defaultSpawnRpc`, `createChildActivityTracker`,
+  `clampUiPromptText` and `startRpcWorker`. The implementation is split by
+  responsibility under `rpc/`:
+  - `rpc/messages.ts` — worker/RPC message and callback contracts.
+  - `rpc/jsonl-transport.ts` — strict LF-only JSONL framing, stdin writes,
+    pending-command correlation and command timeouts.
+  - `rpc/stream-journal.ts` — record-envelope validation, streaming-secret
+    suppression, sequence/timestamps, observer events and `stream.jsonl`
+    draining.
+  - `rpc/process-lifetime.ts` — spawn, detached process-group ownership,
+    termination escalation, cleanup timers and cleanup reports.
+  - `rpc/activity-tracker.ts`, `rpc/activity-summary.ts`,
+    `rpc/shell-command-classification.ts`, `rpc/shell-mutation-paths.ts`,
+    `rpc/git-snapshot.ts` and `rpc/paths.ts` — worker activity evidence,
+    shell/git mutation attribution and settled summary merging.
+  - `rpc/usage-tracker.ts` — assistant/nested/aggregate usage and turn count.
+  - `rpc/failure-state.ts` — startup/running failure metadata and rejection
+    flags; `rpc/worker-security-channel.ts` — protected worker authorization
+    and live policy-sync channel; `rpc/ui-prompt-bridge.ts` — non-protected UI
+    prompts and prompt clamping.
+  - `rpc/message-handler.ts` — record routing and transient phase/tool/prompt
+    visibility state.
+  - `rpc/settlement.ts` — once-only settlement gate and outcome payload
+    construction; `rpc/worker-coordinator.ts` composes one worker's owners and
+    returns its `RpcWorkerHandle`.
+  Settlement outcomes are reported to the parent through `onSettled`,
+  `onUnexpectedExit` and `onInterrupted`; the RPC tree never mutates run
+  status, which remains owned by `lifecycle.ts` (via `index.ts` callbacks).
 - **Run identity/lifecycle/worker ownership** — `domain/run.ts` owns
   `RunRecord`, `RunStatus`, `DeliveryState`, `RunActivity`, `ChildResult` and
   the pure status predicates `isTerminal` (wait completion) and `holdsChild`
@@ -126,10 +153,11 @@ owners below.
   grant) plus the two artifact builders that consume it; `worker-brief.ts` owns
   the final brief shape and last-mile redaction; `worker-options.ts` owns pure
   role/tool/skill/capability input sanitization and re-exports the shared role
-  normalizer; `handoff.ts` owns session-handoff contracts; `rpc-supervisor.ts`
-  owns live worker handles. The child bootstrap parses the serialized launch
-  record and enforces its role/tool/capability ceilings independently instead of
-  trusting either parent artifact. `rpc/worker-transport.ts` is the concrete RPC
+  normalizer; `handoff.ts` owns session-handoff contracts;
+  `rpc/worker-coordinator.ts` composes live worker handles with the `rpc/*`
+  owners behind `rpc-supervisor.ts`'s compatible exports. The child bootstrap
+  parses the serialized launch record and enforces its role/tool/capability
+  ceilings independently instead of trusting either parent artifact. `rpc/worker-transport.ts` is the concrete RPC
   transport adapter (`createRpcWorkerTransport`) for per-run launch inputs and
   handlers, composed by `index.ts` behind the narrow `WorkerTransport` domain
   contract; scheduling and plan execution depend only on that contract.
@@ -213,10 +241,21 @@ collections not yet handed to a named owner below:
   dir, legacy/canonical index paths, the one-shot reload latch and GC of
   expired session directories. Transcript occupancy and resume claims are
   owned by `worker-owner.ts`.
-- **RPC worker ownership** (`rpc-supervisor.ts`): per-worker child process
-  handle, activity tracker, pending request/command maps, usage attribution,
-  edited-file/command snapshots, and the returned `RpcWorkerHandle`; these are
-  instance-scoped, not module-scoped.
+- **RPC worker ownership** (`rpc/worker-coordinator.ts` composition): each
+  worker instance owns its state through narrow owners rather than a shared
+  bag: `rpc/process-lifetime.ts` owns the child handle, owned-process tracker
+  and cleanup/grace timers; `rpc/jsonl-transport.ts` owns `pendingCommands`/
+  request sequence; `rpc/stream-journal.ts` owns stream sequence, pending
+  write lines, drain promise and streaming-redaction deltas;
+  `rpc/activity-tracker.ts` owns in-flight tools, edited files, passed
+  commands and mutation evidence; `rpc/usage-tracker.ts` owns usage
+  contributions, aggregates and turns; `rpc/failure-state.ts` owns failure
+  flags; `rpc/worker-security-channel.ts` owns trusted launch state and
+  forwarded once-grant ids; `rpc/message-handler.ts` owns phase/tool
+  visibility, last assistant/error and interrupt-pending state;
+  `rpc/settlement.ts` owns the once-only settlement gate; and the coordinator
+  itself owns the composition-local session pointers, stderr tail, UI chain
+  and returned `RpcWorkerHandle`. All are instance-scoped, never module-scoped.
 - **Transcript/inspector buffers** (`attach-cli.ts`): `TranscriptAccumulator`
   line/entry buffers are owned by that instance; no module-level mutable
   collection exists.
@@ -225,8 +264,14 @@ collections not yet handed to a named owner below:
   `recovery.ts`, `report.ts`, `handoff.ts`, `worker-brief.ts`, `shell.ts`,
   `turn-budget.ts`, `worker-options.ts`, `configuration.ts`,
   `presentation/run-view.ts`, `domain/worker-transport.ts`,
-  `planning-execution.ts`, `rpc/worker-transport.ts`): no module-level mutable
-  state. `scheduler.ts` keeps only caller-supplied per-instance state. `plan.ts` mutates
+  `planning-execution.ts`, `rpc/worker-transport.ts`, `rpc/messages.ts`,
+  `rpc/record-values.ts`, `rpc/paths.ts`, `rpc/shell-command-classification.ts`,
+  `rpc/shell-mutation-paths.ts`, `rpc/git-snapshot.ts`,
+  `rpc/activity-attribution.ts`, `rpc/activity-summary.ts`,
+  `rpc/failure-state.ts`, `rpc/settlement.ts` payload builders,
+  `rpc/ui-prompt-bridge.ts`, `rpc/worker-security-channel.ts`): no
+  module-level mutable state. `scheduler.ts` keeps only caller-supplied
+  per-instance state. `plan.ts` mutates
   only caller-supplied plan/step records; `usage.ts` accumulators are created
   per use by their caller; `status.ts` returns new state objects and does not
   retain run state; `presentation/run-view.ts` and `cards.ts`/`widget.ts`
