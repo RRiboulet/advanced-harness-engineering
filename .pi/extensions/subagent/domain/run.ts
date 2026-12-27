@@ -1,8 +1,8 @@
 // Run identity, lifecycle state and child-result contracts.
 //
 // This module owns the shared run/result shapes consumed by runtime,
-// presentation and tests. It contains types only; the lifecycle service owns
-// status transitions and mutable runtime collections (later migration phases).
+// presentation and tests. It contains types and pure predicates only; the
+// lifecycle service owns status transitions and mutable runtime collections.
 
 import type {
 	AuthorizationContext,
@@ -99,7 +99,7 @@ export interface RunRecord {
 	activity?: RunActivity;
 	/**
 	 * When Escape was last sent to this run's pane, before the child confirmed an
-	 * aborted turn. Cleared once the marker lands (local patch 13).
+	 * aborted turn. Cleared once the marker lands.
 	 */
 	interruptRequestedAt?: number;
 	/** When the child last settled an aborted turn. */

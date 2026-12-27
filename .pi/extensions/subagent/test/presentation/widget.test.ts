@@ -1,4 +1,4 @@
-// Unit tests for the live widget's rendering (local patch 14 + TUI redesign).
+// Unit tests for the live widget's rendering (TUI redesign).
 //
 // Risk covered: the widget is a fixed-height strip above the editor. A row that
 // is too wide pushes the editor around, too many rows crowd out the prompt, and

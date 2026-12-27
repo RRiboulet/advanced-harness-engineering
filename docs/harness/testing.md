@@ -59,4 +59,4 @@ node --test tools/quality-gate.test.mjs                  # quality-gate runner t
 node tools/branch-base.mjs                               # the branch-base rule; must exit 0
 ```
 
-Run `setup-deps.sh` with `bash` (never `./setup-deps.sh`). Node executes `.ts` directly with no build or typecheck step (`tsconfig.json`/`tsc` intentionally absent). Keep `--test-concurrency=8` fixed; check `cat /proc/loadavg` and `ps` before timing anything, and re-run a failing file alone under host contention (`.pi/extensions/subagent/test/README.md`).
+Run `setup-deps.sh` with `bash` (never `./setup-deps.sh`). Node executes `.ts` directly with no build or typecheck step (`tsconfig.json`/`tsc` intentionally absent). Subagent-specific tests live under `.pi/extensions/subagent/test/<domain>/` with top-level in-process discovery entries so the Suite glob still finds them; layout and harness paths are in `.pi/extensions/subagent/test/README.md`. Keep `--test-concurrency=8` fixed; check `cat /proc/loadavg` and `ps` before timing anything, and re-run a failing file alone under host contention.

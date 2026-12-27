@@ -3,7 +3,7 @@
 // Parent registration/runtime lives in bootstrap/parent.ts and child
 // registration in bootstrap/child.ts; this file only selects the compatible
 // registration path and re-exports the public compatibility surface. Vendor
-// attribution and local patch invariants live with the parent runtime.
+// attribution and invariant notes live with the parent runtime.
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 

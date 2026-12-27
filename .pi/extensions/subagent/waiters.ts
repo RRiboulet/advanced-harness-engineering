@@ -51,7 +51,7 @@ export interface WaiterOwner {
 export function createWaiterOwner(options: WaiterOwnerOptions): WaiterOwner {
 	const { delivery, isWaitComplete, getRun, getRuns } = options;
 	/**
-	 * Resolvers for pending `subagent_wait` calls (local patch 19), keyed by run id.
+	 * Resolvers for pending `subagent_wait` calls, keyed by run id.
 	 * A wait adds no poll loop: terminal transitions notify these maps directly.
 	 */
 	const settleWaiters = new Map<string, Set<(run: RunRecord) => void>>();

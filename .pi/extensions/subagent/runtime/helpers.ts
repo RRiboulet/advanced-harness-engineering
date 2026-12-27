@@ -60,7 +60,7 @@ export function formatConfirmWindow(ms: number): string {
 }
 
 /**
- * The wait bound for one `subagent_wait` call (local patch 19).
+ * The wait bound for one `subagent_wait` call.
  *
  * A zero or negative bound means "check once and return the current state": a
  * timed-out wait is a result rather than an error, so an unusable number
@@ -93,7 +93,7 @@ export function resolveManagementExposure(activeTools: readonly string[]): ToolE
  * Run `callback` every `intervalMs`, returning the function that stops it.
  *
  * `unref` matters: a widget ticker must never be the reason a session's event loop
- * stays alive (local patch 10). Module level and dependency-free so the mechanism
+ * stays alive. Module level and dependency-free so the mechanism
  * can be tested without a terminal, a tmux server or a run.
  */
 export function startRepeatingRefresh(callback: () => void, intervalMs: number): () => void {

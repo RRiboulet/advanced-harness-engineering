@@ -30,8 +30,6 @@ export function formatDuration(startedAt: number | undefined, finishedAt = Date.
 	return `${minutes}m ${seconds % 60}s`;
 }
 
-export { truncateToolText } from "../domain/run-text.ts";
-
 export function formatActivity(activity: RunActivity | undefined): string | undefined {
 	if (!activity) return undefined;
 	const parts = [activity.phase];

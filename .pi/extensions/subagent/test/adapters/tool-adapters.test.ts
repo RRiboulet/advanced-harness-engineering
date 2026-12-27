@@ -10,7 +10,7 @@ import { createSubagentCommandAdapters } from "../../adapters/commands.ts";
 import type { SubagentCommandRuntime } from "../../adapters/command-runtime.ts";
 import { createManagementToolDefinitions } from "../../adapters/management-tools.ts";
 import { createSubagentTool } from "../../adapters/subagent-tool.ts";
-import type { SubagentToolRuntime } from "../../adapters/tool-runtime.ts";
+import type { SubagentToolRuntime } from "../../domain/parent-tool-runtime.ts";
 import type { RunRecord } from "../../domain/run.ts";
 import type { PlanRecord } from "../../plan.ts";
 

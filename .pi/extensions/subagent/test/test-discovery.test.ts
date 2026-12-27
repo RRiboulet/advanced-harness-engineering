@@ -6,6 +6,7 @@
 // process wrapper), preserving process count and the exact moved assertions.
 
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { test } from "node:test";
@@ -68,7 +69,6 @@ test("moved harness helper import paths remain usable through compatibility entr
 	for (const [compat, target] of [
 		["lifecycle-harness.ts", "support/lifecycle-harness.ts"],
 		["rpc-harness.ts", "support/rpc-harness.ts"],
-		["worker-startup-fixture.ts", "support/worker-startup-fixture.ts"],
 	] as const) {
 		const source = await readFile(path.join(TEST_DIR, compat), "utf8");
 		assert.match(
@@ -79,4 +79,9 @@ test("moved harness helper import paths remain usable through compatibility entr
 	}
 	const smoke = await importedPath(path.join(TEST_DIR, "worker-startup-smoke.ts"));
 	assert.equal(smoke, "./runtime/worker-startup-smoke.ts");
+	assert.equal(
+		existsSync(path.join(TEST_DIR, "worker-startup-fixture.ts")),
+		false,
+		"unused root worker-startup-fixture compatibility entry must stay removed",
+	);
 });

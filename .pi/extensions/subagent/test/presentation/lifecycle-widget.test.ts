@@ -1,4 +1,4 @@
-// Live widget (local patch 14): install, refresh, clear, ordering and click.
+// Live widget: install, refresh, clear, ordering and click.
 //
 // The widget is the only surface that updates between turns, and it is driven
 // by a state it does not own: the run index, the activity snapshot, and tmux.

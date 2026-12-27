@@ -129,8 +129,8 @@ test("subagent_status lists runs and inspects one", async () => {
 });
 
 test("the list view caps its pane output across the whole list", async () => {
-	// Local patch 16. Polling this tool is the only way to collect a result, so the
-	// list is a per-turn cost. It used to carry PANE_PREVIEW_LINES for EVERY live
+	// Polling this tool is the only way to collect a result, so the list is a
+	// per-turn cost. It used to carry PANE_PREVIEW_LINES for EVERY live
 	// run; now the pane budget is on the LIST, and the runs outside it get one line.
 	await withHarness(undefined, async (h) => {
 		const ids: string[] = [];

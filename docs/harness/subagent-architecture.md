@@ -21,12 +21,10 @@ It enforces four rules over production files (tests and fixtures excluded):
   owner, and direct plan/step-status writes only in the planning owner, where
   statically detectable.
 
-The migration baseline is
+The baseline file is
 [`tools/subagent-architecture.baseline.json`](../../tools/subagent-architecture.baseline.json).
-Every existing violation is recorded individually with its rule, key, file,
-location and description. New violations fail even if the total count stays the
-same or falls; stale entries also fail so the list only shrinks. The baseline
-must be empty when the refactor finishes.
+It is empty: any new violation fails, including a substituted violation with an
+unchanged total count, and any stale entry also fails.
 
 ## Allowed edges
 
@@ -64,31 +62,44 @@ Special rules:
   (`../orchestrator/events.ts`, plus the existing pure
   `../orchestrator/skipped-tests.ts` helper) are not subagent-internal edges.
 
-Current baseline exceptions: **zero after SUB-11** (held through the SUB-14
-decomposition correction). SUB-09 moved every run-status transition into the
-lifecycle owner (`lifecycle.ts`); SUB-11 moved the last two direct
-plan-step-status writes out of the entry point into `plan.ts`
-(`cancelPreparedPlanStep` and `abandonQueuedPlanStep`); SUB-13 moved the tool,
-management-tool, command and shortcut handlers into `adapters/*` behind narrow
-runtime-operation contracts; SUB-14 reduced `index.ts` to a 91-line composition
-entry point and replaced the broad 3,704-line `bootstrap/parent.ts` factory with
-composition wiring plus narrow runtime/presentation owners. The decomposition
-adds no violations (103 production files, 422 internal edges, empty baseline).
-
-SUB-03 removed the earlier `cards.ts -> index.ts` type-only cycle/entry import
-and the `attach-cli.ts`/`inspector.ts -> rpc-supervisor.ts` type-only
-presentation→infrastructure edges by moving the shared types to their contract
-owners below.
+Current baseline exceptions: **none**; `tools/subagent-architecture.baseline.json`
+has an empty `entries` array. The production graph has 102 files, 411 internal
+edges, zero import cycles, zero entry-point imports, zero forbidden domain edges
+and zero directly detected lifecycle/planning writes outside their owners.
 
 ## Vendor attribution
 
 The subagent extension is vendored from
 [`mitsuhiko/agent-stuff`](https://github.com/mitsuhiko/agent-stuff)
-(`extensions/subagent.ts`), upstream `mitsupi v1.6.0`, commit `0865c84`, with
-the local patches recorded across this architecture and the parent tool
-contracts in [`subagents.md`](subagents.md). The old monolithic patch history
-is superseded by the named owners below; attribution and the invariants remain
-required.
+(`extensions/subagent.ts`), upstream `mitsupi v1.6.0`, commit `0865c84`.
+Local modifications and required invariants are recorded by the named owners
+below and in the parent tool contracts in [`subagents.md`](subagents.md);
+attribution and those invariants remain required.
+
+## Compatibility surface
+
+Retained because they are public, externally importable, or still consumed by
+production or tests:
+
+- `index.ts`: default extension factory, public named exports and the `__test__`
+  object (20 keys, owned by `composition/compatibility.ts`).
+- `rpc-supervisor.ts`: compatibility facade re-exporting its original public
+  types and functions over the `rpc/*` owners.
+- Original module re-exports still used locally: `status.ts` re-exports
+  `holdsChild`/`isTerminal` from `domain/run.ts` and the stall defaults from
+  `domain/status-limits.ts`; `handoff.ts` re-exports `buildWorkerBrief` from
+  `worker-brief.ts`; `worker-options.ts` re-exports `sanitizeCapabilities` and
+  `sanitizeRole` from `worker-authorization.ts`.
+- Test paths: top-level in-process discovery entries for moved domain tests,
+  the `worker-startup-smoke.ts` entry used by the final gate, and root
+  `lifecycle-harness.ts`/`rpc-harness.ts` compatibility re-exports used by
+  unrelated root harness tests.
+
+Removed unused migration-only shims: `adapters/tool-runtime.ts`, the
+`truncateToolText` re-export from `presentation/run-view.ts`, and the unused
+root `test/worker-startup-fixture.ts` entry. Adapters and tests now import
+`domain/parent-tool-runtime.ts` and `domain/run-text.ts` directly, and the
+worker-startup fixture is imported from `test/support/`.
 
 ## Domain contracts and named owners
 
@@ -188,7 +199,7 @@ required.
   integrations, capability ceiling, policy fingerprint, brief inputs and fresh
   grant) plus the two artifact builders that consume it;
   `domain/parent-tool-runtime.ts` owns the narrow tool adapter contract and
-  outcome shapes (re-exported by `adapters/tool-runtime.ts`);
+  outcome shapes;
   `domain/worker-launch.ts` owns recorded worker-profile/tool/capability
   resolution, prepared-decision consumption and brief preparation/writes;
   `domain/handoff-session.ts` owns inheritance-justification capture and handoff
@@ -235,7 +246,7 @@ required.
   `turn-budget.ts` owns turn-budget parsing, margin application and resolution;
   `domain/status-limits.ts` owns shared stall defaults; `domain/run-text.ts`
   owns run text sanitization, assistant text extraction and bounded output
-  truncation (`truncateToolText`, re-exported by `presentation/run-view.ts`);
+  truncation (`truncateToolText`);
   `runtime/helpers.ts` owns attach/flag parsing, wait bounds, tool-exposure
   selection, refresh timers, cwd/path validation and child-session discovery.
 - **Recovery contracts** — `recovery.ts` owns failure classification, failure
@@ -267,8 +278,7 @@ required.
   re-exports the compatible public surface. Selection happens at factory
   invocation, preserving environment-read timing and import purity.
 - **Tool and command adapters** — `domain/parent-tool-runtime.ts` owns the narrow
-  `SubagentToolRuntime` contract and its outcome shapes (compatibility
-  re-export: `adapters/tool-runtime.ts`). The tool definitions live in
+  `SubagentToolRuntime` contract and its outcome shapes. The tool definitions live in
   `adapters/subagent-tool.ts`, `adapters/wait-tool.ts`,
   `adapters/status-tool.ts`, `adapters/cancel-tool.ts`,
   `adapters/interrupt-tool.ts`, `adapters/resume-tool.ts` and
@@ -392,24 +402,44 @@ every collection below lives in a named owner created once per extension load.
 Target is 300 lines per production file; files over 500 are flagged and each
 accepted exception is documented with its cohesive responsibility:
 
-| File | Lines | Accepted cohesive responsibility / rationale |
+| File | Lines | Review disposition: accepted cohesive responsibility / rationale |
 |---|---:|---|
-| `plan.ts` | 952 | Pure dependency-plan contract, readiness/settlement/retry/cancel/reconciliation rules; one planning domain owner. |
-| `inspector.ts` | 983 | Live overlay component, transcript accumulation/formatting and inspector attachment UI; one presentation owner. |
-| `attach-cli.ts` | 824 | Attach CLI tail/stream reader and transcript rendering; one CLI/presentation owner. |
-| `report.ts` | 759 | Child report envelope parsing, validation, bounded head/artifact writing and prompt formulation; one report domain owner. |
-| `usage.ts` | 632 | Session JSONL usage parsing, accumulation, attribution and formatting; one usage domain owner. |
-| `cards.ts` | 608 | Lifecycle call/result cards and TUI formatting; one presentation owner. |
-| `bootstrap/child.ts` | 573 | Worker-only registration, policy enforcement, loop/context-delta runtime and launch cleanup; one child bootstrap owner. |
-| `handoff.ts` | 515 | Handoff argv/session-seed contracts and mode helpers; one handoff domain owner. |
-| `configuration.ts` | 511 | Environment/config parsing, model selection precedence and worker-extension plan; one configuration owner. |
+| `inspector.ts` | 983 | Accepted exception — live overlay component, transcript accumulation/formatting and inspector attachment UI; one presentation owner. |
+| `plan.ts` | 952 | Accepted exception — pure dependency-plan contract, readiness/settlement/retry/cancel/reconciliation rules; one planning domain owner. |
+| `attach-cli.ts` | 824 | Accepted exception — attach CLI tail/stream reader and transcript rendering; one CLI/presentation owner. |
+| `report.ts` | 759 | Accepted exception — child report envelope parsing, validation, bounded head/artifact writing and prompt formulation; one report domain owner. |
+| `usage.ts` | 632 | Accepted exception — session JSONL usage parsing, accumulation, attribution and formatting; one usage domain owner. |
+| `cards.ts` | 608 | Accepted exception — lifecycle call/result cards and TUI formatting; one presentation owner. |
+| `bootstrap/child.ts` | 573 | Accepted exception — worker-only registration, policy enforcement, loop/context-delta runtime and launch cleanup; one child bootstrap owner. |
+| `handoff.ts` | 516 | Accepted exception — handoff argv/session-seed contracts and mode helpers; one handoff domain owner. |
+| `configuration.ts` | 511 | Accepted exception — environment/config parsing, model selection precedence and worker-extension plan; one configuration owner. |
 
-All other production files, including `bootstrap/parent.ts` (499 lines) and the
-SUB-14 correction modules (`runtime/*`, `presentation/status-widget-controller.ts`,
-`presentation/wait-abort-messages.ts`, `composition/*`), are ≤500 lines. The
-largest new owner modules are `runtime/parent-takeover.ts` (461),
-`presentation/status-widget-controller.ts` (463) and `runtime/resume-operations.ts`
-(278); each owns one cohesive responsibility rather than acting as a catch-all.
+The recursive production line-count report excluding `test/` covers 102 files
+and 21,725 lines. The table above contains every file over the 500-line review
+threshold; all nine have a recorded disposition and cohesive-owner rationale.
+The remaining files over the 300-line target and below the review threshold
+are `bootstrap/parent.ts` (499), `worker-authorization.ts` (487), `recovery.ts`
+(467), `status.ts` (467), `presentation/status-widget-controller.ts` (463),
+`runtime/parent-takeover.ts` (461), `rpc/worker-coordinator.ts` (440),
+`worker-brief.ts` (422), `domain/worker-launch.ts` (413), `notifications.ts`
+(374), `rpc/shell-mutation-paths.ts` (369), `rpc/owned-termination.ts` (343),
+`rpc/worker-security-channel.ts` (330), `presentation/run-view.ts` (320),
+`rpc/process-lifetime.ts` (312), `planning-execution.ts` (310), `worker-skills.ts`
+(310) and `rpc/message-handler.ts` (301). Each is a single cohesion-scoped
+owner; no production file is a replacement factory or shared mutable context.
+`index.ts` remains a 91-line composition entry.
+
+## Test layout and paths
+
+Subagent tests live under `.pi/extensions/subagent/test/` in domain directories
+matching the owners: `domain/`, `runtime/`, `authorization/`, `rpc/`,
+`persistence/`, `presentation/`, `adapters/` and `composition/`, with shared
+harnesses in `support/`. Every nested `.test.ts` has a top-level
+`test/<name>.test.ts` in-process discovery entry because the default Suite
+glob expands only `test/*.test.ts`; `test/test-discovery.test.ts` guards that
+mapping. Unrelated repository and sibling-extension checks remain at the test
+root. `test/README.md` documents the layout, test locations, harnesses and
+coverage gaps.
 
 ## Mutation patterns requiring manual review
 

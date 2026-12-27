@@ -19,9 +19,9 @@
 //   - ORDER comes from the child's `sequence`, not from `updatedAt`. Both are
 //     written by the same child process on this host, so there is no clock skew
 //     to defend against, whereas `sequence` is a monotonic counter that survives
-//     a replayed file. This is the same rule the parent applies to `run.activity`
-//     (local patch 11); if the two ever disagreed, subagent_status and the widget
-//     would report different phases for the same snapshot in the same tick.
+//     a replayed file. This is the same rule the parent applies to `run.activity`;
+//     if the two ever disagreed, subagent_status and the widget would report
+//     different phases for the same snapshot in the same tick.
 //   - a snapshot that is VALID but STALE is the interesting one. A run whose
 //     child is wedged keeps reporting the last phase it ever reached, so silence
 //     is measured from `lastActivityAtMs`, not only from the absence of a file.
@@ -46,7 +46,7 @@ export type SubagentStatusKind =
 	| "stalled"
 	| "interrupted"
 	/**
-	 * A child blocked on a question to its parent (local patch 23). Not a
+	 * A child blocked on a question to its parent. Not a
 	 * classifier output: `classifyStatus` never returns it, because the evidence
 	 * is the parent's own record of a pending request, not the child's snapshot.
 	 * It exists so the widget and the list can render a blocked run distinctly
@@ -458,7 +458,7 @@ export function statusDetail(snapshot: StatusSnapshot): string {
  *
  * Narrower than `holdsChild`, which also counts `queued` — a queued run has no
  * child and therefore no pane, and nothing to show beyond its queue position.
- * The list view's detail budget goes to these runs (local patch 16); `queued`
+ * The list view's detail budget goes to these runs; `queued`
  * being the newest runs in a session is exactly why admitting it there would
  * hand the budget to the runs with nothing to say.
  */

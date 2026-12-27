@@ -22,7 +22,7 @@ export const DEFAULT_MAX_CONCURRENT = 8;
 export const GC_DAYS = 7;
 /** Default grace period for confirming an interrupt before reporting "requested". */
 export const DEFAULT_INTERRUPT_CONFIRM_MS = 3_000;
-/** Default silence, in seconds, before a run is called stalled (local patch 14). */
+/** Default silence, in seconds, before a run is called stalled. */
 export const DEFAULT_STALL_SECONDS = DEFAULT_STALL_AFTER_MS / 1000;
 /** Same, for a run inside a tool call, which is silent by construction. */
 export const DEFAULT_TOOL_STALL_SECONDS = DEFAULT_TOOL_STALL_AFTER_MS / 1000;

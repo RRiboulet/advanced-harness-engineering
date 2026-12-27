@@ -1,4 +1,4 @@
-// Unit tests for the bounded `subagent_status` list view (local patch 16).
+// Unit tests for the bounded `subagent_status` list view.
 //
 // Risk covered: polling this tool is the ONLY way a model collects a result, so
 // the list's cost is paid every turn. Two properties are load-bearing and easy to

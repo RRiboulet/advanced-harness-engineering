@@ -1,6 +1,6 @@
 # Subagent Tools and Worktree Isolation
 
-Capability authorization, execution modes, `WorkerGrant` ceilings, and worker recovery are governed by the [unified capability execution and context architecture spec](../specs/2026-12-22-unified-capability-execution-and-context-architecture.md); this document covers subagent routing, planning, and worktree isolation.
+Capability authorization, execution modes, `WorkerGrant` ceilings, and worker recovery are governed by the [unified capability execution and context architecture spec](../specs/2026-12-22-unified-capability-execution-and-context-architecture.md); this document covers subagent routing, planning, and worktree isolation. Module responsibilities, state ownership, allowed dependencies, registration and recovery order, and the domain test layout are documented in [subagent-architecture.md](subagent-architecture.md) and [the subagent test README](../../.pi/extensions/subagent/test/README.md).
 
 ## Role routing and `--tools` allowlists
 

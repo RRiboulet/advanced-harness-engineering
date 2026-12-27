@@ -119,7 +119,7 @@ export function registerParentSessionEvents(options: SessionEventOptions): void 
 		// and none of them settled, whatever the run status becomes below.
 		waiters.endAllWaiters();
 		// The widget and its ticker are parent-session furniture: both must go when
-		// the session does, or the ticker keeps the event loop alive (local patch 10).
+		// the session does, or the ticker keeps the event loop alive.
 		widget.shutdown();
 		inspector.shutdown();
 		session.clearCurrentSessionRuns();

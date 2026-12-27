@@ -1,5 +1,5 @@
-// Guards the `__test__` export block (local patch 9, defined in
-// composition/compatibility.ts and re-exported by index.ts).
+// Guards the `__test__` export block (defined in composition/compatibility.ts
+// and re-exported by index.ts).
 //
 // The block is not used at runtime, so nothing else would notice if a future
 // re-vendor from mitsuhiko/agent-stuff dropped it -- at which point the whole

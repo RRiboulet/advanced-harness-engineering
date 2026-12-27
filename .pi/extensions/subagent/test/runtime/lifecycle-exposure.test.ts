@@ -1,4 +1,4 @@
-// Lazy tool exposure (local patch 15).
+// Lazy tool exposure.
 //
 // The management tools stop being declared on every request once pi has a way
 // to reach them on demand. What matters is not losing them: a tool the model

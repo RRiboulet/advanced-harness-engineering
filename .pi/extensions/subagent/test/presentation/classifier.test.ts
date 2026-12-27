@@ -1,4 +1,4 @@
-// Unit tests for the status classifier (local patch 14).
+// Unit tests for the status classifier.
 //
 // Risk covered: the classifier is fed by another process through a file, out of
 // order and possibly stale, and it feeds the one surface the user is watching

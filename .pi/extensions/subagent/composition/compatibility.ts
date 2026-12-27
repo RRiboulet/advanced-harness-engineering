@@ -3,8 +3,8 @@
 
 import { readBooleanEnv, readIntEnv, readNonNegativeIntEnv, resolveModel } from "../configuration.ts";
 import { holdsChild, isTerminal } from "../domain/run.ts";
-import { isReadOnlySubagentRole, textFromAssistant } from "../domain/run-text.ts";
-import { formatDuration, listRow, runSummary, truncateToolText } from "../presentation/run-view.ts";
+import { isReadOnlySubagentRole, textFromAssistant, truncateToolText } from "../domain/run-text.ts";
+import { formatDuration, listRow, runSummary } from "../presentation/run-view.ts";
 import {
 	isSameOrDescendant,
 	resolveManagementExposure,
