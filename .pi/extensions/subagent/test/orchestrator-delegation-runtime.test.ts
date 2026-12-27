@@ -32,6 +32,7 @@ import { GATE_ENTRY_TYPE, type GateVerdict } from "../../orchestrator/gate.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
 import { CONTEXT_DELTA_MESSAGE_TYPE, type ContextDelta } from "../../orchestrator/context-delta.ts";
 import reviewExtension from "../../review.ts";
+import { REVIEW_FINDINGS_ENTRY_TYPE, reviewChangeKey } from "../../orchestrator/review-findings.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
 import { waitFor, withEnv } from "./helpers.ts";
 import { withHarness } from "./lifecycle-harness.ts";
@@ -1775,13 +1776,14 @@ test("parent bash is allowed in enforce mode (top-level and nested codemode) whi
 			const res = await host.fire("tool_call", call);
 			assert.equal(res, undefined, `expected enforce mode to allow parent bash call #${idx}`);
 		}
-		for (const command of ["rg foo", "grep -r secret skills", "find . -name '*.ts'"]) {
-			const blockedReader = (await host.fire("tool_call", {
-				toolName: "bash",
-				input: { command },
-			})) as { block?: boolean; reason?: string } | undefined;
-			assert.equal(blockedReader?.block, true, command);
-			assert.match(blockedReader?.reason ?? "", /workflow-denied|locked/);
+		const blockedSkillsRead = (await host.fire("tool_call", {
+			toolName: "bash",
+			input: { command: "grep -r secret skills" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(blockedSkillsRead?.block, true, "grep -r secret skills");
+		assert.match(blockedSkillsRead?.reason ?? "", /workflow-denied|locked/);
+		for (const command of ["rg foo", "find . -name '*.ts'", "ls -la", "git log --oneline | head -20"]) {
+			assert.equal(await host.fire("tool_call", { toolName: "bash", input: { command } }), undefined, command);
 		}
 
 		// 2. Warn mode still emits the role-accurate reason without blocking
@@ -2060,8 +2062,8 @@ test("delegated worker runtime allows unrestricted bash and blocks write/edit fo
 	});
 });
 
-test("liveMutatingRuns tracks active explore/research/oracle workers so concurrent parent bash snapshots do not misattribute child mutations", async () => {
-	for (const role of ["explore", "research", "oracle"] as const) {
+test("read-only worker roles never suppress parent mutation accounting", async () => {
+	for (const role of ["explore", "research", "oracle", "reviewer", "security-reviewer"] as const) {
 		await withIsolatedRuntimeEnv(async (cwd) => {
 			execFileSync("git", ["init"], { cwd, stdio: "ignore" });
 			execFileSync("git", ["config", "user.email", "test@example.com"], { cwd, stdio: "ignore" });
@@ -2079,27 +2081,22 @@ test("liveMutatingRuns tracks active explore/research/oracle workers so concurre
 				task: "inspect repo",
 			});
 
-			// Parent runs a mutating bash command while explore/research/oracle is active;
-			// bash snapshot must be skipped due to liveMutatingRuns, so mutating a tracked file
-			// during the parent bash call must NOT arm parent dirtyReviewFiles/dirtyTestCwds.
+			// A read-only role must not suppress the parent's bash snapshot: the
+			// parent's mutation is still accounted against the parent.
 			await host.fire("tool_call", {
 				toolName: "bash",
-				toolCallId: "parent-bash-1",
+				toolCallId: "parent-bash-readonly",
 				input: { command: "echo hi > scratch.txt" },
 			});
-			await writeFile(path.join(cwd, "app.ts"), "export const changedByChild = true;\n");
+			await writeFile(path.join(cwd, "app.ts"), "export const changedDuringReadOnly = true;\n");
 			await host.fire("tool_result", {
 				toolName: "bash",
-				toolCallId: "parent-bash-1",
+				toolCallId: "parent-bash-readonly",
 				input: { command: "echo hi > scratch.txt" },
 				isError: false,
 				content: [],
 			});
 
-			const gate = await fireBoundary(host);
-			assert.notEqual(gate.continue, true, `expected parent gate not armed by concurrent ${role} mutation`);
-
-			// Once the child settles, a subsequent parent bash command is snapshotted again
 			host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
 				runId: `run-${role}`,
 				status: "completed",
@@ -2107,25 +2104,108 @@ test("liveMutatingRuns tracks active explore/research/oracle workers so concurre
 				cwd,
 				finishedAt: Date.now(),
 			});
-
-			await host.fire("tool_call", {
-				toolName: "bash",
-				toolCallId: "parent-bash-2",
-				input: { command: "echo parent > parent.ts" },
-			});
-			await writeFile(path.join(cwd, "app.ts"), "export const changedByParent = true;\n");
-			await host.fire("tool_result", {
-				toolName: "bash",
-				toolCallId: "parent-bash-2",
-				input: { command: "echo parent > parent.ts" },
-				isError: false,
-				content: [],
-			});
-
-			const gateAfter = await fireBoundary(host);
-			assert.equal(gateAfter.continue, true, `expected parent gate armed once ${role} settled`);
+			const gate = await fireBoundary(host);
+			assert.equal(gate.continue, true, `parent mutation must still arm the gate after ${role} runs`);
 		});
 	}
+});
+
+test("live mutating workers suppress parent snapshots only for a known overlapping worktree", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		execFileSync("git", ["init"], { cwd, stdio: "ignore" });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd, stdio: "ignore" });
+		execFileSync("git", ["config", "user.name", "Test User"], { cwd, stdio: "ignore" });
+		await writeFile(path.join(cwd, "app.ts"), "export const a = 1;\n");
+		execFileSync("git", ["add", "."], { cwd, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "init"], { cwd, stdio: "ignore" });
+		const host = await startRuntimeHost(cwd);
+		await startPrompt(host, "implement feature");
+
+		// An unknown-cwd child must not wildcard-suppress accounting for every worktree.
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runStarted, {
+			runId: "run-unknown-cwd",
+			role: "coder",
+			task: "worktree not reported",
+		});
+		await host.fire("tool_call", {
+			toolName: "bash",
+			toolCallId: "parent-bash-unknown",
+			input: { command: "echo hi > scratch.txt" },
+		});
+		await writeFile(path.join(cwd, "app.ts"), "export const changedWithUnknownChild = true;\n");
+		await host.fire("tool_result", {
+			toolName: "bash",
+			toolCallId: "parent-bash-unknown",
+			input: { command: "echo hi > scratch.txt" },
+			isError: false,
+			content: [],
+		});
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "run-unknown-cwd",
+			status: "completed",
+			role: "coder",
+			finishedAt: Date.now(),
+		});
+		const gateUnknown = await fireBoundary(host);
+		assert.equal(gateUnknown.continue, true, "unknown-cwd child must not suppress parent mutation accounting");
+	});
+
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		execFileSync("git", ["init"], { cwd, stdio: "ignore" });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd, stdio: "ignore" });
+		execFileSync("git", ["config", "user.name", "Test User"], { cwd, stdio: "ignore" });
+		await writeFile(path.join(cwd, "app.ts"), "export const a = 1;\n");
+		execFileSync("git", ["add", "."], { cwd, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "init"], { cwd, stdio: "ignore" });
+		const host = await startRuntimeHost(cwd);
+		await startPrompt(host, "implement feature");
+
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runStarted, {
+			runId: "run-coder",
+			role: "coder",
+			cwd,
+			task: "edit repo",
+		});
+		await host.fire("tool_call", {
+			toolName: "bash",
+			toolCallId: "parent-bash-1",
+			input: { command: "echo hi > scratch.txt" },
+		});
+		await writeFile(path.join(cwd, "app.ts"), "export const changedByChild = true;\n");
+		await host.fire("tool_result", {
+			toolName: "bash",
+			toolCallId: "parent-bash-1",
+			input: { command: "echo hi > scratch.txt" },
+			isError: false,
+			content: [],
+		});
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "run-coder",
+			status: "completed",
+			role: "coder",
+			cwd,
+			finishedAt: Date.now(),
+		});
+		const gateDuring = await fireBoundary(host);
+		assert.notEqual(gateDuring.continue, true, "known-cwd mutating child suppresses concurrent parent snapshot");
+
+		await startPrompt(host, "continue implementing");
+		await host.fire("tool_call", {
+			toolName: "bash",
+			toolCallId: "parent-bash-2",
+			input: { command: "echo parent > parent.ts" },
+		});
+		await writeFile(path.join(cwd, "app.ts"), "export const changedByParent = true;\n");
+		await host.fire("tool_result", {
+			toolName: "bash",
+			toolCallId: "parent-bash-2",
+			input: { command: "echo parent > parent.ts" },
+			isError: false,
+			content: [],
+		});
+		const gateAfter = await fireBoundary(host);
+		assert.equal(gateAfter.continue, true, "parent snapshots resume after the mutating child settles");
+	});
 });
 
 test('mode: "warn" appends its directive and persona in one mode delta on prompt start', async () => {
@@ -2730,6 +2810,9 @@ test("PR26 T02: runtime blocks orchestrator_record_review while independent revi
 				status: "ok",
 				summary: "Resolved",
 				unresolved: [],
+				findings: [
+					{ summary: "Handle null input in util.ts", disposition: "fixed", supportingEvidence: "null guard added; node --test passed" },
+				],
 			},
 		});
 
@@ -4040,6 +4123,9 @@ test("Single final review runtime: parallel review block, pendingReviewDispatche
 				status: "ok",
 				summary: "Clean",
 				unresolved: [],
+				findings: [
+					{ summary: "Fix race condition", disposition: "fixed", supportingEvidence: "race fixed and regression test passes" },
+				],
 			},
 		});
 		const cleanBoundary = await fireBoundary(host);
@@ -4263,8 +4349,8 @@ test("Experiment 4 runtime: auto-bundles compact diff --stat and verification ar
 				isError: false,
 			});
 
-			// 3. Does NOT duplicate if REVIEW_EVIDENCE_HEADER is already present
-			const preBundledTask = `Review change\n\n${REVIEW_EVIDENCE_HEADER}\nCustom`;
+			// 3. Does NOT duplicate if REVIEW_EVIDENCE_HEADER and the findings contract are already present
+			const preBundledTask = `Review change\n\n${REVIEW_EVIDENCE_HEADER}\nCustom\n\n## Machine-readable findings\nAlready present`;
 			const preBundledInput = { role: "reviewer", task: preBundledTask };
 			await host.fire("tool_call", {
 				toolName: "subagent",
@@ -5046,7 +5132,14 @@ test("Ticket 01: blocking review finding -> settle override clears gate state so
 			report: {
 				status: "blocked",
 				summary: "Found bug",
-				unresolved: ["Fix null check"],
+				findings: [{
+					id: "R2",
+					severity: "P1",
+					summary: "Fix null check",
+					evidence: "src/app.ts:10 dereferences payload without a guard",
+					revision: "rev-1",
+					disposition: "open",
+				}],
 			},
 		});
 
@@ -5057,7 +5150,7 @@ test("Ticket 01: blocking review finding -> settle override clears gate state so
 			"expected orchestrator-delegation-gate entry before override",
 		);
 
-		await host.fire("input", { text: "/gate override accept risk and settle", source: "interactive" });
+		await host.fire("input", { text: "/gate override --accept-findings R2 -- accept deferred risk and settle", source: "interactive" });
 		const overridden = await fireBoundary(host);
 		assert.equal(overridden.continue, false, "settle override must allow settlement");
 		assert.equal(
@@ -5097,6 +5190,721 @@ test("Ticket 01: blocking review finding -> settle override clears gate state so
 		) as { content?: string } | undefined;
 		assert.ok(gateMsg, "re-armed gate must emit orchestrator-delegation-gate");
 		assert.match(gateMsg.content ?? "", /\[tests, code-review\]/);
+	});
+});
+
+test("R9: reviewer finding blocks across restart and explicit user override records deferred acceptance", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		const branch: Record<string, unknown>[] = [];
+		const host = await startRuntimeHost(cwd, {
+			branch,
+			activeTools: ["read", "edit", "write", "bash", "subagent"],
+		});
+		await startPrompt(host, "Implement and review src/app.ts");
+
+		const now = Date.now();
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9-coder",
+			role: "coder",
+			status: "completed",
+			startedAt: now,
+			finishedAt: now + 10,
+			activitySummary: {
+				editedFiles: [{ path: "src/app.ts", changedLines: 10, lastEditAt: now + 2 }],
+				passedCommands: [{ command: "node --test", at: now + 5 }],
+			},
+		});
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9-reviewer",
+			role: "reviewer",
+			status: "completed",
+			startedAt: now + 20,
+			finishedAt: now + 30,
+			report: {
+				status: "blocked",
+				summary: "Found bug",
+				findings: [{
+					id: "R2",
+					severity: "P1",
+					summary: "Null check missing",
+					evidence: "src/app.ts:10 dereferences payload without a guard",
+					revision: "rev-1",
+					disposition: "open",
+					// A reviewer cannot self-accept deferred risk.
+					acceptedBy: "user",
+				}],
+			},
+		});
+		const persisted = branch.at(-1);
+		assert.equal(persisted?.customType, REVIEW_FINDINGS_ENTRY_TYPE);
+		const persistedData = persisted?.data as { findings?: Array<Record<string, unknown>> };
+		assert.equal(persistedData.findings?.[0]?.id, "R2");
+		assert.equal(persistedData.findings?.[0]?.disposition, "open");
+
+		// Restart from the persisted branch: the open finding must still block
+		// settlement even on a read-only turn with no new mutation.
+		const restarted = await startRuntimeHost(cwd, {
+			branch,
+			activeTools: ["read", "edit", "write", "bash", "subagent"],
+		});
+		await startPrompt(restarted, "What changed?");
+		const blocked = await fireBoundary(restarted);
+		assert.equal(blocked.continue, true, "unaccounted finding must block settlement after restart");
+		assert.match(
+			JSON.stringify(blocked.entries),
+			/R2/,
+			"gate prompt must name the persisted finding",
+		);
+
+		await restarted.fire("input", { text: "/gate override --accept-findings R2 -- accept deferred risk for R2", source: "interactive" });
+		const overridden = await fireBoundary(restarted);
+		assert.equal(overridden.continue, false, "explicit user override settles");
+		const latest = branch.filter((entry) => entry.customType === REVIEW_FINDINGS_ENTRY_TYPE).at(-1);
+		const latestData = latest?.data as { findings?: Array<Record<string, unknown>> };
+		assert.equal(latestData.findings?.[0]?.id, "R2");
+		assert.equal(latestData.findings?.[0]?.disposition, "deferred");
+		assert.equal(latestData.findings?.[0]?.acceptedBy, "user");
+		assert.match(
+			String(latestData.findings?.[0]?.supportingEvidence ?? ""),
+			/accept deferred risk for R2/,
+		);
+	});
+});
+
+test("R9 runtime: open blocking severity survives later downgrade attempts with changed evidence or support", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		const branch: Record<string, unknown>[] = [];
+		const host = await startRuntimeHost(cwd, {
+			branch,
+			activeTools: ["read", "edit", "write", "bash", "subagent"],
+		});
+		await startPrompt(host, "Implement and review src/app.ts");
+
+		const now = Date.now();
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9-downgrade-coder",
+			role: "coder",
+			status: "completed",
+			startedAt: now,
+			finishedAt: now + 10,
+			activitySummary: {
+				editedFiles: [{ path: "src/app.ts", changedLines: 10, lastEditAt: now + 2 }],
+				passedCommands: [{ command: "node --test", at: now + 5 }],
+			},
+		});
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9-downgrade-reviewer-1",
+			role: "reviewer",
+			status: "completed",
+			startedAt: now + 20,
+			finishedAt: now + 30,
+			report: {
+				status: "blocked",
+				summary: "Found bug",
+				findings: [{
+					id: "R2",
+					severity: "P1",
+					summary: "Null check missing",
+					evidence: "src/app.ts:10 dereferences payload without a guard",
+					revision: "rev-1",
+					disposition: "open",
+				}],
+			},
+		});
+		assert.equal((await fireBoundary(host)).continue, true, "open P1 finding must block");
+
+		// A later passing report may not retire an open P0-P2 finding by relabeling
+		// it P3 with different evidence or supporting explanation.
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9-downgrade-reviewer-2",
+			role: "reviewer",
+			status: "completed",
+			startedAt: now + 40,
+			finishedAt: now + 50,
+			report: {
+				status: "ok",
+				summary: "Reclassified",
+				revision: "rev-2",
+				findings: [{
+					id: "R2",
+					severity: "P3",
+					summary: "cosmetic nit",
+					evidence: "rewritten evidence claiming cosmetic impact only",
+					supportingEvidence: "re-checked: impact is documentation-only",
+					revision: "rev-2",
+					disposition: "open",
+				}],
+			},
+		});
+		const downgradedSnapshot = branch
+			.filter((entry) => entry.customType === REVIEW_FINDINGS_ENTRY_TYPE)
+			.at(-1)?.data as { findings?: Array<Record<string, unknown>> } | undefined;
+		const downgraded = downgradedSnapshot?.findings?.[0];
+		assert.equal(downgraded?.id, "R2");
+		assert.equal(downgraded?.severity, "P1", "open blocking severity must be preserved");
+		assert.equal(downgraded?.evidence, "src/app.ts:10 dereferences payload without a guard");
+		assert.equal(downgraded?.disposition, "open");
+		const stillBlocked = await fireBoundary(host);
+		assert.equal(stillBlocked.continue, true, "relabeling must not let settlement pass");
+
+		// An evidenced fix does clear the blocker.
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9-downgrade-reviewer-3",
+			role: "reviewer",
+			status: "completed",
+			startedAt: now + 60,
+			finishedAt: now + 70,
+			report: {
+				status: "ok",
+				summary: "Fixed",
+				revision: "rev-3",
+				findings: [{
+					id: "R2",
+					severity: "P3",
+					summary: "Null check missing",
+					evidence: "src/app.ts:10 dereferences payload without a guard",
+					supportingEvidence: "regression test passes at rev-3",
+					revision: "rev-3",
+					disposition: "fixed",
+				}],
+			},
+		});
+		assert.equal((await fireBoundary(host)).continue, false, "evidenced fix clears settlement");
+	});
+});
+
+test("R9 runtime: hostile finding ids need exact explicit syntax, not unrelated override prose", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		const branch: Record<string, unknown>[] = [];
+		const host = await startRuntimeHost(cwd, {
+			branch,
+			activeTools: ["read", "edit", "write", "bash", "subagent"],
+		});
+		await startPrompt(host, "Implement and review src/app.ts");
+
+		const now = Date.now();
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9-hostile-coder",
+			role: "coder",
+			status: "completed",
+			startedAt: now,
+			finishedAt: now + 10,
+			activitySummary: {
+				editedFiles: [{ path: "src/app.ts", changedLines: 10, lastEditAt: now + 2 }],
+				passedCommands: [{ command: "node --test", at: now + 5 }],
+			},
+		});
+		const hostileIds = ["settle", "R.*", "R20"];
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9-hostile-reviewer",
+			role: "reviewer",
+			status: "completed",
+			startedAt: now + 20,
+			finishedAt: now + 30,
+			report: {
+				status: "blocked",
+				summary: "Hostile ids",
+				findings: hostileIds.map((id) => ({
+					id,
+					severity: "P1",
+					summary: `${id} is broken`,
+					evidence: `original evidence for ${id}`,
+					revision: "rev-1",
+					disposition: "open",
+				})),
+			},
+		});
+		assert.equal((await fireBoundary(host)).continue, true, "open findings must block");
+
+		const latestFindings = () => {
+			const entry = branch.filter((item) => item.customType === REVIEW_FINDINGS_ENTRY_TYPE).at(-1);
+			const data = entry?.data as { findings?: Array<Record<string, unknown>> } | undefined;
+			return data?.findings ?? [];
+		};
+		const assertNothingAccepted = () => {
+			assert.deepEqual(
+				latestFindings().filter((item) => item.disposition !== "open").map((item) => item.id),
+				[],
+			);
+			assert.deepEqual(
+				latestFindings().filter((item) => item.acceptedBy === "user").map((item) => item.id),
+				[],
+			);
+		};
+
+		// The original bypass: an ordinary-word finding id matched inside an
+		// unrelated override reason must not be permanently accepted.
+		await host.fire("input", { text: "/gate override settle anyway", source: "interactive" });
+		const unrelatedOverride = await fireBoundary(host);
+		assert.equal(unrelatedOverride.continue, false, "plain override remains one-shot for this boundary");
+		assertNothingAccepted();
+
+		await startPrompt(host, "What changed?");
+		host.notifications.length = 0;
+		const blockedAgain = await fireBoundary(host);
+		assert.equal(blockedAgain.continue, true, "finding remains blocking after unrelated override");
+		assert.match(JSON.stringify(blockedAgain.entries), /settle/);
+		assert.ok(
+			host.notifications.some((n) => /\/gate override --accept-findings/.test(n.message)),
+			"blocked guidance must document the explicit acceptance syntax",
+		);
+
+		// Mentioning hostile ids in override prose still does not accept them.
+		await host.fire("input", { text: "/gate override accept settle R.* R20 deferred risk", source: "interactive" });
+		assert.equal((await fireBoundary(host)).continue, false, "one-shot prose override settles only this boundary");
+		assertNothingAccepted();
+
+		await startPrompt(host, "Continue");
+		assert.equal((await fireBoundary(host)).continue, true, "prose mention leaves all findings open");
+
+		// Explicit syntax accepts only the exact listed ids; R20 remains blocking.
+		await host.fire("input", {
+			text: "/gate override --accept-findings settle R.* -- accept exact hostile ids",
+			source: "interactive",
+		});
+		assert.equal((await fireBoundary(host)).continue, false, "explicit acceptance settles this boundary");
+		const afterExplicit = latestFindings();
+		assert.equal(afterExplicit.find((item) => item.id === "settle")?.disposition, "deferred");
+		assert.equal(afterExplicit.find((item) => item.id === "settle")?.acceptedBy, "user");
+		assert.equal(afterExplicit.find((item) => item.id === "R.*")?.disposition, "deferred");
+		assert.equal(afterExplicit.find((item) => item.id === "R.*")?.acceptedBy, "user");
+		assert.equal(afterExplicit.find((item) => item.id === "R20")?.disposition, "open");
+
+		await startPrompt(host, "Continue again");
+		const stillBlocked = await fireBoundary(host);
+		assert.equal(stillBlocked.continue, true, "unlisted R20 remains blocking");
+		assert.match(JSON.stringify(stillBlocked.entries), /R20/);
+
+		await host.fire("input", {
+			text: "/gate override --accept-findings R20 -- accept final open id",
+			source: "interactive",
+		});
+		assert.equal((await fireBoundary(host)).continue, false, "final explicit acceptance settles");
+		assert.deepEqual(
+			latestFindings().map((item) => item.disposition),
+			["deferred", "deferred", "deferred"],
+		);
+	});
+});
+
+test("R9: generic override does not blanket-defer findings and cap escalation is visible without looping", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		const branch: Record<string, unknown>[] = [];
+		const host = await startRuntimeHost(cwd, {
+			branch,
+			activeTools: ["read", "edit", "write", "bash", "subagent"],
+		});
+		await startPrompt(host, "Implement and review src/app.ts");
+
+		const now = Date.now();
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9b-coder",
+			role: "coder",
+			status: "completed",
+			startedAt: now,
+			finishedAt: now + 10,
+			activitySummary: {
+				editedFiles: [{ path: "src/app.ts", changedLines: 10, lastEditAt: now + 2 }],
+				passedCommands: [{ command: "node --test", at: now + 5 }],
+			},
+		});
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9b-reviewer",
+			role: "reviewer",
+			status: "completed",
+			startedAt: now + 20,
+			finishedAt: now + 30,
+			report: {
+				status: "blocked",
+				summary: "Found bugs",
+				findings: [
+					{
+						id: "R2",
+						severity: "P1",
+						summary: "Null check missing",
+						evidence: "src/app.ts:10 dereferences payload without a guard",
+						revision: "rev-1",
+						disposition: "open",
+					},
+					{
+						id: "R3",
+						severity: "P1",
+						summary: "Error path drops context",
+						evidence: "src/app.ts:20 discards the caught error",
+						revision: "rev-1",
+						disposition: "open",
+					},
+				],
+			},
+		});
+
+		// A generic override lets this settlement pass once, but names no finding
+		// id, so it must not defer the open findings for later settlements.
+		await host.fire("input", { text: "/gate override accept risk and settle", source: "interactive" });
+		const genericOverride = await fireBoundary(host);
+		assert.equal(genericOverride.continue, false, "the one-shot override still settles this boundary");
+		const afterGeneric = branch.filter((entry) => entry.customType === REVIEW_FINDINGS_ENTRY_TYPE).at(-1);
+		const afterGenericData = afterGeneric?.data as { findings?: Array<Record<string, unknown>> };
+		assert.deepEqual(
+			afterGenericData.findings?.map((item) => item.disposition),
+			["open", "open"],
+			"generic override must not blanket-defer open findings",
+		);
+
+		await startPrompt(host, "What changed?");
+		const firstBlock = await fireBoundary(host);
+		assert.equal(firstBlock.continue, true, "unresolved finding still blocks a later turn");
+		const secondBlock = await fireBoundary(host);
+		assert.equal(secondBlock.continue, true, "second attempt blocks within the cap");
+		host.notifications.length = 0;
+		const capBoundary = await fireBoundary(host);
+		assert.equal(
+			capBoundary.continue,
+			true,
+			"unresolved ledger blockers must keep preventing settlement past settleAttemptCap",
+		);
+		assert.ok(
+			host.notifications.some((n) => n.type === "warning" && /R2/.test(n.message)),
+			"blocked settlement must visibly name the open finding",
+		);
+		assert.ok(
+			capBoundary.entries.some((entry) => {
+				const item = entry as { customType?: string; content?: string };
+				return item.customType === "orchestrator-delegation-gate" && /R2/.test(item.content ?? "");
+			}),
+			"blocked settlement must be recorded visibly",
+		);
+	});
+});
+
+test("R9 blocker cap: unresolved blocking findings stay fail-closed past settleAttemptCap across repeated settlements, status, clearance, and non-blocking cap", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		const host = createFakeHost({
+			sessionId: "delegation-blocker-cap",
+			cwd,
+			trusted: true,
+			model: { provider: "example-anthropic", id: "frontier-model" },
+			branch: [],
+		});
+		const runtime = registerDelegationRuntime(host.pi, { worker: false });
+		runtime.registerSettleGate();
+		await host.fire("session_start", {});
+		await startPrompt(host, "Implement and review src/app.ts");
+
+		const now = Date.now();
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9c-coder",
+			role: "coder",
+			status: "completed",
+			startedAt: now,
+			finishedAt: now + 10,
+			activitySummary: {
+				editedFiles: [{ path: "src/app.ts", changedLines: 10, lastEditAt: now + 2 }],
+				passedCommands: [{ command: "node --test", at: now + 5 }],
+			},
+		});
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9c-reviewer",
+			role: "reviewer",
+			status: "completed",
+			startedAt: now + 20,
+			finishedAt: now + 30,
+			report: {
+				status: "blocked",
+				summary: "Found bug",
+				findings: [{
+					id: "R2",
+					severity: "P1",
+					summary: "Null check missing",
+					evidence: "src/app.ts:10 dereferences payload without a guard",
+					revision: "rev-1",
+					disposition: "open",
+				}],
+			},
+		});
+
+		assert.equal(runtime.hasPendingGate(), true, "open blocker must remain a pending gate");
+		assert.equal(runtime.isCompletionGateSatisfied(host.ctx), false, "open blocker must keep completion unsatisfied");
+
+		// Cap is 2 by default: attempt 3 is cap+1, and attempts 4 and 5 must also stay blocked.
+		for (let attempt = 1; attempt <= 5; attempt += 1) {
+			host.notifications.length = 0;
+			const boundary = await fireBoundary(host);
+			assert.equal(boundary.continue, true, `attempt ${attempt}: unresolved blocking findings must not settle`);
+			const gateEntry = boundary.entries.find((entry) => {
+				const item = entry as { customType?: string; content?: string };
+				return item.customType === "orchestrator-delegation-gate" && /R2/.test(item.content ?? "");
+			});
+			assert.ok(gateEntry, `attempt ${attempt}: blocked settlement must visibly name the finding`);
+			assert.ok(
+				host.notifications.some((n) => n.type === "warning" && /R2/.test(n.message)),
+				`attempt ${attempt}: blocked settlement must warn with the finding`,
+			);
+			if (attempt >= 3) {
+				assert.ok(
+					host.notifications.some((n) => /settle attempt cap/i.test(n.message)),
+					`attempt ${attempt}: cap exhaustion must be an explicit blocked escalation`,
+				);
+				assert.equal(runtime.hasPendingGate(), true, `attempt ${attempt}: hasPendingGate stays true past cap`);
+				assert.equal(
+					runtime.isCompletionGateSatisfied(host.ctx),
+					false,
+					`attempt ${attempt}: isCompletionGateSatisfied stays false past cap`,
+				);
+			}
+		}
+
+		await host.runCommand("delegation", "--json");
+		const statusMessage = host.messages.at(-1)?.message as { customType?: string; content?: string } | undefined;
+		assert.equal(statusMessage?.customType, DELEGATION_STATUS_MESSAGE_TYPE);
+		const snapshot = JSON.parse(String(statusMessage?.content ?? "{}")) as {
+			state?: { settleBlocksThisTurn?: number; pendingGates?: string[] };
+		};
+		assert.ok((snapshot.state?.settleBlocksThisTurn ?? 0) >= 3, "public status reports attempts beyond cap");
+		assert.ok(snapshot.state?.pendingGates?.includes("code-review"), "public status still lists the review gate");
+
+		// Valid clearance by an evidenced fix re-opens settlement without requiring a fresh turn.
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9c-reviewer-clear",
+			role: "reviewer",
+			status: "completed",
+			startedAt: now + 100,
+			finishedAt: now + 110,
+			report: {
+				status: "ok",
+				summary: "Verified fix",
+				findings: [
+					{
+						id: "R2",
+						severity: "P1",
+						summary: "Null check missing",
+						evidence: "src/app.ts:10 dereferences payload without a guard",
+						revision: "rev-2",
+						disposition: "fixed",
+						supportingEvidence: "regression test passed",
+					},
+				],
+			},
+		});
+		assert.equal(runtime.hasPendingGate(), false, "evidenced fix clears the pending gate");
+		assert.equal(runtime.isCompletionGateSatisfied(host.ctx), true, "evidenced fix satisfies completion");
+		const cleared = await fireBoundary(host);
+		assert.equal(cleared.continue, false, "valid clearance must allow settlement even after cap+ attempts");
+	});
+});
+
+test("R9 non-blocking cap: ordinary tests gate still settles at settleAttemptCap and reports satisfied", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		const host = createFakeHost({
+			sessionId: "delegation-nonblocking-cap",
+			cwd,
+			trusted: true,
+			model: { provider: "example-anthropic", id: "frontier-model" },
+			branch: [],
+		});
+		const runtime = registerDelegationRuntime(host.pi, { worker: false });
+		runtime.registerSettleGate();
+		await host.fire("session_start", {});
+		await startPrompt(host, "Make a small edit");
+
+		const now = Date.now();
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9nb-coder",
+			role: "coder",
+			status: "completed",
+			startedAt: now,
+			finishedAt: now + 10,
+			activitySummary: {
+				editedFiles: [{ path: "src/a.ts", changedLines: 5, lastEditAt: now + 2 }],
+				passedCommands: [],
+			},
+		});
+
+		const first = await fireBoundary(host);
+		assert.equal(first.continue, true, "first ordinary gate attempt blocks");
+		assert.equal(runtime.hasPendingGate(), true);
+		assert.equal(runtime.isCompletionGateSatisfied(host.ctx), false);
+		const second = await fireBoundary(host);
+		assert.equal(second.continue, true, "second ordinary gate attempt blocks within cap");
+		const capOpen = await fireBoundary(host);
+		assert.equal(capOpen.continue, false, "ordinary gate settles once settleAttemptCap is reached");
+		assert.equal(runtime.hasPendingGate(), false, "non-blocking cap clears public pending status");
+		assert.equal(runtime.isCompletionGateSatisfied(host.ctx), true, "non-blocking cap reports completion satisfied");
+	});
+});
+
+test("R9: a live-run settle override does not accept unrelated open findings", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		const branch: Record<string, unknown>[] = [];
+		const host = await startRuntimeHost(cwd, {
+			branch,
+			activeTools: ["read", "edit", "write", "bash", "subagent"],
+		});
+		await startPrompt(host, "Implement and review src/app.ts");
+		const now = Date.now();
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9-live-coder",
+			role: "coder",
+			status: "completed",
+			startedAt: now,
+			finishedAt: now + 10,
+			activitySummary: {
+				editedFiles: [{ path: "src/app.ts", changedLines: 10, lastEditAt: now + 2 }],
+				passedCommands: [{ command: "node --test", at: now + 5 }],
+			},
+		});
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9-live-reviewer",
+			role: "reviewer",
+			status: "completed",
+			startedAt: now + 20,
+			finishedAt: now + 30,
+			report: {
+				status: "blocked",
+				summary: "Found bug",
+				findings: [{
+					id: "R2",
+					severity: "P1",
+					summary: "Null check missing",
+					evidence: "src/app.ts:10",
+					revision: "rev-1",
+					disposition: "open",
+				}],
+			},
+		});
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runStarted, {
+			runId: "live-explore-bg",
+			role: "explore",
+			status: "running",
+			at: now + 40,
+		});
+		await host.fire("input", {
+			text: "/gate override leave background worker running R2",
+			source: "interactive",
+		});
+		const overridden = await fireBoundary(host);
+		assert.equal(overridden.continue, false, "the one-shot override still settles this boundary");
+		const afterOverride = branch.filter((entry) => entry.customType === REVIEW_FINDINGS_ENTRY_TYPE).at(-1);
+		const afterOverrideData = afterOverride?.data as { findings?: Array<Record<string, unknown>> };
+		assert.equal(
+			afterOverrideData.findings?.[0]?.disposition,
+			"open",
+			"an override for a live background run must not defer review findings",
+		);
+		assert.notEqual(afterOverrideData.findings?.[0]?.acceptedBy, "user");
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "live-explore-bg",
+			role: "explore",
+			status: "completed",
+			startedAt: now + 40,
+			finishedAt: now + 50,
+		});
+		await startPrompt(host, "What changed?");
+		const nextBoundary = await fireBoundary(host);
+		assert.equal(nextBoundary.continue, true, "the finding remains blocking on later turns");
+		assert.match(JSON.stringify(nextBoundary.entries), /R2/);
+	});
+});
+
+test("R9: blocked review of a pre-existing dirty diff persists and blocks after restart", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		execFileSync("git", ["init"], { cwd, stdio: "ignore" });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd, stdio: "ignore" });
+		execFileSync("git", ["config", "user.name", "Test"], { cwd, stdio: "ignore" });
+		await writeFile(path.join(cwd, "app.ts"), "export const value = 1;\n");
+		execFileSync("git", ["add", "app.ts"], { cwd, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "init"], { cwd, stdio: "ignore" });
+		// Pre-existing dirty diff before any parent edit in this session.
+		await writeFile(path.join(cwd, "app.ts"), "export const value = 2;\n");
+		const branch: Record<string, unknown>[] = [];
+		const host = await startRuntimeHost(cwd, {
+			branch,
+			activeTools: ["read", "edit", "write", "bash", "subagent"],
+		});
+		await startPrompt(host, "Review the existing dirty diff");
+		const now = Date.now();
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "r9-preexisting-review",
+			role: "reviewer",
+			status: "completed",
+			cwd,
+			startedAt: now,
+			finishedAt: now + 10,
+			report: {
+				status: "blocked",
+				summary: "Pre-existing bug",
+				findings: [{
+					id: "R2",
+					severity: "P1",
+					summary: "Null check missing",
+					evidence: "app.ts:1",
+					revision: "rev-1",
+					disposition: "open",
+				}],
+			},
+		});
+		const persisted = branch.filter((entry) => entry.customType === REVIEW_FINDINGS_ENTRY_TYPE).at(-1);
+		assert.ok(persisted, "blocked review of a pre-existing diff must be persisted");
+		const persistedData = persisted.data as { findings?: Array<Record<string, unknown>> };
+		assert.equal(persistedData.findings?.[0]?.id, "R2");
+		const blocked = await fireBoundary(host);
+		assert.equal(blocked.continue, true);
+		assert.match(JSON.stringify(blocked.entries), /R2/);
+		const restarted = await startRuntimeHost(cwd, {
+			branch,
+			activeTools: ["read", "edit", "write", "bash", "subagent"],
+		});
+		await startPrompt(restarted, "What changed?");
+		const afterRestart = await fireBoundary(restarted);
+		assert.equal(afterRestart.continue, true, "the persisted finding must still block after restart");
+		assert.match(JSON.stringify(afterRestart.entries), /R2/);
+	});
+});
+
+test("R9: ordinary reviewer dispatch receives the findings contract and prior open findings", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		const changeKey = reviewChangeKey(cwd);
+		const branch: Record<string, unknown>[] = [{
+			type: "custom",
+			id: "ledger-seed",
+			customType: REVIEW_FINDINGS_ENTRY_TYPE,
+			data: {
+				version: 1,
+				changeKey,
+				findings: [{
+					id: "R2",
+					changeKey,
+					severity: "P1",
+					summary: "Null check missing",
+					evidence: "src/app.ts:10",
+					revision: "rev-1",
+					disposition: "open",
+					firstSeenAt: 1,
+					updatedAt: 1,
+				}],
+			},
+		}];
+		const host = await startRuntimeHost(cwd, {
+			branch,
+			activeTools: ["read", "edit", "write", "bash", "subagent"],
+		});
+		await startPrompt(host, "Implement feature");
+		await host.fire("tool_result", {
+			toolName: "write",
+			input: { path: "src/app.ts", content: "export const app = 1;\n" },
+			isError: false,
+		});
+		const input = { role: "reviewer", task: "Review the change" };
+		await host.fire("tool_call", {
+			toolName: "subagent",
+			toolCallId: "tc-r9-continuity",
+			input,
+		});
+		assert.match(input.task, /## Machine-readable findings/);
+		assert.match(input.task, /supportingEvidence/);
+		assert.match(input.task, /Earlier findings for this change/);
+		assert.match(input.task, /R2 \[P1\] Null check missing/);
+		assert.match(input.task, /revision: rev-1/);
 	});
 });
 

@@ -130,10 +130,12 @@ test("parseQualityYaml parses this repo's .agent/quality.yaml and resolves final
 	assert.ok(lint[0].command.includes('"$f"'), "double-quoted escapes preserved");
 
 	const finalGate = resolveSteps(config, { stage: "final_gate" });
-	assert.equal(finalGate.length, 8);
+	assert.equal(finalGate.length, 9);
 	assert.equal(finalGate[0].stage, "lint");
 	assert.equal(finalGate[4].name, "self-test");
 	assert.equal(finalGate[4].timeoutSeconds, 240);
+	assert.equal(finalGate[6].name, "worker-startup-smoke");
+	assert.equal(finalGate[6].timeoutSeconds, 180);
 });
 
 test("parseQualityYaml parses multi-stage external-style .agent/quality.yaml with env vars and timeouts", () => {
@@ -429,6 +431,443 @@ commands:
 	assert.equal(parsed.ok, false);
 	assert.equal(parsed.results[0].status, "timeout");
 	assert.equal(parsed.results[0].exitCode, 124);
+});
+
+test("retro-11: mixed shell/Node/cached results report per-step status, duration, available counts, and separated totals", () => {
+	const repo = initRepo("retro11-mixed");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, "fixture.test.mjs"),
+		`import test from "node:test";
+import assert from "node:assert";
+
+test("fixture one", () => assert.equal(1 + 1, 2));
+test("fixture two", () => assert.ok(true));
+`,
+	);
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  final_gate:
+    - name: duplicate-gate
+      steps: ["shell-suite", "shell-suite", "node-suite", "plain"]
+  lint:
+    - name: shell-suite
+      command: "printf 'all 3 tests passed\\n'"
+    - name: node-suite
+      command: "node --test fixture.test.mjs"
+    - name: plain
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add reporting fixtures");
+
+	const fresh = runCli(["--stage", "final_gate", "--json", "--no-cache", "--cwd", repo]);
+	assert.equal(fresh.status, 0, fresh.stderr);
+	const parsed = JSON.parse(fresh.stdout);
+	assert.equal(parsed.ok, true);
+	assert.equal(parsed.results.length, 3, "duplicate step references must resolve once");
+	assert.deepEqual(
+		parsed.results.map((r) => r.name),
+		["shell-suite", "node-suite", "plain"],
+	);
+
+	for (const result of parsed.results) {
+		assert.equal(result.required, true);
+		assert.equal(result.execution, "executed");
+		assert.equal(result.outcome, "pass");
+		assert.equal(result.status, "passed");
+		assert.equal(typeof result.durationMs, "number");
+		assert.ok(result.durationMs >= 0);
+		assert.equal(result.timeoutSeconds, 300);
+	}
+
+	const shell = parsed.results[0];
+	assert.equal(shell.countsStatus, "complete");
+	assert.deepEqual(shell.counts, {
+		tests: 3,
+		pass: 3,
+		fail: 0,
+		cancelled: 0,
+		skipped: 0,
+		todo: 0,
+		suites: null,
+	});
+	const node = parsed.results[1];
+	assert.equal(node.countsStatus, "complete");
+	assert.equal(node.counts.tests, 2);
+	assert.equal(node.counts.pass, 2);
+	assert.equal(node.counts.fail, 0);
+	assert.equal(node.counts.cancelled, 0);
+	assert.equal(node.counts.skipped, 0);
+	assert.equal(node.counts.todo, 0);
+	assert.equal(node.counts.suites, 0);
+	const plain = parsed.results[2];
+	assert.equal(plain.countsStatus, "unknown");
+	assert.equal(plain.counts, null);
+
+	assert.equal(parsed.summary.complete, true);
+	assert.equal(parsed.summary.outputTruncated, false);
+	assert.deepEqual(parsed.summary.steps, {
+		total: 3,
+		required: 3,
+		executed: 3,
+		cached: 0,
+		notRun: 0,
+		passed: 3,
+		failed: 0,
+		timeout: 0,
+		wrapperTimeout: 0,
+	});
+	assert.equal(parsed.summary.counts.executed.tests, 5, "two suites counted once each, not duplicate step refs");
+	assert.equal(parsed.summary.counts.executed.pass, 5);
+	assert.equal(parsed.summary.counts.executed.fail, 0);
+	assert.equal(parsed.summary.counts.executed.steps, 2);
+	assert.equal(parsed.summary.counts.cached.tests, 0);
+	assert.equal(parsed.summary.counts.cached.steps, 0);
+	assert.deepEqual(parsed.summary.counts.unknownSteps, ["plain"]);
+	assert.deepEqual(parsed.summary.counts.partialSteps, []);
+	assert.deepEqual(parsed.summary.counts.truncatedSteps, []);
+
+	// Cache-enabled repeat: cached counts stay separate from executed totals.
+	const cached = runCli(["--stage", "final_gate", "--json", "--cwd", repo]);
+	assert.equal(cached.status, 0, cached.stderr);
+	const cachedParsed = JSON.parse(cached.stdout);
+	assert.equal(cachedParsed.ok, true);
+	assert.equal(cachedParsed.results.length, 3);
+	for (const result of cachedParsed.results) {
+		assert.equal(result.status, "hit");
+		assert.equal(result.execution, "cached");
+		assert.equal(result.outcome, "pass");
+		assert.equal(result.durationMs, 0);
+	}
+	assert.equal(cachedParsed.results[0].countsStatus, "complete");
+	assert.equal(cachedParsed.results[0].counts.tests, 3);
+	assert.equal(cachedParsed.results[1].countsStatus, "complete");
+	assert.equal(cachedParsed.results[1].counts.tests, 2);
+	assert.equal(cachedParsed.results[2].countsStatus, "unknown");
+	assert.deepEqual(cachedParsed.summary.steps, {
+		total: 3,
+		required: 3,
+		executed: 0,
+		cached: 3,
+		notRun: 0,
+		passed: 3,
+		failed: 0,
+		timeout: 0,
+		wrapperTimeout: 0,
+	});
+	assert.equal(cachedParsed.summary.counts.executed.tests, 0);
+	assert.equal(cachedParsed.summary.counts.executed.steps, 0);
+	assert.equal(cachedParsed.summary.counts.cached.tests, 5);
+	assert.equal(cachedParsed.summary.counts.cached.pass, 5);
+	assert.equal(cachedParsed.summary.counts.cached.steps, 2);
+	assert.deepEqual(cachedParsed.summary.counts.unknownSteps, ["plain"]);
+});
+
+test("retro-11: failed and unrun steps retain diagnostics and counts; truncated output is never a complete pass", () => {
+	const repo = initRepo("retro11-failure");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, "failing.test.mjs"),
+		`import test from "node:test";
+import assert from "node:assert";
+
+test("passes", () => assert.ok(true));
+test("fails", () => { throw new Error("boom-marker"); });
+`,
+	);
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: failing-suite
+      command: "node --test failing.test.mjs"
+    - name: after-failure
+      command: "printf 'all 4 tests passed\\n'"
+    - name: noisy
+      command: "node -e 'process.stdout.write(\"x\".repeat(70000))'"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add failure fixture");
+
+	const failed = runCli(["--stage", "lint", "--json", "--no-cache", "--cwd", repo]);
+	assert.equal(failed.status, 1);
+	const failedJson = JSON.parse(failed.stdout);
+	assert.equal(failedJson.ok, false);
+	assert.equal(failedJson.results.length, 3);
+	const first = failedJson.results[0];
+	assert.equal(first.status, "failed");
+	assert.equal(first.execution, "executed");
+	assert.equal(first.outcome, "fail");
+	assert.equal(first.required, true);
+	assert.equal(first.exitCode, 1);
+	assert.equal(first.countsStatus, "complete");
+	assert.equal(first.counts.tests, 2);
+	assert.equal(first.counts.pass, 1);
+	assert.equal(first.counts.fail, 1);
+	assert.match(first.stdout, /boom-marker/);
+	assert.equal(typeof first.stderr, "string");
+	const after = failedJson.results[1];
+	assert.equal(after.status, "not_run");
+	assert.equal(after.execution, "not_run");
+	assert.equal(after.outcome, "not_run");
+	assert.equal(after.reason, "previous_failure");
+	assert.equal(after.required, true);
+	assert.equal(after.counts, null);
+	assert.equal(failedJson.summary.steps.failed, 1);
+	assert.equal(failedJson.summary.steps.notRun, 2);
+	assert.equal(failedJson.summary.steps.passed, 0);
+	assert.equal(failedJson.summary.complete, false, "omitted not_run steps must not be complete");
+	assert.equal(failedJson.summary.counts.executed.tests, 2);
+	assert.equal(failedJson.summary.counts.executed.pass, 1);
+	assert.equal(failedJson.summary.counts.executed.fail, 1);
+	assert.deepEqual(failedJson.summary.counts.unknownSteps, []);
+
+	// Non-JSON failures keep the diagnostic tail visible instead of dropping it.
+	const nonJson = runCli(["--stage", "lint", "--cwd", repo]);
+	assert.equal(nonJson.status, 1);
+	assert.match(nonJson.stderr, /boom-marker/);
+	assert.match(nonJson.stdout, /\[summary\]/);
+
+	const noisyRepo = initRepo("retro11-truncated");
+	fs.mkdirSync(path.join(noisyRepo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(noisyRepo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: noisy
+      command: "node -e 'process.stdout.write(\"x\".repeat(70000))'"
+`,
+	);
+	git(noisyRepo, "add", ".");
+	git(noisyRepo, "commit", "-q", "-m", "add noisy fixture");
+
+	const truncated = runCli(["--stage", "lint", "--json", "--no-cache", "--cwd", noisyRepo]);
+	assert.equal(truncated.status, 0, truncated.stderr);
+	const truncatedJson = JSON.parse(truncated.stdout);
+	const noisy = truncatedJson.results[0];
+	assert.equal(noisy.status, "passed");
+	assert.equal(noisy.outputTruncated, true);
+	assert.equal(noisy.countsStatus, "unknown");
+	assert.equal(noisy.counts, null);
+	assert.equal(truncatedJson.summary.complete, false, "partial output must not be presented as a complete pass");
+	assert.equal(truncatedJson.summary.outputTruncated, true);
+	assert.equal(truncatedJson.summary.diagnosticsComplete, false);
+	assert.deepEqual(truncatedJson.summary.counts.truncatedSteps, ["noisy"]);
+	assert.deepEqual(truncatedJson.summary.counts.unknownSteps, ["noisy"]);
+
+	const cachedNoisy = runCli(["--stage", "lint", "--json", "--cwd", noisyRepo]);
+	assert.equal(cachedNoisy.status, 0, cachedNoisy.stderr);
+	const cachedNoisyJson = JSON.parse(cachedNoisy.stdout);
+	const cachedNoisyResult = cachedNoisyJson.results[0];
+	assert.equal(cachedNoisyResult.status, "hit");
+	assert.equal(cachedNoisyResult.execution, "cached");
+	assert.equal(cachedNoisyResult.outputTruncated, true, "cached receipt must preserve truncation metadata");
+	assert.equal(cachedNoisyResult.countsStatus, "unknown");
+	assert.equal(cachedNoisyJson.summary.complete, false, "cached truncated result must remain incomplete");
+	assert.equal(cachedNoisyJson.summary.outputTruncated, true);
+	assert.equal(cachedNoisyJson.summary.diagnosticsComplete, false);
+	assert.deepEqual(cachedNoisyJson.summary.counts.truncatedSteps, ["noisy"]);
+	assert.deepEqual(cachedNoisyJson.summary.counts.unknownSteps, ["noisy"]);
+});
+
+test("retro-11: partial summaries stay partial fresh and cached, and omitted steps are never complete", () => {
+	const repo = initRepo("retro11-partial-summary");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: partial-counts
+      command: "printf '# tests 2\\n# pass 2\\n'"
+    - name: omitted-after-failure
+      command: "false"
+    - name: never-run
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add partial summary fixture");
+
+	const fresh = runCli(["--check", "partial-counts", "--json", "--no-cache", "--cwd", repo]);
+	assert.equal(fresh.status, 0, fresh.stderr);
+	const freshJson = JSON.parse(fresh.stdout);
+	assert.equal(freshJson.results[0].countsStatus, "partial");
+	assert.equal(freshJson.results[0].counts.tests, 2);
+	assert.equal(freshJson.results[0].counts.fail, null);
+	assert.equal(freshJson.summary.complete, false, "partial counts must not be complete");
+	assert.deepEqual(freshJson.summary.counts.partialSteps, ["partial-counts"]);
+
+	const cached = runCli(["--check", "partial-counts", "--json", "--cwd", repo]);
+	assert.equal(cached.status, 0, cached.stderr);
+	const cachedJson = JSON.parse(cached.stdout);
+	assert.equal(cachedJson.results[0].status, "hit");
+	assert.equal(cachedJson.results[0].countsStatus, "partial");
+	assert.equal(cachedJson.summary.complete, false, "cached partial counts must not become complete");
+	assert.deepEqual(cachedJson.summary.counts.partialSteps, ["partial-counts"]);
+
+	const omitted = runCli(["--stage", "lint", "--json", "--no-cache", "--cwd", repo]);
+	assert.equal(omitted.status, 1);
+	const omittedJson = JSON.parse(omitted.stdout);
+	assert.equal(omittedJson.results[1].status, "failed");
+	assert.equal(omittedJson.results[2].status, "not_run");
+	assert.equal(omittedJson.summary.steps.notRun, 1);
+	assert.equal(omittedJson.summary.complete, false, "not_run steps must not be complete");
+});
+
+test("retro-11: wrapper deadline bounds receipt lock waits and reports expiry", { timeout: 8000 }, async () => {
+	const repo = initRepo("retro11-wrapper-receipt");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: ok-check
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add receipt deadline check");
+
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const lockPath = path.join(gitDir, "quality-gate-receipts.lock");
+	const holder = spawn("sleep", ["10"], { stdio: "ignore", env: ENV });
+	const holderClosed = new Promise((resolve) => holder.once("close", resolve));
+	try {
+		process.kill(holder.pid, 0);
+		fs.writeFileSync(lockPath, `${holder.pid}\n`, { mode: 0o600 });
+
+		const started = Date.now();
+		const res = await spawnCliWithTimeout(
+			["--check", "ok-check", "--wrapper-timeout", "1", "--json", "--cwd", repo],
+			repo,
+			4000,
+		);
+		const elapsed = Date.now() - started;
+		assert.equal(res.timedOut, false, `runner hung waiting for receipt: ${res.stderr}`);
+		assert.ok(elapsed < 1900, `receipt wait must be bounded by the wrapper deadline, took ${elapsed}ms`);
+		const parsed = JSON.parse(res.stdout);
+		assert.equal(parsed.results[0].status, "passed");
+		assert.equal(parsed.results[0].execution, "executed");
+		assert.equal(parsed.ok, false);
+		assert.equal(parsed.wrapper.expired, true);
+		assert.equal(parsed.summary.wrapperExpired, true);
+		assert.equal(parsed.summary.complete, false);
+		assert.equal(res.code, 1, res.stderr);
+	} finally {
+		try {
+			holder.kill("SIGKILL");
+		} catch {
+			// ignore kill error
+		}
+		await holderClosed;
+	}
+});
+
+test("retro-11: per-suite timeout and wrapper expiry are distinguished with bounded deadlines", () => {
+	const repo = initRepo("retro11-timeouts");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  suite_timeout:
+    - name: slow-suite
+      command: "sleep 5"
+      timeout_seconds: 0.4
+    - name: after-suite
+      command: "true"
+  wrapper_timeout:
+    - name: slow-wrapper
+      command: "sleep 5"
+      timeout_seconds: 30
+    - name: after-wrapper
+      command: "true"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add timeout fixtures");
+
+	const suiteStart = Date.now();
+	const suite = runCli([
+		"--stage",
+		"suite_timeout",
+		"--wrapper-timeout",
+		"5",
+		"--json",
+		"--no-cache",
+		"--cwd",
+		repo,
+	]);
+	const suiteElapsed = Date.now() - suiteStart;
+	assert.equal(suite.status, 1);
+	assert.ok(suiteElapsed < 3000, `suite timeout should be bounded, took ${suiteElapsed}ms`);
+	const suiteJson = JSON.parse(suite.stdout);
+	const suiteStep = suiteJson.results[0];
+	assert.equal(suiteStep.status, "timeout");
+	assert.equal(suiteStep.execution, "executed");
+	assert.equal(suiteStep.outcome, "timeout");
+	assert.equal(suiteStep.timeoutKind, "suite");
+	assert.equal(suiteStep.exitCode, 124);
+	assert.equal(suiteStep.timeoutSeconds, 0.4);
+	assert.ok(suiteStep.durationMs >= 200 && suiteStep.durationMs < 3000);
+	assert.equal(suiteJson.results[1].status, "not_run");
+	assert.equal(suiteJson.results[1].reason, "previous_failure");
+	assert.equal(suiteJson.wrapper.expired, false);
+	assert.equal(suiteJson.wrapper.budgetMs, 5000);
+	assert.equal(suiteJson.summary.wrapperExpired, false);
+	assert.equal(suiteJson.summary.steps.timeout, 1);
+	assert.equal(suiteJson.summary.steps.wrapperTimeout, 0);
+
+	const wrapperStart = Date.now();
+	const wrapper = runCli([
+		"--stage",
+		"wrapper_timeout",
+		"--wrapper-timeout",
+		"0.6",
+		"--json",
+		"--no-cache",
+		"--cwd",
+		repo,
+	]);
+	const wrapperElapsed = Date.now() - wrapperStart;
+	assert.equal(wrapper.status, 1);
+	assert.ok(wrapperElapsed < 3000, `wrapper expiry should be bounded, took ${wrapperElapsed}ms`);
+	const wrapperJson = JSON.parse(wrapper.stdout);
+	const wrapperStep = wrapperJson.results[0];
+	assert.equal(wrapperStep.status, "wrapper_timeout");
+	assert.equal(wrapperStep.execution, "executed");
+	assert.equal(wrapperStep.outcome, "wrapper_timeout");
+	assert.equal(wrapperStep.timeoutKind, "wrapper");
+	assert.equal(wrapperStep.exitCode, 124);
+	assert.equal(wrapperStep.timeoutSeconds, 30);
+	assert.ok(wrapperStep.durationMs >= 300 && wrapperStep.durationMs < 3000);
+	const remaining = wrapperJson.results[1];
+	assert.equal(remaining.status, "not_run");
+	assert.equal(remaining.execution, "not_run");
+	assert.equal(remaining.reason, "wrapper_expired");
+	assert.equal(wrapperJson.wrapper.expired, true);
+	assert.equal(wrapperJson.wrapper.budgetMs, 600);
+	assert.ok(wrapperJson.wrapper.elapsedMs >= 300 && wrapperJson.wrapper.elapsedMs < 3000);
+	assert.equal(wrapperJson.summary.wrapperExpired, true);
+	assert.equal(wrapperJson.summary.complete, false);
+	assert.equal(wrapperJson.summary.steps.wrapperTimeout, 1);
+	assert.equal(wrapperJson.summary.steps.notRun, 1);
+	assert.equal(wrapperJson.summary.steps.timeout, 0);
 });
 
 test("computeTreeHash hashes symlinks (including dangling) and nested git repos/submodules", () => {

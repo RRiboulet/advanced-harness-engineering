@@ -71,6 +71,8 @@ export interface ChildReport {
 	files?: string[];
 	commands?: string[];
 	unresolved?: string[];
+	findings?: unknown[];
+	revision?: string;
 }
 
 /**
@@ -82,7 +84,13 @@ export interface ChildReport {
  * version whose shape this build understands.
  */
 export type ChildReportValidation =
-	| { ok: true; report: ChildReport; skew?: { writer: number; reader: number } }
+	| {
+			ok: true;
+			report: ChildReport;
+			skew?: { writer: number; reader: number };
+			/** A non-blocking structured field was clipped while parsing. */
+			truncated?: boolean;
+	  }
 	| { ok: false; reason: "missing" | "malformed" | "skew"; error: string };
 
 /** What the parent keeps of a report's own fields, after bounding. */
@@ -92,6 +100,8 @@ export interface BoundedReport {
 	files?: string[];
 	commands?: string[];
 	unresolved?: string[];
+	findings?: unknown[];
+	revision?: string;
 	/** Some field was clipped to the truncation window. */
 	truncated: boolean;
 }
@@ -122,6 +132,294 @@ export interface RunReport extends Partial<BoundedReport> {
 }
 
 const REPORT_STATUSES: ReadonlySet<string> = new Set<ReportStatus>(["ok", "blocked", "failed"]);
+
+/** Bounds for untrusted structured finding data in the run record. */
+export const MAX_REPORT_FINDINGS = 64;
+const MAX_FINDING_DEPTH = 20;
+const MAX_FINDING_ARRAY_ITEMS = 64;
+const MAX_FINDING_OBJECT_KEYS = 64;
+const MAX_DROPPED_FINDINGS_CHECK = 4096;
+const MAX_FINDINGS_BYTES = DEFAULT_MAX_BYTES;
+
+function utf8Prefix(value: string, maxBytes: number): string {
+	if (maxBytes <= 0) return "";
+	const buffer = Buffer.from(value, "utf8");
+	if (buffer.length <= maxBytes) return value;
+	let end = maxBytes;
+	while (end > 0 && (buffer[end]! & 0xc0) === 0x80) end -= 1;
+	return buffer.subarray(0, end).toString("utf8");
+}
+
+/** Sanitize and clip one report string to pi's truncation window. */
+function boundReportText(value: string): { content: string; truncated: boolean } {
+	const sanitized = sanitizeReportText(value);
+	const bounded = truncateHead(sanitized, { maxBytes: DEFAULT_MAX_BYTES, maxLines: DEFAULT_MAX_LINES });
+	if (!bounded.truncated) return { content: bounded.content, truncated: false };
+	// truncateHead returns an empty head when the first line alone exceeds the
+	// byte cap. Keep a UTF-8-safe prefix instead of discarding the whole field.
+	if (bounded.content.length > 0) return { content: bounded.content, truncated: true };
+	return { content: utf8Prefix(sanitized, DEFAULT_MAX_BYTES), truncated: true };
+}
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const prototype = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null;
+}
+
+/** Validate that a structured finding is JSON-safe and bounded in depth. */
+function validateFindingJson(value: unknown, depth: number, seen: Set<object>): string | undefined {
+	if (value === null || typeof value === "string" || typeof value === "boolean") return undefined;
+	if (typeof value === "number") return Number.isFinite(value) ? undefined : "contains a non-finite number";
+	if (typeof value !== "object") return `contains unsupported ${typeof value}`;
+	if (depth > MAX_FINDING_DEPTH) return "is nested too deeply";
+	if (seen.has(value)) return "contains a cycle";
+	seen.add(value);
+	try {
+		if (Array.isArray(value)) {
+			for (let index = 0; index < value.length; index += 1) {
+				if (!(index in value)) return "contains an array hole";
+				const detail = validateFindingJson(value[index], depth + 1, seen);
+				if (detail) return detail;
+			}
+			return undefined;
+		}
+		if (!isPlainJsonObject(value)) return "contains a non-JSON object";
+		if (Object.getOwnPropertySymbols(value).length > 0) return "contains symbol keys";
+		for (const key of Object.keys(value)) {
+			const detail = validateFindingJson(value[key], depth + 1, seen);
+			if (detail) return detail;
+		}
+		return undefined;
+	} finally {
+		seen.delete(value);
+	}
+}
+
+function validateFindingEntry(entry: unknown): string | undefined {
+	if (typeof entry === "string") return undefined;
+	if (!isPlainJsonObject(entry)) return "must be a string or a JSON object";
+	return validateFindingJson(entry, 0, new Set<object>());
+}
+
+function findingString(value: unknown): string {
+	return typeof value === "string" ? value.trim() : "";
+}
+
+function normalizeFindingSeverity(value: unknown, summary: string): "P0" | "P1" | "P2" | "P3" {
+	const raw = typeof value === "string" ? value.trim().toUpperCase() : "";
+	const tagged = /\[?(P[0-3])\]?/i.exec(raw)?.[1]?.toUpperCase();
+	const fromSummary = /\[?(P[0-3])\]?/i.exec(summary)?.[1]?.toUpperCase();
+	const picked = tagged ?? fromSummary;
+	return picked === "P0" || picked === "P1" || picked === "P2" || picked === "P3" ? picked : "P1";
+}
+
+function normalizeFindingDisposition(value: unknown): "open" | "fixed" | "disproved" | "deferred" {
+	const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+	if (raw === "fixed" || raw === "resolved" || raw === "addressed") return "fixed";
+	if (raw === "disproved" || raw === "invalid" || raw === "false-positive" || raw === "dismissed") return "disproved";
+	if (raw === "deferred" || raw === "accepted" || raw === "accepted_with_notes") return "deferred";
+	return "open";
+}
+
+/** Mirror the review ledger's blocking semantics when deciding fail-closed truncation. */
+function findingIsBlockingForReport(entry: unknown): boolean {
+	if (typeof entry === "string") {
+		const summary = entry.trim();
+		return normalizeFindingSeverity(undefined, summary) !== "P3";
+	}
+	if (!isPlainJsonObject(entry)) return true;
+	const summary =
+		findingString(entry.summary) ||
+		findingString(entry.title) ||
+		findingString(entry.description) ||
+		findingString(entry.text) ||
+		"Review finding";
+	const severity = normalizeFindingSeverity(entry.severity ?? entry.priority, summary);
+	let disposition = normalizeFindingDisposition(entry.disposition ?? entry.status);
+	const supportingEvidence =
+		findingString(entry.supportingEvidence) ||
+		findingString(entry.verification) ||
+		findingString(entry.resolutionEvidence) ||
+		findingString(entry.reason);
+	if ((disposition === "fixed" || disposition === "disproved") && !supportingEvidence) disposition = "open";
+	// A reviewer cannot self-accept deferred risk; the ledger keeps it open.
+	if (disposition === "deferred") disposition = "open";
+	return disposition === "open" && severity !== "P3";
+}
+
+function sanitizeAndBoundFindingNode(value: unknown): { value: unknown; truncated: boolean } {
+	if (typeof value === "string") {
+		const bounded = boundReportText(value);
+		return { value: bounded.content, truncated: bounded.truncated };
+	}
+	if (value === null || typeof value === "number" || typeof value === "boolean") {
+		return { value, truncated: false };
+	}
+	if (Array.isArray(value)) {
+		let truncated = value.length > MAX_FINDING_ARRAY_ITEMS;
+		const entries = value.slice(0, MAX_FINDING_ARRAY_ITEMS).map((entry) => {
+			const result = sanitizeAndBoundFindingNode(entry);
+			if (result.truncated) truncated = true;
+			return result.value;
+		});
+		return { value: entries, truncated };
+	}
+	const source = value as Record<string, unknown>;
+	const target: Record<string, unknown> = {};
+	const keys = Object.keys(source);
+	let truncated = keys.length > MAX_FINDING_OBJECT_KEYS;
+	for (const rawKey of keys.slice(0, MAX_FINDING_OBJECT_KEYS)) {
+		const key = boundReportText(rawKey);
+		if (key.truncated) truncated = true;
+		const entry = sanitizeAndBoundFindingNode(source[rawKey]);
+		if (entry.truncated) truncated = true;
+		target[key.content] = entry.value;
+	}
+	return { value: target, truncated };
+}
+
+function shortenLongestString(root: unknown, excessBytes: number): boolean {
+	let best: { parent: Record<string, unknown> | unknown[] | { value: unknown }; key: string | number; bytes: number; value: string } | undefined;
+	const visit = (node: unknown, parent: Record<string, unknown> | unknown[] | { value: unknown }, key: string | number): void => {
+		if (typeof node === "string") {
+			const bytes = Buffer.byteLength(node, "utf8");
+			if (best === undefined || bytes > best.bytes) best = { parent, key, bytes, value: node };
+			return;
+		}
+		if (node === null || typeof node !== "object") return;
+		if (Array.isArray(node)) node.forEach((entry, index) => visit(entry, node, index));
+		else for (const childKey of Object.keys(node)) visit((node as Record<string, unknown>)[childKey], node as Record<string, unknown>, childKey);
+	};
+	const holder = { value: root as unknown };
+	visit(root, holder, "value");
+	if (best === undefined) return false;
+	const excess = Math.max(1, excessBytes + 2);
+	const targetBytes = Math.max(0, Buffer.byteLength(best.value, "utf8") - excess);
+	let next = utf8Prefix(best.value, targetBytes);
+	if (next === best.value) next = best.value.slice(0, -1);
+	if (next === best.value) return false;
+	(best.parent as Record<string | number, unknown>)[best.key] = next;
+	return true;
+}
+
+function pruneTrailingJsonValue(root: unknown): boolean {
+	if (Array.isArray(root)) {
+		if (root.length === 0) return false;
+		root.pop();
+		return true;
+	}
+	if (root !== null && typeof root === "object") {
+		const keys = Object.keys(root);
+		const last = keys[keys.length - 1];
+		if (last === undefined) return false;
+		delete (root as Record<string, unknown>)[last];
+		return true;
+	}
+	return false;
+}
+
+function shrinkJsonValueToBudget(value: unknown, maxBytes: number): unknown | undefined {
+	if (maxBytes < 2) return undefined;
+	let current: unknown;
+	try {
+		current = JSON.parse(JSON.stringify(value));
+	} catch {
+		return undefined;
+	}
+	for (let attempt = 0; attempt < 4096; attempt += 1) {
+		const bytes = Buffer.byteLength(JSON.stringify(current), "utf8");
+		if (bytes <= maxBytes) return current;
+		if (shortenLongestString(current, bytes - maxBytes)) continue;
+		if (pruneTrailingJsonValue(current)) continue;
+		return undefined;
+	}
+	return undefined;
+}
+
+interface FindingsBounds {
+	findings: unknown[];
+	truncated: boolean;
+	blockingTruncated: boolean;
+}
+
+type SanitizedFindings =
+	| ({ ok: true } & FindingsBounds)
+	| { ok: false; error: string };
+
+/**
+ * Sanitize nested finding data (keys and strings), then enforce byte/depth
+ * bounds. Valid review contracts keep their structure; any truncation that
+ * would alter or drop a blocking finding is reported so callers can fail
+ * closed instead of presenting a partial blocker as a clean result.
+ */
+function sanitizeAndBoundFindings(raw: unknown[]): SanitizedFindings {
+	let truncated = raw.length > MAX_REPORT_FINDINGS;
+	let blockingTruncated = false;
+	if (truncated) {
+		const dropped = raw.slice(MAX_REPORT_FINDINGS);
+		const inspect = Math.min(dropped.length, MAX_DROPPED_FINDINGS_CHECK);
+		for (let index = 0; index < inspect; index += 1) {
+			if (findingIsBlockingForReport(dropped[index])) {
+				blockingTruncated = true;
+				break;
+			}
+		}
+		// Beyond the inspection budget, assume a dropped entry could block.
+		if (!blockingTruncated && dropped.length > inspect) blockingTruncated = true;
+	}
+	const retained = raw.slice(0, MAX_REPORT_FINDINGS);
+	for (let index = 0; index < retained.length; index += 1) {
+		const detail = validateFindingEntry(retained[index]);
+		if (detail) return { ok: false, error: `entry ${index + 1} ${detail}` };
+	}
+	const sanitized = sanitizeWorkerContext(retained);
+	if (!Array.isArray(sanitized)) return { ok: false, error: "could not be sanitized as an array" };
+	const blockingFlags: boolean[] = [];
+	const bounded: unknown[] = [];
+	for (const entry of sanitized) {
+		const blocking = findingIsBlockingForReport(entry);
+		const result = sanitizeAndBoundFindingNode(entry);
+		blockingFlags.push(blocking);
+		if (result.truncated) {
+			truncated = true;
+			if (blocking) blockingTruncated = true;
+		}
+		bounded.push(result.value);
+	}
+	if (Buffer.byteLength(JSON.stringify(bounded), "utf8") <= MAX_FINDINGS_BYTES) {
+		return { ok: true, findings: bounded, truncated, blockingTruncated };
+	}
+	truncated = true;
+	const kept: unknown[] = [];
+	let used = 2; // []
+	for (let index = 0; index < bounded.length; index += 1) {
+		const item = bounded[index]!;
+		const blocking = blockingFlags[index]!;
+		const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8");
+		const comma = kept.length > 0 ? 1 : 0;
+		if (used + comma + itemBytes <= MAX_FINDINGS_BYTES) {
+			kept.push(item);
+			used += comma + itemBytes;
+			continue;
+		}
+		const available = MAX_FINDINGS_BYTES - used - comma;
+		const shrunk = available >= 2 ? shrinkJsonValueToBudget(item, available) : undefined;
+		if (shrunk !== undefined) {
+			const shrunkBytes = Buffer.byteLength(JSON.stringify(shrunk), "utf8");
+			if (used + comma + shrunkBytes <= MAX_FINDINGS_BYTES) {
+				kept.push(shrunk);
+				used += comma + shrunkBytes;
+				if (blocking) blockingTruncated = true;
+			}
+		}
+		for (let dropped = index; dropped < bounded.length; dropped += 1) {
+			if (blockingFlags[dropped]) blockingTruncated = true;
+		}
+		break;
+	}
+	return { ok: true, findings: kept, truncated, blockingTruncated };
+}
 
 function malformedOrSkew(value: unknown, detail: string): ChildReportValidation {
 	const version = (value as { version?: unknown } | null)?.version;
@@ -174,6 +472,33 @@ export function validateChildReport(value: unknown): ChildReportValidation {
 		}
 		lists[field] = raw as string[];
 	}
+	let findings: unknown[] | undefined;
+	let findingsTruncated = false;
+	if (candidate.findings !== undefined) {
+		if (!Array.isArray(candidate.findings)) {
+			return malformedOrSkew(value, "findings must be an array when present");
+		}
+		const bounded = sanitizeAndBoundFindings(candidate.findings);
+		if (!bounded.ok) return malformedOrSkew(value, `findings ${bounded.error}`);
+		if (bounded.blockingTruncated) {
+			return malformedOrSkew(
+				value,
+				"findings contain a blocking finding that would be truncated by the report bound; refusing an incomplete blocking review",
+			);
+		}
+		findings = bounded.findings;
+		findingsTruncated = bounded.truncated;
+	}
+	let revision: string | undefined;
+	let revisionTruncated = false;
+	if (candidate.revision !== undefined) {
+		if (typeof candidate.revision !== "string") {
+			return malformedOrSkew(value, "revision must be a string when present");
+		}
+		const bounded = boundReportText(candidate.revision);
+		revision = bounded.content;
+		revisionTruncated = bounded.truncated;
+	}
 	const report: ChildReport = {
 		version: candidate.version,
 		status: candidate.status as ReportStatus,
@@ -181,10 +506,13 @@ export function validateChildReport(value: unknown): ChildReportValidation {
 		...(lists.files === undefined ? {} : { files: lists.files }),
 		...(lists.commands === undefined ? {} : { commands: lists.commands }),
 		...(lists.unresolved === undefined ? {} : { unresolved: lists.unresolved }),
+		...(findings === undefined ? {} : { findings }),
+		...(revision === undefined ? {} : { revision }),
 	};
+	const truncated = findingsTruncated || revisionTruncated;
 	return candidate.version === CHILD_REPORT_VERSION
-		? { ok: true, report }
-		: { ok: true, report, skew: { writer: candidate.version, reader: CHILD_REPORT_VERSION } };
+		? { ok: true, report, ...(truncated ? { truncated: true } : {}) }
+		: { ok: true, report, skew: { writer: candidate.version, reader: CHILD_REPORT_VERSION }, ...(truncated ? { truncated: true } : {}) };
 }
 
 /**
@@ -266,13 +594,40 @@ export function boundChildReport(report: ChildReport): BoundedReport {
 	const files = boundList(report.files);
 	const commands = boundList(report.commands);
 	const unresolved = boundList(report.unresolved);
+	let findings: unknown[] | undefined;
+	let findingsTruncated = false;
+	let blockingFailure = false;
+	if (report.findings !== undefined) {
+		const bounded = Array.isArray(report.findings)
+			? sanitizeAndBoundFindings(report.findings)
+			: ({ ok: false, error: "must be an array" } as const);
+		if (!bounded.ok) {
+			findings = [];
+			findingsTruncated = true;
+			blockingFailure = true;
+		} else {
+			findings = bounded.findings;
+			findingsTruncated = bounded.truncated;
+			if (bounded.blockingTruncated) blockingFailure = true;
+		}
+	}
+	const revisionBound = report.revision === undefined ? undefined : boundReportText(report.revision);
+	const status = blockingFailure && report.status === "ok" ? "blocked" : report.status;
 	return {
-		status: report.status,
+		status,
 		summary: summary.content,
 		...(files.values === undefined ? {} : { files: files.values }),
 		...(commands.values === undefined ? {} : { commands: commands.values }),
 		...(unresolved.values === undefined ? {} : { unresolved: unresolved.values }),
-		truncated: summary.truncated || files.truncated || commands.truncated || unresolved.truncated,
+		...(findings === undefined ? {} : { findings }),
+		...(revisionBound === undefined ? {} : { revision: revisionBound.content }),
+		truncated:
+			summary.truncated ||
+			files.truncated ||
+			commands.truncated ||
+			unresolved.truncated ||
+			findingsTruncated ||
+			(revisionBound?.truncated ?? false),
 	};
 }
 
@@ -307,7 +662,9 @@ export function buildRunReport(options: {
 		...(bounded.files === undefined ? {} : { files: bounded.files }),
 		...(bounded.commands === undefined ? {} : { commands: bounded.commands }),
 		...(bounded.unresolved === undefined ? {} : { unresolved: bounded.unresolved }),
-		truncated: base.truncated || bounded.truncated,
+		...(bounded.findings === undefined ? {} : { findings: bounded.findings }),
+		...(bounded.revision === undefined ? {} : { revision: bounded.revision }),
+		truncated: base.truncated || bounded.truncated || options.parsed.truncated === true,
 		...(options.degradation === undefined ? {} : { degradation: sanitizeReportText(options.degradation) }),
 		...(options.parsed.skew === undefined ? {} : { skew: options.parsed.skew }),
 	};
@@ -375,7 +732,7 @@ as the last thing you write. It is a machine-readable summary for your parent;
 the rest of your message is still the answer a human reads, so do not replace it.
 
 \`\`\`${REPORT_FENCE}
-{"version":${CHILD_REPORT_VERSION},"status":"ok","summary":"one or two sentences: what you did and whether it worked","files":["path/to/changed-file"],"commands":["command you ran to verify"],"unresolved":["anything still open"]}
+{"version":${CHILD_REPORT_VERSION},"status":"ok","summary":"one or two sentences: what you did and whether it worked","files":["path/to/changed-file"],"commands":["command you ran to verify"],"unresolved":["anything still open"],"revision":"git-head","findings":[]}
 \`\`\`
 
 Rules:
@@ -383,9 +740,13 @@ Rules:
   decision is needed, and "failed" when it did not work.
 - Reviewers: set \`status\` to "blocked" (not "ok") whenever a finding must
   block settlement; reserve \`unresolved\` on "ok" for non-blocking follow-up
-  notes (or \`[]\` when clean).
-- \`summary\` is required. \`files\`, \`commands\` and \`unresolved\` are optional;
-  use \`[]\` when there is nothing to list.
+  notes (or \`[]\` when clean). Include a \`revision\` identifying the reviewed
+  code state and a \`findings\` array following the findings contract in your
+  task prompt. Each finding needs a stable \`id\`, \`severity\`, \`summary\`,
+  original \`evidence\`, \`revision\`, and \`disposition\`; a fixed or disproved
+  finding needs \`supportingEvidence\`.
+- \`summary\` is required. \`files\`, \`commands\`, \`unresolved\`, \`revision\` and
+  \`findings\` are optional; use \`[]\` when there is nothing to list.
 - List the files you changed, the commands you ran to verify the work, and any
   question the parent must answer. Do not invent entries: leave a list out when
   it does not apply.`;

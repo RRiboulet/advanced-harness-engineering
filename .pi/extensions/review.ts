@@ -69,7 +69,11 @@ import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import {
 	ORCHESTRATION_EVENTS,
+	REVIEW_FINDINGS_CONTRACT,
+	formatPriorReviewFindingsSection,
 	publishOrchestrationEvent,
+	restoreReviewFindings,
+	reviewChangeKey,
 	subscribeOrchestrationEvent,
 	type SubagentDispatchResult,
 } from "./orchestrator/events.ts";
@@ -961,6 +965,35 @@ async function computeWorkingTreeHash(pi: ExtensionAPI, cwd: string): Promise<st
 	}
 }
 
+function readPriorOpenFindings(ctx: ExtensionContext, cwd: string): Array<{ id: string; severity: string; summary: string; evidence: string; revision: string }> {
+	const manager = ctx.sessionManager as {
+		getEntries?: () => Array<{ type?: string; customType?: string; data?: unknown }>;
+		getBranch?: () => Array<{ type?: string; customType?: string; data?: unknown }>;
+	};
+	const entries =
+		typeof manager?.getBranch === "function"
+			? manager.getBranch()
+			: typeof manager?.getEntries === "function"
+				? manager.getEntries()
+				: [];
+	const changeKey = reviewChangeKey(cwd);
+	if (!changeKey || !Array.isArray(entries)) return [];
+	try {
+		const restored = restoreReviewFindings(entries, changeKey);
+		return restored
+			.filter((finding) => finding.changeKey === changeKey && finding.disposition === "open")
+			.map((finding) => ({
+				id: finding.id,
+				severity: finding.severity,
+				summary: finding.summary,
+				evidence: finding.evidence,
+				revision: finding.revision,
+			}));
+	} catch {
+		return [];
+	}
+}
+
 export default function reviewExtension(pi: ExtensionAPI) {
 	const pendingReviewRuns = new Map<
 		string,
@@ -1489,8 +1522,11 @@ export default function reviewExtension(pi: ExtensionAPI) {
 		const prompt = await buildReviewPrompt(pi, target);
 		const projectGuidelines = await loadProjectReviewGuidelines(ctx.cwd);
 
+		const priorOpenFindings = readPriorOpenFindings(ctx, ctx.cwd);
+		const priorFindingsSection = formatPriorReviewFindingsSection(priorOpenFindings);
+		const findingsContract = `${REVIEW_FINDINGS_CONTRACT}${priorFindingsSection}`;
 		// Combine the review rubric with the specific prompt
-		let fullPrompt = `${REVIEW_RUBRIC}\n\n---\n\nPlease perform a code review with the following focus:\n\n${prompt}`;
+		let fullPrompt = `${REVIEW_RUBRIC}\n\n${findingsContract}\n\n---\n\nPlease perform a code review with the following focus:\n\n${prompt}`;
 
 		if (reviewCustomInstructions) {
 			fullPrompt += `\n\nShared custom review instructions (applies to all reviews):\n\n${reviewCustomInstructions}`;

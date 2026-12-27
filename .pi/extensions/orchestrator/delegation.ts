@@ -11,7 +11,32 @@ import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { redactSecrets } from "./advisor.ts";
 import { GATE_CONFIG_BASENAME } from "./config.ts";
+import {
+	acceptReviewFindingsByUser,
+	mergeReviewFindings,
+	restoreReviewFindings,
+	reviewChangeKey as reviewChangeKeyFor,
+	reviewRevision,
+	serializeReviewFindings,
+	summarizeOpenFindings,
+	hasUnaccountedBlockingFindings,
+	REVIEW_FINDINGS_ENTRY_TYPE,
+	type ReviewFindingRecord,
+} from "./review-findings.ts";
+export {
+	acceptReviewFindingsByUser,
+	mergeReviewFindings,
+	restoreReviewFindings,
+	reviewChangeKey as reviewChangeKeyFor,
+	reviewRevision,
+	serializeReviewFindings,
+	summarizeOpenFindings,
+	hasUnaccountedBlockingFindings,
+	REVIEW_FINDINGS_ENTRY_TYPE,
+	type ReviewFindingRecord,
+} from "./review-findings.ts";
 import { resolveSubagentWaitRef, type RunSettledPayload, type RunStartedPayload, type RunsSnapshotPayload } from "./events.ts";
 import { ALL_CAPABILITIES } from "./policy.ts";
 import { detectWeakCommand } from "./verify.ts";
@@ -103,11 +128,27 @@ export interface DelegationConfigRead {
 	warnings: string[];
 }
 
+export interface ConfiguredModelCandidate {
+	provider?: string;
+	model: string;
+}
+
+export interface ExplicitModelSelection {
+	alias: string;
+	role: string;
+	status: "resolved" | "ambiguous" | "unresolved";
+	provider?: string;
+	model?: string;
+	candidateModels: ConfiguredModelCandidate[];
+}
+
 export interface TurnClassification {
 	turnMode: TurnMode;
 	discoveryBudget: number;
 	directBypass: boolean;
 	promptHasModelMention: boolean;
+	/** User-requested model selection scoped to one role for this turn only. */
+	userModelSelection?: ExplicitModelSelection;
 	/** True when a task-shape regex matched the text (security/review/debug/
 	 *  quick-fix/qa), false when only the `implement` fallback applied. Lets
 	 *  mid-turn reclassification signals ignore shape-less prose (e.g. wake
@@ -125,6 +166,8 @@ export interface DelegationState {
 	discoveryReclassifyRefillUsed: boolean;
 	directBypass: boolean;
 	promptHasModelMention: boolean;
+	/** Explicit model choice from the current user request; cleared per turn. */
+	userModelSelection?: ExplicitModelSelection;
 	editedFilesThisTurn: Set<string>;
 	/** Cumulative changed lines across all parent edits allowed this turn (spec
 	 *  R2 as shipped by ticket 08): `maxEditLines` bounds the per-turn TOTAL
@@ -162,6 +205,8 @@ export interface DelegationState {
 	lastReviewEditAt: number;
 	lastReviewInspectionAt: number;
 	lastMainReview: MainModelReviewRecord | null;
+	reviewChangeKey: string;
+	reviewFindings: ReviewFindingRecord[];
 	runLineage: Map<string, string>;
 	runTurnModes: Map<string, TurnMode>;
 	runRoles: Map<string, string>;
@@ -792,11 +837,137 @@ const QA_LEAD_REGEX =
 const EDIT_INTENT_REGEX =
 	/\b(implement|build|create|add|write|refactor|fix|update|change|modify|delete|remove|migrate|wire|integrate)\b/i;
 
+const EXPLICIT_MODEL_SELECTION_RE =
+	/\buse\s+[`"']?([a-z0-9][a-z0-9._:/@+-]*)[`"']?\s+for\s+(?:the\s+)?[`"']?([a-z][a-z0-9_-]*)[`"']?(?=\s|$|[.,;])/i;
+const EXPLICIT_MODEL_SELECTION_REVERSE_RE =
+	/\bfor\s+(?:the\s+)?[`"']?([a-z][a-z0-9_-]*)[`"']?,?\s+(?:please\s+)?use\s+[`"']?([a-z0-9][a-z0-9._:/@+-]*)[`"']?(?=\s|$|[.,;])/i;
+export interface ConfiguredModelSource {
+	provider?: string;
+	id?: string;
+	model?: string;
+}
+
+function normalizeModelAlias(value: string): string {
+	return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function configuredModelCandidates(
+	config: DelegationConfig,
+	sources: readonly ConfiguredModelSource[] = [],
+): ConfiguredModelCandidate[] {
+	const seen = new Set<string>();
+	const out: ConfiguredModelCandidate[] = [];
+	const add = (provider: unknown, model: unknown): void => {
+		if (typeof model !== "string" || !model.trim()) return;
+		const normalizedProvider = typeof provider === "string" && provider.trim() ? provider.trim() : undefined;
+		const normalizedModel = model.trim();
+		const key = `${normalizedProvider ?? ""}\0${normalizedModel}`;
+		if (seen.has(key)) return;
+		seen.add(key);
+		out.push({
+			...(normalizedProvider ? { provider: normalizedProvider } : {}),
+			model: normalizedModel,
+		});
+	};
+	for (const spec of Object.values(config.roles)) {
+		add(spec.provider, spec.model);
+	}
+	for (const source of sources) {
+		add(source.provider, source.model ?? source.id);
+	}
+	return out;
+}
+
+export function resolveExplicitModelSelection(
+	prompt: string,
+	config: DelegationConfig,
+	sources: readonly ConfiguredModelSource[] = [],
+): ExplicitModelSelection | undefined {
+	const text = String(prompt ?? "");
+	const forward = EXPLICIT_MODEL_SELECTION_RE.exec(text);
+	const reverse = forward ? null : EXPLICIT_MODEL_SELECTION_REVERSE_RE.exec(text);
+	const alias = (forward?.[1] ?? reverse?.[2] ?? "").trim();
+	const rawRole = (forward?.[2] ?? reverse?.[1] ?? "").trim();
+	if (!alias || !rawRole) return undefined;
+	const resolvedRole = lookupRoleSpec(config.roles, rawRole);
+	const role = resolvedRole?.canonicalName ?? normalizeRoleName(rawRole);
+	const candidates = configuredModelCandidates(config, sources);
+	const normalizedAlias = normalizeModelAlias(alias);
+	const aliasesFor = (candidate: ConfiguredModelCandidate): string[] => {
+		const aliases = new Set<string>([normalizeModelAlias(candidate.model)]);
+		const slash = candidate.model.lastIndexOf("/");
+		if (slash >= 0 && slash < candidate.model.length - 1) {
+			aliases.add(normalizeModelAlias(candidate.model.slice(slash + 1)));
+		}
+		if (candidate.provider !== undefined) {
+			aliases.add(normalizeModelAlias(`${candidate.provider}/${candidate.model}`));
+		}
+		return [...aliases];
+	};
+	const exact = candidates.filter((candidate) => aliasesFor(candidate).includes(normalizedAlias));
+	const matches =
+		exact.length > 0
+			? exact
+			: candidates.filter((candidate) => {
+					if (normalizedAlias.length < 2) return false;
+					return aliasesFor(candidate).some((candidateAlias) => candidateAlias.startsWith(normalizedAlias));
+				});
+	if (matches.length === 0) {
+		return { alias, role, status: "unresolved", candidateModels: [] };
+	}
+	if (matches.length > 1) {
+		return { alias, role, status: "ambiguous", candidateModels: matches };
+	}
+	const match = matches[0]!;
+	return {
+		alias,
+		role,
+		status: "resolved",
+		...(match.provider ? { provider: match.provider } : {}),
+		model: match.model,
+		candidateModels: matches,
+	};
+}
+
+export function configuredModelsFromRegistry(registry: unknown): ConfiguredModelSource[] {
+	if (!registry || typeof registry !== "object") return [];
+	const record = registry as { getAll?: unknown; getAvailable?: unknown };
+	for (const methodName of ["getAll", "getAvailable"] as const) {
+		const method = record[methodName];
+		if (typeof method !== "function") continue;
+		try {
+			// Pi's ModelRegistry methods read `this.runtime`; call them on the
+			// registry receiver instead of detaching the function.
+			const entries = (method as () => unknown).call(registry);
+			if (!Array.isArray(entries)) continue;
+			const out: ConfiguredModelSource[] = [];
+			for (const entry of entries) {
+				if (!entry || typeof entry !== "object") continue;
+				const model = entry as { provider?: unknown; id?: unknown; model?: unknown };
+				if (typeof model.provider !== "string") continue;
+				if (typeof model.model === "string" && model.model.trim()) {
+					out.push({ provider: model.provider, model: model.model });
+				} else if (typeof model.id === "string" && model.id.trim()) {
+					out.push({ provider: model.provider, id: model.id });
+				}
+			}
+			if (out.length > 0) return out;
+		} catch {
+			// Ignore an inaccessible registry; role configuration still applies.
+		}
+	}
+	return [];
+}
+
 function escapeRegExp(text: string): string {
 	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export function classifyTurn(prompt: string, config: DelegationConfig): TurnClassification {
+export function classifyTurn(
+	prompt: string,
+	config: DelegationConfig,
+	configuredModels: readonly ConfiguredModelSource[] = [],
+): TurnClassification {
 	const trimmed = String(prompt ?? "").trimStart();
 	const prefix = config.directPrefix || "!direct";
 	const directRegex = new RegExp(`^${escapeRegExp(prefix)}(?=\\s|$)`, "i");
@@ -826,15 +997,19 @@ export function classifyTurn(prompt: string, config: DelegationConfig): TurnClas
 		shapeMatched = true;
 	}
 
-	let promptHasModelMention = false;
-	for (const pattern of config.modelMentionPatterns) {
-		try {
-			if (new RegExp(pattern, "i").test(body)) {
-				promptHasModelMention = true;
-				break;
+	const userModelSelection = resolveExplicitModelSelection(body, config, configuredModels);
+	let promptHasModelMention =
+		userModelSelection !== undefined && userModelSelection.status !== "unresolved";
+	if (!promptHasModelMention) {
+		for (const pattern of config.modelMentionPatterns) {
+			try {
+				if (new RegExp(pattern, "i").test(body)) {
+					promptHasModelMention = true;
+					break;
+				}
+			} catch {
+				// Ignore malformed regex already reported at config load
 			}
-		} catch {
-			// Ignore malformed regex already reported at config load
 		}
 	}
 
@@ -844,6 +1019,7 @@ export function classifyTurn(prompt: string, config: DelegationConfig): TurnClas
 		discoveryBudget,
 		directBypass,
 		promptHasModelMention,
+		...(userModelSelection ? { userModelSelection } : {}),
 		shapeMatched,
 	};
 }
@@ -858,6 +1034,7 @@ export function createDelegationState(): DelegationState {
 		discoveryReclassifyRefillUsed: false,
 		directBypass: false,
 		promptHasModelMention: false,
+		userModelSelection: undefined,
 		editedFilesThisTurn: new Set<string>(),
 		editedLinesThisTurn: 0,
 		softWarnedRules: new Set<SoftFirstRule>(),
@@ -887,6 +1064,8 @@ export function createDelegationState(): DelegationState {
 		lastReviewEditAt: 0,
 		lastReviewInspectionAt: 0,
 		lastMainReview: null,
+		reviewChangeKey: "",
+		reviewFindings: [],
 		runLineage: new Map<string, string>(),
 		runTurnModes: new Map<string, TurnMode>(),
 		runRoles: new Map<string, string>(),
@@ -912,6 +1091,7 @@ export function resetTurnState(state: DelegationState, classification: TurnClass
 	state.discoveryBudget = classification.discoveryBudget;
 	state.directBypass = classification.directBypass;
 	state.promptHasModelMention = classification.promptHasModelMention;
+	state.userModelSelection = classification.userModelSelection;
 	resetTurnCounters(state);
 	state.settleBlocksThisTurn = 0;
 }
@@ -3944,13 +4124,16 @@ export interface ReviewDuplicationEvaluation {
 }
 
 const pendingReviewCwdsByState = new WeakMap<DelegationState, Map<string, Set<string>>>();
+const pendingReviewChangeKeysByState = new WeakMap<DelegationState, Map<string, Map<string, string>>>();
 const liveReviewCwdsByState = new WeakMap<DelegationState, Map<string, string>>();
+const liveReviewChangeKeysByState = new WeakMap<DelegationState, Map<string, string>>();
 
 export function recordPendingReviewDispatch(
 	state: DelegationState,
 	toolCallId: string,
 	role: string,
 	cwdKeys?: readonly string[],
+	changeKeys?: ReadonlyMap<string, string>,
 ): void {
 	state.pendingReviewDispatches.set(toolCallId, role);
 	const normalizedKeys = (cwdKeys ?? []).map((k) => k.trim()).filter(Boolean);
@@ -3964,21 +4147,77 @@ export function recordPendingReviewDispatch(
 	} else {
 		pendingReviewCwdsByState.get(state)?.delete(toolCallId);
 	}
+	const normalizedChangeKeys = new Map<string, string>();
+	if (changeKeys) {
+		for (const [cwdKey, changeKey] of changeKeys) {
+			const normalizedCwdKey = cwdKey.trim();
+			const normalizedChangeKey = typeof changeKey === "string" ? changeKey.trim() : "";
+			if (normalizedCwdKey && normalizedChangeKey) {
+				normalizedChangeKeys.set(normalizedCwdKey, normalizedChangeKey);
+			}
+		}
+	}
+	if (normalizedChangeKeys.size > 0) {
+		let pendingKeys = pendingReviewChangeKeysByState.get(state);
+		if (!pendingKeys) {
+			pendingKeys = new Map<string, Map<string, string>>();
+			pendingReviewChangeKeysByState.set(state, pendingKeys);
+		}
+		pendingKeys.set(toolCallId, normalizedChangeKeys);
+	} else {
+		pendingReviewChangeKeysByState.get(state)?.delete(toolCallId);
+	}
+}
+
+function pendingReviewChangeKeyFor(
+	state: DelegationState,
+	toolCallId: string,
+	runCwdKey?: string,
+): string | undefined {
+	const keys = pendingReviewChangeKeysByState.get(state)?.get(toolCallId);
+	if (!keys) return undefined;
+	if (runCwdKey) {
+		const direct = keys.get(runCwdKey);
+		if (direct) return direct;
+	}
+	if (keys.size === 1) return keys.values().next().value;
+	return undefined;
 }
 
 export function deletePendingReviewDispatch(state: DelegationState, toolCallId: string): boolean {
 	pendingReviewCwdsByState.get(state)?.delete(toolCallId);
+	pendingReviewChangeKeysByState.get(state)?.delete(toolCallId);
 	return state.pendingReviewDispatches.delete(toolCallId);
 }
 
 export function clearPendingReviewDispatches(state: DelegationState): void {
 	state.pendingReviewDispatches.clear();
 	pendingReviewCwdsByState.delete(state);
+	pendingReviewChangeKeysByState.delete(state);
 }
 
 export function snapshotLiveReviewCwds(state: DelegationState): Map<string, string> {
 	const liveCwds = liveReviewCwdsByState.get(state);
 	return liveCwds ? new Map(liveCwds) : new Map();
+}
+
+export function snapshotLiveReviewChangeKeys(state: DelegationState): Map<string, string> {
+	const liveKeys = liveReviewChangeKeysByState.get(state);
+	return liveKeys ? new Map(liveKeys) : new Map();
+}
+
+export function restoreLiveReviewChangeKeys(state: DelegationState, keys: ReadonlyMap<string, string>): void {
+	if (keys.size === 0) return;
+	let liveKeys = liveReviewChangeKeysByState.get(state);
+	if (!liveKeys) {
+		liveKeys = new Map<string, string>();
+		liveReviewChangeKeysByState.set(state, liveKeys);
+	}
+	for (const [runId, changeKey] of keys) {
+		if (changeKey && state.liveReviewRuns.has(runId)) {
+			liveKeys.set(runId, changeKey);
+		}
+	}
 }
 
 export function restoreLiveReviewCwds(state: DelegationState, cwds: ReadonlyMap<string, string>): void {
@@ -4359,26 +4598,98 @@ export function evaluateSubagentCall(
 
 		const hasExplicitProvider = hasNonEmptyString(entry.provider);
 		const hasExplicitModel = hasNonEmptyString(entry.model);
+		const hasExplicitOverride = hasExplicitProvider || hasExplicitModel;
+		const selection = state.userModelSelection;
 		if (
-			(hasExplicitProvider || hasExplicitModel) &&
+			selection?.status === "ambiguous" &&
+			selection.role === roleName &&
 			isEnforcing &&
 			!state.directBypass &&
-			!state.promptHasModelMention &&
 			!options.allowExplicitModelOverride
 		) {
+			const choices = selection.candidateModels
+				.map((candidate) => (candidate.provider ? `${candidate.provider}/${candidate.model}` : candidate.model))
+				.join(", ");
 			return {
 				allowed: false,
 				kind: "explicit-override",
-				reason: `Omit provider/model when using role '${roleName}' so configured role routing applies (or specify the model in the user prompt).`,
+				reason: `Model selection "${selection.alias}" for role '${roleName}' is ambiguous across configured models (${choices}). Ask the user to name an exact provider/model.`,
 				patches: [],
 				fallbackWarnings: [],
 				warnings: [],
 			};
 		}
+		if (
+			hasExplicitOverride &&
+			isEnforcing &&
+			!state.directBypass &&
+			!options.allowExplicitModelOverride
+		) {
+			if (selection?.status === "ambiguous") {
+				const choices = selection.candidateModels
+					.map((candidate) => (candidate.provider ? `${candidate.provider}/${candidate.model}` : candidate.model))
+					.join(", ");
+				return {
+					allowed: false,
+					kind: "explicit-override",
+					reason: `Model selection "${selection.alias}" for role '${roleName}' is ambiguous across configured models (${choices}). Ask the user to name an exact provider/model.`,
+					patches: [],
+					fallbackWarnings: [],
+					warnings: [],
+				};
+			}
+			if (selection?.status === "resolved") {
+				const selectedLabel = selection.provider ? `${selection.provider}/${selection.model}` : selection.model;
+				if (selection.role !== roleName) {
+					return {
+						allowed: false,
+						kind: "explicit-override",
+						reason: `The current user request authorizes model ${selectedLabel} only for role '${selection.role}', not '${roleName}'. Omit provider/model for '${roleName}' or ask the user.`,
+						patches: [],
+						fallbackWarnings: [],
+						warnings: [],
+					};
+				}
+				const providerMismatch =
+					hasExplicitProvider && (entry.provider as string).trim() !== (selection.provider ?? "");
+				const modelMismatch =
+					hasExplicitModel && (entry.model as string).trim() !== (selection.model ?? "");
+				if (providerMismatch || modelMismatch) {
+					const requestedLabel = [entry.provider, entry.model]
+						.filter(hasNonEmptyString)
+						.map((value) => value.trim())
+						.join("/");
+					return {
+						allowed: false,
+						kind: "explicit-override",
+						reason: `The current user request selected ${selectedLabel} for role '${roleName}'; explicit override ${requestedLabel} is not authorized (a provider quota failure does not authorize a different model).`,
+						patches: [],
+						fallbackWarnings: [],
+						warnings: [],
+					};
+				}
+			} else {
+				return {
+					allowed: false,
+					kind: "explicit-override",
+					reason: `Omit provider/model when using role '${roleName}' so configured role routing applies; only an explicit user model selection for this role can authorize an override.`,
+					patches: [],
+					fallbackWarnings: [],
+					warnings: [],
+				};
+			}
+		}
 
 		const patch: SubagentPatch = { target: entry, role: roleName };
+		const selectionForRole =
+			state.userModelSelection?.status === "resolved" && state.userModelSelection.role === roleName
+				? state.userModelSelection
+				: undefined;
 
-		if (!hasExplicitProvider && !hasExplicitModel && !spec.inheritModel && (spec.provider || spec.model)) {
+		if (selectionForRole) {
+			if (!hasExplicitProvider && selectionForRole.provider) patch.provider = selectionForRole.provider;
+			if (!hasExplicitModel && selectionForRole.model) patch.model = selectionForRole.model;
+		} else if (!hasExplicitProvider && !hasExplicitModel && !spec.inheritModel && (spec.provider || spec.model)) {
 			if (
 				!spec.configuredByUser &&
 				spec.provider &&
@@ -4611,6 +4922,9 @@ export function recordRunStarted(state: DelegationState, payload: RunStartedPayl
 					break;
 				}
 			}
+			const pendingChangeKey = matchedPendingKey
+				? pendingReviewChangeKeyFor(state, matchedPendingKey, runCwdKey)
+				: undefined;
 			if (matchedPendingKey) {
 				if (runCwdKey && pendingCwds) {
 					const entryCwds = pendingCwds.get(matchedPendingKey);
@@ -4622,6 +4936,17 @@ export function recordRunStarted(state: DelegationState, payload: RunStartedPayl
 				} else {
 					deletePendingReviewDispatch(state, matchedPendingKey);
 				}
+			}
+			const dispatchChangeKey =
+				pendingChangeKey ||
+				(hasNonEmptyString(payload.cwd) ? reviewChangeKeyFor(payload.cwd) : "");
+			if (dispatchChangeKey) {
+				let liveKeys = liveReviewChangeKeysByState.get(state);
+				if (!liveKeys) {
+					liveKeys = new Map<string, string>();
+					liveReviewChangeKeysByState.set(state, liveKeys);
+				}
+				liveKeys.set(runId, dispatchChangeKey);
 			}
 		}
 	}
@@ -5632,8 +5957,20 @@ export function recordMainModelReview(
 
 	pruneDeletedDirtyTestCwds(state, config);
 
-	if (state.reviewFindingsBlocking && state.lastReviewFindingsSummary !== DEGRADED_REVIEW_REPORT_SUMMARY) {
-		const findingsNote = state.lastReviewFindingsSummary ? ` (${state.lastReviewFindingsSummary})` : "";
+	const ledgerOpenSummary = summarizeOpenFindings(state.reviewFindings, state.reviewChangeKey);
+	if (ledgerOpenSummary) {
+		state.reviewFindingsBlocking = true;
+		if (state.lastReviewFindingsSummary !== DEGRADED_REVIEW_REPORT_SUMMARY) {
+			state.lastReviewFindingsSummary = ledgerOpenSummary;
+		}
+	}
+	if (
+		ledgerOpenSummary ||
+		(state.reviewFindingsBlocking && state.lastReviewFindingsSummary !== DEGRADED_REVIEW_REPORT_SUMMARY)
+	) {
+		const findingsNote = (ledgerOpenSummary ?? state.lastReviewFindingsSummary)
+			? ` (${ledgerOpenSummary ?? state.lastReviewFindingsSummary})`
+			: "";
 		return {
 			ok: false,
 			error:
@@ -5843,8 +6180,14 @@ export function recordChildSettled(
 ): void {
 	let settledTurnMode: TurnMode | undefined;
 	let removedLiveReview = false;
+	let settledReviewChangeKey: string | undefined;
 	if (hasNonEmptyString(payload.runId)) {
 		const id = payload.runId.trim();
+		const liveChangeKeys = liveReviewChangeKeysByState.get(state);
+		if (liveChangeKeys) {
+			settledReviewChangeKey = liveChangeKeys.get(id);
+			liveChangeKeys.delete(id);
+		}
 		removedLiveReview = state.liveReviewRuns.delete(id);
 		liveReviewCwdsByState.get(state)?.delete(id);
 		if (!state.runLineage.has(id)) {
@@ -6015,10 +6358,11 @@ export function recordChildSettled(
 								: typeof payload.report?.summary === "string"
 									? payload.report.summary.trim()
 									: "";
+						const safeSummary = redactSecrets(rawSummary);
 						state.lastReviewFindingsSummary =
-							rawSummary.length > 300
-								? `${rawSummary.slice(0, 297)}...`
-								: rawSummary || `status: ${payload.report!.status}`;
+							safeSummary.length > 300
+								? `${safeSummary.slice(0, 297)}...`
+								: safeSummary || `status: ${payload.report!.status}`;
 					}
 					state.hasCompletedReview = true;
 					state.postReviewDirtyFiles.clear();
@@ -6081,6 +6425,63 @@ export function recordChildSettled(
 						postStartDirtyFilesByState.delete(state);
 					}
 				}
+			}
+		}
+	}
+	if (payload.status === "completed" && REVIEW_ROLES.has(settledRole)) {
+		const reviewCwd = typeof payload.cwd === "string" && payload.cwd.trim() ? payload.cwd : fallbackCwd;
+		// Refresh the active change identity at the boundary so a branch switch
+		// moves the gate to the current change instead of old findings.
+		const fallbackKey = fallbackCwd ? reviewChangeKeyFor(fallbackCwd) : "";
+		if (fallbackKey && fallbackKey !== state.reviewChangeKey) {
+			state.reviewChangeKey = fallbackKey;
+			const nextSummary = summarizeOpenFindings(state.reviewFindings, state.reviewChangeKey);
+			if (nextSummary) {
+				state.reviewFindingsBlocking = true;
+				state.reviewVerified = false;
+				state.lastReviewFindingsSummary = nextSummary;
+			} else {
+				state.reviewFindingsBlocking = false;
+				state.lastReviewFindingsSummary = undefined;
+			}
+		}
+		if (!state.reviewChangeKey && fallbackKey) state.reviewChangeKey = fallbackKey;
+		// Pin each review to the change identity captured at dispatch/start.
+		const reviewKey = settledReviewChangeKey || reviewChangeKeyFor(reviewCwd);
+		if (!state.reviewChangeKey && reviewKey) state.reviewChangeKey = reviewKey;
+		const mergeKey = reviewKey || state.reviewChangeKey;
+		const revision =
+			payload.report?.revision?.trim() ||
+			reviewRevision(reviewCwd) ||
+			payload.runId ||
+			"unknown";
+		// Record every completed review for its change, even when this session
+		// authored none of the diff and holds no session-tracked dirty state.
+		state.reviewFindings = mergeReviewFindings(state.reviewFindings, payload.report, {
+			changeKey: mergeKey,
+			revision,
+			now: payload.finishedAt,
+			runId: payload.runId,
+		});
+		// A review of a different worktree/change is recorded in the ledger but
+		// must never re-key or clear the active change's settlement state.
+		if (mergeKey === state.reviewChangeKey) {
+			const openSummary = summarizeOpenFindings(state.reviewFindings, state.reviewChangeKey);
+			const activeFindings = state.reviewFindings.filter(
+				(finding) => finding.changeKey === state.reviewChangeKey,
+			);
+			if (openSummary) {
+				state.reviewFindingsBlocking = true;
+				state.reviewVerified = false;
+				if (state.lastReviewFindingsSummary !== DEGRADED_REVIEW_REPORT_SUMMARY) {
+					state.lastReviewFindingsSummary = openSummary;
+				}
+			} else if (payload.report?.status === "ok" && activeFindings.length > 0) {
+				// The normal review path above already decided reviewVerified
+				// (including post-start edits); only clear the ledger's blocking
+				// summary here.
+				state.reviewFindingsBlocking = false;
+				state.lastReviewFindingsSummary = undefined;
 			}
 		}
 	}
@@ -6155,6 +6556,26 @@ function boundGeneratedReviewTask(task: string): string {
 	return clampGeneratedText(task, MAX_GENERATED_REVIEW_TASK_CHARS, "generated review task");
 }
 
+/** Serialize the generated task as a JSON string literal so findings and
+ * filenames containing quotes, backslashes, or newlines cannot break out of
+ * the quoted `subagent({ task: ... })` suggestion. Bound the serialized
+ * literal itself since escaping can expand the text. */
+function serializeGeneratedReviewTask(task: string): string {
+	const bounded = boundGeneratedReviewTask(task);
+	const serialized = JSON.stringify(bounded);
+	if (serialized.length <= MAX_GENERATED_REVIEW_TASK_CHARS + 2) return serialized;
+	const suffix = "\n... (generated review task truncated to fit prompt budget)";
+	let low = 0;
+	let high = bounded.length;
+	while (low < high) {
+		const mid = Math.ceil((low + high) / 2);
+		const candidate = JSON.stringify(`${bounded.slice(0, mid).trimEnd()}${suffix}`);
+		if (candidate.length <= MAX_GENERATED_REVIEW_TASK_CHARS + 2) low = mid;
+		else high = mid - 1;
+	}
+	return JSON.stringify(`${bounded.slice(0, low).trimEnd()}${suffix}`);
+}
+
 export function evaluateCompletionGate(
 	state: DelegationState,
 	config: DelegationConfig,
@@ -6173,7 +6594,14 @@ export function evaluateCompletionGate(
 		state.turnMode === "security" ||
 		hasBlockedSensitiveFiles;
 	const reviewTriggered = state.reviewRequired;
-	if (config.mode === "enforce" && ((reviewTriggered && !state.reviewVerified) || state.reviewFindingsBlocking)) {
+	const openFindingSummary = summarizeOpenFindings(state.reviewFindings, state.reviewChangeKey);
+	if (openFindingSummary) {
+		state.reviewFindingsBlocking = true;
+		state.reviewVerified = false;
+		if (state.lastReviewFindingsSummary !== DEGRADED_REVIEW_REPORT_SUMMARY) state.lastReviewFindingsSummary = openFindingSummary;
+	}
+	const hasOpenLedgerFindings = hasUnaccountedBlockingFindings(state.reviewFindings, state.reviewChangeKey);
+	if (config.mode === "enforce" && ((reviewTriggered && !state.reviewVerified) || state.reviewFindingsBlocking || hasOpenLedgerFindings)) {
 		pending.push("code-review");
 	}
 	if (pending.length === 0) {
@@ -6227,14 +6655,14 @@ export function evaluateCompletionGate(
 				state.reviewFindingsBlocking && state.lastReviewFindingsSummary
 					? ` (${state.lastReviewFindingsSummary})`
 					: "";
-			const securityTask = boundGeneratedReviewTask(
+			const securityTask = serializeGeneratedReviewTask(
 				postStartNote
 					? postStartNote
 					: deltaFiles.length > 0
 						? `Verify prior${state.reviewFindingsBlocking ? " blocking" : ""} review findings${blockingNote} are resolved in the delta files: ${deltaList}`
 						: "Review the diff for security, correctness, acceptance-criteria-to-file/test mapping, external contract consumers, and verification commands (treat changed files failing lint/test as failing); include spec/ticket paths and pre-existing baseline failures",
 			);
-			const reviewTask = boundGeneratedReviewTask(
+			const reviewTask = serializeGeneratedReviewTask(
 				postStartNote
 					? postStartNote
 					: deltaFiles.length > 0
@@ -6245,7 +6673,7 @@ export function evaluateCompletionGate(
 				if (isRoleEnabled(config, "security-reviewer")) {
 					satisfiablePending.push("code-review");
 					parts.push(
-						`run an independent security review (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s)) via subagent({ role: "security-reviewer", task: "${securityTask}" })`,
+						`run an independent security review (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s)) via subagent({ role: "security-reviewer", task: ${securityTask} })`,
 					);
 				} else {
 					disabledRoles.push("security-reviewer");
@@ -6257,15 +6685,15 @@ export function evaluateCompletionGate(
 				satisfiablePending.push("code-review");
 				if (state.reviewFindingsBlocking) {
 					parts.push(
-						`run an independent delta re-review (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s)) via subagent({ role: "reviewer", task: "${reviewTask}" })`,
+						`run an independent delta re-review (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s)) via subagent({ role: "reviewer", task: ${reviewTask} })`,
 					);
 				} else if (state.parentEditedReviewDirty || !canSelfReview) {
 					parts.push(
-						`run an independent review (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s)) via subagent({ role: "reviewer", task: "${reviewTask}" })`,
+						`run an independent review (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s)) via subagent({ role: "reviewer", task: ${reviewTask} })`,
 					);
 				} else {
 					parts.push(
-						`inspect the diff and call ${RECORD_REVIEW_TOOL}, or run an independent review (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s)) via subagent({ role: "reviewer", task: "${reviewTask}" })`,
+						`inspect the diff and call ${RECORD_REVIEW_TOOL}, or run an independent review (${state.dirtyReviewFiles.size} file(s), ${state.dirtyReviewLines} changed line(s)) via subagent({ role: "reviewer", task: ${reviewTask} })`,
 					);
 				}
 			} else if (canSelfReview) {

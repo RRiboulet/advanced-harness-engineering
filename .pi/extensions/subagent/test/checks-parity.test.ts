@@ -32,7 +32,7 @@
 // `run: |` block scalar) fails loudly instead of being skipped.
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -258,4 +258,13 @@ test(".agent/quality.yaml syntax check covers tools/*.mjs", () => {
 	assert.ok(syntaxStep, ".agent/quality.yaml final_gate must include a `syntax` step");
 	assert.match(syntaxStep.command, /node --check/);
 	assert.match(syntaxStep.command, /tools\/\*\.mjs/);
+});
+
+test("the isolated real Pi worker startup smoke is a single gate in AGENTS.md, CI and quality.yaml", () => {
+	const smoke = ".pi/extensions/subagent/test/worker-startup-smoke.ts";
+	assert.ok(existsSync(path.join(REPO_ROOT, smoke)), `${smoke} must exist so the gate command can run it`);
+	const command = `node --test --test-concurrency=1 ${smoke}`;
+	assert.equal(AGENTS_COMMANDS.filter((entry) => entry === command).length, 1, "AGENTS.md names the smoke once");
+	assert.equal(CI_COMMANDS.filter((entry) => entry === command).length, 1, "CI runs the smoke once");
+	assert.equal(QUALITY_COMMANDS.filter((entry) => entry === command).length, 1, "quality.yaml final_gate runs the smoke once");
 });

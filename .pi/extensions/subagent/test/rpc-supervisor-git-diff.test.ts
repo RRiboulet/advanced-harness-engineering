@@ -97,7 +97,7 @@ test("startRpcWorker captures bash-modified, created, renamed, and deleted files
 			type: "tool_execution_start",
 			toolCallId: "b1",
 			toolName: "bash",
-			args: { command: "sed/mv/rm/echo" },
+			args: { command: "sed -i s/a/b/ src/app.ts && echo secret > src/auth/token.ts && git mv src/old.ts src/renamed.ts && rm src/remove-me.ts" },
 		});
 		await writeFile(path.join(repoDir, "src/app.ts"), "export const a = 100;\nexport const b = 200;\nexport const c = 300;\n", "utf8");
 		await mkdir(path.join(repoDir, "src/auth"), { recursive: true });
@@ -192,8 +192,9 @@ test("startRpcWorker does not falsely attribute unchanged pre-existing dirty fil
 		await waitFor(() => spawned.length === 1 && spawned[0]!.child.commands.length >= 2);
 		const child = spawned[0]!.child;
 
-		// Worker modifies src/pre-dirty.ts further, leaves src/pre-untracked.ts untouched,
-		// and edits src/app.ts via the edit tool (should not be duplicated).
+		// Worker modifies src/pre-dirty.ts further via bash (its own mutating event),
+		// leaves src/pre-untracked.ts untouched, and edits src/app.ts via the edit tool
+		// (which must not be duplicated in the merged summary).
 		child.emitRecord({
 			type: "tool_execution_start",
 			toolCallId: "e1",
@@ -203,7 +204,14 @@ test("startRpcWorker does not falsely attribute unchanged pre-existing dirty fil
 		await writeFile(path.join(repoDir, "src/app.ts"), "export const a = 9;\nexport const b = 2;\n", "utf8");
 		child.emitRecord({ type: "tool_execution_end", toolCallId: "e1", toolName: "edit", isError: false });
 
+		child.emitRecord({
+			type: "tool_execution_start",
+			toolCallId: "b1",
+			toolName: "bash",
+			args: { command: "echo 'export const extra = 3;' >> src/pre-dirty.ts" },
+		});
 		await writeFile(path.join(repoDir, "src/pre-dirty.ts"), "export const dirty = 2;\nexport const extra = 3;\n", "utf8");
+		child.emitRecord({ type: "tool_execution_end", toolCallId: "b1", toolName: "bash", isError: false });
 
 		child.emitRecord({
 			type: "agent_end",
@@ -368,7 +376,7 @@ test("buildSettledActivitySummary merges max changedLines when a file is touched
 			type: "tool_execution_start",
 			toolCallId: "b1",
 			toolName: "bash",
-			args: { command: "append 200 lines" },
+			args: { command: "echo 200-lines >> src/app.ts" },
 		});
 		const extraLines = Array.from({ length: 200 }, (_, i) => `export const line${i} = ${i};`).join("\n");
 		await writeFile(path.join(repoDir, "src/app.ts"), `export const a = 2;\nexport const b = 2;\n${extraLines}\n`, "utf8");
@@ -395,7 +403,7 @@ test("buildSettledActivitySummary merges max changedLines when a file is touched
 	}
 });
 
-test("startRpcWorker skips git snapshot capture for reviewer/security-reviewer and captures for explore, research, oracle, and coder", async () => {
+test("startRpcWorker skips shared git snapshot attribution for read-only roles and captures worker bash changes for coder", async () => {
 	for (const role of ["explore", "research", "oracle", "reviewer", "security-reviewer", "coder"] as const) {
 		const repoDir = await mkdtemp(path.join(os.tmpdir(), `rpc-git-role-${role}-`));
 		const runDir = await mkdtemp(path.join(os.tmpdir(), `rpc-git-role-run-${role}-`));
@@ -435,16 +443,17 @@ test("startRpcWorker skips git snapshot capture for reviewer/security-reviewer a
 			await waitFor(() => settledPayload !== undefined);
 
 			const edited = settledPayload?.activitySummary?.editedFiles ?? [];
-			if (role === "reviewer" || role === "security-reviewer") {
+			if (role !== "coder") {
 				assert.equal(
 					edited.length,
 					0,
-					`expected reviewer role ${role} to skip git snapshot capture, got ${JSON.stringify(edited)}`,
+					`expected read-only role ${role} not to attribute shared working-tree changes, got ${JSON.stringify(edited)}`,
 				);
 			} else {
-				assert.ok(
-					edited.some((e) => e.path.replace(/\\/g, "/") === "src/app.ts"),
-					`expected ${role} role to capture git diff for src/app.ts`,
+				assert.equal(
+					edited.length,
+					0,
+					`expected coder without a worker mutating tool event not to attribute shared working-tree changes, got ${JSON.stringify(edited)}`,
 				);
 			}
 		} finally {
@@ -454,7 +463,7 @@ test("startRpcWorker skips git snapshot capture for reviewer/security-reviewer a
 	}
 });
 
-test("startRpcWorker captures accidental bash mutation in explore/research/oracle and arms tests + code-review gates", async () => {
+test("startRpcWorker reports read-only worker working-tree changes as unattributed without arming mutation gates", async () => {
 	const repoDir = await mkdtemp(path.join(os.tmpdir(), "rpc-git-explore-mut-"));
 	const runDir = await mkdtemp(path.join(os.tmpdir(), "rpc-git-explore-mut-run-"));
 	try {
@@ -484,12 +493,17 @@ test("startRpcWorker captures accidental bash mutation in explore/research/oracl
 		await writeFile(path.join(repoDir, "src/auth/token.ts"), "export const secret = 'abc';\n", "utf8");
 		child.emitRecord({
 			type: "agent_end",
-			messages: [{ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }],
+			messages: [{ role: "assistant", content: [{ type: "text", text: "edit src/auth/token.ts" }], stopReason: "stop" }],
 		});
 		child.emitRecord({ type: "agent_settled", aborted: false });
 
 		await waitFor(() => settledPayload !== undefined);
 
+		assert.deepEqual(
+			settledPayload?.activitySummary?.editedFiles ?? [],
+			[],
+			"read-only worker must not be credited with a concurrent shared working-tree edit",
+		);
 		const state = createDelegationState();
 		const { config: cfg } = readDelegationConfig(repoDir, { agentDir: runDir, env: { [DELEGATION_ENV]: "enforce" } });
 		recordChildSettled(
@@ -506,11 +520,8 @@ test("startRpcWorker captures accidental bash mutation in explore/research/oracl
 			null,
 			repoDir,
 		);
-		assert.equal(state.testsRequired, true, "tests gate should be armed");
-		assert.equal(state.reviewRequired, true, "review gate should be armed");
-		const gate = evaluateCompletionGate(state, cfg);
-		assert.ok(gate.pending.includes("tests"), `expected tests gate pending, got ${JSON.stringify(gate.pending)}`);
-		assert.ok(gate.pending.includes("code-review"), `expected code-review gate pending, got ${JSON.stringify(gate.pending)}`);
+		assert.equal(state.testsRequired, false, "unattributed shared changes must not arm tests gate");
+		assert.equal(state.reviewRequired, false, "unattributed shared changes must not arm review gate");
 	} finally {
 		await rm(repoDir, { recursive: true, force: true });
 		await rm(runDir, { recursive: true, force: true });
@@ -832,7 +843,7 @@ test("startRpcWorker detects initial commit on unborn HEAD in diffGitSnapshots",
 			type: "tool_execution_start",
 			toolCallId: "b-init",
 			toolName: "bash",
-			args: { command: "create and commit src/init.ts" },
+			args: { command: 'touch src/init.ts && git add src/init.ts && git commit -m "initial commit"' },
 		});
 		await mkdir(path.join(repoDir, "src"), { recursive: true });
 		await writeFile(path.join(repoDir, "src/init.ts"), "export const init = true;\nexport const version = 1;\n", "utf8");
@@ -1176,7 +1187,7 @@ test("startRpcWorker detects initial commit on sha256 unborn HEAD in diffGitSnap
 			type: "tool_execution_start",
 			toolCallId: "b-init",
 			toolName: "bash",
-			args: { command: "create and commit src/init256.ts" },
+			args: { command: 'touch src/init256.ts && git add src/init256.ts && git commit -m "initial sha256 commit"' },
 		});
 		await mkdir(path.join(repoDir, "src"), { recursive: true });
 		await writeFile(path.join(repoDir, "src/init256.ts"), "export const sha256 = true;\nexport const lines = 2;\n", "utf8");
@@ -1692,6 +1703,124 @@ test("startRpcWorker canonicalizes absolute edit path through symlinked options.
 	} finally {
 		await rm(parentDir, { recursive: true, force: true });
 		await rm(runDir, { recursive: true, force: true });
+	}
+});
+
+async function settleAfterBash(input: {
+	repoDir: string;
+	command: string;
+	isError?: boolean;
+	mutate: () => Promise<void>;
+}): Promise<RpcSettledPayload | undefined> {
+	const runDir = await mkdtemp(path.join(os.tmpdir(), "rpc-git-path-evidence-run-"));
+	try {
+		const { spawnRpc, spawned } = createFakeRpcSpawner();
+		let settledPayload: RpcSettledPayload | undefined;
+		startRpcWorker({
+			runId: "run-path-evidence",
+			runDir,
+			command: "pi",
+			args: ["--mode", "rpc"],
+			cwd: input.repoDir,
+			env: { PI_SUBAGENT_ROLE: "coder" },
+			role: "coder",
+			initialPrompt: "bash mutation",
+			spawnRpc,
+			onSettled: (payload) => {
+				settledPayload = payload;
+			},
+		});
+		await waitFor(() => spawned.length === 1 && spawned[0]!.child.commands.length >= 2);
+		const child = spawned[0]!.child;
+		child.emitRecord({
+			type: "tool_execution_start",
+			toolCallId: "b1",
+			toolName: "bash",
+			args: { command: input.command },
+		});
+		await input.mutate();
+		child.emitRecord({
+			type: "tool_execution_end",
+			toolCallId: "b1",
+			toolName: "bash",
+			isError: input.isError ?? false,
+		});
+		child.emitRecord({
+			type: "agent_end",
+			messages: [{ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }],
+		});
+		child.emitRecord({ type: "agent_settled", aborted: false });
+		await waitFor(() => settledPayload !== undefined);
+		return settledPayload;
+	} finally {
+		await rm(runDir, { recursive: true, force: true });
+	}
+}
+
+test("startRpcWorker attributes mutating bash changes only to paths named by the command", async () => {
+	const repoDir = await mkdtemp(path.join(os.tmpdir(), "rpc-git-path-owned-"));
+	try {
+		await initGitRepo(repoDir);
+		const payload = await settleAfterBash({
+			repoDir,
+			command: "echo changed >> src/app.ts",
+			mutate: async () => {
+				await writeFile(path.join(repoDir, "src/app.ts"), "export const a = 2;\nexport const b = 2;\n", "utf8");
+				// Concurrent workspace edit by another actor, not named by this worker.
+				await writeFile(path.join(repoDir, "src/old.ts"), "export const oldVal = 99;\n", "utf8");
+			},
+		});
+		const paths = (payload?.activitySummary?.editedFiles ?? []).map((entry) => entry.path.replace(/\\/g, "/"));
+		assert.ok(paths.includes("src/app.ts"), `expected command path to be attributed: ${JSON.stringify(paths)}`);
+		assert.ok(!paths.includes("src/old.ts"), `unrelated concurrent change must remain unattributed: ${JSON.stringify(paths)}`);
+	} finally {
+		await rm(repoDir, { recursive: true, force: true });
+	}
+});
+
+test("startRpcWorker does not attribute unrelated workspace changes from a failed mutating bash command", async () => {
+	const repoDir = await mkdtemp(path.join(os.tmpdir(), "rpc-git-path-failed-"));
+	try {
+		await initGitRepo(repoDir);
+		const payload = await settleAfterBash({
+			repoDir,
+			command: "echo backdoor >> src/app.ts && false",
+			isError: true,
+			mutate: async () => {
+				await writeFile(
+					path.join(repoDir, "src/app.ts"),
+					"export const a = 1;\nexport const b = 2;\nbackdoor\n",
+					"utf8",
+				);
+				await writeFile(path.join(repoDir, "src/old.ts"), "export const oldVal = 99;\n", "utf8");
+			},
+		});
+		const paths = (payload?.activitySummary?.editedFiles ?? []).map((entry) => entry.path.replace(/\\/g, "/"));
+		assert.ok(paths.includes("src/app.ts"), `path evidence from failed command should be attributed: ${JSON.stringify(paths)}`);
+		assert.ok(!paths.includes("src/old.ts"), `failed command must not grant blanket attribution: ${JSON.stringify(paths)}`);
+	} finally {
+		await rm(repoDir, { recursive: true, force: true });
+	}
+});
+
+test("startRpcWorker leaves workspace changes unattributed when mutating bash has no path evidence", async () => {
+	const repoDir = await mkdtemp(path.join(os.tmpdir(), "rpc-git-path-missing-"));
+	try {
+		await initGitRepo(repoDir);
+		const payload = await settleAfterBash({
+			repoDir,
+			command: "make format",
+			mutate: async () => {
+				await writeFile(path.join(repoDir, "src/app.ts"), "export const a = 7;\nexport const b = 2;\n", "utf8");
+			},
+		});
+		assert.deepEqual(
+			payload?.activitySummary?.editedFiles ?? [],
+			[],
+			"mutating shell without path evidence must not attribute shared workspace changes",
+		);
+	} finally {
+		await rm(repoDir, { recursive: true, force: true });
 	}
 });
 

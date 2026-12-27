@@ -1,0 +1,779 @@
+/**
+ * Review finding continuity ledger (retro-09 / R9).
+ *
+ * A review is evidence for one *change*, not for a commit. Findings keep a
+ * stable id, the evidence and revision that introduced them, a severity and a
+ * disposition. A later review can update dispositions but can never erase an
+ * earlier finding; an open P0-P2 finding keeps settlement blocked until it is
+ * disproved, fixed with supporting verification, or explicitly accepted by the
+ * user as deferred risk. A model report can never downgrade an earlier
+ * finding's severity, and user acceptance must name exact finding ids through
+ * the explicit `--accept-findings <id>... -- <reason>` override syntax.
+ */
+
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import * as path from "node:path";
+
+import { redactSecrets } from "./advisor.ts";
+
+export const REVIEW_FINDINGS_ENTRY_TYPE = "orchestrator-review-findings";
+export const REVIEW_FINDINGS_VERSION = 1;
+
+/** Bounds for restored and published finding text fields. */
+export const MAX_REVIEW_FINDING_ID_CHARS = 256;
+export const MAX_REVIEW_FINDING_SUMMARY_CHARS = 2_000;
+export const MAX_REVIEW_FINDING_EVIDENCE_CHARS = 4_000;
+export const MAX_REVIEW_FINDING_REVISION_CHARS = 512;
+export const MAX_REVIEW_FINDING_SUPPORT_CHARS = 2_000;
+
+/** Heading used by both /review and ordinary reviewer dispatch prompts. */
+export const REVIEW_FINDINGS_CONTRACT_HEADER = "## Machine-readable findings";
+
+export const REVIEW_FINDINGS_CONTRACT = `${REVIEW_FINDINGS_CONTRACT_HEADER}
+In your final \`subagent-report\` JSON include a \`findings\` array and a \`revision\` string identifying the code state you reviewed (for example \`git rev-parse HEAD\`, plus a dirty marker when the tree is modified). Each finding must carry a stable \`id\`, \`severity\` (P0-P3), \`summary\`, original \`evidence\`, \`revision\`, and \`disposition\` (\`open\`, \`fixed\`, \`disproved\`, or \`deferred\`). Keep an earlier finding's \`id\`, original evidence, and revision unchanged when you update it. A fixed finding needs \`supportingEvidence\` naming the verification; a disproved finding needs \`supportingEvidence\` explaining why it is invalid. Do not claim user acceptance for deferred risk yourself: only the user can accept it with explicit \`--accept-findings <id>... -- <reason>\` override syntax, otherwise report it as open. Never lower an earlier finding's severity; use an evidenced fixed/disproved disposition or explicit user acceptance instead. A later passing review must explicitly account for every earlier finding by id and preserve its original evidence/revision; omitting a finding never clears it.`;
+
+export type ReviewFindingDisposition = "open" | "fixed" | "disproved" | "deferred";
+export type ReviewFindingSeverity = "P0" | "P1" | "P2" | "P3";
+
+export interface ReviewFindingRecord {
+	id: string;
+	changeKey: string;
+	severity: ReviewFindingSeverity;
+	summary: string;
+	evidence: string;
+	revision: string;
+	disposition: ReviewFindingDisposition;
+	supportingEvidence?: string;
+	acceptedBy?: string;
+	legacy?: boolean;
+	firstSeenAt: number;
+	updatedAt: number;
+}
+
+export interface ReviewFindingInput {
+	id?: unknown;
+	severity?: unknown;
+	priority?: unknown;
+	summary?: unknown;
+	title?: unknown;
+	description?: unknown;
+	text?: unknown;
+	evidence?: unknown;
+	revision?: unknown;
+	disposition?: unknown;
+	status?: unknown;
+	supportingEvidence?: unknown;
+	verification?: unknown;
+	resolutionEvidence?: unknown;
+	reason?: unknown;
+	acceptedBy?: unknown;
+	userAccepted?: unknown;
+}
+
+export interface ReviewReportLike {
+	status?: string;
+	summary?: string;
+	unresolved?: string[];
+	findings?: unknown[];
+	revision?: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function asString(value: unknown): string {
+	return typeof value === "string" ? value.trim() : "";
+}
+
+function boundText(value: string, maxChars: number): string {
+	if (value.length <= maxChars) return value;
+	if (maxChars <= 3) return value.slice(0, Math.max(0, maxChars));
+	return `${value.slice(0, maxChars - 3).trimEnd()}...`;
+}
+
+/** Redact credentials, then bound one restored/published text field. */
+function sanitizeFindingText(value: unknown, maxChars: number): string {
+	const raw = asString(value);
+	if (!raw) return "";
+	return boundText(redactSecrets(raw), maxChars);
+}
+
+function stableFindingId(summary: string, evidence: string): string {
+	const digest = createHash("sha256").update(`${summary.trim()}\0${evidence.trim()}`).digest("hex");
+	return `F-${digest.slice(0, 12)}`;
+}
+
+export type PriorReviewFinding = Pick<
+	ReviewFindingRecord,
+	"id" | "severity" | "summary" | "evidence" | "revision"
+>;
+
+/** Earlier-findings prompt section shared by /review and delegated reviewers. */
+export function formatPriorReviewFindingsSection(findings: readonly PriorReviewFinding[]): string {
+	if (findings.length === 0) return "";
+	const lines = findings.map(
+		(finding) =>
+			`- ${sanitizeFindingText(finding.id, MAX_REVIEW_FINDING_ID_CHARS)} [${sanitizeFindingText(finding.severity, 8)}] ${sanitizeFindingText(finding.summary, MAX_REVIEW_FINDING_SUMMARY_CHARS)} (evidence: ${sanitizeFindingText(finding.evidence, MAX_REVIEW_FINDING_EVIDENCE_CHARS)}; revision: ${sanitizeFindingText(finding.revision, MAX_REVIEW_FINDING_REVISION_CHARS)})`,
+	);
+	const body = boundText(lines.join("\n"), 3000);
+	return `\n\n## Earlier findings for this change\nExplicitly account for every finding below by id in your findings array (fixed with verification evidence, disproved with reasoning, or open). Do not omit them.\n${body}`;
+}
+
+/** Complete continuity prompt for a reviewer: schema plus prior open findings. */
+export function formatReviewContinuityPrompt(
+	findings: readonly PriorReviewFinding[],
+	options: { maxChars?: number } = {},
+): string {
+	const text = `${REVIEW_FINDINGS_CONTRACT}${formatPriorReviewFindingsSection(findings)}`;
+	const maxChars = options.maxChars;
+	if (typeof maxChars !== "number" || !Number.isFinite(maxChars) || maxChars <= 0 || text.length <= maxChars) {
+		return text;
+	}
+	const suffix = "\n... (review continuity truncated to fit prompt budget)";
+	if (maxChars <= suffix.length) return text.slice(0, Math.max(0, maxChars));
+	return `${text.slice(0, maxChars - suffix.length).trimEnd()}${suffix}`;
+}
+
+function normalizeSeverity(value: unknown, summary: string): ReviewFindingSeverity {
+	const raw = typeof value === "string" ? value.trim().toUpperCase() : "";
+	const tagged = /\[?(P[0-3])\]?/i.exec(raw)?.[1]?.toUpperCase();
+	const fromSummary = /\[?(P[0-3])\]?/i.exec(summary)?.[1]?.toUpperCase();
+	const picked = tagged ?? fromSummary;
+	return picked === "P0" || picked === "P1" || picked === "P2" || picked === "P3" ? picked : "P1";
+}
+
+function normalizeDisposition(value: unknown): ReviewFindingDisposition {
+	const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+	if (raw === "fixed" || raw === "resolved" || raw === "addressed") return "fixed";
+	if (raw === "disproved" || raw === "invalid" || raw === "false-positive" || raw === "dismissed") return "disproved";
+	if (raw === "deferred" || raw === "accepted" || raw === "accepted_with_notes") return "deferred";
+	return "open";
+}
+
+function isTrustedUserAcceptor(value: string): boolean {
+	return /\b(user|human|operator)\b/i.test(value);
+}
+
+const SEVERITY_RANK: Readonly<Record<ReviewFindingSeverity, number>> = {
+	P0: 0,
+	P1: 1,
+	P2: 2,
+	P3: 3,
+};
+
+function severityWasDowngraded(previous: ReviewFindingSeverity, next: ReviewFindingSeverity): boolean {
+	return SEVERITY_RANK[next] > SEVERITY_RANK[previous];
+}
+
+/** Explicit user finding-acceptance directive accepted by /gate override. */
+export const FINDING_ACCEPTANCE_FLAG = "--accept-findings";
+export const FINDING_ACCEPTANCE_SYNTAX = `${FINDING_ACCEPTANCE_FLAG} <id> [<id> ...] -- <reason>`;
+
+export interface FindingAcceptanceDirective {
+	ids: string[];
+	reason: string;
+}
+
+/** Parse the leading explicit acceptance directive from an override reason.
+ *  Only exact whitespace-delimited ids listed before the first standalone `--`
+ *  are accepted; prose before/after is never scanned for finding ids. */
+export function parseFindingAcceptanceDirective(text: string): FindingAcceptanceDirective | undefined {
+	const raw = text.trim();
+	if (!raw.startsWith(FINDING_ACCEPTANCE_FLAG)) return undefined;
+	const rest = raw.slice(FINDING_ACCEPTANCE_FLAG.length);
+	if (!/^\s/.test(rest)) return undefined;
+	const trimmed = rest.trim();
+	if (!trimmed) return undefined;
+	const tokens = trimmed.split(/\s+/);
+	const separator = tokens.indexOf("--");
+	if (separator <= 0) return undefined;
+	const ids = tokens.slice(0, separator);
+	const reason = tokens.slice(separator + 1).join(" ").trim();
+	if (!reason) return undefined;
+	if (ids.some((id) => !id || id === "--" || /[\u0000-\u001f\u007f]/.test(id))) return undefined;
+	return { ids: [...new Set(ids)], reason };
+}
+
+function normalizeInputFinding(
+	input: ReviewFindingInput | string,
+	changeKey: string,
+	revision: string,
+	now: number,
+	trustedUserAcceptance?: { readonly ids: ReadonlySet<string>; readonly evidence?: string },
+): ReviewFindingRecord {
+	if (typeof input === "string") {
+		const summary = sanitizeFindingText(input, MAX_REVIEW_FINDING_SUMMARY_CHARS);
+		const evidence = summary;
+		return {
+			id: stableFindingId(summary, evidence),
+			changeKey,
+			severity: normalizeSeverity(undefined, summary),
+			summary,
+			evidence,
+			revision,
+			disposition: "open",
+			firstSeenAt: now,
+			updatedAt: now,
+		};
+	}
+	const summary =
+		sanitizeFindingText(input.summary, MAX_REVIEW_FINDING_SUMMARY_CHARS) ||
+		sanitizeFindingText(input.title, MAX_REVIEW_FINDING_SUMMARY_CHARS) ||
+		sanitizeFindingText(input.description, MAX_REVIEW_FINDING_SUMMARY_CHARS) ||
+		sanitizeFindingText(input.text, MAX_REVIEW_FINDING_SUMMARY_CHARS) ||
+		"Review finding";
+	const evidence =
+		sanitizeFindingText(input.evidence, MAX_REVIEW_FINDING_EVIDENCE_CHARS) ||
+		sanitizeFindingText(input.reason, MAX_REVIEW_FINDING_EVIDENCE_CHARS) ||
+		summary;
+	const id =
+		sanitizeFindingText(input.id, MAX_REVIEW_FINDING_ID_CHARS) || stableFindingId(summary, evidence);
+	let supportingEvidence =
+		sanitizeFindingText(input.supportingEvidence, MAX_REVIEW_FINDING_SUPPORT_CHARS) ||
+		sanitizeFindingText(input.verification, MAX_REVIEW_FINDING_SUPPORT_CHARS) ||
+		sanitizeFindingText(input.resolutionEvidence, MAX_REVIEW_FINDING_SUPPORT_CHARS) ||
+		sanitizeFindingText(input.reason, MAX_REVIEW_FINDING_SUPPORT_CHARS);
+	let disposition = normalizeDisposition(input.disposition ?? input.status);
+	// Dispositions need evidence; an unsupported "fixed"/"disproved" cannot
+	// erase a finding. Deferred risk additionally requires user acceptance
+	// recorded through a trusted channel, never a reviewer/model's own claim
+	// (`acceptedBy`, `userAccepted`, or free text in the report).
+	if (disposition === "fixed" && !supportingEvidence) disposition = "open";
+	if (disposition === "disproved" && !supportingEvidence) disposition = "open";
+	if (disposition === "deferred") {
+		if (trustedUserAcceptance?.ids.has(id)) {
+			supportingEvidence =
+				supportingEvidence ||
+				sanitizeFindingText(trustedUserAcceptance.evidence, MAX_REVIEW_FINDING_SUPPORT_CHARS) ||
+				"explicit user acceptance";
+		} else {
+			disposition = "open";
+		}
+	}
+	const acceptedBy = disposition === "deferred" ? "user" : undefined;
+	return {
+		id,
+		changeKey,
+		severity: normalizeSeverity(input.severity ?? input.priority, summary),
+		summary,
+		evidence,
+		revision: sanitizeFindingText(input.revision, MAX_REVIEW_FINDING_REVISION_CHARS) || revision,
+		disposition,
+		...(supportingEvidence && (disposition === "fixed" || disposition === "disproved" || disposition === "deferred")
+			? { supportingEvidence }
+			: {}),
+		...(acceptedBy ? { acceptedBy } : {}),
+		firstSeenAt: now,
+		updatedAt: now,
+	};
+}
+
+function sanitizeFindingRecord(finding: ReviewFindingRecord): ReviewFindingRecord {
+	const supportingEvidence =
+		finding.supportingEvidence === undefined
+			? undefined
+			: sanitizeFindingText(finding.supportingEvidence, MAX_REVIEW_FINDING_SUPPORT_CHARS);
+	const acceptedBy =
+		finding.acceptedBy === undefined
+			? undefined
+			: sanitizeFindingText(finding.acceptedBy, MAX_REVIEW_FINDING_ID_CHARS);
+	return {
+		id: sanitizeFindingText(finding.id, MAX_REVIEW_FINDING_ID_CHARS),
+		changeKey: finding.changeKey,
+		severity: finding.severity,
+		summary: sanitizeFindingText(finding.summary, MAX_REVIEW_FINDING_SUMMARY_CHARS),
+		evidence: sanitizeFindingText(finding.evidence, MAX_REVIEW_FINDING_EVIDENCE_CHARS),
+		revision: sanitizeFindingText(finding.revision, MAX_REVIEW_FINDING_REVISION_CHARS),
+		disposition: finding.disposition,
+		...(supportingEvidence !== undefined ? { supportingEvidence } : {}),
+		...(acceptedBy !== undefined ? { acceptedBy } : {}),
+		...(finding.legacy === true ? { legacy: true } : {}),
+		firstSeenAt: finding.firstSeenAt,
+		updatedAt: finding.updatedAt,
+	};
+}
+
+/** Stable identity of one change: worktree + branch, never a commit SHA. */
+export function reviewChangeKey(cwd?: string): string {
+	const base = cwd && cwd.trim() ? cwd.trim() : "";
+	if (!base) return "";
+	let root = base;
+	let branch = "";
+	try {
+		root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+			cwd: base,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+			timeout: 1000,
+		}).trim() || base;
+		branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+			cwd: root,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+			timeout: 1000,
+		}).trim();
+	} catch {
+		// git may be absent or the checkout mocked; still resolve a worktree
+		// root by walking up to the nearest `.git` entry so subdirectories map
+		// to the same change identity.
+		try {
+			let dir = path.resolve(base);
+			while (true) {
+				if (existsSync(path.join(dir, ".git"))) {
+					root = dir;
+					break;
+				}
+				const parent = path.dirname(dir);
+				if (parent === dir) break;
+				dir = parent;
+			}
+		} catch {
+			root = base;
+		}
+	}
+	return `${root}\0${branch}`;
+}
+
+/** Identify the reviewed code state: git HEAD plus a digest of dirty changes. */
+export function reviewRevision(cwd?: string): string {
+	const base = cwd && cwd.trim() ? cwd.trim() : "";
+	if (!base) return "";
+	const opts = {
+		cwd: base,
+		encoding: "utf8" as const,
+		stdio: ["ignore", "pipe", "ignore"] as ["ignore", "pipe", "ignore"],
+		timeout: 1500,
+	};
+	try {
+		const head = execFileSync("git", ["rev-parse", "HEAD"], opts).trim();
+		if (!head) return "";
+		let status = "";
+		try {
+			status = execFileSync("git", ["status", "--porcelain=v1"], opts).trim();
+		} catch {
+			status = "";
+		}
+		if (!status) return head;
+		let diff = "";
+		try {
+			diff = execFileSync("git", ["diff", "HEAD"], { ...opts, maxBuffer: 8 * 1024 * 1024 });
+		} catch {
+			diff = "";
+		}
+		const digest = createHash("sha256").update(status).update("\0").update(diff).digest("hex").slice(0, 12);
+		return `${head}+dirty-${digest}`;
+	} catch {
+		return "";
+	}
+}
+
+export function findingIsBlocking(finding: ReviewFindingRecord): boolean {
+	if (finding.disposition !== "open") return false;
+	return finding.severity !== "P3";
+}
+
+export function openBlockingFindings(
+	findings: readonly ReviewFindingRecord[],
+	changeKey: string,
+): ReviewFindingRecord[] {
+	return findings.filter((finding) => finding.changeKey === changeKey && findingIsBlocking(finding));
+}
+
+/**
+ * Merge one review report into the ledger. A passing report without explicit
+ * dispositions leaves earlier findings open; duplicate delivery is idempotent.
+ */
+export interface ReviewFindingMergeOptions {
+	changeKey: string;
+	revision?: string;
+	now: number;
+	runId?: string;
+	/** Finding ids explicitly accepted as deferred risk by the user through a
+	 * trusted channel (never taken from a reviewer report). */
+	userAcceptedFindingIds?: Iterable<string>;
+	/** Evidence/reason accompanying the user's explicit acceptance. */
+	userAcceptanceEvidence?: string;
+}
+
+export function mergeReviewFindings(
+	existing: readonly ReviewFindingRecord[],
+	report: ReviewReportLike | undefined,
+	options: ReviewFindingMergeOptions,
+): ReviewFindingRecord[] {
+	const next = existing.map((finding) => sanitizeFindingRecord(finding));
+	const changeKey = options.changeKey;
+	const revision =
+		sanitizeFindingText(options.revision, MAX_REVIEW_FINDING_REVISION_CHARS) ||
+		sanitizeFindingText(options.runId, MAX_REVIEW_FINDING_ID_CHARS) ||
+		"unknown";
+	const now = options.now;
+	const acceptedIds = new Set<string>();
+	if (options.userAcceptedFindingIds) {
+		for (const id of options.userAcceptedFindingIds) {
+			if (typeof id === "string" && id.trim()) acceptedIds.add(id.trim());
+		}
+	}
+	const trustedUserAcceptance =
+		acceptedIds.size > 0 ? { ids: acceptedIds, evidence: options.userAcceptanceEvidence } : undefined;
+	const incomingRaw = Array.isArray(report?.findings) ? report.findings : [];
+	const incoming: ReviewFindingInput[] = incomingRaw.filter(
+		(item): item is ReviewFindingInput => isRecord(item) || typeof item === "string",
+	) as ReviewFindingInput[];
+
+	const upsert = (input: ReviewFindingInput | string): void => {
+		const normalized = normalizeInputFinding(input, changeKey, revision, now, trustedUserAcceptance);
+		const index = next.findIndex(
+			(finding) => finding.changeKey === changeKey && finding.id === normalized.id,
+		);
+		if (index < 0) {
+			next.push(normalized);
+			return;
+		}
+		const previous = next[index]!;
+		// A review report can never lower an earlier finding's severity, with or
+		// without additional evidence. Only an evidenced fix/disproof or explicit
+		// user acceptance removes its blocking effect.
+		const effectiveSeverity = severityWasDowngraded(previous.severity, normalized.severity)
+			? previous.severity
+			: normalized.severity;
+		// Keep the original evidence/revision and first-seen time; only accepted
+		// dispositions and their supporting evidence advance the record.
+		const updated: ReviewFindingRecord = {
+			...previous,
+			severity: effectiveSeverity,
+			disposition: normalized.disposition === "open" ? previous.disposition : normalized.disposition,
+			...(normalized.supportingEvidence ? { supportingEvidence: normalized.supportingEvidence } : {}),
+			...(normalized.acceptedBy ? { acceptedBy: normalized.acceptedBy } : {}),
+			updatedAt: now,
+		};
+		// Reopening is allowed when a new report explicitly returns an open
+		// finding, but duplicate delivery of the same revision must not undo a
+		// disposition recorded for that revision.
+		if (
+			normalized.disposition === "open" &&
+			typeof input !== "string" &&
+			(asString(input.disposition) || asString(input.status)) &&
+			normalized.revision !== previous.revision
+		) {
+			updated.disposition = "open";
+			delete updated.supportingEvidence;
+			delete updated.acceptedBy;
+		}
+		next[index] = updated;
+	};
+
+	for (const item of incoming) upsert(item);
+
+	const status = typeof report?.status === "string" ? report.status : "";
+	const isBlockingReport = !report || status !== "ok";
+	const unresolved = Array.isArray(report?.unresolved)
+		? report.unresolved.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+		: [];
+	if (isBlockingReport) {
+		if (unresolved.length > 0) {
+			// A mixed report can carry both structured dispositions and newly found
+			// textual blockers; keep every unresolved item unless a structured
+			// finding already states it verbatim.
+			for (const raw of unresolved) {
+				const item = raw.trim();
+				const alreadyStructured = incoming.some((entry) => {
+					if (typeof entry === "string") return entry.trim() === item;
+					const summary =
+						asString(entry.summary) ||
+						asString(entry.title) ||
+						asString(entry.description) ||
+						asString(entry.text);
+					return summary === item || asString(entry.evidence) === item;
+				});
+				if (!alreadyStructured) upsert(item);
+			}
+		} else if (incoming.length === 0 && report?.summary?.trim()) {
+			upsert(report.summary.trim());
+		}
+	}
+	return next;
+}
+
+/**
+ * Record explicit user acceptance for specifically named open findings of one
+ * change (used when the user activates the trusted `/gate override` path).
+ * Reviewer reports cannot reach this function. User text must contain an
+ * unambiguous leading `--accept-findings <id>... -- <reason>` directive with
+ * exact ids; prose mentions and generic reasons defer nothing, while trusted
+ * callers may also pass explicit `findingIds`.
+ */
+export function acceptReviewFindingsByUser(
+	findings: readonly ReviewFindingRecord[],
+	changeKey: string,
+	options: { reason?: string; now: number; findingIds?: Iterable<string> },
+): ReviewFindingRecord[] {
+	const reason = asString(options.reason);
+	let acceptedIds: Set<string>;
+	if (options.findingIds !== undefined) {
+		acceptedIds = new Set<string>();
+		for (const id of options.findingIds) {
+			if (typeof id === "string" && id.trim()) acceptedIds.add(id.trim());
+		}
+	} else {
+		acceptedIds = new Set(parseFindingAcceptanceDirective(reason)?.ids ?? []);
+	}
+	if (acceptedIds.size === 0) return findings.map((finding) => finding);
+	const evidence = sanitizeFindingText(reason, MAX_REVIEW_FINDING_SUPPORT_CHARS) || "explicit user acceptance";
+	return findings.map((finding) => {
+		if (
+			finding.changeKey !== changeKey ||
+			finding.disposition !== "open" ||
+			!acceptedIds.has(finding.id)
+		) {
+			return finding;
+		}
+		return {
+			...finding,
+			disposition: "deferred",
+			supportingEvidence: evidence,
+			acceptedBy: "user",
+			updatedAt: options.now,
+		};
+	});
+}
+
+export function hasUnaccountedBlockingFindings(
+	findings: readonly ReviewFindingRecord[],
+	changeKey: string,
+): boolean {
+	return openBlockingFindings(findings, changeKey).length > 0;
+}
+
+export function summarizeOpenFindings(
+	findings: readonly ReviewFindingRecord[],
+	changeKey: string,
+): string | undefined {
+	const open = openBlockingFindings(findings, changeKey);
+	if (open.length === 0) return undefined;
+	const summary = open
+		.map(
+			(finding) =>
+				`${sanitizeFindingText(finding.id, MAX_REVIEW_FINDING_ID_CHARS)} [${sanitizeFindingText(finding.severity, 8)}] ${sanitizeFindingText(finding.summary, MAX_REVIEW_FINDING_SUMMARY_CHARS)}`,
+		)
+		.join("; ");
+	return boundText(summary, 300);
+}
+
+export interface PersistedReviewLedgerEntry {
+	type?: string;
+	customType?: string;
+	data?: unknown;
+	message?: unknown;
+}
+
+function restartFindingsFromEntry(
+	entry: PersistedReviewLedgerEntry,
+	changeKey: string,
+): ReviewFindingRecord[] | null {
+	if (entry.type !== "custom" || entry.customType !== REVIEW_FINDINGS_ENTRY_TYPE || !isRecord(entry.data)) {
+		return null;
+	}
+	const data = entry.data;
+	const entryKey = asString(data.changeKey);
+	if (entryKey && changeKey && entryKey !== changeKey) return null;
+	if (!Array.isArray(data.findings)) return null;
+	const restored: ReviewFindingRecord[] = [];
+	for (const raw of data.findings) {
+		if (!isRecord(raw)) continue;
+		const summary = sanitizeFindingText(raw.summary, MAX_REVIEW_FINDING_SUMMARY_CHARS);
+		const evidence = sanitizeFindingText(raw.evidence, MAX_REVIEW_FINDING_EVIDENCE_CHARS);
+		const id = sanitizeFindingText(raw.id, MAX_REVIEW_FINDING_ID_CHARS);
+		if (!id || !summary || !evidence) continue;
+		const disposition = normalizeDisposition(raw.disposition);
+		const supportingEvidence = sanitizeFindingText(raw.supportingEvidence, MAX_REVIEW_FINDING_SUPPORT_CHARS);
+		const acceptedBy = sanitizeFindingText(raw.acceptedBy, MAX_REVIEW_FINDING_ID_CHARS);
+		const effectiveDisposition: ReviewFindingDisposition =
+			(disposition === "fixed" || disposition === "disproved") && !supportingEvidence
+				? "open"
+				: disposition === "deferred" && !isTrustedUserAcceptor(acceptedBy)
+					? "open"
+					: disposition;
+		restored.push({
+			id,
+			changeKey: entryKey || changeKey,
+			severity: normalizeSeverity(raw.severity, summary),
+			summary,
+			evidence,
+			revision: sanitizeFindingText(raw.revision, MAX_REVIEW_FINDING_REVISION_CHARS) || "unknown",
+			disposition: effectiveDisposition,
+			...(supportingEvidence ? { supportingEvidence } : {}),
+			...(acceptedBy ? { acceptedBy } : {}),
+			...(raw.legacy === true ? { legacy: true } : {}),
+			firstSeenAt: typeof raw.firstSeenAt === "number" ? raw.firstSeenAt : 0,
+			updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
+		});
+	}
+	return restored;
+}
+
+function legacyFindingsFromReviewResult(
+	entry: PersistedReviewLedgerEntry,
+	changeKey: string,
+): ReviewFindingRecord[] {
+	if (entry.type !== "custom" || entry.customType !== "subagent-review-result" || !isRecord(entry.data)) {
+		return [];
+	}
+	const data = entry.data;
+	const entryKey = asString(data.changeKey);
+	if (entryKey && changeKey && entryKey !== changeKey) return [];
+	const status = asString(data.reportStatus);
+	const summary =
+		sanitizeFindingText(data.summary, MAX_REVIEW_FINDING_SUMMARY_CHARS) ||
+		sanitizeFindingText(data.content, MAX_REVIEW_FINDING_SUMMARY_CHARS) ||
+		"legacy review result";
+	const id =
+		sanitizeFindingText(data.id, MAX_REVIEW_FINDING_ID_CHARS) ||
+		stableFindingId(summary, "legacy-review-result");
+	const legacyId = boundText(`legacy-${id}`, MAX_REVIEW_FINDING_ID_CHARS);
+	if (Array.isArray(data.findings)) {
+		// Newer review-result entries carry structured finding evidence; rebuild
+		// them without treating the record as legacy. Older records lack this
+		// field entirely and remain below.
+		const unresolved = Array.isArray(data.unresolved)
+			? data.unresolved.filter((item): item is string => typeof item === "string")
+			: undefined;
+		const revision = sanitizeFindingText(data.revision, MAX_REVIEW_FINDING_REVISION_CHARS) || "unknown";
+		return mergeReviewFindings(
+			[],
+			{
+				status: status || undefined,
+				summary,
+				...(unresolved ? { unresolved } : {}),
+				findings: data.findings,
+				...(sanitizeFindingText(data.revision, MAX_REVIEW_FINDING_REVISION_CHARS)
+					? { revision: sanitizeFindingText(data.revision, MAX_REVIEW_FINDING_REVISION_CHARS) }
+					: {}),
+			},
+			{ changeKey, revision, now: 0, runId: sanitizeFindingText(data.id, MAX_REVIEW_FINDING_ID_CHARS) || undefined },
+		);
+	}
+	if (status === "ok") {
+		// Older records carry no finding evidence. They are preserved as legacy,
+		// not silently promoted to a verified clean review.
+		return [
+			{
+				id: legacyId,
+				changeKey,
+				severity: "P1",
+				summary: boundText(
+					`legacy review record lacks finding evidence: ${summary}`,
+					MAX_REVIEW_FINDING_SUMMARY_CHARS,
+				),
+				evidence: summary,
+				revision: sanitizeFindingText(data.revision, MAX_REVIEW_FINDING_REVISION_CHARS) || "legacy",
+				disposition: "open",
+				legacy: true,
+				firstSeenAt: 0,
+				updatedAt: 0,
+			},
+		];
+	}
+	if (!status || status === "blocked" || status === "failed") {
+		return [
+			{
+				id: legacyId,
+				changeKey,
+				severity: "P1",
+				summary,
+				evidence: summary,
+				revision: sanitizeFindingText(data.revision, MAX_REVIEW_FINDING_REVISION_CHARS) || "legacy",
+				disposition: "open",
+				legacy: true,
+				firstSeenAt: 0,
+				updatedAt: 0,
+			},
+		];
+	}
+	return [];
+}
+
+/** Monotonic union of persisted snapshots: an omitted finding is never erased. */
+function mergeRestoredFindings(
+	ledger: readonly ReviewFindingRecord[],
+	incoming: readonly ReviewFindingRecord[],
+): ReviewFindingRecord[] {
+	const next = ledger.map((finding) => ({ ...finding }));
+	for (const record of incoming) {
+		const index = next.findIndex(
+			(finding) => finding.changeKey === record.changeKey && finding.id === record.id,
+		);
+		if (index < 0) {
+			next.push({ ...record });
+			continue;
+		}
+		const previous = next[index]!;
+		const newer = record.updatedAt >= previous.updatedAt;
+		const updated: ReviewFindingRecord = {
+			...previous,
+			evidence: previous.evidence || record.evidence,
+			revision: previous.revision || record.revision,
+			summary: previous.summary || record.summary,
+			firstSeenAt:
+				previous.firstSeenAt > 0 && record.firstSeenAt > 0
+					? Math.min(previous.firstSeenAt, record.firstSeenAt)
+					: previous.firstSeenAt || record.firstSeenAt,
+		};
+		if (newer) {
+			// Restored snapshots preserve an earlier more-severe rating too.
+			updated.severity = severityWasDowngraded(previous.severity, record.severity)
+				? previous.severity
+				: record.severity;
+			updated.disposition = record.disposition;
+			if (record.supportingEvidence) updated.supportingEvidence = record.supportingEvidence;
+			else delete updated.supportingEvidence;
+			if (record.acceptedBy) updated.acceptedBy = record.acceptedBy;
+			else delete updated.acceptedBy;
+			if (record.legacy) updated.legacy = true;
+			updated.updatedAt = record.updatedAt;
+		}
+		next[index] = updated;
+	}
+	return next;
+}
+
+/** Rebuild a change's ledger from the session branch (restart / tree switch). */
+export function restoreReviewFindings(
+	entries: readonly unknown[],
+	changeKey: string,
+): ReviewFindingRecord[] {
+	let ledger: ReviewFindingRecord[] = [];
+	for (const raw of entries) {
+		if (!isRecord(raw)) continue;
+		const entry = raw as PersistedReviewLedgerEntry;
+		const persisted = restartFindingsFromEntry(entry, changeKey);
+		if (persisted) {
+			// Snapshots are cumulative, but an empty/partial later snapshot (for
+			// example written before a review was recorded) must not erase history.
+			ledger = mergeRestoredFindings(ledger, persisted);
+			continue;
+		}
+		const legacy = legacyFindingsFromReviewResult(entry, changeKey);
+		if (legacy.length > 0) {
+			// Do not duplicate when a newer ledger entry already contains the id.
+			for (const finding of legacy) {
+				if (!ledger.some((item) => item.changeKey === changeKey && item.id === finding.id)) {
+					ledger.push(finding);
+				}
+			}
+		}
+	}
+	return ledger;
+}
+
+export function serializeReviewFindings(changeKey: string, findings: readonly ReviewFindingRecord[]) {
+	return {
+		version: REVIEW_FINDINGS_VERSION,
+		changeKey,
+		findings: findings
+			.filter((finding) => finding.changeKey === changeKey)
+			.map((finding) => sanitizeFindingRecord(finding)),
+	};
+}

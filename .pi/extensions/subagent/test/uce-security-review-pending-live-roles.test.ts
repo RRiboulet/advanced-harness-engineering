@@ -549,3 +549,132 @@ test("explicit implement mode does not weaken a read-only worker role shell ceil
 		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 	}
 });
+
+test("mode-only policy updates keep inferred provenance consistent between policy enforcement and child trust state", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "uce-mode-provenance-update-"));
+	const cwd = path.join(root, "repo");
+	const agentDir = path.join(root, "agent");
+	try {
+		await mkdir(cwd, { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		const { spawnRpc, spawned } = createFakeRpcSpawner();
+		const launch = launchRecord(cwd, {
+			role: "coder",
+			mode: "review",
+			modeSource: "inferred",
+			tools: ["read", "bash"],
+			integrations: ["local"],
+		});
+		spawnRpc({ command: "pi", args: ["--mode", "rpc"], cwd, env: {} });
+		await waitFor(() => spawned.length === 1);
+		const child = spawned[0]!.child;
+		const response = workerUpdate(launch, { mode: "review", modeSource: undefined });
+		const worker = await createWorkerHost(cwd, launch, child, {
+			syncResponse: () => response,
+			bridgeAuthorization: false,
+		});
+		const allowed = await fireToolHook(worker, {
+			toolName: "bash",
+			toolCallId: "call:mode-provenance-shell",
+			input: { command: "echo still-inferred" },
+		});
+		assert.equal(
+			allowed,
+			undefined,
+			"an update naming review without a new source must not turn inferred review into an explicit shell ceiling",
+		);
+		await worker.fire("session_shutdown", {});
+	} finally {
+		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
+});
+
+test("sequential explicit review and mode-less restrictions updates keep shell mode-denied and read allowed", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "uce-modelless-review-update-"));
+	const cwd = path.join(root, "repo");
+	const agentDir = path.join(root, "agent");
+	try {
+		await mkdir(cwd, { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		const { spawnRpc, spawned } = createFakeRpcSpawner();
+		const launch = launchRecord(cwd, {
+			role: "coder",
+			mode: "implement",
+			modeSource: "none",
+			tools: ["read", "write", "bash"],
+			integrations: ["local"],
+		});
+		spawnRpc({ command: "pi", args: ["--mode", "rpc"], cwd, env: {} });
+		await waitFor(() => spawned.length === 1);
+		const child = spawned[0]!.child;
+		const updates = [
+			workerUpdate(launch, { policyVersion: 1, mode: "implement", modeSource: "none" }),
+			workerUpdate(launch, { policyVersion: 2, mode: "review", modeSource: "explicit" }),
+			workerUpdate(launch, {
+				policyVersion: 3,
+				mode: undefined,
+				modeSource: undefined,
+				restrictions: [
+					{
+						id: "restriction:write-deny",
+						scope: "repo",
+						effect: "deny",
+						duration: "persistent",
+						repoId: launch.repoId,
+						createdBy: "user",
+						toolId: "write",
+					},
+				],
+			}),
+		];
+		let syncIndex = 0;
+		const worker = await createWorkerHost(cwd, launch, child, {
+			syncResponse: () => updates[Math.min(syncIndex++, updates.length - 1)]!,
+			bridgeAuthorization: false,
+		});
+
+		assert.equal(
+			await fireToolHook(worker, {
+				toolName: "bash",
+				toolCallId: "call:implement-before-review",
+				input: { command: "echo implement" },
+			}),
+			undefined,
+			"implement mode permits ordinary shell before the explicit review update",
+		);
+
+		const reviewShell = await fireToolHook(worker, {
+			toolName: "bash",
+			toolCallId: "call:explicit-review-shell",
+			input: { command: "echo review" },
+		});
+		assert.ok(blocked(reviewShell));
+		assert.match(reviewShell.reason ?? "", /mode-denied/);
+		assert.match(reviewShell.reason ?? "", /source=mode/);
+
+		const modeLessShell = await fireToolHook(worker, {
+			toolName: "bash",
+			toolCallId: "call:modelless-restrictions-shell",
+			input: { command: "echo still-review" },
+		});
+		assert.ok(blocked(modeLessShell), "a restrictions-only update must not drop the explicit review mode ceiling");
+		assert.match(modeLessShell.reason ?? "", /mode-denied/);
+		assert.match(modeLessShell.reason ?? "", /source=mode/);
+		const rejection = rejectionEntries(worker).findLast((entry) => entry.action === "visible");
+		assert.equal(rejection?.source, "mode");
+		assert.equal(rejection?.code, "mode-denied");
+
+		assert.equal(
+			await fireToolHook(worker, {
+				toolName: "read",
+				toolCallId: "call:modelless-restrictions-read",
+				input: { path: "README.md" },
+			}),
+			undefined,
+			"read remains allowed after the mode-less restrictions update",
+		);
+		await worker.fire("session_shutdown", {});
+	} finally {
+		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
+});

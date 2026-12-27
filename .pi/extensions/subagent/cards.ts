@@ -7,7 +7,7 @@
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 
-import type { RunRecord } from "./index.ts";
+import type { RunRecord } from "./domain/run.ts";
 import type { PlanRecord } from "./plan.ts";
 import { formatElapsedDuration, type SubagentStatusKind } from "./status.ts";
 import { computePlanWaves, formatRunLabel, sanitizeAnsiForTui, statusGlyph } from "./tui-format.ts";

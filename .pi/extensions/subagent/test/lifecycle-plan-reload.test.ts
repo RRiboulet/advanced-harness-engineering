@@ -21,7 +21,19 @@ import { test } from "node:test";
 
 import type { RunRecord } from "../index.ts";
 import type { PlanRecord, PlanStepState } from "../plan.ts";
-import { ORCHESTRATION_EVENTS, type RunsSnapshotPayload } from "../../orchestrator/events.ts";
+import { classifyWorkerFailure } from "../recovery.ts";
+import {
+	WORKER_LAUNCH_ENV,
+	buildWorkerBriefFromDecision,
+	resolveWorkerLaunchDecision,
+	type WorkerLaunchRecord,
+} from "../worker-authorization.ts";
+import type { WorkerBrief } from "../worker-brief.ts";
+import {
+	ORCHESTRATION_EVENTS,
+	createCapabilityRegistry,
+	type RunsSnapshotPayload,
+} from "../../orchestrator/events.ts";
 import { SESSION_ID, createHarness } from "./lifecycle-harness.ts";
 import { waitFor, withTempAgentDir } from "./helpers.ts";
 
@@ -40,6 +52,11 @@ interface StepFixture {
 	retries?: number;
 	handoff?: string;
 	error?: string;
+	role?: string;
+	tools?: string[];
+	capabilities?: string[];
+	executionMode?: PlanStepState["executionMode"];
+	executionModeSource?: PlanStepState["executionModeSource"];
 }
 
 /** A complete-enough plan record: what `reconcilePlan` reads, plus what renders. */
@@ -64,6 +81,13 @@ function planFixture(id: string, steps: StepFixture[], overrides: Partial<PlanRe
 			status: step.status ?? "pending",
 			runIds: step.runIds ?? [],
 			...(step.error === undefined ? {} : { error: step.error }),
+			...(step.role === undefined ? {} : { role: step.role }),
+			...(step.tools === undefined ? {} : { tools: [...step.tools] }),
+			...(step.capabilities === undefined ? {} : { capabilities: [...step.capabilities] }),
+			...(step.executionMode === undefined ? {} : { executionMode: step.executionMode }),
+			...(step.executionModeSource === undefined
+				? {}
+				: { executionModeSource: step.executionModeSource }),
 		})),
 		...overrides,
 	};
@@ -481,6 +505,210 @@ test("gcRunDirectories preserves active session legacy tmux-subagents/<sessionId
 				existsSync(path.join(legacyDir, "runs.json")),
 				"active session legacy runs.json must remain intact",
 			);
+		} finally {
+			await h.shutdown();
+		}
+	});
+});
+
+test("plan steps persist execution-mode provenance and reload honors explicit and legacy sources", async () => {
+	await withTempAgentDir(async (agentDir) => {
+		const created = await createHarness({ maxConcurrent: "4", activeTools: ["read", "bash"] });
+		try {
+			const result = await created.call("subagent", {
+				tasks: [{ id: "fresh", task: "plan provenance creation", role: "explore" }],
+			});
+			const plan = result.details.plan as PlanRecord;
+			assert.equal(stepOf(plan, "fresh").executionMode, "review");
+			assert.equal(stepOf(plan, "fresh").executionModeSource, "inferred");
+			const run = (result.details.runs as unknown as RunRecord[])[0]!;
+			await created.completeRun(run, { output: "ok" });
+			await waitForPlan(agentDir, (candidate) => candidate.status === "completed", "plan never completed");
+		} finally {
+			await created.shutdown();
+		}
+	});
+
+	await withTempAgentDir(async (agentDir) => {
+		const explicit = planFixture("plan-explicit-mode-source", [
+			{
+				id: "explicit-step",
+				role: "explore",
+				executionMode: "review",
+				executionModeSource: "explicit",
+			},
+		]);
+		const legacy = planFixture("plan-legacy-mode-source", [
+			{
+				id: "legacy-step",
+				role: "explore",
+				executionMode: "review",
+			},
+		]);
+		await seedSession(agentDir, [], [explicit, legacy]);
+
+		const h = await createHarness({ maxConcurrent: "4", activeTools: ["read", "bash"] });
+		try {
+			let runs: RunRecord[] = [];
+			await waitFor(async () => {
+				runs = await readRunsFrom(agentDir);
+				return runs.some((run) => run.stepId === "explicit-step") && runs.some((run) => run.stepId === "legacy-step");
+			});
+			const explicitRun = runs.find((run) => run.stepId === "explicit-step");
+			const legacyRun = runs.find((run) => run.stepId === "legacy-step");
+			assert.equal(explicitRun?.executionMode, "review");
+			assert.equal(explicitRun?.executionModeSource, "explicit");
+			assert.equal(legacyRun?.executionMode, "review");
+			assert.equal(legacyRun?.executionModeSource, "inferred");
+		} finally {
+			await h.shutdown();
+		}
+	});
+});
+
+function priorPlanBrief(tools: string[], capabilityCeiling: string[]): WorkerBrief {
+	return buildWorkerBriefFromDecision(
+		resolveWorkerLaunchDecision({
+			parentSessionId: "session:plan-retry",
+			workerId: "worker:prior",
+			runId: "run:prior",
+			taskId: "task:prior",
+			repoId: "repo:plan-retry",
+			briefRepoId: "repo:plan-retry",
+			role: "coder",
+			requestedTools: tools,
+			capabilityCeiling,
+			briefInputs: {
+				task: "prior plan attempt",
+				artifactScope: ["."],
+				eligibleSkills: [],
+				inputs: {},
+				completionCriteria: ["Complete the bounded task."],
+				verificationCriteria: ["Run focused verification."],
+				handoff: { mode: "standalone" },
+			},
+		}),
+	);
+}
+
+function registryWithFixtureWrite() {
+	const registry = createCapabilityRegistry();
+	registry.registerIntegration({
+		id: "fixture",
+		defaultClass: "unknown",
+		tools: ["fixture_write"],
+		activation: "Enable the fixture integration.",
+	});
+	registry.registerTool({
+		id: "fixture_write",
+		integrationId: "fixture",
+		defaultClass: "sensitive",
+		activation: "Approve the exact fixture write.",
+	});
+	return registry;
+}
+
+test("reload adopts a stale failed plan attempt and preserves its effective grant across registration changes", async () => {
+	await withTempAgentDir(async (agentDir) => {
+		const plan = planFixture("plan-retry-grant", [
+			{ id: "mixed", retries: 1, tools: ["read", "fixture_write"], capabilities: ["git:push"] },
+			{ id: "empty", retries: 1, tools: ["fixture_write"], capabilities: [] },
+		]);
+		const classification = classifyWorkerFailure({
+			status: "failed",
+			error: "spawn EAGAIN: worker unavailable",
+			failure: { phase: "launch", launchError: true, spawnError: true },
+		});
+		assert.equal(classification.retryable, true, "fixture failure must be retryable for plan reconciliation");
+		const failed = (stepId: string, runId: string, tools: string[], capabilities: string[], createdAt: number) =>
+			runFixture(agentDir, {
+				id: runId,
+				status: "failed",
+				planId: plan.id,
+				stepId,
+				task: `task ${stepId}`,
+				error: "spawn EAGAIN: worker unavailable",
+				createdAt,
+				tools: [...tools],
+				capabilities: [...capabilities] as never,
+				workerBrief: priorPlanBrief(tools, capabilities),
+				recovery: {
+					operationId: stepId,
+					taskId: stepId,
+					attempt: 1,
+					retryLimit: 1,
+					classification,
+				},
+			});
+		await seedSession(
+			agentDir,
+			[
+				failed("mixed", "run-prior-mixed", ["read", "fixture_write"], ["git:push"], Date.now() - 20_000),
+				failed("empty", "run-prior-empty", ["fixture_write"], [], Date.now() - 10_000),
+			],
+			[plan],
+		);
+
+		// The plan index is stale: neither step records its failed attempt.
+		assert.deepEqual(stepOf(plan, "mixed").runIds, []);
+		assert.deepEqual(stepOf(plan, "empty").runIds, []);
+
+		const h = await createHarness({
+			maxConcurrent: "4",
+			activeTools: ["read", "write", "edit", "bash"],
+			extensionDeps: { capabilityRegistry: registryWithFixtureWrite() } as never,
+		});
+		try {
+			let retried: RunRecord[] = [];
+			await waitFor(async () => {
+				retried = (await readRunsFrom(agentDir)).filter(
+					(run) =>
+						(run.stepId === "mixed" || run.stepId === "empty") &&
+						run.id !== "run-prior-mixed" &&
+						run.id !== "run-prior-empty",
+				);
+				return retried.some((run) => run.stepId === "mixed") && retried.some((run) => run.stepId === "empty");
+			});
+			const mixed = retried.find((run) => run.stepId === "mixed")!;
+			const empty = retried.find((run) => run.stepId === "empty")!;
+			await h.waitForChild(mixed.id);
+			await h.waitForChild(empty.id);
+
+			const reconciled = await waitForPlan(
+				agentDir,
+				(candidate) =>
+					stepOf(candidate, "mixed").runIds.length === 2 && stepOf(candidate, "empty").runIds.length === 2,
+				"both stale plan steps never recorded their retry",
+			);
+			assert.deepEqual(stepOf(reconciled, "mixed").runIds[0], "run-prior-mixed");
+			assert.deepEqual(stepOf(reconciled, "empty").runIds[0], "run-prior-empty");
+			assert.equal(stepOf(reconciled, "mixed").attempts, 2);
+			assert.equal(stepOf(reconciled, "empty").attempts, 2);
+
+			assert.deepEqual(mixed.tools, ["read"]);
+			assert.deepEqual(mixed.workerBrief?.grantedTools, ["read"]);
+			assert.deepEqual(mixed.workerBrief?.capabilityCeiling, ["git:push"]);
+			const mixedLaunch = JSON.parse(
+				String(h.spawnedRpc.find((entry) => entry.runId === mixed.id)!.options.env[WORKER_LAUNCH_ENV]),
+			) as WorkerLaunchRecord;
+			assert.deepEqual(mixedLaunch.tools, ["read"]);
+			assert.deepEqual(mixedLaunch.capabilityCeiling, ["git:push"]);
+			const mixedArgs = h.spawnedRpc.find((entry) => entry.runId === mixed.id)!.options.args;
+			const mixedToolsIndex = mixedArgs.indexOf("--tools");
+			assert.ok(mixedToolsIndex >= 0);
+			assert.equal(mixedArgs[mixedToolsIndex + 1], "read");
+
+			assert.deepEqual(empty.tools, []);
+			assert.deepEqual(empty.workerBrief?.grantedTools, []);
+			assert.deepEqual(empty.workerBrief?.capabilityCeiling, []);
+			const emptyLaunch = JSON.parse(
+				String(h.spawnedRpc.find((entry) => entry.runId === empty.id)!.options.env[WORKER_LAUNCH_ENV]),
+			) as WorkerLaunchRecord;
+			assert.deepEqual(emptyLaunch.tools, []);
+			assert.deepEqual(emptyLaunch.capabilityCeiling, []);
+			const emptyArgs = h.spawnedRpc.find((entry) => entry.runId === empty.id)!.options.args;
+			assert.equal(emptyArgs.includes("--tools"), false);
+			assert.equal(emptyArgs.includes("--no-tools"), true);
 		} finally {
 			await h.shutdown();
 		}

@@ -1,0 +1,123 @@
+# Refactor the subagent extension without changing its behavior
+
+## Objective and scope
+
+Make `.pi/extensions/subagent/` understandable and testable one responsibility at a time. Replace the shared factory closure with explicit state owners and narrow interfaces. Cover the entire extension, including the RPC supervisor, not just the entry point. Migrate incrementally; each phase must leave a usable extension and be independently reversible without converting stored sessions.
+
+This is an internal refactor. Preserve the [subagent contract](../harness/subagents.md) and [capability and context decisions](2026-12-22-unified-capability-execution-and-context-architecture.md). The requirements below are agreed decisions. Suggested filenames, function signatures and fixture techniques are implementation choices.
+
+## Current behavior and evidence
+
+Source inspection, not a runtime baseline. Paths below are relative to `.pi/extensions/subagent/` unless specified otherwise.
+
+- At discovery, 18 production TypeScript files contained 16,113 lines. `index.ts` accounted for 6,925 and `rpc-supervisor.ts` for 2,373. The factory starting near line 2176 selects child or parent behavior at invocation time. Child registration consumes and clears launch environment variables.
+- The parent closure holds runs, RPC handles, subscriptions, plans, waiters and timers. `promptInterruptedRun` awaits the RPC result before changing run status, clearing announcement state, persisting and refreshing the widget. A wait can finish while the worker still owns its transcript.
+- `buildRunWorkerLaunchRecord` and `buildRunWorkerBrief` independently derive overlapping permissions. This is a risk of drift, not evidence that a grant is currently wrong.
+- `persist` synchronizes plan usage and chains atomic writes of `runs.json` then `plans.json`. The pair is not atomic. `loadPersistedRuns` and `plan.ts` reconciliation handle reload. `status.ts` separates display classification from lifecycle decisions.
+- `cards.ts` has a type dependency back into the entry point. `test/export.test.ts` asserts the factory and `__test__` shape. The test directory also contains unrelated repository checks; counting its files does not establish behavioral coverage.
+
+## Interface and data constraints
+
+Keep the registered extension path, default factory, public named exports, tool names, schemas, results, errors, management-tool exposure, commands, shortcuts, event contracts and user-visible output compatible. Preserve role and model selection, handoff and resume behavior, environment defaults and timing, authorization and redaction, usage attribution, RPC wire messages, persisted paths and formats, and cleanup policy. Use the existing orchestrator event boundary; do not modify Pi itself.
+
+Tools and presentation consume runtime operations or read-only views. Runtime code coordinates planning, worker and persistence capabilities. Lower layers depend on domain contracts, not concrete callers. Inject side effects where necessary; pure functions can be imported directly. Domain types live with their owners; only genuinely shared contracts belong in a common module. No shared writable runtime bag or new internal event bus.
+
+## Verification conventions
+
+Run from the repository root with the dependencies and host-load rules in [testing.md](../harness/testing.md). **Suite** below means `node --test --test-concurrency=8 .pi/extensions/subagent/test/*.test.ts` (reduce concurrency as required by host load). It must discover every new case below, including any moved tests. **Gate** means `node tools/quality-gate.mjs --stage final_gate` and `node tools/branch-base.mjs`. These are implementation acceptance commands, not claims that they ran during specification.
+
+Use isolated session directories, controlled RPC peers and deterministic barriers or clocks for races. Bound waits and clean up only test-owned workers. Observe public results and durable effects before asserting details of a new implementation.
+
+## Requirements and acceptance criteria
+
+### R1 — Characterize before moving behavior
+
+Before each extraction, record current behavior at the affected boundary. Add missing characterization cases first, then unit tests against the extracted domain. Keep a passing integration path throughout migration. If an agreed invariant fails on the original code, record and resolve the discrepancy separately rather than silently changing the contract.
+
+- **Boundary / acceptance:** A registered extension driven through the lifecycle harness handles launch, status, wait, interrupt, resume, cancel and clean. Compare success and refusal results, events and files before and after each relevant move. Include existing public import consumers and orchestrator integration.
+- **Verify:** Run **Suite** before migration and after each phase; compare discovered cases and results, accounting explicitly for moved or added tests.
+
+### R2 — Enforce dependency direction and ownership
+
+Add repository-native checks to the normal CI test path. Reject production import cycles including type-only edges, internal imports of the extension entry point, forbidden domain edges and direct lifecycle writes outside the owner where reliably detectable. Include re-exports. Record existing violations individually; reject new violations even if the total falls. Remove entries as violations disappear; finish with no exemptions for these rules.
+
+- **Boundary / acceptance:** Exercise the checker against a valid graph and isolated invalid fixtures for each rule, including a type-only cycle and a substituted violation with an unchanged count. Document allowed edges, the owner of every mutable collection, and any mutation patterns requiring manual review.
+- **Verify:** Run **Suite**; inspect the final graph report for zero violations and no remaining migration baseline. Review uncheckable mutations against the ownership inventory.
+
+### R3 — Separate bootstrap, configuration and shared contracts
+
+The entry point must be fewer than 100 lines and contain only composition, registration selection and compatible exports. Separate parent and child registration. Read configuration at the original time, not during module import. Extract pure helpers without introducing a catch-all shared module.
+
+- **Boundary / acceptance:** Import once, then construct isolated parent and child instances with different environments. Assert the original tool and guard surfaces, legacy child selection, defaults and environment cleanup. Import alone must have no registration or process side effects.
+- **Verify:** Run **Suite**, including strict ESM loading and factory tests; inspect `wc -l .pi/extensions/subagent/index.ts` and the entry point responsibilities.
+
+### R4 — Keep presentation observational and tools thin
+
+Move cards, inspector, widget, list and formatting concerns behind read-only views. Route user actions through runtime operations. Tool adapters validate and translate inputs and outputs, not scheduling, persistence or lifecycle transitions.
+
+- **Boundary / acceptance:** Compare tool results and TUI output for queued, active, stalled, interrupted and completed runs. Deliver stale activity after newer activity. Neither a stale snapshot nor a stall may settle a run, wake the parent or override interruption. Verify TUI-only rendering stays out of RPC mode.
+- **Verify:** Run **Suite** with controlled activity timestamps and a fake UI; inspect adapter imports against R2.
+
+### R5 — Resolve worker permissions once per launch
+
+Derive one immutable decision for the launch record and brief, including role, mode, effective tools and integrations. Preserve policy fingerprints, sanitization and independent child enforcement. Do not reuse stale grants across launches or expand the parent's authority.
+
+- **Boundary / acceptance:** Compare the effective permissions in both artifacts for default, restricted and explicitly requested tools. Verify a disallowed request cannot become permitted through either path, a rejected or stale grant remains rejected, and sensitive context stays redacted. Exercise child enforcement independently of the builder.
+- **Verify:** Run **Suite**, including authorization and worker tests; obtain dedicated security review of decision construction and enforcement.
+
+### R6 — Coordinate persistence and restart recovery
+
+One coordinator owns serialization, ordered writes and reload sequencing. Keep plan reconciliation in the planning domain and lifecycle changes with the lifecycle owner. Preserve existing file formats, write ordering, usage accounting and retention of transcripts still in use.
+
+- **Boundary / acceptance:** Load pre-refactor indexes in an isolated directory. Stop after replacing `runs.json` but before replacing `plans.json`, then restart with a fresh instance. Confirm completed work is not relaunched, incomplete steps follow existing dependency rules, usage is not doubled and a second reload is stable. Exercise cleanup with a resumed run referencing its ancestor's transcript.
+- **Verify:** Run **Suite**, including `test/lifecycle-plan-reload.test.ts` or its discovered successor and a controlled write-boundary failure case.
+
+### R7 — Centralize lifecycle and distinguish worker ownership
+
+One lifecycle service validates transitions and owns run-status mutation. The registry tracks run identity; the worker owner controls live handles and transcript occupancy. Expose separate answers for wait completion and worker occupancy. Waiters and notifications observe transitions without mutating run status.
+
+- **Boundary / acceptance:** Interrupt a live run. Wait returns the interrupted result, but the worker still occupies its slot and a second process cannot open its transcript. A rejected prompt must not mark it running. A successful steering prompt reuses the same worker. Concurrent completions must resolve the correct waiters once and obey existing notification suppression.
+- **Verify:** Run **Suite** with controlled prompt responses, overlapping waiters and duplicate completion delivery; inspect process counts and notification records.
+
+### R8 — Isolate scheduling and plan execution
+
+Separate queue and concurrency decisions from dependency evaluation and worker transport. Preserve concurrency limits, retry limits, failure policies, step ordering and plan wait behavior. Keep the existing pure planning rules independently testable.
+
+- **Boundary / acceptance:** Saturate capacity, enqueue additional runs, cancel during launch and release two workers together. Assert no unintended worker survives cancellation, no slot leaks or oversubscription occur and each eligible step starts once per allowed attempt. Exercise both stop and continue policies with failed dependencies and bounded retries.
+- **Verify:** Run **Suite** with launch barriers, invocation counts and observed peak occupancy; repeat the restart case in R6.
+
+### R9 — Split RPC responsibilities without changing the protocol
+
+Separate worker coordination, process lifetime, JSONL transport, message contracts, activity tracking and settlement. RPC settlement reports outcomes to the lifecycle service; it is not a second run-state owner.
+
+- **Boundary / acceptance:** Drive a controlled child through a successful exchange, split and combined JSONL frames, early exit and a race between final result and exit. Compare outcomes with characterization tests. Shut down while callbacks are pending; verify no timer re-arms, no duplicate settlement occurs and only workers allowed by existing shutdown policy remain.
+- **Verify:** Run **Suite** with RPC fixtures and a test-owned child process. Confirm termination without forcing the test runner to exit.
+
+### R10 — Preserve compatibility while moving tests
+
+Keep `__test__` and existing import paths usable during migration. Move subagent-specific tests toward their domain boundaries without reorganizing unrelated harness checks. Retire only internal test exports proven unused after migration; update their shape tests in the same change. Retain the public factory and public exports regardless of internal usage.
+
+- **Boundary / acceptance:** Inventory consumers, including re-exports and test helpers, before and after moving symbols. Preserve equivalent assertions. If a consumer cannot be ruled out, retain the compatibility surface. Ensure the default test command still executes moved cases, not just the files left at the old location.
+- **Verify:** Compare **Suite** case inventories with R1 and inspect repository references to each proposed removal. Run **Gate**.
+
+### R11 — Finish with maintainable modules and current documentation
+
+Target 300 lines per production file. Flag files over 500 lines for review and document each accepted exception with its cohesive responsibility and rationale. Size alone is not a hard failure except for R3. Update architecture and test documentation; remove stale references to deleted modules and obsolete patch history while retaining required attribution and relevant invariants.
+
+- **Boundary / acceptance:** Review the production file inventory, state ownership, allowed dependencies, recovery order, extension registration and test paths against the resulting tree. No broad replacement factory or shared mutable context may hide the old coupling. Close security and concurrency review findings before acceptance.
+- **Verify:** Inspect a recursive production line-count report excluding tests and compare it with documented exceptions. Run **Suite** and **Gate** on the integrated tree.
+
+## Migration order
+
+Establish characterization and the shrinking architectural baseline first. Extract contracts, configuration and pure helpers, then presentation and bootstrap. Consolidate launch decisions and isolate recovery before moving lifecycle ownership, waiters, scheduling and plan execution. Decompose RPC behind the established boundaries. Finish adapters and composition before retiring test-only scaffolding, updating documentation and eliminating the baseline. Apply the relevant failure tests before each move, not just at the end.
+
+## Non-goals
+
+No new user features, authorization policy changes, storage migrations, RPC redesign, replacement orchestration framework, unrelated bug fixes or repository-wide test overhaul. Do not trade behavior compatibility for a file-size target.
+
+## Assumptions and open risks
+
+- Exact file layout and checker implementation are not prescribed. Existing test discovery is assumed to remain available; use discoverable entry files if domain grouping would otherwise hide tests.
+- Moving an `await` can change which operation wins a race. Preserve observed ordering and use controlled interleavings rather than relying on repeated timing-sensitive runs.
+- Stored snapshots and external consumers may outlive this checkout. Keep uncertain interfaces and old-format fixtures; absence of local imports alone does not establish that a public export is private.
+- No design decision remains open. A demonstrated conflict between current behavior and an acceptance case requires an explicit scope decision before changing that behavior.

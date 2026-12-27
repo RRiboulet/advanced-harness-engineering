@@ -73,6 +73,7 @@ import {
 	detectAnyCommitOrPrCommand,
 	isChainedCommitWithNonReadOnlySegment,
 	classifyTurn,
+	configuredModelsFromRegistry,
 	clearDirtyState,
 	clearPendingReviewDispatches,
 	createDelegationState,
@@ -114,7 +115,9 @@ import {
 	recordSteer,
 	resetTurnState,
 	resolveSteerRunId,
+	restoreLiveReviewChangeKeys,
 	restoreLiveReviewCwds,
+	snapshotLiveReviewChangeKeys,
 	snapshotLiveReviewCwds,
 	type DelegationConfig,
 	type DelegationMode,
@@ -131,6 +134,19 @@ import {
 import { isWorkerRole, ORCHESTRATOR_ROLE } from "./role.ts";
 import type { ContextDeltaEmitter } from "./context-delta.ts";
 import { resolveWorkspaceToolExposure } from "./workspace-runtime.ts";
+import {
+	FINDING_ACCEPTANCE_SYNTAX,
+	REVIEW_FINDINGS_CONTRACT_HEADER,
+	REVIEW_FINDINGS_ENTRY_TYPE,
+	acceptReviewFindingsByUser,
+	formatReviewContinuityPrompt,
+	hasUnaccountedBlockingFindings,
+	restoreReviewFindings,
+	reviewChangeKey,
+	serializeReviewFindings,
+	summarizeOpenFindings,
+	type ReviewFindingRecord,
+} from "./review-findings.ts";
 
 export const DELEGATION_GATE_MESSAGE_TYPE = "orchestrator-delegation-gate";
 export const DELEGATION_STATUS_MESSAGE_TYPE = "orchestrator-delegation-status";
@@ -151,6 +167,7 @@ export interface DelegationRuntimeOptions {
 	consumeOverride?: () => boolean;
 	consumeSettleOverride?: () => boolean;
 	hasSettleOverride?: () => boolean;
+	getSettleOverrideReason?: () => string | undefined;
 	isPolicyBlocked?: (event: object) => boolean;
 	/** Append dynamic mode/budget state without rewriting the system-prompt prefix. */
 	emitDelta?: ContextDeltaEmitter;
@@ -572,13 +589,11 @@ let pendingInputSource: "user" | "extension" | undefined;
 	const writePreCallChangedLines = new Map<string, number>();
 	const liveMutatingRuns = new Map<string, string>();
 
-	const isReadOnlyChildRole = (role?: string): boolean => {
-		if (!role) return false;
-		const norm = normalizeRoleName(role);
-		return norm === "reviewer" || norm === "security-reviewer";
-	};
+	const isReadOnlyChildRole = (role?: string): boolean => isReadOnlyWorkerToolRole(role);
 
-	const worktreesOverlap = (a: string, b: string): boolean => a === "" || b === "" || a === b;
+	// An unknown cwd must not wildcard-overlap every worktree and suppress
+	// parent mutation accounting for unrelated work.
+	const worktreesOverlap = (a: string, b: string): boolean => a !== "" && b !== "" && a === b;
 
 	const markBashSnapshotsForWorktree = (wtKey: string): void => {
 		for (const entry of bashSnapshots.values()) {
@@ -595,6 +610,63 @@ let pendingInputSource: "user" | "extension" | undefined;
 			if (worktreesOverlap(wtKey, targetWt)) return true;
 		}
 		return false;
+	};
+
+	/** Refresh the active change identity at turn/settle boundaries; a branch
+	 *  switch moves the gate to the current change and restores its own ledger. */
+	const refreshReviewChangeKey = (ctx?: ExtensionContext, cwdOverride?: string): string => {
+		const cwd = cwdOverride ?? ctx?.cwd ?? lastCwd;
+		const key = cwd ? reviewChangeKey(cwd) : "";
+		if (!key) return state.reviewChangeKey;
+		if (key === state.reviewChangeKey) return key;
+		state.reviewChangeKey = key;
+		try {
+			const branch = ctx?.sessionManager?.getBranch?.() ?? [];
+			const restored = restoreReviewFindings(branch, key);
+			const merged = new Map<string, ReviewFindingRecord>();
+			for (const finding of state.reviewFindings) {
+				if (finding.changeKey === key) merged.set(finding.id, finding);
+			}
+			for (const finding of restored) {
+				const existing = merged.get(finding.id);
+				if (!existing || finding.updatedAt >= existing.updatedAt) merged.set(finding.id, finding);
+			}
+			state.reviewFindings = [
+				...state.reviewFindings.filter((finding) => finding.changeKey !== key),
+				...merged.values(),
+			];
+		} catch {
+			// Keep the in-memory ledger when the session branch is unavailable.
+		}
+		const summary = summarizeOpenFindings(state.reviewFindings, key);
+		if (summary) {
+			state.reviewFindingsBlocking = true;
+			state.reviewVerified = false;
+			state.lastReviewFindingsSummary = summary;
+		} else {
+			state.reviewFindingsBlocking = false;
+			state.lastReviewFindingsSummary = undefined;
+		}
+		return key;
+	};
+
+	const priorOpenFindingsForReview = (targetCwd: string, ctx: ExtensionContext): ReviewFindingRecord[] => {
+		const key = reviewChangeKey(targetCwd);
+		if (!key) return [];
+		const byId = new Map<string, ReviewFindingRecord>();
+		for (const finding of state.reviewFindings) {
+			if (finding.changeKey === key) byId.set(finding.id, finding);
+		}
+		try {
+			const branch = ctx.sessionManager?.getBranch?.() ?? [];
+			for (const restored of restoreReviewFindings(branch, key)) {
+				const existing = byId.get(restored.id);
+				if (!existing || restored.updatedAt >= existing.updatedAt) byId.set(restored.id, restored);
+			}
+		} catch {
+			// Best-effort session branch lookup; in-memory ledger still applies.
+		}
+		return [...byId.values()].filter((finding) => finding.disposition === "open");
 	};
 
 	const reloadBaseConfig = (ctx: ExtensionContext): DelegationConfig => {
@@ -664,12 +736,63 @@ let pendingInputSource: "user" | "extension" | undefined;
 		}
 	};
 
+	const persistReviewFindings = (ctx?: ExtensionContext): void => {
+		try {
+			const key = ctx?.cwd
+				? refreshReviewChangeKey(ctx)
+				: state.reviewChangeKey || reviewChangeKey(lastCwd);
+			if (!key) return;
+			if (!state.reviewChangeKey) state.reviewChangeKey = key;
+			const keys = new Set<string>([key]);
+			for (const finding of state.reviewFindings) {
+				if (finding.changeKey) keys.add(finding.changeKey);
+			}
+			for (const changeKey of keys) {
+				const snapshot = serializeReviewFindings(changeKey, state.reviewFindings);
+				if (snapshot.findings.length === 0) continue;
+				pi.appendEntry?.(REVIEW_FINDINGS_ENTRY_TYPE, snapshot);
+			}
+		} catch {
+			// Persistence is best-effort; the in-memory ledger still guards settlement.
+		}
+	};
+
+	const acceptOpenFindingsOnUserOverride = (ctx?: ExtensionContext): void => {
+		try {
+			const key = ctx?.cwd
+				? refreshReviewChangeKey(ctx)
+				: state.reviewChangeKey || reviewChangeKey(lastCwd);
+			if (!key) return;
+			const next = acceptReviewFindingsByUser(state.reviewFindings, key, {
+				reason: options.getSettleOverrideReason?.(),
+				now: Date.now(),
+			});
+			if (next !== state.reviewFindings) state.reviewFindings = next;
+			persistReviewFindings(ctx);
+		} catch {
+			// Explicit override still bypasses this settlement even if persistence fails.
+		}
+	};
+
 	const resetSessionState = (ctx: ExtensionContext): void => {
 		const prevRunLineage = state.runLineage;
 		const prevRunRoles = state.runRoles;
 		const prevLiveReviewRuns = state.liveReviewRuns;
 		const prevLiveReviewCwds = snapshotLiveReviewCwds(state);
+		const prevLiveReviewChangeKeys = snapshotLiveReviewChangeKeys(state);
 		state = createDelegationState();
+		state.reviewChangeKey = reviewChangeKey(ctx.cwd);
+		try {
+			const branch = ctx.sessionManager?.getBranch?.() ?? [];
+			state.reviewFindings = restoreReviewFindings(branch, state.reviewChangeKey);
+			const restoredSummary = summarizeOpenFindings(state.reviewFindings, state.reviewChangeKey);
+			if (restoredSummary) {
+				state.reviewFindingsBlocking = true;
+				state.lastReviewFindingsSummary = restoredSummary;
+			}
+		} catch {
+			state.reviewFindings = [];
+		}
 		for (const [runId, rootId] of prevRunLineage) {
 			state.runLineage.set(runId, rootId);
 		}
@@ -680,6 +803,7 @@ let pendingInputSource: "user" | "extension" | undefined;
 			state.liveReviewRuns.set(runId, role);
 		}
 		restoreLiveReviewCwds(state, prevLiveReviewCwds);
+		restoreLiveReviewChangeKeys(state, prevLiveReviewChangeKeys);
 		if (latestSnapshotRuns.length > 0 || latestSnapshotKnownRuns.length > 0) {
 			recordRunsSnapshot(state, {
 				runs: latestSnapshotRuns,
@@ -746,6 +870,7 @@ let pendingInputSource: "user" | "extension" | undefined;
 			_onUpdate?: unknown,
 			ctx?: ExtensionContext,
 		) {
+			if (ctx?.cwd) refreshReviewChangeKey(ctx);
 			const result = recordMainModelReview(state, params, Date.now(), effectiveConfig(ctx));
 			if (!result.ok || !result.review) {
 				const error = result.error ?? "Failed to record review.";
@@ -756,6 +881,7 @@ let pendingInputSource: "user" | "extension" | undefined;
 				};
 			}
 			const review = result.review;
+			persistReviewFindings(ctx);
 			const statusText =
 				review.verdict === "fail"
 					? `Recorded review (verdict=${review.verdict}; code-review gate remains armed until fixes are re-reviewed). Scope: ${review.scope}. Summary: ${review.summary}`
@@ -840,7 +966,16 @@ let pendingInputSource: "user" | "extension" | undefined;
 		pendingInputSource = undefined;
 		let reclassified = false;
 		if (isPromptStart) {
-			const classification = classifyTurn(event.prompt, config);
+			const classification = classifyTurn(
+				event.prompt,
+				config,
+				configuredModelsFromRegistry(ctx.modelRegistry),
+			);
+			if (!verifiedUserTurn) {
+				// Only a verified user prompt can authorize an explicit model selection.
+				classification.userModelSelection = undefined;
+				classification.promptHasModelMention = false;
+			}
 			if (pendingDirectTurn && verifiedUserTurn) {
 				pendingDirectTurn = false;
 				classification.directBypass = true;
@@ -857,7 +992,7 @@ let pendingInputSource: "user" | "extension" | undefined;
 			// (`shapeMatched` false) never reclassifies.
 			const signal = customMessageText(event.message);
 			if (signal.trim()) {
-				const classification = classifyTurn(signal, config);
+				const classification = classifyTurn(signal, config, configuredModelsFromRegistry(ctx.modelRegistry));
 				if (classification.shapeMatched === true) {
 					const reclassification = reclassifyTurn(state, config, classification);
 					if (reclassification.changed) {
@@ -977,11 +1112,18 @@ let pendingInputSource: "user" | "extension" | undefined;
 					typeof event.toolCallId === "string" && event.toolCallId.trim().length > 0
 						? event.toolCallId.trim()
 						: `__pending_review_${++pendingReviewSeq}`;
+				const changeKeysByCwdKey = new Map<string, string>();
+				for (const entry of requestedEntries) {
+					const entryPath = entry.cwdKey && entry.cwdKey !== "__default__" ? entry.cwdKey : ctx.cwd;
+					const changeKey = entryPath ? reviewChangeKey(entryPath) : "";
+					if (entry.cwdKey && changeKey) changeKeysByCwdKey.set(entry.cwdKey, changeKey);
+				}
 				recordPendingReviewDispatch(
 					state,
 					pendingKey,
 					pendingRole,
 					requestedEntries.map((e) => e.cwdKey),
+					changeKeysByCwdKey,
 				);
 			}
 			applySubagentPatches(evalResult.patches);
@@ -1015,28 +1157,57 @@ let pendingInputSource: "user" | "extension" | undefined;
 				for (const { entry, targetCwd } of reviewEntries) {
 					const role = typeof entry.role === "string" ? normalizeRoleName(entry.role) : "";
 					if (role !== "reviewer" && role !== "security-reviewer") continue;
-					if (typeof entry.task !== "string" || entry.task.includes(REVIEW_EVIDENCE_HEADER)) continue;
-					let gitEvidence = gitEvidenceByCwd.get(targetCwd);
-					if (!gitEvidence) {
-						gitEvidence = await collectGitReviewEvidence(targetCwd);
-						gitEvidenceByCwd.set(targetCwd, gitEvidence);
-					}
-					const originalTask = entry.task.trimEnd();
-					const separator = originalTask ? "\n\n" : "";
-					const remainingChars =
-						REVIEW_PROMPT_GENERATED_MAX_CHARS - originalTask.length - separator.length;
-					if (remainingChars <= 0) continue;
-					const bundle = formatReviewEvidenceBundle({
-						changedFiles: [...state.dirtyReviewFiles],
-						changedLines: state.dirtyReviewLines,
-						verifiedCommands: state.verifiedCommandsSinceLastEdit,
-						skippedTestWarnings: state.skippedTestWarnings,
-						diffStat: gitEvidence.diffStat,
-						qualityReceipts: gitEvidence.qualityReceipts,
-						maxChars: remainingChars,
-					});
-					if (bundle) {
-						entry.task = originalTask ? `${originalTask}${separator}${bundle}` : bundle;
+					if (typeof entry.task !== "string") continue;
+					const hasEvidenceBundle = entry.task.includes(REVIEW_EVIDENCE_HEADER);
+					const hasContinuity = entry.task.includes(REVIEW_FINDINGS_CONTRACT_HEADER);
+					if (hasEvidenceBundle && hasContinuity) continue;
+					if (!hasEvidenceBundle) {
+						let gitEvidence = gitEvidenceByCwd.get(targetCwd);
+						if (!gitEvidence) {
+							gitEvidence = await collectGitReviewEvidence(targetCwd);
+							gitEvidenceByCwd.set(targetCwd, gitEvidence);
+						}
+						const originalTask = entry.task.trimEnd();
+						const separator = originalTask ? "\n\n" : "";
+						const remainingChars =
+							REVIEW_PROMPT_GENERATED_MAX_CHARS - originalTask.length - separator.length;
+						if (remainingChars <= 0) continue;
+						const sections: string[] = [];
+						if (!hasContinuity) {
+							const priorOpenFindings = priorOpenFindingsForReview(targetCwd, ctx);
+							sections.push(formatReviewContinuityPrompt(priorOpenFindings, { maxChars: remainingChars }));
+						}
+						const usedChars = sections.join("\n\n").length;
+						const bundleBudget = remainingChars - usedChars - (sections.length > 0 ? 2 : 0);
+						if (bundleBudget > 0) {
+							const bundle = formatReviewEvidenceBundle({
+								changedFiles: [...state.dirtyReviewFiles],
+								changedLines: state.dirtyReviewLines,
+								verifiedCommands: state.verifiedCommandsSinceLastEdit,
+								skippedTestWarnings: state.skippedTestWarnings,
+								diffStat: gitEvidence.diffStat,
+								qualityReceipts: gitEvidence.qualityReceipts,
+								maxChars: bundleBudget,
+							});
+							if (bundle) sections.push(bundle);
+						}
+						if (sections.length > 0) {
+							const generated = sections.join("\n\n");
+							entry.task = originalTask ? `${originalTask}${separator}${generated}` : generated;
+						}
+					} else {
+						// The evidence bundle is already present, but an ordinary bundled
+						// reviewer still needs the shared continuity contract and history.
+						const originalTask = entry.task.trimEnd();
+						const separator = originalTask ? "\n\n" : "";
+						const remainingChars =
+							REVIEW_PROMPT_GENERATED_MAX_CHARS - originalTask.length - separator.length;
+						if (remainingChars <= 0) continue;
+						const continuity = formatReviewContinuityPrompt(
+							priorOpenFindingsForReview(targetCwd, ctx),
+							{ maxChars: remainingChars },
+						);
+						entry.task = originalTask ? `${originalTask}${separator}${continuity}` : continuity;
 					}
 				}
 			}
@@ -1400,6 +1571,7 @@ let pendingInputSource: "user" | "extension" | undefined;
 			if (event.outcome !== undefined && event.outcome !== "completed") return;
 			const config = effectiveConfig(ctx);
 			if (config.mode === "off") return;
+			refreshReviewChangeKey(ctx);
 
 			const liveIds = options.getLiveRunIds?.() ?? [];
 			const liveActive = liveIds.length > 0 || (options.hasLiveRuns?.() ?? false);
@@ -1414,15 +1586,18 @@ let pendingInputSource: "user" | "extension" | undefined;
 					liveIds,
 					gate.pending.length > 0 ? gate.reason : undefined,
 				);
+				const liveOpenBlockers = hasUnaccountedBlockingFindings(state.reviewFindings, state.reviewChangeKey);
 				if (state.directBypass || config.mode === "warn") {
 					ctx.ui?.notify?.(liveMessage, "warning");
 					return;
 				}
-				if (state.settleBlocksThisTurn >= config.settleAttemptCap) {
+				if (state.settleBlocksThisTurn >= config.settleAttemptCap && !liveOpenBlockers) {
 					ctx.ui?.notify?.(liveMessage, "warning");
 					return;
 				}
 				if ((options.consumeSettleOverride ?? options.consumeOverride)?.()) {
+					// A live-run override is a one-shot bypass, never acceptance of
+					// unrelated review findings.
 					return;
 				}
 
@@ -1450,11 +1625,52 @@ let pendingInputSource: "user" | "extension" | undefined;
 
 			if (gate.pending.length === 0) return;
 
-			if (!state.mutatedFilesThisTurn) {
+			const openLedgerBlockers = hasUnaccountedBlockingFindings(state.reviewFindings, state.reviewChangeKey);
+			if (!state.mutatedFilesThisTurn && !openLedgerBlockers) {
 				return;
 			}
 
-			if (state.directBypass || config.mode === "warn" || gate.satisfiablePending.length === 0) {
+			if (state.directBypass || config.mode === "warn") {
+				ctx.ui?.notify?.(gate.reason, "warning");
+				return;
+			}
+
+			// Unresolved ledger blockers are not ordinary bounded steering retries:
+			// the attempt cap and disabled roles cannot turn them into a settlement.
+			if (openLedgerBlockers) {
+				if ((options.consumeSettleOverride ?? options.consumeOverride)?.()) {
+					acceptOpenFindingsOnUserOverride(ctx);
+					clearDirtyState(state);
+					return;
+				}
+				const openBlockingSummary =
+					summarizeOpenFindings(state.reviewFindings, state.reviewChangeKey) ?? "open review findings";
+				const capNotice =
+					state.settleBlocksThisTurn >= config.settleAttemptCap
+						? ` The settle attempt cap (${config.settleAttemptCap}) is exhausted, but unresolved blocking findings cannot settle automatically; this stays blocked until they are fixed or explicitly accepted by the user.`
+						: "";
+				const blockedMessage =
+					`${gate.reason || `Settlement blocked by unresolved blocking review findings: ${openBlockingSummary}. Fix the blocking findings and run a delta re-review before settling.`} ` +
+					`Settlement remains blocked while unresolved blocking review findings remain; fix them and run a delta re-review, or have the user explicitly run \`/gate override ${FINDING_ACCEPTANCE_SYNTAX}\` to accept deferred risk for exact finding id(s).` +
+					capNotice;
+				state.settleBlocksThisTurn += 1;
+				ctx.ui?.notify?.(blockedMessage, "warning");
+				const prior = Array.isArray(event.entries) ? event.entries : [];
+				return {
+					continue: true,
+					entries: [
+						...prior,
+						{
+							type: "custom_message" as const,
+							customType: DELEGATION_GATE_MESSAGE_TYPE,
+							content: blockedMessage,
+							display: true,
+						},
+					],
+				};
+			}
+
+			if (gate.satisfiablePending.length === 0) {
 				ctx.ui?.notify?.(gate.reason, "warning");
 				return;
 			}
@@ -1492,8 +1708,10 @@ let pendingInputSource: "user" | "extension" | undefined;
 			const role = (typeof payload.role === "string" ? payload.role : undefined) ?? state.runRoles.get(runId);
 			if (!isReadOnlyChildRole(role)) {
 				const wtKey = typeof payload.cwd === "string" && payload.cwd.trim() ? normalizeWorktreeCwd(payload.cwd) : "";
-				liveMutatingRuns.set(runId, wtKey);
-				markBashSnapshotsForWorktree(wtKey);
+				if (wtKey) {
+					liveMutatingRuns.set(runId, wtKey);
+					markBashSnapshotsForWorktree(wtKey);
+				}
 			}
 		}
 	});
@@ -1509,8 +1727,10 @@ let pendingInputSource: "user" | "extension" | undefined;
 			const role = (typeof run.role === "string" ? run.role : undefined) ?? state.runRoles.get(runId);
 			if (!isReadOnlyChildRole(role)) {
 				const wtKey = typeof run.cwd === "string" && run.cwd.trim() ? normalizeWorktreeCwd(run.cwd) : "";
-				liveMutatingRuns.set(runId, wtKey);
-				markBashSnapshotsForWorktree(wtKey);
+				if (wtKey) {
+					liveMutatingRuns.set(runId, wtKey);
+					markBashSnapshotsForWorktree(wtKey);
+				}
 			}
 		}
 	});
@@ -1523,6 +1743,7 @@ let pendingInputSource: "user" | "extension" | undefined;
 		}
 		const config = effectiveConfig();
 		recordChildSettled(state, config, payload, options.getProjectVerificationCommand?.() ?? null, lastCwd);
+		persistReviewFindings();
 	});
 
 	subscribeOrchestrationEvent(pi, ORCHESTRATION_EVENTS.gateDecided, (payload) => {
@@ -1748,8 +1969,9 @@ let pendingInputSource: "user" | "extension" | undefined;
 		hasPendingGate: () => {
 			const config = effectiveConfig();
 			if (!enforcesCompletionGate(config.mode) || state.directBypass) return false;
-			if (state.settleBlocksThisTurn >= config.settleAttemptCap) return false;
 			if (options.hasSettleOverride?.()) return false;
+			if (hasUnaccountedBlockingFindings(state.reviewFindings, state.reviewChangeKey)) return true;
+			if (state.settleBlocksThisTurn >= config.settleAttemptCap) return false;
 			return evaluateCompletionGate(state, config).satisfiablePending.length > 0;
 		},
 		hasAnyPendingGate: () => {
@@ -1760,8 +1982,9 @@ let pendingInputSource: "user" | "extension" | undefined;
 		isCompletionGateSatisfied: (ctx?: ExtensionContext) => {
 			const config = effectiveConfig(ctx);
 			if (!enforcesCompletionGate(config.mode) || state.directBypass) return true;
-			if (state.settleBlocksThisTurn >= config.settleAttemptCap) return true;
 			if (options.hasSettleOverride?.()) return true;
+			if (hasUnaccountedBlockingFindings(state.reviewFindings, state.reviewChangeKey)) return false;
+			if (state.settleBlocksThisTurn >= config.settleAttemptCap) return true;
 			return evaluateCompletionGate(state, config).satisfiablePending.length === 0;
 		},
 		wasBlocked: (event: object) => blockedToolCallEvents.has(event),

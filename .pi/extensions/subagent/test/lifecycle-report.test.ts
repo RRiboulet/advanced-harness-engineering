@@ -11,8 +11,10 @@ import { test } from "node:test";
 
 import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 
+import { ORCHESTRATION_EVENTS } from "../../orchestrator/events.ts";
 import type { RunRecord } from "../index.ts";
 import { CHILD_REPORT_VERSION, REPORT_FENCE, REPORT_FILE_NAME } from "../report.ts";
+import { waitFor } from "./helpers.ts";
 import { completeRun, waitForRunStatus, withHarness } from "./lifecycle-harness.ts";
 
 function report(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -150,6 +152,105 @@ test("a resumed attempt does not inherit the previous attempt's report", async (
 		// ancestor's answer. Carrying it would report it as this attempt's from the
 		// moment the attempt is queued, and keep it if the attempt is cancelled.
 		assert.equal(resumed.report, undefined);
+	});
+});
+
+test("structured findings and revision are sanitized and bounded in runs.json, run-settled, and the review session", async () => {
+	await withHarness(undefined, async (h) => {
+		const appended: Array<{ customType: string; data: unknown }> = [];
+		(h.pi as Record<string, unknown>).appendEntry = (customType: string, data: unknown) => {
+			appended.push({ customType, data });
+		};
+		const secret = "SYNTHETIC_REPORT_PATH_SECRET_51ab";
+		const huge = "Q".repeat(DEFAULT_MAX_BYTES * 2);
+		let dispatchedRunId: string | undefined;
+		h.pi.events.emit(ORCHESTRATION_EVENTS.subagentDispatch, {
+			task: "Review the change",
+			role: "reviewer",
+			source: "review-command",
+			onDispatched: (res: { ok: boolean; runId?: string }) => {
+				if (res.ok) dispatchedRunId = res.runId;
+			},
+		});
+		await waitFor(() => dispatchedRunId !== undefined);
+		const run = (await h.readRuns()).find((candidate) => candidate.id === dispatchedRunId);
+		assert.ok(run, "review-command dispatch persisted a run");
+
+		const output = withEnvelope(
+			report({
+				status: "blocked",
+				summary: `blocking review password=${secret}`,
+				revision: `rev password=${secret} ${huge}`,
+				findings: [
+					{
+						id: "F-1",
+						severity: "P1",
+						summary: `open password=${secret}`,
+						evidence: `src/a.ts token=${secret}`,
+						revision: "rev-1",
+						disposition: "open",
+					},
+					{
+						id: "P3-1",
+						severity: "P3",
+						summary: `note ${huge}`,
+						evidence: "docs/a.md",
+						disposition: "open",
+						extra: { note: `api_key="${secret}"` },
+					},
+				],
+			}),
+			"Review complete.",
+		);
+		await h.completeRun(run, { output });
+		const completed = await waitForRunStatus(h, "completed");
+
+		const assertSanitizedAndBounded = (label: string, value: { findings?: unknown; revision?: unknown } | undefined): void => {
+			assert.ok(value, `${label} carries a report`);
+			assert.equal(JSON.stringify(value).includes(secret), false, `${label} leaked the synthetic secret`);
+			assert.ok(Array.isArray(value.findings), `${label} keeps the findings array`);
+			assert.ok(
+				Buffer.byteLength(JSON.stringify(value.findings), "utf8") <= DEFAULT_MAX_BYTES,
+				`${label} bounds serialized findings`,
+			);
+			assert.ok(
+				Buffer.byteLength(String(value.revision ?? ""), "utf8") <= DEFAULT_MAX_BYTES,
+				`${label} bounds revision`,
+			);
+		};
+
+		assertSanitizedAndBounded("completed.report", completed.report);
+		assert.equal(completed.report?.status, "blocked");
+		assert.equal(completed.report?.truncated, true);
+		const findings = completed.report?.findings as Array<Record<string, unknown>>;
+		assert.equal(findings[0]?.id, "F-1");
+		assert.equal(findings[0]?.severity, "P1");
+		assert.equal(findings[0]?.disposition, "open");
+		assert.equal(findings[1]?.severity, "P3");
+
+		const stored = (await h.readRuns()).find((candidate) => candidate.id === run.id);
+		assertSanitizedAndBounded("runs.json", stored?.report);
+
+		await waitFor(() =>
+			h.events.some(
+				(event) =>
+					event.channel === ORCHESTRATION_EVENTS.runSettled &&
+					(event.data as { runId?: string }).runId === run.id,
+			),
+		);
+		const settled = h.events.find(
+			(event) =>
+				event.channel === ORCHESTRATION_EVENTS.runSettled &&
+				(event.data as { runId?: string }).runId === run.id,
+		);
+		assertSanitizedAndBounded("run-settled", (settled?.data as { report?: { findings?: unknown; revision?: unknown } }).report);
+
+		await waitFor(() => appended.length > 0);
+		const reviewEntry = appended.find((entry) => entry.customType === "subagent-review-result");
+		assert.ok(reviewEntry, "review-command appended its session entry");
+		const entryData = reviewEntry.data as { findings?: unknown; revision?: unknown };
+		assertSanitizedAndBounded("review session entry", entryData);
+		assert.equal(JSON.stringify(reviewEntry.data).includes(secret), false);
 	});
 });
 

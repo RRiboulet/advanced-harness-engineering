@@ -7,6 +7,7 @@ export interface FakeRpcChildOptions {
 	sessionId?: string;
 	autoRespondGetState?: boolean;
 	autoRespondPrompt?: boolean;
+	autoRespondAbort?: boolean;
 }
 
 export class FakeRpcChild extends EventEmitter implements RpcChildProcess {
@@ -29,6 +30,7 @@ export class FakeRpcChild extends EventEmitter implements RpcChildProcess {
 			sessionId: opts.sessionId ?? "fake-session-id",
 			autoRespondGetState: opts.autoRespondGetState ?? true,
 			autoRespondPrompt: opts.autoRespondPrompt ?? true,
+			autoRespondAbort: opts.autoRespondAbort ?? true,
 		};
 
 		this.stdin.setEncoding("utf8");
@@ -82,7 +84,10 @@ export class FakeRpcChild extends EventEmitter implements RpcChildProcess {
 				data: { disposition: "started" },
 			});
 		} else if (
-			(cmd.type === "steer" || cmd.type === "follow_up" || cmd.type === "clear_queue" || cmd.type === "abort") &&
+			(cmd.type === "steer" ||
+				cmd.type === "follow_up" ||
+				cmd.type === "clear_queue" ||
+				(cmd.type === "abort" && this.opts.autoRespondAbort)) &&
 			id
 		) {
 			this.emitRecord({

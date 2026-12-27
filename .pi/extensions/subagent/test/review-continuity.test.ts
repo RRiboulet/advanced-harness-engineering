@@ -1,0 +1,713 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import { test } from "node:test";
+
+import {
+	DEFAULT_DELEGATION_CONFIG,
+	clearDirtyState,
+	createDelegationState,
+	evaluateCompletionGate,
+	recordChildSettled,
+	recordRunStarted,
+} from "../../orchestrator/delegation.ts";
+import {
+	REVIEW_FINDINGS_ENTRY_TYPE,
+	acceptReviewFindingsByUser,
+	formatReviewContinuityPrompt,
+	hasUnaccountedBlockingFindings,
+	mergeReviewFindings,
+	restoreReviewFindings,
+	reviewChangeKey,
+	serializeReviewFindings,
+	summarizeOpenFindings,
+} from "../../orchestrator/review-findings.ts";
+import { buildChildTaskPrompt } from "../report.ts";
+
+const finding = (id: string, overrides: Record<string, unknown> = {}) => ({
+	id,
+	severity: "P1",
+	summary: `${id} is broken`,
+	evidence: `original evidence for ${id}`,
+	revision: "rev-1",
+	disposition: "open",
+	...overrides,
+});
+
+test("R9: later passing review that omits earlier findings cannot erase them", () => {
+	const changeKey = "change-a";
+	let ledger = mergeReviewFindings([], {
+		status: "blocked",
+		summary: "three findings",
+		findings: [finding("R2"), finding("R3"), finding("R4")],
+	}, { changeKey, revision: "rev-1", now: 1 });
+	assert.equal(ledger.length, 3);
+	assert.match(summarizeOpenFindings(ledger, changeKey) ?? "", /R2.*R3.*R4/);
+	// Duplicate delivery is idempotent.
+	ledger = mergeReviewFindings(ledger, {
+		status: "blocked",
+		summary: "three findings",
+		findings: [finding("R2"), finding("R3"), finding("R4")],
+	}, { changeKey, revision: "rev-1", now: 2 });
+	assert.equal(ledger.length, 3);
+	// A later looking-good review that omits R2-R4 leaves all three open.
+	ledger = mergeReviewFindings(ledger, { status: "ok", summary: "LGTM", findings: [] }, { changeKey, revision: "rev-2", now: 3 });
+	assert.equal(hasUnaccountedBlockingFindings(ledger, changeKey), true);
+	assert.equal(ledger.filter((f) => f.disposition === "open").length, 3);
+	// A new revision with explicit verification closes fixed/disproved findings;
+	// a deferred finding must not be self-accepted by the reviewer report.
+	ledger = mergeReviewFindings(ledger, {
+		status: "ok",
+		summary: "verified",
+		findings: [
+			finding("R2", { disposition: "fixed", supportingEvidence: "node --test passed", revision: "rev-2" }),
+			finding("R3", { disposition: "disproved", supportingEvidence: "not reproducible at rev-2", revision: "rev-2" }),
+			finding("R4", { disposition: "deferred", supportingEvidence: "accepted by user", acceptedBy: "user", revision: "rev-2" }),
+		],
+	}, { changeKey, revision: "rev-2", now: 4 });
+	assert.equal(ledger.find((f) => f.id === "R4")?.disposition, "open");
+	assert.equal(hasUnaccountedBlockingFindings(ledger, changeKey), true);
+	// Only trusted user acceptance can defer the remaining risk.
+	ledger = acceptReviewFindingsByUser(ledger, changeKey, {
+		reason: "--accept-findings R4 -- explicit user acceptance of R4",
+		now: 5,
+	});
+	assert.equal(ledger.find((f) => f.id === "R4")?.disposition, "deferred");
+	assert.equal(ledger.find((f) => f.id === "R4")?.acceptedBy, "user");
+	assert.equal(hasUnaccountedBlockingFindings(ledger, changeKey), false);
+	// Original evidence and revision survive.
+	assert.equal(ledger.find((f) => f.id === "R2")?.evidence, "original evidence for R2");
+	assert.equal(ledger.find((f) => f.id === "R2")?.revision, "rev-1");
+});
+
+test("R9: open blocking severity is preserved regardless of changed evidence or support", () => {
+	const changeKey = "change-a";
+	let ledger = mergeReviewFindings([], {
+		status: "blocked",
+		findings: [finding("R2", { severity: "P1" })],
+	}, { changeKey, revision: "rev-1", now: 1 });
+	// Relabeling the existing finding as P3 cannot turn it into a non-blocking
+	// note, even when the later report adds changed evidence and supporting text.
+	const downgradeAttempts: Record<string, unknown>[] = [
+		{ severity: "P3", summary: "cosmetic nit" },
+		{ severity: "P3", evidence: "original evidence for R2" },
+		{ severity: "P3", evidence: "rewritten evidence claiming only cosmetic impact" },
+		{ severity: "P3", supportingEvidence: "re-checked: impact is cosmetic only" },
+		{ severity: "P3", verification: "manual review says docs-only" },
+		{ severity: "P3", resolutionEvidence: "new analysis reclassified this as P3" },
+		{ severity: "P3", reason: "downgraded to P3", disposition: "open" },
+	];
+	for (const [index, attempt] of downgradeAttempts.entries()) {
+		ledger = mergeReviewFindings(ledger, {
+			status: "ok",
+			findings: [finding("R2", attempt)],
+		}, { changeKey, revision: `rev-${index + 2}`, now: index + 2 });
+		assert.equal(ledger[0]?.severity, "P1", `attempt ${index + 1} must keep blocking severity`);
+		assert.equal(ledger[0]?.summary, "R2 is broken");
+		assert.equal(ledger[0]?.evidence, "original evidence for R2");
+		assert.equal(ledger[0]?.revision, "rev-1");
+		assert.equal(ledger[0]?.disposition, "open");
+		assert.equal(hasUnaccountedBlockingFindings(ledger, changeKey), true);
+	}
+	// Only an evidenced fix/disproof or explicit user acceptance removes blocking.
+	ledger = mergeReviewFindings(ledger, {
+		status: "ok",
+		findings: [finding("R2", {
+			severity: "P3",
+			disposition: "fixed",
+			supportingEvidence: "regression test passes at rev-10",
+			revision: "rev-10",
+		})],
+	}, { changeKey, revision: "rev-10", now: 10 });
+	assert.equal(ledger[0]?.disposition, "fixed");
+	assert.equal(ledger[0]?.severity, "P1");
+	assert.equal(hasUnaccountedBlockingFindings(ledger, changeKey), false);
+});
+
+test("R9: restored snapshots also preserve original blocking severity against downgrades", () => {
+	const key = "change-a";
+	const original = mergeReviewFindings([], {
+		status: "blocked",
+		findings: [finding("R2", { severity: "P1" })],
+	}, { changeKey: key, revision: "rev-1", now: 1 });
+	const downgraded = original.map((record) => ({
+		...record,
+		severity: "P3" as const,
+		supportingEvidence: "later report reclassified as cosmetic",
+		updatedAt: 2,
+	}));
+	const restored = restoreReviewFindings([
+		{ type: "custom", customType: REVIEW_FINDINGS_ENTRY_TYPE, data: serializeReviewFindings(key, original) },
+		{ type: "custom", customType: REVIEW_FINDINGS_ENTRY_TYPE, data: serializeReviewFindings(key, downgraded) },
+	], key);
+	assert.equal(restored[0]?.severity, "P1");
+	assert.equal(restored[0]?.disposition, "open");
+	assert.equal(hasUnaccountedBlockingFindings(restored, key), true);
+});
+
+test("R9: user finding acceptance requires explicit scoped syntax, not prose mentions", () => {
+	const changeKey = "change-a";
+	let ledger = mergeReviewFindings([], {
+		status: "blocked",
+		findings: [finding("R2"), finding("R3"), finding("R4")],
+	}, { changeKey, revision: "rev-1", now: 1 });
+	const assertAllOpen = () => {
+		assert.deepEqual(
+			ledger.filter((item) => item.disposition === "open").map((item) => item.id).sort(),
+			["R2", "R3", "R4"],
+		);
+		assert.equal(hasUnaccountedBlockingFindings(ledger, changeKey), true);
+		assert.equal(ledger.some((item) => item.acceptedBy === "user"), false);
+	};
+	for (const reason of [
+		"accept risk and settle",
+		"explicit user acceptance of R3 only",
+		"accept deferred risk for R2 and R4",
+		"R2 R3 R4",
+		"please --accept-findings R2 -- accept deferred risk",
+		"--accept-findings R2 accept risk",
+		"--accept-findings R2 --",
+		"--accept-findings -- accept risk",
+	]) {
+		ledger = acceptReviewFindingsByUser(ledger, changeKey, { reason, now: 2 });
+		assertAllOpen();
+	}
+	// The explicit directive defers only the exact listed ids; ids mentioned in
+	// the reason prose after -- are evidence, never additional acceptance.
+	ledger = acceptReviewFindingsByUser(ledger, changeKey, {
+		reason: "--accept-findings R3 -- accept R3 only; R2 and R4 remain open",
+		now: 3,
+	});
+	assert.equal(ledger.find((item) => item.id === "R3")?.disposition, "deferred");
+	assert.equal(ledger.find((item) => item.id === "R3")?.acceptedBy, "user");
+	assert.equal(ledger.find((item) => item.id === "R2")?.disposition, "open");
+	assert.equal(ledger.find((item) => item.id === "R4")?.disposition, "open");
+	assert.equal(hasUnaccountedBlockingFindings(ledger, changeKey), true);
+	// Explicit findingIds is the other trusted named-acceptance channel.
+	ledger = acceptReviewFindingsByUser(ledger, changeKey, {
+		reason: "explicit user acceptance of R2",
+		findingIds: ["R2"],
+		now: 4,
+	});
+	assert.equal(ledger.find((item) => item.id === "R2")?.disposition, "deferred");
+	assert.equal(ledger.find((item) => item.id === "R4")?.disposition, "open");
+	assert.equal(hasUnaccountedBlockingFindings(ledger, changeKey), true);
+});
+
+test("R9: acceptance syntax treats hostile ids as exact tokens, never prose or patterns", () => {
+	const changeKey = "change-a";
+	const ids = ["settle", "R2", "R20", "r2", "R2.*", "R2,R3", "R2--R3"];
+	let ledger = mergeReviewFindings([], {
+		status: "blocked",
+		findings: ids.map((id) => finding(id)),
+	}, { changeKey, revision: "rev-1", now: 1 });
+	const openIds = () => ledger.filter((item) => item.disposition === "open").map((item) => item.id).sort();
+	// Ordinary words, regex/glob patterns, prefix matches and prose id mentions
+	// inside an override reason must not accept anything.
+	for (const reason of [
+		"settle anyway",
+		"R2 R20 r2 R2.* R2,R3 R2--R3",
+		"leave R2 settle R2.* open and settle",
+		"accept findings for settle and R2 please",
+	]) {
+		ledger = acceptReviewFindingsByUser(ledger, changeKey, { reason, now: 2 });
+		assert.deepEqual(openIds(), [...ids].sort(), `prose reason ${JSON.stringify(reason)} accepted a finding`);
+		assert.equal(hasUnaccountedBlockingFindings(ledger, changeKey), true);
+	}
+	// Exact explicit tokens accept only the exact ids listed, case-sensitively.
+	ledger = acceptReviewFindingsByUser(ledger, changeKey, {
+		reason: "--accept-findings R2 settle -- accept R2 and ordinary word settle",
+		now: 3,
+	});
+	assert.deepEqual(
+		ledger.filter((item) => item.disposition === "deferred").map((item) => item.id).sort(),
+		["R2", "settle"],
+	);
+	assert.ok(openIds().includes("R20"));
+	assert.ok(openIds().includes("r2"));
+	assert.ok(openIds().includes("R2.*"));
+	// Regex/glob-looking and punctuation ids are matched literally, not as patterns.
+	ledger = acceptReviewFindingsByUser(ledger, changeKey, {
+		reason: "--accept-findings R2.* R2,R3 R2--R3 -- accept exact hostile ids",
+		now: 4,
+	});
+	assert.ok(!openIds().includes("R2.*"));
+	assert.ok(!openIds().includes("R2,R3"));
+	assert.ok(!openIds().includes("R2--R3"));
+	assert.deepEqual(openIds(), ["R20", "r2"]);
+	// Lowercase r2 does not match uppercase R2; listing r2 accepts only r2.
+	ledger = acceptReviewFindingsByUser(ledger, changeKey, {
+		reason: "--accept-findings r2 -- accept lowercase id only",
+		now: 5,
+	});
+	assert.deepEqual(openIds(), ["R20"]);
+	assert.equal(hasUnaccountedBlockingFindings(ledger, changeKey), true);
+});
+
+test("R9: unsupported fix/deferred dispositions remain blocking and unrelated changes are isolated", () => {
+	const changeKey = "change-a";
+	let ledger = mergeReviewFindings([], {
+		status: "blocked",
+		findings: [finding("R2"), finding("R3")],
+	}, { changeKey, revision: "rev-1", now: 1 });
+	ledger = mergeReviewFindings(ledger, {
+		status: "ok",
+		findings: [
+			finding("R2", { disposition: "fixed" }),
+			finding("R3", { disposition: "deferred", supportingEvidence: "model chose to defer" }),
+		],
+	}, { changeKey, revision: "rev-2", now: 2 });
+	assert.equal(hasUnaccountedBlockingFindings(ledger, changeKey), true);
+	assert.equal(hasUnaccountedBlockingFindings(ledger, "change-b"), false);
+});
+
+test("R9: persistence restores ledger across restart and distinguishes legacy records", () => {
+	const key = "change-a";
+	const ledger = mergeReviewFindings([], {
+		status: "blocked",
+		findings: [finding("R2")],
+	}, { changeKey: key, revision: "rev-1", now: 1 });
+	const persisted = { type: "custom", customType: REVIEW_FINDINGS_ENTRY_TYPE, data: serializeReviewFindings(key, ledger) };
+	const restored = restoreReviewFindings([persisted], key);
+	assert.equal(restored.length, 1);
+	assert.equal(restored[0]?.id, "R2");
+	assert.equal(hasUnaccountedBlockingFindings(restored, key), true);
+	// Legacy ok record with no evidence is not promoted to verified clean.
+	const legacy = restoreReviewFindings([{
+		type: "custom",
+		customType: "subagent-review-result",
+		data: { id: "old-run", reportStatus: "ok", summary: "looked fine" },
+	}], key);
+	assert.equal(legacy.length, 1);
+	assert.equal(legacy[0]?.legacy, true);
+	assert.equal(hasUnaccountedBlockingFindings(legacy, key), true);
+});
+
+test("R9: orchestrator settlement stays blocked until findings are accounted for", () => {
+	const state = createDelegationState();
+	const config = { ...DEFAULT_DELEGATION_CONFIG, mode: "enforce" as const };
+	const cwd = "/tmp/review-continuity-change";
+	state.reviewChangeKey = reviewChangeKey(cwd);
+	state.mutatedFilesThisTurn = true;
+	state.reviewRequired = true;
+	state.reviewVerified = false;
+	state.dirtyReviewFiles.add("src/a.ts");
+
+	const base = { runId: "r1", status: "completed" as const, role: "reviewer", cwd, startedAt: 1, finishedAt: 2 };
+	recordChildSettled(state, config, {
+		...base,
+		report: { status: "blocked", summary: "findings", findings: [finding("R2"), finding("R3"), finding("R4")] },
+	});
+	assert.ok(evaluateCompletionGate(state, config).pending.includes("code-review"));
+	// New head: second review passes but omits the earlier findings.
+	recordChildSettled(state, config, {
+		...base,
+		runId: "r2",
+		startedAt: 3,
+		finishedAt: 4,
+		report: { status: "ok", summary: "Looks good", findings: [] },
+	}, null, cwd);
+	assert.ok(evaluateCompletionGate(state, config).pending.includes("code-review"));
+	// Explanations close the loop without an extra review.
+	recordChildSettled(state, config, {
+		...base,
+		runId: "r3",
+		startedAt: 5,
+		finishedAt: 6,
+		report: {
+			status: "ok",
+			summary: "Verified on new head",
+			findings: [
+				finding("R2", { disposition: "fixed", supportingEvidence: "unit tests passed", revision: "head-2" }),
+				finding("R3", { disposition: "fixed", supportingEvidence: "regression test passed", revision: "head-2" }),
+				finding("R4", { disposition: "fixed", supportingEvidence: "integration test passed", revision: "head-2" }),
+			],
+		},
+	}, null, cwd);
+	assert.equal(evaluateCompletionGate(state, config).pending.includes("code-review"), false);
+	clearDirtyState(state);
+	assert.equal(hasUnaccountedBlockingFindings(state.reviewFindings, state.reviewChangeKey), false);
+});
+
+
+test("R9: duplicate delivery is idempotent, invalid fix evidence stays open, and new review-result records are not legacy", () => {
+	const key = "change-a";
+	const blocked = {
+		status: "blocked",
+		findings: [finding("R2")],
+	};
+	let ledger = mergeReviewFindings([], blocked, { changeKey: key, revision: "rev-1", now: 1, runId: "r1" });
+	ledger = mergeReviewFindings(ledger, blocked, { changeKey: key, revision: "rev-1", now: 2, runId: "r1" });
+	assert.equal(ledger.length, 1);
+	ledger = mergeReviewFindings(ledger, {
+		status: "ok",
+		findings: [finding("R2", { disposition: "fixed", supportingEvidence: "tests pass", revision: "rev-2" })],
+	}, { changeKey: key, revision: "rev-2", now: 3, runId: "r2" });
+	assert.equal(ledger[0]?.disposition, "fixed");
+	// Replaying the old blocked revision cannot reopen the fixed finding.
+	ledger = mergeReviewFindings(ledger, blocked, { changeKey: key, revision: "rev-1", now: 4, runId: "r1" });
+	assert.equal(ledger[0]?.disposition, "fixed");
+	// A later review that omits supporting evidence cannot mark it fixed/disproved/deferred.
+	ledger = mergeReviewFindings(ledger, {
+		status: "ok",
+		findings: [finding("R2", { disposition: "fixed", supportingEvidence: "", revision: "rev-3" })],
+	}, { changeKey: key, revision: "rev-3", now: 5, runId: "r3" });
+	assert.equal(ledger[0]?.disposition, "open");
+	assert.equal(ledger[0]?.evidence, "original evidence for R2");
+	// Persisted fixed evidence without support is invalidated on restore.
+	const fixedLedger = mergeReviewFindings([], {
+		status: "ok",
+		findings: [finding("R2", { disposition: "fixed", supportingEvidence: "tests pass", revision: "rev-2" })],
+	}, { changeKey: key, revision: "rev-2", now: 1 }).map((record) => {
+		const { supportingEvidence: _dropped, ...withoutEvidence } = record;
+		return { ...withoutEvidence, disposition: "fixed" as const };
+	});
+	const restored = restoreReviewFindings([{
+		type: "custom",
+		customType: REVIEW_FINDINGS_ENTRY_TYPE,
+		data: serializeReviewFindings(key, fixedLedger),
+	}], key);
+	assert.equal(restored[0]?.disposition, "open");
+	// New review-result entries with findings evidence are not legacy records.
+	const cleanNew = restoreReviewFindings([{
+		type: "custom",
+		customType: "subagent-review-result",
+		data: { id: "r-new", reportStatus: "ok", summary: "clean", findings: [], changeKey: key, revision: "rev-2" },
+	}], key);
+	assert.deepEqual(cleanNew, []);
+	const older = restoreReviewFindings([{
+		type: "custom",
+		customType: "subagent-review-result",
+		data: { id: "r-old", reportStatus: "ok", summary: "looked fine" },
+	}], key);
+	assert.equal(older[0]?.legacy, true);
+});
+
+test("R9: a review of an unrelated change is recorded but does not block the active change", () => {
+	const state = createDelegationState();
+	const config = { ...DEFAULT_DELEGATION_CONFIG, mode: "enforce" as const };
+	const cwdA = "/tmp/review-change-a";
+	const cwdB = "/tmp/review-change-b";
+	const keyA = reviewChangeKey(cwdA);
+	state.reviewChangeKey = keyA;
+	state.mutatedFilesThisTurn = true;
+	state.reviewRequired = true;
+	state.reviewVerified = true;
+	state.dirtyReviewFiles.add("src/a.ts");
+	recordChildSettled(state, config, {
+		runId: "r-b",
+		status: "completed",
+		role: "reviewer",
+		cwd: cwdB,
+		startedAt: 1,
+		finishedAt: 2,
+		report: { status: "blocked", findings: [finding("R2")] },
+	}, null, cwdA);
+	assert.equal(hasUnaccountedBlockingFindings(state.reviewFindings, keyA), false);
+	assert.equal(hasUnaccountedBlockingFindings(state.reviewFindings, reviewChangeKey(cwdB)), true);
+	const gate = evaluateCompletionGate(state, config);
+	assert.equal(gate.pending.includes("code-review"), false);
+});
+
+
+test("R9: a mixed blocked report keeps textual unresolved blockers beside structured findings", () => {
+	const changeKey = "change-mixed";
+	const ledger = mergeReviewFindings([], {
+		status: "blocked",
+		findings: [
+			finding("R2", { disposition: "fixed", supportingEvidence: "verified by tests", revision: "rev-2" }),
+		],
+		unresolved: ["New textual blocker still present"],
+	}, { changeKey, revision: "rev-2", now: 1 });
+	assert.equal(ledger.find((item) => item.id === "R2")?.disposition, "fixed");
+	assert.ok(
+		ledger.some((item) => item.disposition === "open" && /New textual blocker still present/.test(item.summary)),
+		"a new textual blocker must not be dropped because the report also contains structured findings",
+	);
+	assert.equal(hasUnaccountedBlockingFindings(ledger, changeKey), true);
+});
+
+test("R9: empty or older snapshots cannot erase findings when restoring from the branch", () => {
+	const key = "change-restore";
+	const full = mergeReviewFindings([], {
+		status: "blocked",
+		findings: [finding("R2")],
+	}, { changeKey: key, revision: "rev-1", now: 1 });
+	const fixed = mergeReviewFindings(full, {
+		status: "ok",
+		findings: [finding("R2", { disposition: "fixed", supportingEvidence: "tests pass", revision: "rev-2" })],
+	}, { changeKey: key, revision: "rev-2", now: 2 });
+	const entry = (findings: typeof full) => ({
+		type: "custom",
+		customType: REVIEW_FINDINGS_ENTRY_TYPE,
+		data: serializeReviewFindings(key, findings),
+	});
+	// A later snapshot that omits every finding (for example an empty write from
+	// a session that did not track the dirty diff) must not erase history.
+	const withEmpty = restoreReviewFindings([entry(full), entry([])], key);
+	assert.equal(withEmpty.length, 1);
+	assert.equal(withEmpty[0]?.id, "R2");
+	assert.equal(withEmpty[0]?.disposition, "open");
+	// A later update advances disposition while preserving original evidence/revision.
+	const restored = restoreReviewFindings([entry(full), entry([]), entry(fixed)], key);
+	assert.equal(restored.length, 1);
+	assert.equal(restored[0]?.disposition, "fixed");
+	assert.equal(restored[0]?.evidence, "original evidence for R2");
+	assert.equal(restored[0]?.revision, "rev-1");
+});
+
+test("R9: a blocked review of a pre-existing diff is recorded without session dirty tracking", () => {
+	const state = createDelegationState();
+	const config = { ...DEFAULT_DELEGATION_CONFIG, mode: "enforce" as const };
+	const cwd = "/tmp/review-preexisting-change";
+	state.reviewChangeKey = reviewChangeKey(cwd);
+	assert.equal(state.dirtyReviewFiles.size, 0);
+	recordChildSettled(state, config, {
+		runId: "rev-preexisting",
+		status: "completed",
+		role: "reviewer",
+		cwd,
+		startedAt: 100,
+		finishedAt: 110,
+		report: {
+			status: "blocked",
+			summary: "Pre-existing bug",
+			findings: [finding("R2")],
+		},
+	}, null, cwd);
+	assert.equal(
+		state.reviewFindings.some((item) => item.id === "R2" && item.changeKey === state.reviewChangeKey),
+		true,
+		"review findings must be recorded for the change even when this session did not edit the diff",
+	);
+	assert.ok(evaluateCompletionGate(state, config).pending.includes("code-review"));
+});
+
+test("R9: missing report revision falls back to the change revision or run id, never a timestamp", () => {
+	const state = createDelegationState();
+	const config = { ...DEFAULT_DELEGATION_CONFIG, mode: "enforce" as const };
+	const cwd = "/tmp/review-revision-fallback";
+	state.reviewChangeKey = reviewChangeKey(cwd);
+	recordChildSettled(state, config, {
+		runId: "rev-run-1",
+		status: "completed",
+		role: "reviewer",
+		cwd,
+		startedAt: 123456789,
+		finishedAt: 123456799,
+		report: { status: "blocked", summary: "Bug", unresolved: ["Null check"] },
+	}, null, cwd);
+	const record = state.reviewFindings[0];
+	assert.ok(record);
+	assert.notEqual(record.revision, "123456789");
+	assert.equal(record.revision, "rev-run-1");
+});
+
+test("R9: branch changes refresh the active change key and reviews stay pinned to dispatch identity", async () => {
+	const repo = await mkdtemp(path.join(tmpdir(), "review-continuity-git-"));
+	try {
+		const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+		git("init");
+		git("config", "user.email", "test@example.com");
+		git("config", "user.name", "Test");
+		await writeFile(path.join(repo, "a.ts"), "export const a = 1;\n");
+		git("add", "a.ts");
+		git("commit", "-m", "init");
+		git("checkout", "-b", "branch-a");
+		const keyA = reviewChangeKey(repo);
+		const config = { ...DEFAULT_DELEGATION_CONFIG, mode: "enforce" as const };
+		const state = createDelegationState();
+		state.reviewChangeKey = keyA;
+		// Dispatch a reviewer while on branch-a.
+		recordRunStarted(state, {
+			runId: "rev-on-branch-a",
+			status: "running",
+			role: "reviewer",
+			cwd: repo,
+			at: 1,
+		});
+		// The user switches branches before the reviewer settles.
+		git("checkout", "-b", "branch-b");
+		const keyB = reviewChangeKey(repo);
+		assert.notEqual(keyA, keyB);
+		recordChildSettled(state, config, {
+			runId: "rev-on-branch-a",
+			status: "completed",
+			role: "reviewer",
+			cwd: repo,
+			startedAt: 2,
+			finishedAt: 3,
+			report: { status: "blocked", summary: "Branch A bug", findings: [finding("R2")] },
+		}, null, repo);
+		assert.equal(hasUnaccountedBlockingFindings(state.reviewFindings, keyA), true);
+		assert.equal(state.reviewChangeKey, keyB, "active change identity must refresh on branch switch");
+		assert.equal(hasUnaccountedBlockingFindings(state.reviewFindings, keyB), false);
+		assert.equal(state.reviewFindingsBlocking, false, "old branch findings must not block the new branch");
+		assert.equal(evaluateCompletionGate(state, config).pending.includes("code-review"), false);
+	} finally {
+		await rm(repo, { recursive: true, force: true });
+	}
+});
+
+test("R9: the child report prompt requests structured findings and revision", () => {
+	const prompt = buildChildTaskPrompt("Please review the change.");
+	assert.match(prompt, /findings/);
+	assert.match(prompt, /supportingEvidence/);
+	assert.match(prompt, /revision/);
+});
+
+test("R9 security: restored legacy and versioned findings redact secrets and bound text in gate, prompt and snapshot", () => {
+	const key = "change-secrets";
+	const secret = "SYNTHETIC_REVIEW_LEDGER_SECRET_7c1a";
+	const huge = "X".repeat(120_000);
+	const legacyEntries = [
+		{
+			type: "custom",
+			customType: "subagent-review-result",
+			data: {
+				id: `legacy-id password=${secret}`,
+				reportStatus: "blocked",
+				summary: `legacy summary password=${secret} ${huge}`,
+				revision: `legacy-rev password=${secret} ${huge}`,
+			},
+		},
+		{
+			type: "custom",
+			customType: "subagent-review-result",
+			data: {
+				id: "legacy-ok password=" + secret,
+				reportStatus: "ok",
+				summary: `legacy ok summary password=${secret}`,
+				revision: `rev-ok password=${secret}`,
+			},
+		},
+		{
+			type: "custom",
+			customType: REVIEW_FINDINGS_ENTRY_TYPE,
+			data: {
+				version: 1,
+				changeKey: key,
+				findings: [
+					{
+						id: "R2",
+						changeKey: key,
+						severity: "P1",
+						summary: `versioned summary password=${secret} ${huge}`,
+						evidence: `src/app.ts api_key="${secret}" ${huge}`,
+						revision: `rev-2 password=${secret} ${huge}`,
+						disposition: "open",
+						supportingEvidence: `support password=${secret}`,
+						firstSeenAt: 1,
+						updatedAt: 2,
+					},
+				],
+			},
+		},
+	];
+	const baselineLegacy = restoreReviewFindings([legacyEntries[0]!], key);
+	const baselineVersioned = restoreReviewFindings([legacyEntries[2]!], key);
+	const legacyFinding = baselineLegacy.find((f) => f.legacy);
+	assert.ok(legacyFinding, "legacy record restores");
+	assert.equal(legacyFinding.legacy, true);
+	assert.equal(legacyFinding.disposition, "open");
+	assert.equal(hasUnaccountedBlockingFindings(baselineLegacy, key), true);
+	const versioned = baselineVersioned.find((f) => f.id === "R2");
+	assert.ok(versioned, "versioned finding keeps its stable id");
+	assert.equal(versioned.severity, "P1");
+	assert.equal(versioned.disposition, "open");
+
+	const restored = restoreReviewFindings(legacyEntries, key);
+	assert.equal(restored.some((f) => f.id === "R2"), true);
+	assert.equal(hasUnaccountedBlockingFindings(restored, key), true);
+	const serialized = JSON.stringify(serializeReviewFindings(key, restored));
+	assert.equal(serialized.includes(secret), false, "reserialized snapshot must not leak secrets");
+	assert.ok(serialized.length < 20_000, `snapshot must stay bounded (got ${serialized.length})`);
+	for (const item of restored) {
+		assert.ok(item.summary.length <= 4000, "restored summary is bounded");
+		assert.ok(item.evidence.length <= 8000, "restored evidence is bounded");
+		assert.ok(item.revision.length <= 1000, "restored revision is bounded");
+		assert.equal(JSON.stringify(item).includes(secret), false, "restored record must not carry a secret");
+	}
+	// Raw snapshot input directly serialized is sanitized too.
+	const rawSnapshot = serializeReviewFindings(key, [{
+		id: "R9",
+		changeKey: key,
+		severity: "P1",
+		summary: `raw snapshot password=${secret} ${huge}`,
+		evidence: `raw evidence password=${secret}`,
+		revision: `raw rev password=${secret}`,
+		disposition: "open",
+		firstSeenAt: 1,
+		updatedAt: 2,
+	}]);
+	assert.equal(JSON.stringify(rawSnapshot).includes(secret), false);
+
+	// Continuity prompt built from restored findings: no secret, bounded, still names id.
+	const allOpenPrompt = formatReviewContinuityPrompt(restored.filter((f) => f.disposition === "open"), { maxChars: 1200 });
+	assert.equal(allOpenPrompt.includes(secret), false, "continuity prompt must not leak secrets");
+	assert.ok(allOpenPrompt.length <= 1200, "continuity prompt respects its bound");
+	const prompt = formatReviewContinuityPrompt([versioned], { maxChars: 2500 });
+	assert.equal(prompt.includes(secret), false, "continuity prompt must not leak secrets");
+	assert.ok(prompt.length <= 2500, "continuity prompt respects its bound");
+	assert.match(prompt, /R2/);
+	// Direct formatter calls also sanitize hostile objects.
+	const directPrompt = formatReviewContinuityPrompt([{
+		id: "R2",
+		severity: "P1",
+		summary: `direct summary password=${secret}`,
+		evidence: `direct evidence api_key="${secret}"`,
+		revision: `direct rev password=${secret}`,
+	}]);
+	assert.equal(directPrompt.includes(secret), false);
+
+	// Real settlement gate uses the restored, sanitized ledger.
+	const state = createDelegationState();
+	const config = { ...DEFAULT_DELEGATION_CONFIG, mode: "enforce" as const };
+	state.reviewChangeKey = key;
+	state.mutatedFilesThisTurn = true;
+	state.reviewRequired = true;
+	state.reviewVerified = false;
+	state.reviewFindings = restored;
+	const gate = evaluateCompletionGate(state, config);
+	assert.equal(gate.pending.includes("code-review"), true);
+	assert.equal(gate.reason.includes(secret), false, "gate message must not leak secrets");
+	assert.ok(gate.reason.length < 4000, "gate message stays bounded");
+	assert.match(gate.reason, /legacy/);
+	assert.equal(hasUnaccountedBlockingFindings(restored, key), true);
+	const versionedState = createDelegationState();
+	versionedState.reviewChangeKey = key;
+	versionedState.mutatedFilesThisTurn = true;
+	versionedState.reviewRequired = true;
+	versionedState.reviewVerified = false;
+	versionedState.reviewFindings = baselineVersioned;
+	const versionedGate = evaluateCompletionGate(versionedState, config);
+	assert.equal(versionedGate.reason.includes(secret), false);
+	assert.match(versionedGate.reason, /R2/);
+});
+
+test("R9 security: a blocking report fallback summary is redacted before gate notices", () => {
+	const secret = "SYNTHETIC_REVIEW_SUMMARY_SECRET_4b2e";
+	const state = createDelegationState();
+	const config = { ...DEFAULT_DELEGATION_CONFIG, mode: "enforce" as const };
+	state.reviewRequired = true;
+	state.reviewChangeKey = "change-secret-summary";
+	recordChildSettled(state, config, {
+		runId: "rev-secret",
+		status: "completed",
+		role: "reviewer",
+		cwd: "/tmp/review-secret-change",
+		startedAt: 1,
+		finishedAt: 2,
+		report: {
+			status: "blocked",
+			summary: `blocked summary password=${secret}`,
+			unresolved: [`unresolved api_key="${secret}"`],
+		},
+	}, null, "/tmp/review-secret-change");
+	const serialized = JSON.stringify(state);
+	assert.equal(serialized.includes(secret), false, "state summary must not retain secrets");
+	const gate = evaluateCompletionGate(state, config);
+	assert.equal(gate.reason.includes(secret), false, "gate reason must not leak secrets");
+});
