@@ -115,6 +115,10 @@ Establish characterization and the shrinking architectural baseline first. Extra
 
 No new user features, authorization policy changes, storage migrations, RPC redesign, replacement orchestration framework, unrelated bug fixes or repository-wide test overhaul. Do not trade behavior compatibility for a file-size target.
 
+## Implementation checkpoint (2026-12-27)
+
+SUB-01 through SUB-08 are implemented and recorded in their tickets. SUB-09 is the next runnable ticket; SUB-10 through SUB-17 remain pending. The working history also contains security-review follow-ups for recorded-scope recovery, actor-aware role ceilings, historical finding redaction and identity, deep decision immutability, and scoped takeover delivery. Targeted suites pass; integrated `final_gate` has repeatedly hit its 240-second `pi-subagent-tests` timeout on the shared host, with cancelled rather than failing tests. Re-run the gate under the host-load rule before treating the branch as fully verified. A new session should read the ticket dependency graph, preserve concurrent peer edits, and resume at SUB-09 only after confirming the full delta review remains clean.
+
 ## Assumptions and open risks
 
 - Exact file layout and checker implementation are not prescribed. Existing test discovery is assumed to remain available; use discoverable entry files if domain grouping would otherwise hide tests.
