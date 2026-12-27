@@ -6760,7 +6760,74 @@ test("Ticket 01 (RB-2 / RB-3): runtime enforces per-cwd review-in-flight across 
 	});
 });
 
+test("R9 runtime: settling an A reviewer after a switch restores persisted branch B blockers without restart", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "ignore" });
+		git("init");
+		git("config", "user.email", "test@example.com");
+		git("config", "user.name", "Test");
+		await writeFile(path.join(cwd, "app.ts"), "export const value = 1;\n");
+		git("add", "app.ts");
+		git("commit", "-m", "init");
+		git("checkout", "-b", "branch-a");
+		const keyA = reviewChangeKey(cwd);
+		git("checkout", "-b", "branch-b");
+		const keyB = reviewChangeKey(cwd);
+		assert.notEqual(keyA, keyB);
+		git("checkout", "branch-a");
 
+		const branch: Record<string, unknown>[] = [{
+			type: "custom",
+			id: "branch-b-ledger",
+			customType: REVIEW_FINDINGS_ENTRY_TYPE,
+			data: {
+				version: 1,
+				changeKey: keyB,
+				findings: [{
+					id: "B-P1",
+					changeKey: keyB,
+					severity: "P1",
+					summary: "Branch B persisted blocker",
+					evidence: "app.ts:1",
+					revision: "rev-b",
+					disposition: "open",
+					firstSeenAt: 1,
+					updatedAt: 1,
+				}],
+			},
+		}];
+		// Session initializes on branch A, restoring only A's ledger.
+		const host = await startRuntimeHost(cwd, {
+			branch,
+			activeTools: ["read", "edit", "write", "bash", "subagent"],
+		});
+		await startPrompt(host, "Implement and review src/app.ts");
 
+		const now = Date.now();
+		// Dispatch a reviewer while on branch A so its change identity is pinned to A.
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runStarted, {
+			runId: "rev-on-branch-a",
+			status: "running",
+			role: "reviewer",
+			cwd,
+			at: now,
+		});
+		// The worktree switches to branch B before the reviewer settles.
+		git("checkout", "branch-b");
+		assert.equal(reviewChangeKey(cwd), keyB);
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, {
+			runId: "rev-on-branch-a",
+			role: "reviewer",
+			status: "completed",
+			cwd,
+			startedAt: now,
+			finishedAt: now + 10,
+			report: { status: "ok", summary: "Branch A review is clean", revision: "rev-a" },
+		});
 
+		const blocked = await fireBoundary(host);
+		assert.equal(blocked.continue, true, "persisted branch B blocker must block without a restart");
+		assert.match(JSON.stringify(blocked.entries), /B-P1/);
+	});
+});
 

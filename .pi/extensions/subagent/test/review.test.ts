@@ -17,6 +17,7 @@
 // pi actually loads the extension.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -635,6 +636,84 @@ test("subagent extension handles ORCHESTRATION_EVENTS.subagentDispatch and emits
 		);
 		assert.equal((settled?.data as { role?: string; status?: string }).role, "reviewer");
 		assert.equal((settled?.data as { role?: string; status?: string }).status, "completed");
+	});
+});
+
+test("review-command notification pins findings to the dispatch branch across a branch switch", async () => {
+	const { hasUnaccountedBlockingFindings, restoreReviewFindings, reviewChangeKey } = await import("../../orchestrator/review-findings.ts");
+	const { REPORT_FENCE } = await import("../report.ts");
+	await withTempDir(async (cwd) => {
+		const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "ignore" });
+		git("init");
+		git("config", "user.email", "test@example.com");
+		git("config", "user.name", "Test");
+		await writeFile(path.join(cwd, "a.ts"), "export const a = 1;\n");
+		git("add", "a.ts");
+		git("commit", "-m", "init");
+		git("checkout", "-b", "branch-a");
+		const keyA = reviewChangeKey(cwd);
+
+		await withHarness({ cwd }, async (h) => {
+			const appended: Array<{ customType: string; data: unknown }> = [];
+			(h.pi as Record<string, unknown>).appendEntry = (customType: string, data: unknown) => {
+				appended.push({ customType, data });
+			};
+			let dispatchedRunId: string | undefined;
+			h.pi.events.emit(ORCHESTRATION_EVENTS.subagentDispatch, {
+				task: "Review the branch-a change",
+				cwd,
+				role: "reviewer",
+				source: "review-command",
+				onDispatched: (res: { ok: boolean; runId?: string }) => {
+					if (res.ok) dispatchedRunId = res.runId;
+				},
+			});
+			await waitFor(() => dispatchedRunId !== undefined);
+			const run = (await h.readRuns()).find((candidate) => candidate.id === dispatchedRunId);
+			assert.ok(run, "review-command dispatch persisted a run");
+
+			// The user switches branches while the review is in flight.
+			git("checkout", "-b", "branch-b");
+			const keyB = reviewChangeKey(cwd);
+			assert.notEqual(keyA, keyB);
+
+			const output = `Review complete.\n\n\`\`\`${REPORT_FENCE}\n${JSON.stringify({
+				version: 1,
+				status: "blocked",
+				summary: "Branch A blocker",
+				revision: "rev-a",
+				findings: [{
+					id: "A-P1",
+					severity: "P1",
+					summary: "Branch A blocker",
+					evidence: "a.ts:1",
+					revision: "rev-a",
+					disposition: "open",
+				}],
+			})}\n\`\`\`\n`;
+			await h.completeRun(run, { output });
+			await waitForRunStatus(h, "completed");
+			await waitFor(() => appended.length > 0);
+
+			const reviewEntry = appended.find((entry) => entry.customType === "subagent-review-result");
+			assert.ok(reviewEntry, "review-command appended its session entry");
+			const entryData = reviewEntry.data as { changeKey?: string };
+			assert.equal(entryData.changeKey, keyA, "review result must stay pinned to the dispatch branch");
+			assert.notEqual(entryData.changeKey, keyB);
+
+			const restoredA = restoreReviewFindings(
+				[{ type: "custom", customType: "subagent-review-result", data: entryData }],
+				keyA,
+			);
+			assert.equal(restoredA.length, 1, "dispatch branch restores its review finding");
+			assert.equal(restoredA[0]?.id, "A-P1");
+			assert.equal(hasUnaccountedBlockingFindings(restoredA, keyA), true);
+			const restoredB = restoreReviewFindings(
+				[{ type: "custom", customType: "subagent-review-result", data: entryData }],
+				keyB,
+			);
+			assert.equal(restoredB.length, 0, "settlement branch must not restore another branch's finding");
+		});
 	});
 });
 

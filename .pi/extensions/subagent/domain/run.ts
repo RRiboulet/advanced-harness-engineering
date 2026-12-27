@@ -139,6 +139,8 @@ export interface RunRecord {
 	maxTurns?: number;
 	/** Optional origin tag (e.g. `"review-command"` for `/review` dispatches). */
 	source?: string;
+	/** Change identity captured at dispatch so review findings persist against the launched branch. */
+	reviewChangeKey?: string;
 	/** Structured summary of child file edits and passing commands, when reported. */
 	activitySummary?: ChildActivitySummary;
 	/** Set on session_shutdown when an active RPC child was killed without killOnShutdown. */

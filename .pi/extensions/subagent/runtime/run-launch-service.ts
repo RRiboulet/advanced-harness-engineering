@@ -10,6 +10,7 @@ import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import {
+	reviewChangeKey,
 	type ExecutionModeInfo,
 	type SkillRegistry,
 } from "../../orchestrator/events.ts";
@@ -102,8 +103,10 @@ export function createRunLaunchService(options: RunLaunchServiceOptions): RunLau
 		if (!params.task?.trim()) {
 			throw new Error("Subagent task must not be empty. Pass `task` for one run or `tasks` for a fan-out.");
 		}
-		await options.ensureSessionPaths(ctx);
 		const cwd = path.resolve(ctx.cwd, params.cwd?.trim() || ".");
+		const pinnedReviewChangeKey =
+			params.source?.trim() === "review-command" && cwd ? reviewChangeKey(cwd) : "";
+		await options.ensureSessionPaths(ctx);
 		await validateCwd(cwd);
 
 		const selectedModel = resolveModel(ctx, params.provider, params.model);
@@ -173,6 +176,7 @@ export function createRunLaunchService(options: RunLaunchServiceOptions): RunLau
 				retryLimit,
 			},
 			...(params.source?.trim() ? { source: params.source.trim() } : {}),
+			...(pinnedReviewChangeKey ? { reviewChangeKey: pinnedReviewChangeKey } : {}),
 		};
 		updateAttachCommand(run);
 

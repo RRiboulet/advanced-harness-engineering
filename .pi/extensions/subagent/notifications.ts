@@ -154,7 +154,11 @@ export function createNotificationOwner(options: NotificationOwnerOptions): Noti
 						: {}),
 					...(typeof run.report?.revision === "string" ? { revision: run.report.revision } : {}),
 					...(run.report?.unresolved ? { unresolved: run.report.unresolved } : {}),
-					...(run.cwd ? { changeKey: reviewChangeKey(run.cwd) } : {}),
+					...(run.reviewChangeKey
+						? { changeKey: run.reviewChangeKey }
+						: run.cwd
+							? { changeKey: reviewChangeKey(run.cwd) }
+							: {}),
 					content: text,
 				});
 			} catch (error) {

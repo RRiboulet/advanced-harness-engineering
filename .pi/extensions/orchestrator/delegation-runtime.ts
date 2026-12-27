@@ -575,6 +575,7 @@ export function registerDelegationRuntime(
 let pendingInputSource: "user" | "extension" | undefined;
 	const sessionRoleEnabledOverrides = new Map<string, boolean>();
 	let lastCwd: string | undefined;
+	let lastSessionContext: ExtensionContext | undefined;
 	let settleGateRegistered = false;
 	let latestSnapshotRuns: RunsSnapshotPayload["runs"] = [];
 	let latestSnapshotKnownRuns: NonNullable<RunsSnapshotPayload["knownRuns"]> = [];
@@ -618,34 +619,40 @@ let pendingInputSource: "user" | "extension" | undefined;
 		const cwd = cwdOverride ?? ctx?.cwd ?? lastCwd;
 		const key = cwd ? reviewChangeKey(cwd) : "";
 		if (!key) return state.reviewChangeKey;
-		if (key === state.reviewChangeKey) return key;
-		state.reviewChangeKey = key;
+		const keyChanged = key !== state.reviewChangeKey;
+		if (keyChanged) state.reviewChangeKey = key;
+		let restoredCount = 0;
 		try {
 			const branch = ctx?.sessionManager?.getBranch?.() ?? [];
 			const restored = restoreReviewFindings(branch, key);
-			const merged = new Map<string, ReviewFindingRecord>();
-			for (const finding of state.reviewFindings) {
-				if (finding.changeKey === key) merged.set(finding.id, finding);
+			restoredCount = restored.length;
+			if (keyChanged || restored.length > 0) {
+				const merged = new Map<string, ReviewFindingRecord>();
+				for (const finding of state.reviewFindings) {
+					if (finding.changeKey === key) merged.set(finding.id, finding);
+				}
+				for (const finding of restored) {
+					const existing = merged.get(finding.id);
+					if (!existing || finding.updatedAt >= existing.updatedAt) merged.set(finding.id, finding);
+				}
+				state.reviewFindings = [
+					...state.reviewFindings.filter((finding) => finding.changeKey !== key),
+					...merged.values(),
+				];
 			}
-			for (const finding of restored) {
-				const existing = merged.get(finding.id);
-				if (!existing || finding.updatedAt >= existing.updatedAt) merged.set(finding.id, finding);
-			}
-			state.reviewFindings = [
-				...state.reviewFindings.filter((finding) => finding.changeKey !== key),
-				...merged.values(),
-			];
 		} catch {
 			// Keep the in-memory ledger when the session branch is unavailable.
 		}
-		const summary = summarizeOpenFindings(state.reviewFindings, key);
-		if (summary) {
-			state.reviewFindingsBlocking = true;
-			state.reviewVerified = false;
-			state.lastReviewFindingsSummary = summary;
-		} else {
-			state.reviewFindingsBlocking = false;
-			state.lastReviewFindingsSummary = undefined;
+		if (keyChanged || restoredCount > 0) {
+			const summary = summarizeOpenFindings(state.reviewFindings, key);
+			if (summary) {
+				state.reviewFindingsBlocking = true;
+				state.reviewVerified = false;
+				state.lastReviewFindingsSummary = summary;
+			} else if (keyChanged) {
+				state.reviewFindingsBlocking = false;
+				state.lastReviewFindingsSummary = undefined;
+			}
 		}
 		return key;
 	};
@@ -942,11 +949,13 @@ let pendingInputSource: "user" | "extension" | undefined;
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
+		lastSessionContext = ctx;
 		registerRecordReviewTool();
 		resetSessionState(ctx);
 	});
 
 	pi.on("session_tree", async (_event, ctx) => {
+		lastSessionContext = ctx;
 		registerRecordReviewTool();
 		resetSessionState(ctx);
 	});
@@ -957,6 +966,7 @@ let pendingInputSource: "user" | "extension" | undefined;
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
+		lastSessionContext = ctx;
 		registerRecordReviewTool();
 		reloadBaseConfig(ctx);
 		const config = effectiveConfig(ctx);
@@ -1070,6 +1080,7 @@ let pendingInputSource: "user" | "extension" | undefined;
 	});
 
 	pi.on("agent_settled", async (_event, ctx) => {
+		lastSessionContext = ctx;
 		if (state.directBypass) {
 			state.directBypass = false;
 			syncParentWriteTool(ctx);
@@ -1077,6 +1088,7 @@ let pendingInputSource: "user" | "extension" | undefined;
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
+		lastSessionContext = ctx;
 		if (options.isPolicyBlocked?.(event)) return;
 		const toolName = typeof event.toolName === "string" ? event.toolName : "";
 		if (!toolName) return;
@@ -1496,6 +1508,7 @@ let pendingInputSource: "user" | "extension" | undefined;
 	};
 
 	pi.on("tool_result", async (event, ctx) => {
+		lastSessionContext = ctx;
 		if (event.isError === true) {
 			if (event.toolName === "subagent") {
 				clearPendingReviewDispatch(event.toolCallId);
@@ -1570,6 +1583,7 @@ let pendingInputSource: "user" | "extension" | undefined;
 		if (settleGateRegistered) return;
 		settleGateRegistered = true;
 		pi.on("agent_before_settle", async (event, ctx) => {
+			lastSessionContext = ctx;
 			if (event.outcome !== undefined && event.outcome !== "completed") return;
 			const config = effectiveConfig(ctx);
 			if (config.mode === "off") return;
@@ -1743,9 +1757,12 @@ let pendingInputSource: "user" | "extension" | undefined;
 			markBashSnapshotsForWorktree(liveMutatingRuns.get(runId)!);
 			liveMutatingRuns.delete(runId);
 		}
+		// A reviewer settling after a branch switch must see the newly active
+		// change's persisted ledger before settlement decides its blocking state.
+		if (lastSessionContext) refreshReviewChangeKey(lastSessionContext);
 		const config = effectiveConfig();
 		recordChildSettled(state, config, payload, options.getProjectVerificationCommand?.() ?? null, lastCwd);
-		persistReviewFindings();
+		persistReviewFindings(lastSessionContext);
 	});
 
 	subscribeOrchestrationEvent(pi, ORCHESTRATION_EVENTS.gateDecided, (payload) => {

@@ -155,6 +155,7 @@ export function createFailureRecovery(options: FailureRecoveryOptions): FailureR
 					: {}),
 				...(previous.maxTurns !== undefined ? { maxTurns: previous.maxTurns } : {}),
 				...(previous.source ? { source: previous.source } : {}),
+				...(previous.reviewChangeKey ? { reviewChangeKey: previous.reviewChangeKey } : {}),
 				recovery: {
 					operationId: recoveryState.operationId,
 					taskId: recoveryState.taskId,
