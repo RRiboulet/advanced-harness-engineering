@@ -24,12 +24,11 @@ import assert from "node:assert/strict";
 import { fork, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readlinkSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-
-import todosExtension, { __test__ } from "../../todos.ts";
 
 const SESSION_ID = "todos-tool-test";
 
@@ -163,6 +162,100 @@ function lockCtx(dir: string, sessionId: string) {
 const STALE_MS = 31 * 60 * 1000;
 const TODOS_CHILD_HELPER = path.join(path.dirname(fileURLToPath(import.meta.url)), "todos-child.ts");
 
+// Importing `todos.ts` pulls in `@earendil-works/pi-coding-agent`, `pi-ai`,
+// `pi-tui` and `typebox`; evaluating those UI-only packages takes ~1.9 s per
+// process on this host, and each isolated child used to pay that cost. This
+// file drives the tool's execute path, locks and GC and never renders the
+// `/todos` UI, so the test process and its children receive tiny module stubs
+// for those packages. The real `todos.ts` module is still loaded and executed
+// everywhere; its strict-ESM linkage against the real packages stays pinned by
+// `extension-load.test.ts`. Children also share a Node compile cache. Child
+// startup drops from ~1.9 s to ~0.1 s once the cache is warm.
+const CHILD_UI_STUBS: Record<string, string> = {
+	"@earendil-works/pi-coding-agent": `
+		export class DynamicBorder { constructor(...args) { this.args = args; } }
+		export function copyToClipboard() {}
+		export function getMarkdownTheme() { return {}; }
+		export function keyHint(_id, fallback) { return fallback ?? ""; }
+	`,
+	"@earendil-works/pi-ai": `
+		export function StringEnum(values, options) { return { type: "string", enum: values, ...options }; }
+	`,
+	"typebox": `
+		const schema = (type) => (options) => ({ type, ...options });
+		export const Type = {
+			Object: (properties) => ({ type: "object", properties }),
+			Optional: (value) => value,
+			String: schema("string"),
+			Array: (items) => ({ type: "array", items }),
+			Boolean: schema("boolean"),
+		};
+	`,
+	"@earendil-works/pi-tui": `
+		export class Container {
+			addChild(child) {}
+			clear() {}
+		}
+		export class Input {
+			focused = false;
+			onSubmit = () => {};
+			setValue() {}
+			getValue() { return ""; }
+			handleInput() {}
+		}
+		export class Markdown { constructor(...args) { this.args = args; } }
+		export class SelectList { constructor(...args) { this.args = args; } handleInput() {} }
+		export class Spacer { constructor(...args) { this.args = args; } }
+		export class Text { constructor(text) { this.text = text; } setText(text) { this.text = text; } }
+		export const Key = { ctrlShift: () => "", left: "", right: "" };
+		export const fuzzyMatch = () => null;
+		export const matchesKey = () => false;
+		export const truncateToWidth = (value, width) => String(value).slice(0, Number(width) || 0);
+		export const visibleWidth = (value) => String(value).length;
+	`,
+};
+
+const CHILD_PRELOAD_SOURCE = `
+import { registerHooks } from "node:module";
+const stubs = ${JSON.stringify(CHILD_UI_STUBS)};
+const urls = Object.fromEntries(
+	Object.entries(stubs).map(([specifier, source]) => [
+		specifier,
+		"data:text/javascript," + encodeURIComponent(source),
+	]),
+);
+registerHooks({
+	resolve(specifier, context, nextResolve) {
+		const url = urls[specifier];
+		if (url) return { url, shortCircuit: true };
+		return nextResolve(specifier, context);
+	},
+});
+`;
+const CHILD_PRELOAD_URL = `data:text/javascript,${encodeURIComponent(CHILD_PRELOAD_SOURCE)}`;
+const CHILD_COMPILE_CACHE_DIR = await mkdtemp(path.join(tmpdir(), "todos-tool-compile-cache-"));
+after(async () => {
+	await rm(CHILD_COMPILE_CACHE_DIR, { recursive: true, force: true });
+});
+
+function installUiStubs(): void {
+	const urls = Object.fromEntries(
+		Object.entries(CHILD_UI_STUBS).map(([specifier, source]) => [
+			specifier,
+			`data:text/javascript,${encodeURIComponent(source)}`,
+		]),
+	);
+	registerHooks({
+		resolve(specifier, context, nextResolve) {
+			const url = urls[specifier];
+			if (url) return { url, shortCircuit: true };
+			return nextResolve(specifier, context);
+		},
+	});
+}
+installUiStubs();
+const { default: todosExtension, __test__ } = await import("../../todos.ts");
+
 interface TodoChildCallResult {
 	text: string;
 	details: Record<string, any>;
@@ -264,7 +357,13 @@ class TodoChild {
 		this.ipcTimeoutMs = options.ipcTimeoutMs ?? IPC_TIMEOUT_MS;
 		this.mutationTimeoutMs = options.mutationTimeoutMs ?? MUTATION_TIMEOUT_MS;
 		this.cleanupTimeoutMs = options.cleanupTimeoutMs ?? CLEANUP_TIMEOUT_MS;
-		const env: NodeJS.ProcessEnv = { ...process.env, TODOS_CHILD_CONFIG: JSON.stringify(config) };
+		const env: NodeJS.ProcessEnv = {
+			...process.env,
+			TODOS_CHILD_CONFIG: JSON.stringify(config),
+			NODE_COMPILE_CACHE: CHILD_COMPILE_CACHE_DIR,
+		};
+		const inheritedNodeOptions = process.env.NODE_OPTIONS?.trim();
+		env.NODE_OPTIONS = `${inheritedNodeOptions ? `${inheritedNodeOptions} ` : ""}--import=${CHILD_PRELOAD_URL}`;
 		if (typeof config.todoDir === "string") env.PI_TODO_PATH = config.todoDir;
 		const stdio: Array<"ignore" | "pipe" | "ipc"> = ["ignore", "ignore", "pipe", "ipc"];
 		this.child = options.networkNamespace
