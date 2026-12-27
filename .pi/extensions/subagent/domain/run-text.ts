@@ -1,5 +1,10 @@
-// Run text sanitization and display-safe text extraction helpers.
+// Run text sanitization, display-safe text extraction and bounded output helpers.
 
+import {
+	DEFAULT_MAX_BYTES,
+	DEFAULT_MAX_LINES,
+	truncateHead,
+} from "@earendil-works/pi-coding-agent";
 import {
 	isReadOnlyWorkerBashRole,
 	redactSecrets,
@@ -25,4 +30,14 @@ export function sanitizeRunText(value: string): string {
 
 export function isReadOnlySubagentRole(role?: string): boolean {
 	return isReadOnlyWorkerBashRole(role);
+}
+
+/**
+ * Bound persisted and displayed run output to pi's standard truncation window,
+ * keeping the pointer to the full child transcript when truncation occurred.
+ */
+export function truncateToolText(text: string): string {
+	const truncated = truncateHead(text, { maxBytes: DEFAULT_MAX_BYTES, maxLines: DEFAULT_MAX_LINES });
+	if (!truncated.truncated) return truncated.content;
+	return `${truncated.content}\n\n[Output truncated. Full output is available in the child session file.]`;
 }

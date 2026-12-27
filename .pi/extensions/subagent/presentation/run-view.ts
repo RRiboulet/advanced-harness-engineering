@@ -7,7 +7,6 @@
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
-	truncateHead,
 	truncateTail,
 } from "@earendil-works/pi-coding-agent";
 
@@ -31,11 +30,7 @@ export function formatDuration(startedAt: number | undefined, finishedAt = Date.
 	return `${minutes}m ${seconds % 60}s`;
 }
 
-export function truncateToolText(text: string): string {
-	const truncated = truncateHead(text, { maxBytes: DEFAULT_MAX_BYTES, maxLines: DEFAULT_MAX_LINES });
-	if (!truncated.truncated) return truncated.content;
-	return `${truncated.content}\n\n[Output truncated. Full output is available in the child session file.]`;
-}
+export { truncateToolText } from "../domain/run-text.ts";
 
 export function formatActivity(activity: RunActivity | undefined): string | undefined {
 	if (!activity) return undefined;

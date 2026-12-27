@@ -38,6 +38,11 @@ regression test.
 | File | Covers |
 |---|---|
 | `export.test.ts` | the `__test__` block re-exported by `index.ts` (defined in `composition/compatibility.ts`) still exists (guards a future re-vendor) |
+| `composition-characterization.test.ts` | SUB-14 composition boundary: default/named/`__test__` exports, import purity, attach/legacy-child/parent selection and isolated parent/child surfaces |
+| `entrypoint-composition.test.ts` | SUB-14 structural guard: `index.ts` stays a sub-100-line composition/registration selector |
+| `parent-runtime-characterization.test.ts` | SUB-14 correction characterization: `session_switch` clears deferred completion notifications and fails pending parent takeover delivery closed |
+| `parent-composition.test.ts` | SUB-14 correction structural guard: `bootstrap/parent.ts` stays under 500 lines of composition wiring with no mutable closure collections |
+| `parent-runtime-owners.test.ts` | SUB-14 correction unit owners: stream subscriptions, management exposure memo, wait-abort formatting, status widget TUI/ordering and session reload restoration |
 | `pure.test.ts` | `shellQuote` (now in `shell.ts`), `PI_SUBAGENT_*` env parsing, `isSameOrDescendant`, `resolveModel`, `validateCwd`, `--attach-subagent` parsing |
 | `status.test.ts` | `runSummary`, `isTerminal`, `holdsChild`, `runDirOwnsLiveTranscript`, `statusDetail`, `formatDuration`, `truncateToolText`, `textFromAssistant` |
 | `classifier.test.ts` | the status classifier: phase classification, stall/recovery transitions, monotonicity against stale snapshots, `interrupted` authority |
@@ -115,14 +120,15 @@ concurrently with each other and with the rest of the suite.
 
 ## Not covered here
 
-About 20% of `index.ts` lines are still untested. The gaps, in rough order of
-size:
+The parent composition wiring in `bootstrap/parent.ts` is largely straight
+owner assembly over the tested runtime/presentation owners. The remaining
+behavioral gaps, in rough order of size:
 
 - **the widget's placement in a real terminal.** The tests render the component
   directly with a fake TUI and theme, so `setWidget` is called with the right
   key and placement but nothing proves the strip looks right in a live TUI.
   See "Manual check" below.
-- **`registerChildReporter`** (index.ts:550 onward) — its activity wiring is exercised
+- **the child reporter** (`bootstrap/child.ts`) — its activity wiring is exercised
   (the harness fires the events and reads the snapshot back), as is the
   interrupted settle, but the atomic result writing and the shutdown fallback
   still need a real child pi process.
