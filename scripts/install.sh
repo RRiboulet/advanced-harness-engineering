@@ -136,7 +136,9 @@ fi
 
 all_skills=()
 for dir in "$SKILLS_SRC"/*/; do
-	if [ -f "$dir/SKILL.md" ]; then all_skills+=("$(basename "$dir")"); fi
+	name="${dir%/}"
+	name="${name##*/}"
+	if [ -f "$dir/SKILL.md" ]; then all_skills+=("$name"); fi
 done
 [ "${#all_skills[@]}" -gt 0 ] || die "no skills found in $SKILLS_SRC"
 
@@ -495,13 +497,14 @@ is_known_skill() {
 
 # Remove links and copies this repo made for skills that no longer exist in it.
 prune_stale() {
-	local entry
+	local entry name
 	for entry in "$1"/*; do
 		[ -e "$entry" ] || [ -L "$entry" ] || continue
-		is_known_skill "$(basename "$entry")" && continue
+		name="${entry##*/}"
+		is_known_skill "$name" && continue
 		if is_our_link "$entry" || is_our_copy "$entry"; then
 			run rm -rf "$entry"
-			say "  removed stale $(basename "$entry")"
+			say "  removed stale $name"
 		fi
 	done
 }
