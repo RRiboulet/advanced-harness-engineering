@@ -31,12 +31,20 @@ export interface OwnedSignalResult {
 	reasons: string[];
 }
 
+export interface OwnedIncompleteResult {
+	skipped: OwnedSkippedProcess[];
+	incomplete: boolean;
+	reasons: string[];
+}
+
 export interface OwnedProcessTracker {
 	captureOwnedGroup(options?: { allowAfterLeaderExit?: boolean }): OwnedProcessIdentity[];
 	signalOwned(
 		signal: NodeJS.Signals,
 		options?: { includeLeader?: boolean; rescan?: boolean },
 	): OwnedSignalResult;
+	/** Publish any ownership losses recorded by live-set checks or captures. */
+	collectIncompleteOwnership(): OwnedIncompleteResult;
 	hasLiveOwned(): boolean;
 	/** Verified owned processes that are still alive; unverifiable identities are excluded. */
 	listLiveOwnedPids(): number[];
@@ -311,13 +319,20 @@ export function createOwnedProcessTracker(leaderPid: number, host: ProcessHost =
 		return live;
 	};
 
+	const collectIncompleteOwnership = (): OwnedIncompleteResult => {
+		const skipped: OwnedSkippedProcess[] = [];
+		const reasons: string[] = [];
+		collectIncomplete(skipped, reasons);
+		return { skipped, incomplete: skipped.length > 0 || reasons.length > 0, reasons };
+	};
+
 	const hasLiveOwned = (): boolean => {
 		// Unverifiable identities keep the grace timer armed so cleanup still
 		// reports incomplete ownership instead of treating the loss as a clean exit.
 		return listLiveOwnedPids().length > 0 || leaderLostReason !== undefined || incompleteOwners.size > 0;
 	};
 
-	return { captureOwnedGroup, signalOwned, hasLiveOwned, listLiveOwnedPids };
+	return { captureOwnedGroup, signalOwned, collectIncompleteOwnership, hasLiveOwned, listLiveOwnedPids };
 }
 
 function ownerIdentityPresent(

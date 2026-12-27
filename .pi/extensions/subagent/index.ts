@@ -2564,6 +2564,95 @@ function registerParentExtension(
 	const takeoverClaims = new Map<string, Promise<ParentTakeoverState>>();
 	const standaloneRetryClaims = new Map<string, Promise<void>>();
 
+	interface PendingParentTakeoverDelivery {
+		parentSessionId: string;
+		idempotencyKey: string;
+		message: {
+			customType: string;
+			content: string;
+			display: boolean;
+			details: { takeover: ParentTakeoverRequest };
+		};
+	}
+	/**
+	 * Approved takeovers that could not be delivered into an active parent run.
+	 * Pi queues an active `followUp` inside that run without a fresh
+	 * `before_agent_start`, so the orchestrator would never bind the takeover
+	 * scope. Keep them here until the parent settles and a distinct scoped run can
+	 * start, or fail closed if the session disappears first.
+	 */
+	const pendingParentTakeoverDeliveries = new Map<string, PendingParentTakeoverDelivery>();
+	const parentTakeoverDeliveryState = (
+		ctx: ExtensionContext,
+	): { state: "idle" | "busy" | "unknown"; pending: boolean } => {
+		if (typeof ctx.isIdle !== "function") return { state: "unknown", pending: false };
+		let idle: boolean;
+		try {
+			idle = ctx.isIdle() === true;
+		} catch {
+			return { state: "unknown", pending: false };
+		}
+		let pending = false;
+		if (typeof ctx.hasPendingMessages === "function") {
+			try {
+				pending = ctx.hasPendingMessages() === true;
+			} catch {
+				return { state: "unknown", pending: false };
+			}
+		}
+		return { state: idle ? "idle" : "busy", pending };
+	};
+	const pendingTakeoverKey = (parentSessionId: string, idempotencyKey: string): string =>
+		`${parentSessionId}\u0000${idempotencyKey}`;
+	const publishPendingTakeoverFailure = (delivery: PendingParentTakeoverDelivery, error: string): void => {
+		publishOrchestrationEvent(pi, ORCHESTRATION_EVENTS.parentTakeoverCompleted, {
+			parentSessionId: delivery.parentSessionId,
+			idempotencyKey: delivery.idempotencyKey,
+			executed: false,
+			error: sanitizeRunText(error),
+		});
+	};
+	const failPendingParentTakeoverDeliveries = (error: string): void => {
+		const pending = [...pendingParentTakeoverDeliveries.values()];
+		pendingParentTakeoverDeliveries.clear();
+		for (const delivery of pending) publishPendingTakeoverFailure(delivery, error);
+	};
+	const flushPendingParentTakeoverDeliveries = (): void => {
+		if (shuttingDown || pendingParentTakeoverDeliveries.size === 0) return;
+		const ctx = sessionContext;
+		if (!ctx) return;
+		for (const [key, delivery] of [...pendingParentTakeoverDeliveries.entries()]) {
+			const currentSessionId = ctx.sessionManager.getSessionId();
+			if (currentSessionId !== delivery.parentSessionId) {
+				pendingParentTakeoverDeliveries.delete(key);
+				publishPendingTakeoverFailure(
+					delivery,
+					"Parent takeover was not delivered because the parent session changed before a distinct scoped run could start.",
+				);
+				continue;
+			}
+			const deliveryState = parentTakeoverDeliveryState(ctx);
+			if (deliveryState.state === "unknown") {
+				pendingParentTakeoverDeliveries.delete(key);
+				publishPendingTakeoverFailure(
+					delivery,
+					"Parent takeover was not delivered because parent idleness could not be confirmed for a distinct scoped run.",
+				);
+				continue;
+			}
+			if (deliveryState.state !== "idle" || deliveryState.pending) continue;
+			pendingParentTakeoverDeliveries.delete(key);
+			try {
+				pi.sendMessage(delivery.message, { triggerTurn: true, deliverAs: "followUp" });
+			} catch (error) {
+				publishPendingTakeoverFailure(
+					delivery,
+					`Parent takeover could not be delivered as a distinct scoped run: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
+	};
+
 	const applyFailureClassification = (
 		run: RunRecord,
 		failure?: RunFailureMetadata,
@@ -2702,6 +2791,12 @@ function registerParentExtension(
 		if (typeof pi.sendMessage !== "function") {
 			return { executed: false, error: "Parent messaging is unavailable; takeover was not executed." };
 		}
+		if (sessionContext.sessionManager.getSessionId() !== request.parentSessionId) {
+			return {
+				executed: false,
+				error: "Parent takeover was not delivered because the parent session changed; start a fresh scoped operation.",
+			};
+		}
 		const content = redactSecrets(
 			[
 				"User approved parent takeover for a failed worker operation.",
@@ -2714,16 +2809,38 @@ function registerParentExtension(
 				`Original task:\n${request.task}`,
 			].join("\n"),
 		);
+		const message = {
+			customType: PARENT_TAKEOVER_MESSAGE_TYPE,
+			content,
+			display: true,
+			details: { takeover: request },
+		};
+		const deliveryState = parentTakeoverDeliveryState(sessionContext);
+		if (deliveryState.state === "unknown") {
+			return {
+				executed: false,
+				error:
+					"Parent takeover was not delivered because parent idleness could not be confirmed for a distinct scoped run.",
+			};
+		}
+		if (deliveryState.state !== "idle" || deliveryState.pending) {
+			const key = pendingTakeoverKey(request.parentSessionId, request.idempotencyKey);
+			if (!pendingParentTakeoverDeliveries.has(key)) {
+				pendingParentTakeoverDeliveries.set(key, {
+					parentSessionId: request.parentSessionId,
+					idempotencyKey: request.idempotencyKey,
+					message,
+				});
+			}
+			return {
+				executed: false,
+				delivered: true,
+				output:
+					"Parent takeover deferred until the active parent run settles so it starts a distinct scoped run; execution confirmation is pending.",
+			};
+		}
 		try {
-			await pi.sendMessage(
-				{
-					customType: PARENT_TAKEOVER_MESSAGE_TYPE,
-					content,
-					display: true,
-					details: { takeover: request },
-				},
-				{ triggerTurn: true, deliverAs: "followUp" },
-			);
+			await pi.sendMessage(message, { triggerTurn: true, deliverAs: "followUp" });
 			return {
 				executed: false,
 				delivered: true,
@@ -4119,37 +4236,63 @@ const installWidget = (): void => {
 
 	/**
 	 * Resolve the effective scope a plan retry must preserve from its latest prior
-	 * attempt that recorded a brief. Missing run records (a launch that failed
-	 * before registration) and legacy briefs without an effective ceiling fall
-	 * back to the original step selection; an explicit empty array is a ceiling
-	 * and never falls back.
+	 * attempt owned by this plan/step. The recorded run and step scopes are
+	 * authoritative; the standalone recovery validation/intersection is reused so
+	 * a stale or cross-worker brief can only narrow that scope, never widen it.
+	 * Explicit empty and absent recorded scope stay closed. Only a missing prior
+	 * run record (a launch that failed before registration) falls back to the
+	 * original step selection.
 	 */
 	const resolvePlanRetryScope = (
 		plan: PlanRecord,
 		step: PlanStepState,
 	): { tools: string[] | undefined; capabilities: string[] | undefined } => {
-		let priorTools: string[] | undefined;
-		let priorCapabilities: string[] | undefined;
+		const parentSessionId = sessionContext?.sessionManager.getSessionId() ?? persistence.sessionId;
 		for (let index = step.runIds.length - 1; index >= 0; index--) {
 			const runId = step.runIds[index];
 			const priorRun = runId ? runs.get(runId) : undefined;
-			if (!priorRun || priorRun.planId !== plan.id || priorRun.stepId !== step.id) continue;
-			const brief = priorRun.workerBrief;
-			if (!brief) continue;
-			if (priorTools === undefined) {
-				const effective = brief.grantedTools ?? brief.authorizationCeiling?.tools;
-				if (Array.isArray(effective)) priorTools = [...effective];
+			if (
+				!priorRun ||
+				priorRun.id !== runId ||
+				priorRun.planId !== plan.id ||
+				priorRun.stepId !== step.id
+			) {
+				continue;
 			}
-			if (priorCapabilities === undefined) {
-				const effective = brief.capabilityCeiling ?? brief.authorizationCeiling?.capabilityCeiling;
-				if (Array.isArray(effective)) priorCapabilities = [...effective];
-			}
-			if (priorTools !== undefined && priorCapabilities !== undefined) break;
+			const profile = resolveRecordedWorkerProfile(priorRun, parentSessionId);
+			const recordedTools = resolveRecordedRunTools(priorRun, profile.trustedBrief);
+			const recordedCapabilities = resolveRecordedRunCapabilities(priorRun, profile.trustedBrief);
+			// A retry can never exceed the scope recorded on the plan step, even
+			// when the prior run or its brief is stale or widened.
+			const stepTools =
+				step.tools !== undefined
+					? new Set(
+							capWorkerToolsForRole(
+								resolveWorkerTools(step.tools, {
+									activeTools: [],
+									cwd: step.cwd,
+									trusted: step.trusted,
+								}),
+								step.role,
+							),
+						)
+					: undefined;
+			const stepCapabilities =
+				step.capabilities !== undefined
+					? new Set(sanitizeCapabilities(step.capabilities) ?? [])
+					: undefined;
+			return {
+				tools: stepTools
+					? recordedTools.filter((tool) => stepTools.has(tool))
+					: recordedTools,
+				capabilities: stepCapabilities
+					? recordedCapabilities.filter((capability) => stepCapabilities.has(capability))
+					: recordedCapabilities,
+			};
 		}
 		return {
-			tools: priorTools ?? (step.tools !== undefined ? [...step.tools] : undefined),
-			capabilities:
-				priorCapabilities ?? (step.capabilities !== undefined ? [...step.capabilities] : undefined),
+			tools: step.tools !== undefined ? [...step.tools] : undefined,
+			capabilities: step.capabilities !== undefined ? [...step.capabilities] : undefined,
 		};
 	};
 
@@ -4599,9 +4742,22 @@ const installWidget = (): void => {
 		}
 	});
 
+	pi.on("agent_settled", (event) => {
+		if ((event as { aborted?: boolean }).aborted === true) {
+			failPendingParentTakeoverDeliveries(
+				"Parent takeover was not delivered because the active parent run was aborted before a distinct scoped run could start.",
+			);
+			return;
+		}
+		flushPendingParentTakeoverDeliveries();
+	});
+
 	pi.on("session_switch", () => {
 		agentBusy = false;
 		pendingNotificationIds.clear();
+		failPendingParentTakeoverDeliveries(
+			"Parent takeover was not delivered because the parent session switched before a distinct scoped run could start.",
+		);
 	});
 
 	subscribeOrchestrationEvent(pi, ORCHESTRATION_EVENTS.subagentDispatch, (payload) => {
@@ -4699,6 +4855,9 @@ const installWidget = (): void => {
 		shuttingDown = true;
 		agentBusy = false;
 		pendingNotificationIds.clear();
+		failPendingParentTakeoverDeliveries(
+			"Parent takeover was not delivered because the parent session shut down before a distinct scoped run could start.",
+		);
 		// First, before any kill-on-shutdown flip: every pending wait is ending,
 		// and none of them settled, whatever the run status becomes below.
 		for (const end of [...endWaiters]) end();

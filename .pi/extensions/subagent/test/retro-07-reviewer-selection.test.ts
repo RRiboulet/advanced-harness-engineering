@@ -172,6 +172,144 @@ test("retro-07: selection does not persist into a subsequent ordinary request or
 	assert.equal(carriedEval.kind, "explicit-override");
 });
 
+test("retro-07: negated model instructions are not affirmative selections", () => {
+	const cfg = selectionConfig({
+		reviewer: { provider: "example", model: "review-default", inheritModel: false, configuredByUser: true },
+		coder: { provider: "xai", model: "grok-4.7", inheritModel: false, configuredByUser: true },
+	});
+	const negatedPrompts = [
+		"Do not use grok4.7 for reviewer.",
+		"Don't use grok4.7 for reviewer for now",
+		"Never use grok4.7 for reviewer",
+		"Please do not use grok4.7 for reviewer",
+		"Do not, under any circumstances, use grok4.7 for reviewer",
+		"For reviewer, do not use grok4.7",
+	];
+	for (const prompt of negatedPrompts) {
+		const classification = classifyTurn(prompt, cfg);
+		assert.equal(classification.userModelSelection, undefined, `negated selection must not resolve: ${prompt}`);
+
+		const state = createDelegationState();
+		resetTurnState(state, classification);
+		const implicit: Record<string, unknown> = { role: "reviewer", task: "review" };
+		const routed = evaluateSubagentCall(state, cfg, implicit);
+		assert.equal(routed.allowed, true, routed.reason);
+		assert.equal(routed.patches[0]?.provider, "example", `negated selection must not auto-apply: ${prompt}`);
+		assert.equal(routed.patches[0]?.model, "review-default", `negated selection must not auto-apply: ${prompt}`);
+
+		const explicit = { role: "reviewer", provider: "xai", model: "grok-4.7", task: "review" };
+		const denied = evaluateSubagentCall(state, cfg, explicit);
+		assert.equal(denied.allowed, false, `negated selection must not authorize override: ${prompt}`);
+		assert.equal(denied.kind, "explicit-override");
+	}
+
+	const mixed = classifyTurn("Do not use grok4.7 for reviewer; use grok4.7 for coder", cfg);
+	assert.equal(mixed.userModelSelection?.status, "resolved");
+	assert.equal(mixed.userModelSelection?.role, "coder");
+	assert.equal(mixed.userModelSelection?.provider, "xai");
+	assert.equal(mixed.userModelSelection?.model, "grok-4.7");
+
+	const commaContrast = classifyTurn("Do not use grok4.7 for reviewer, use grok4.7 for coder", cfg);
+	assert.equal(commaContrast.userModelSelection?.status, "resolved");
+	assert.equal(commaContrast.userModelSelection?.role, "coder");
+	assert.equal(commaContrast.userModelSelection?.model, "grok-4.7");
+});
+
+test("retro-07: runtime negated model instruction neither routes reviewer nor authorizes override", async () => {
+	const cwd = await mkdtemp(path.join(tmpdir(), "retro07-negated-"));
+	try {
+		await mkdir(path.join(cwd, ".pi"), { recursive: true });
+		await writeFile(
+			path.join(cwd, ".pi", "orchestrator.json"),
+			JSON.stringify({
+				version: 1,
+				delegation: {
+					roles: {
+						reviewer: { provider: "example", model: "review-default" },
+						coder: { provider: "example", model: "coding-model" },
+					},
+				},
+			}),
+			"utf8",
+		);
+		const env = {
+			PI_CODING_AGENT_DIR: path.join(cwd, ".agent"),
+			[DELEGATION_CONFIG_ENV]: undefined,
+			[DELEGATION_ENV]: "enforce",
+		};
+		const previous = new Map<string, string | undefined>();
+		for (const [key, value] of Object.entries(env)) {
+			previous.set(key, process.env[key]);
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		try {
+			const runtime = { models: [{ provider: "xai", id: "grok-4.7" }] };
+			const host = createFakeHost({
+				sessionId: "retro-07-negated",
+				cwd,
+				trusted: true,
+				model: { provider: "example", id: "parent/model" },
+				modelRegistry: {
+					runtime,
+					getAll() {
+						return this.runtime.models;
+					},
+					getProviderAuthStatus() {
+						return { configured: true };
+					},
+				},
+			});
+			orchestratorExtension(host.pi, { role: "parent" });
+			await host.fire("session_start", {});
+			const prompt = async (text: string) => {
+				await host.fire("input", { text, source: "interactive" });
+				await host.fire("before_agent_start", {
+					type: "before_agent_start",
+					messageType: "user",
+					prompt: text,
+					systemPrompt: "base system prompt",
+					systemPromptOptions: { sections: {} },
+				});
+				await host.fire("turn_start", { turnIndex: 0 });
+			};
+			await host.fire("tool_result", {
+				toolName: "write",
+				input: { path: path.join(cwd, "src", "feature.ts"), content: "export const a = 1;\n" },
+				isError: false,
+				content: [],
+			});
+
+			await prompt("Do not use grok4.7 for reviewer.");
+			const implicit: Record<string, unknown> = { role: "reviewer", task: "review the diff" };
+			assert.equal(await host.fire("tool_call", { toolName: "subagent", input: implicit }), undefined);
+			assert.equal(implicit.provider, "example", "negated model must not be auto-applied to reviewer");
+			assert.equal(implicit.model, "review-default", "negated model must not be auto-applied to reviewer");
+			await host.fire("tool_execution_end", { toolName: "subagent" });
+
+			const explicit = (await host.fire("tool_call", {
+				toolName: "subagent",
+				input: { role: "reviewer", provider: "xai", model: "grok-4.7", task: "review" },
+			})) as { block?: boolean; reason?: string } | undefined;
+			assert.equal(explicit?.block, true, "negated model must not authorize an explicit override");
+			assert.match(explicit?.reason ?? "", /Omit provider\/model|explicit user model selection/i);
+
+			await prompt("use grok4.7 for reviewer for now");
+			const affirmative: Record<string, unknown> = { role: "reviewer", task: "review the diff" };
+			assert.equal(await host.fire("tool_call", { toolName: "subagent", input: affirmative }), undefined);
+			assert.equal(affirmative.provider, "xai", "affirmative user selection still routes reviewer");
+			assert.equal(affirmative.model, "grok-4.7", "affirmative user selection still routes reviewer");
+		} finally {
+			for (const [key, value] of previous) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
+	} finally {
+		await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
+});
+
 test("retro-07: runtime dispatch resolves a registry-only selected model through receiver-bound registry methods", async () => {
 	const cwd = await mkdtemp(path.join(tmpdir(), "retro07-runtime-"));
 	try {

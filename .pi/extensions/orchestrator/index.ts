@@ -1012,6 +1012,20 @@ ${conversationText}
 		}
 	});
 
+	// Pi queues a follow-up sent while the parent is streaming into the active
+	// run without a fresh `before_agent_start`. Bind the takeover scope when the
+	// approved takeover message actually enters context as a second seam, so a
+	// misdelivered message can never run unscoped; invalid details clear the
+	// scope fail-closed.
+	pi.on("message_start", (event) => {
+		if (worker) return;
+		const message = (event as {
+			message?: { role?: string; customType?: string; details?: { takeover?: ParentTakeoverScope } };
+		}).message;
+		if (message?.role !== "custom" || message.customType !== PARENT_TAKEOVER_MESSAGE_TYPE) return;
+		policy.beginParentTakeoverScope(message.details?.takeover);
+	});
+
 	// --- The settlement boundary -------------------------------------------
 
 	const settle = async (

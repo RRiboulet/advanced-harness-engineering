@@ -841,6 +841,60 @@ const EXPLICIT_MODEL_SELECTION_RE =
 	/\buse\s+[`"']?([a-z0-9][a-z0-9._:/@+-]*)[`"']?\s+for\s+(?:the\s+)?[`"']?([a-z][a-z0-9_-]*)[`"']?(?=\s|$|[.,;])/i;
 const EXPLICIT_MODEL_SELECTION_REVERSE_RE =
 	/\bfor\s+(?:the\s+)?[`"']?([a-z][a-z0-9_-]*)[`"']?,?\s+(?:please\s+)?use\s+[`"']?([a-z0-9][a-z0-9._:/@+-]*)[`"']?(?=\s|$|[.,;])/i;
+const MODEL_SELECTION_NEGATION_RE =
+	/\b(?:not|never|cannot)\b|\b[a-z]+n['\u2019]t\b/i;
+const MODEL_SELECTION_SENTENCE_BOUNDARY_RE = /[.!?;\n](?=\s|$)/g;
+
+function isNegatedModelSelectionInstruction(text: string, matchIndex: number, matchText: string): boolean {
+	const useOffset = /\buse\b/i.exec(matchText)?.index ?? 0;
+	const beforeUse = text.slice(0, matchIndex + useOffset);
+	let sentenceStart = -1;
+	MODEL_SELECTION_SENTENCE_BOUNDARY_RE.lastIndex = 0;
+	let boundary: RegExpExecArray | null;
+	while ((boundary = MODEL_SELECTION_SENTENCE_BOUNDARY_RE.exec(beforeUse)) !== null) {
+		sentenceStart = boundary.index;
+	}
+	const clausePrefix = beforeUse.slice(sentenceStart + 1);
+	const negationRe = new RegExp(MODEL_SELECTION_NEGATION_RE.source, "gi");
+	let lastNegationEnd = -1;
+	let negation: RegExpExecArray | null;
+	while ((negation = negationRe.exec(clausePrefix)) !== null) {
+		lastNegationEnd = negation.index + negation[0].length;
+	}
+	if (lastNegationEnd < 0) return false;
+	const afterNegation = clausePrefix.slice(lastNegationEnd);
+	// An earlier complete directive after the negation means the negation was
+	// scoped to that earlier clause, not this affirmative one.
+	if (EXPLICIT_MODEL_SELECTION_RE.test(afterNegation) || EXPLICIT_MODEL_SELECTION_REVERSE_RE.test(afterNegation)) {
+		return false;
+	}
+	return true;
+}
+
+interface ExplicitModelSelectionMatch {
+	alias: string;
+	rawRole: string;
+}
+
+function findAffirmativeModelSelectionMatches(text: string): ExplicitModelSelectionMatch[] {
+	const scan = (source: string, reverse: boolean): ExplicitModelSelectionMatch[] => {
+		const matches: ExplicitModelSelectionMatch[] = [];
+		const re = new RegExp(source, "gi");
+		let match: RegExpExecArray | null;
+		while ((match = re.exec(text)) !== null) {
+			const alias = (reverse ? match[2] : match[1] ?? "").trim();
+			const rawRole = (reverse ? match[1] : match[2] ?? "").trim();
+			if (!alias || !rawRole) continue;
+			if (isNegatedModelSelectionInstruction(text, match.index, match[0])) continue;
+			matches.push({ alias, rawRole });
+		}
+		return matches;
+	};
+	// Preserve the forward-pattern preference so a reverse match overlapping a
+	// forward directive cannot reinterpret the same "use <model>" token.
+	const forward = scan(EXPLICIT_MODEL_SELECTION_RE.source, false);
+	return forward.length > 0 ? forward : scan(EXPLICIT_MODEL_SELECTION_REVERSE_RE.source, true);
+}
 export interface ConfiguredModelSource {
 	provider?: string;
 	id?: string;
@@ -884,10 +938,9 @@ export function resolveExplicitModelSelection(
 	sources: readonly ConfiguredModelSource[] = [],
 ): ExplicitModelSelection | undefined {
 	const text = String(prompt ?? "");
-	const forward = EXPLICIT_MODEL_SELECTION_RE.exec(text);
-	const reverse = forward ? null : EXPLICIT_MODEL_SELECTION_REVERSE_RE.exec(text);
-	const alias = (forward?.[1] ?? reverse?.[2] ?? "").trim();
-	const rawRole = (forward?.[2] ?? reverse?.[1] ?? "").trim();
+	const firstAffirmative = findAffirmativeModelSelectionMatches(text)[0];
+	const alias = firstAffirmative?.alias ?? "";
+	const rawRole = firstAffirmative?.rawRole ?? "";
 	if (!alias || !rawRole) return undefined;
 	const resolvedRole = lookupRoleSpec(config.roles, rawRole);
 	const role = resolvedRole?.canonicalName ?? normalizeRoleName(rawRole);

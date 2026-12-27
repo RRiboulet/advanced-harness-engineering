@@ -1565,6 +1565,147 @@ quarantine="$(printf '%s\n' "$out" | sed -n 's/.*unexpected entry retained at \(
 	fail "substituted link was not retained at a reported quarantine path"
 ok "substituted link staging is rejected and quarantined without replacing the live link"
 
+# R4: instruction destination replaced after validation must not become the accepted object.
+instr_race_dir="$WORK/instructions-validation-race"
+mkdir -p "$instr_race_dir"
+instr_race_target="$instr_race_dir/AGENTS.md"
+printf '# Mine\nkeep this\n' >"$instr_race_target"
+chmod 640 "$instr_race_target"
+instr_race_flag="$WORK/instructions-validation-race.flag"
+instr_race_bin="$WORK/instructions-validation-race-bin"
+mkdir -p "$instr_race_bin"
+cat >"$instr_race_bin/awk" <<EOF
+#!/bin/sh
+"$real_awk" "\$@"
+rc=\$?
+if [ ! -e "$instr_race_flag" ] && [ -f "$instr_race_target" ]; then
+  : >"$instr_race_flag"
+  rm -f "$instr_race_target"
+  printf '<!-- agent-skills:begin -->\nunvalidated-after-check\n' >"$instr_race_target"
+  chmod 640 "$instr_race_target"
+fi
+exit \$rc
+EOF
+chmod +x "$instr_race_bin/awk"
+if PATH="$instr_race_bin:$PATH" "$INSTALL" --instructions-only "$instr_race_target" >/dev/null 2>&1; then
+	fail "instruction destination replaced after marker validation was accepted"
+fi
+[ ! -L "$instr_race_target" ] && [ -f "$instr_race_target" ] ||
+	fail "instruction destination replacement after validation was not preserved"
+[ "$(cat "$instr_race_target")" = $'<!-- agent-skills:begin -->\nunvalidated-after-check' ] ||
+	fail "instruction destination replaced after validation was processed or overwritten"
+[ -z "$(find "$instr_race_dir" -maxdepth 1 -name '.agent-skills-instructions.*' -print -quit)" ] ||
+	fail "instruction validation race left a staging file behind"
+ok "instruction destination replacement after validation is refused without publishing unvalidated content"
+
+# R4: instruction destination replaced by a symlink after validation is refused.
+instr_symlink_dir="$WORK/instructions-symlink-race"
+mkdir -p "$instr_symlink_dir"
+instr_symlink_target="$instr_symlink_dir/AGENTS.md"
+instr_symlink_outside="$WORK/instructions-symlink-outside.md"
+printf '# Mine\nkeep symlink target\n' >"$instr_symlink_target"
+chmod 640 "$instr_symlink_target"
+printf 'outside-unchanged\n' >"$instr_symlink_outside"
+chmod 644 "$instr_symlink_outside"
+instr_symlink_flag="$WORK/instructions-symlink-race.flag"
+instr_symlink_bin="$WORK/instructions-symlink-race-bin"
+mkdir -p "$instr_symlink_bin"
+cat >"$instr_symlink_bin/awk" <<EOF
+#!/bin/sh
+"$real_awk" "\$@"
+rc=\$?
+if [ ! -e "$instr_symlink_flag" ] && [ -f "$instr_symlink_target" ]; then
+  : >"$instr_symlink_flag"
+  rm -f "$instr_symlink_target"
+  ln -s "$instr_symlink_outside" "$instr_symlink_target"
+fi
+exit \$rc
+EOF
+chmod +x "$instr_symlink_bin/awk"
+if PATH="$instr_symlink_bin:$PATH" "$INSTALL" --instructions-only "$instr_symlink_target" >/dev/null 2>&1; then
+	fail "instruction destination replaced by a symlink after validation was accepted"
+fi
+[ -L "$instr_symlink_target" ] && [ "$(readlink "$instr_symlink_target")" = "$instr_symlink_outside" ] ||
+	fail "instruction destination symlink replacement was removed or replaced"
+[ "$(cat "$instr_symlink_outside")" = 'outside-unchanged' ] &&
+	[ "$(mode_of "$instr_symlink_outside")" = "644" ] ||
+	fail "instruction destination symlink replacement modified the outside target"
+[ -z "$(find "$instr_symlink_dir" -maxdepth 1 -name '.agent-skills-instructions.*' -print -quit)" ] ||
+	fail "instruction symlink replacement left a staging file behind"
+ok "instruction destination replaced by a symlink after validation is refused safely"
+
+# R4: copy staging takes ownership identity from creation, not from mktemp recapture.
+stage_initial_copy="$WORK/private-stage-initial-copy"
+stage_initial_copy_bin="$WORK/private-stage-initial-copy-bin"
+mkdir -p "$stage_initial_copy" "$stage_initial_copy_bin"
+real_mktemp="$(command -v mktemp)"
+cat >"$stage_initial_copy_bin/mktemp" <<EOF
+#!/bin/sh
+if [ "\$#" -ge 2 ] && [ "\$1" = "-d" ]; then
+  case "\$2" in
+    */.agent-skills-stage.*)
+      d="\$("$real_mktemp" "\$@")" || exit \$?
+      mv "\$d" "\$d.created" || exit 1
+      mkdir "\$d" || exit 1
+      printf 'substituted-copy-stage\n' >"\$d/sentinel" || exit 1
+      printf '%s\n' "\$d"
+      exit 0
+      ;;
+  esac
+fi
+exec "$real_mktemp" "\$@"
+EOF
+chmod +x "$stage_initial_copy_bin/mktemp"
+quiet env PATH="$stage_initial_copy_bin:$PATH" "$INSTALL" --copy --target "$stage_initial_copy" --skills tdd ||
+	fail "copy install failed with a substituted mktemp stage"
+[ -f "$stage_initial_copy/tdd/SKILL.md" ] || fail "copy install did not publish the skill"
+[ ! -e "$stage_initial_copy/tdd/sentinel" ] ||
+	fail "copy stage replacement content was published as the skill"
+[ -z "$(find "$stage_initial_copy" -maxdepth 1 -name '.agent-skills-*' -print -quit)" ] ||
+	fail "copy stage replacement left staging entries behind"
+ok "copy staging ownership starts at creation rather than mktemp pathname recapture"
+
+# R4: instruction staging takes ownership identity from creation, not mktemp recapture.
+stage_initial_instr_dir="$WORK/private-stage-initial-instructions"
+stage_initial_instr_target="$stage_initial_instr_dir/AGENTS.md"
+stage_initial_outside="$WORK/private-stage-initial-outside.md"
+stage_initial_instr_bin="$WORK/private-stage-initial-instructions-bin"
+mkdir -p "$stage_initial_instr_dir" "$stage_initial_instr_bin"
+printf '# Mine\n' >"$stage_initial_instr_target"
+chmod 640 "$stage_initial_instr_target"
+printf 'outside-stage-secret\n' >"$stage_initial_outside"
+chmod 644 "$stage_initial_outside"
+cat >"$stage_initial_instr_bin/mktemp" <<EOF
+#!/bin/sh
+if [ "\$#" -ge 1 ]; then
+  case "\$1" in
+    */.agent-skills-instructions.*)
+      f="\$("$real_mktemp" "\$@")" || exit \$?
+      rm -f "\$f" || exit 1
+      ln "$stage_initial_outside" "\$f" || exit 1
+      printf '%s\n' "\$f"
+      exit 0
+      ;;
+  esac
+fi
+exec "$real_mktemp" "\$@"
+EOF
+chmod +x "$stage_initial_instr_bin/mktemp"
+quiet env PATH="$stage_initial_instr_bin:$PATH" "$INSTALL" --instructions-only "$stage_initial_instr_target" ||
+	fail "instruction install failed with a substituted mktemp stage"
+[ "$(cat "$stage_initial_outside")" = 'outside-stage-secret' ] &&
+	[ "$(mode_of "$stage_initial_outside")" = "644" ] ||
+	fail "instruction stage replacement through a hardlink wrote to the outside file"
+[ "$(cat "$stage_initial_instr_target")" ] &&
+	grep -qxF '<!-- agent-skills:begin -->' "$stage_initial_instr_target" &&
+	grep -qxF '<!-- agent-skills:end -->' "$stage_initial_instr_target" ||
+	fail "instruction install did not publish the managed block"
+[ ! "$stage_initial_instr_target" -ef "$stage_initial_outside" ] ||
+	fail "published instruction is hardlinked to the substituted staging file"
+[ -z "$(find "$stage_initial_instr_dir" -maxdepth 1 -name '.agent-skills-instructions.*' -print -quit)" ] ||
+	fail "instruction stage replacement left staging files behind"
+ok "instruction staging ownership starts at creation rather than mktemp pathname recapture"
+
 # --- show-me-your-work log helper ----------------------------------------------
 log="$WORK/log/decisions.tsv"
 "$REPO/skills/show-me-your-work/scripts/log.sh" "$log" build "=SUM(A1)" "tab	inside" "commit abc" "tests green"

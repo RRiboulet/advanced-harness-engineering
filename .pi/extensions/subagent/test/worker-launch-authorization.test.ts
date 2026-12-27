@@ -3,7 +3,7 @@
 // the trusted launch record it receives over the launch environment.
 
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
@@ -13,7 +13,9 @@ import {
 	resolveRepoPolicyContext,
 	type CapabilityRegistry,
 } from "../../orchestrator/events.ts";
-import { createSubagentExtension, type RunRecord } from "../index.ts";
+import { createSubagentExtension, type RunRecord, type SubagentTestHooks } from "../index.ts";
+import type { PlanRecord } from "../plan.ts";
+import { classifyWorkerFailure } from "../recovery.ts";
 import {
 	WORKER_AUTHORIZATION_PREFIX,
 	WORKER_LAUNCH_ENV,
@@ -25,14 +27,15 @@ import {
 	validateExactWorkerGrant,
 	validateWorkerAuthorizationRequest,
 	workerPolicyFingerprint,
+	workerRepoId,
 	type WorkerAuthorizationRequest,
 	type WorkerLaunchDecisionInput,
 	type WorkerLaunchRecord,
 } from "../worker-authorization.ts";
 import { sanitizeCapabilities } from "../worker-options.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
-import { withEnv, waitFor } from "./helpers.ts";
-import { withHarness, type Harness } from "./lifecycle-harness.ts";
+import { withEnv, waitFor, withTempAgentDir } from "./helpers.ts";
+import { SESSION_ID, createHarness, withHarness, type Harness } from "./lifecycle-harness.ts";
 
 const SENTINEL = "SUB07-WORKER-AUTHORIZATION-SECRET";
 
@@ -1019,4 +1022,313 @@ test("R5 plan retries preserve an empty effective grant and --no-tools after reg
 			assert.equal(entry.options.args.includes("--no-tools"), true);
 		},
 	);
+});
+
+test("R5 plan retries intersect a stale wide brief with recorded run scope", async () => {
+	let hooks: SubagentTestHooks | undefined;
+	await withHarness(
+		{
+			maxConcurrent: "4",
+			activeTools: ["read", "write", "edit", "bash"],
+			extensionDeps: {
+				onTestHooks: (value: SubagentTestHooks) => {
+					hooks = value;
+				},
+			} as never,
+		},
+		async (harness) => {
+			const started = await harness.call("subagent", {
+				tasks: [
+					{
+						id: "conflict",
+						task: "plan retry stale brief conflict",
+						role: "coder",
+						tools: ["read", "write"],
+						capabilities: ["git:push"],
+						retries: 1,
+					},
+				],
+			});
+			assert.equal((started.details.plan as { status: string }).status, "running");
+			let first: RunRecord | undefined;
+			await waitFor(async () => {
+				first = (await harness.readRuns()).find((run) => run.stepId === "conflict");
+				return Boolean(first);
+			});
+			assert.ok(first);
+			await harness.waitForChild(first.id);
+			assert.deepEqual(first.workerBrief?.grantedTools, ["read", "write"]);
+			assert.deepEqual(first.workerBrief?.capabilityCeiling, ["git:push"]);
+
+			assert.ok(hooks);
+			const liveFirst = hooks.runs.get(first.id);
+			assert.ok(liveFirst);
+			// The recorded run scope is narrowed while its persisted brief stays wide.
+			liveFirst.tools = ["read"];
+			liveFirst.capabilities = [];
+			await harness.failRun(first);
+
+			let second: RunRecord | undefined;
+			await waitFor(async () => {
+				second = (await harness.readRuns()).find(
+					(run) => run.stepId === "conflict" && run.id !== first!.id,
+				);
+				return Boolean(second);
+			});
+			assert.ok(second);
+			await harness.waitForChild(second.id);
+			assert.deepEqual(second.tools, ["read"], "retry records the recorded run tools, not the stale brief");
+			assert.deepEqual(second.capabilities, [], "retry preserves explicit empty recorded capabilities");
+			assert.deepEqual(second.workerBrief?.grantedTools, ["read"]);
+			assert.deepEqual(second.workerBrief?.capabilityCeiling, []);
+			const launch = launchRecordForRun(harness, second.id);
+			assert.deepEqual(launch.tools, ["read"]);
+			assert.deepEqual(launch.capabilityCeiling, []);
+			const entry = harness.spawnedRpc.find((candidate) => candidate.runId === second!.id)!;
+			const toolsIndex = entry.options.args.indexOf("--tools");
+			assert.ok(toolsIndex >= 0);
+			assert.equal(entry.options.args[toolsIndex + 1], "read");
+		},
+	);
+});
+
+test("R5 plan retries preserve explicitly empty recorded tools over a stale brief", async () => {
+	let hooks: SubagentTestHooks | undefined;
+	await withHarness(
+		{
+			maxConcurrent: "4",
+			activeTools: ["read", "write", "edit", "bash"],
+			extensionDeps: {
+				onTestHooks: (value: SubagentTestHooks) => {
+					hooks = value;
+				},
+			} as never,
+		},
+		async (harness) => {
+			const started = await harness.call("subagent", {
+				tasks: [
+					{
+						id: "empty-conflict",
+						task: "plan retry empty tool conflict",
+						role: "coder",
+						tools: ["read", "write"],
+						capabilities: [],
+						retries: 1,
+					},
+				],
+			});
+			assert.equal((started.details.plan as { status: string }).status, "running");
+			let first: RunRecord | undefined;
+			await waitFor(async () => {
+				first = (await harness.readRuns()).find((run) => run.stepId === "empty-conflict");
+				return Boolean(first);
+			});
+			assert.ok(first);
+			await harness.waitForChild(first.id);
+			assert.ok(first.workerBrief?.grantedTools.includes("write"));
+
+			assert.ok(hooks);
+			const liveFirst = hooks.runs.get(first.id);
+			assert.ok(liveFirst);
+			liveFirst.tools = [];
+			liveFirst.capabilities = [];
+			await harness.failRun(first);
+
+			let second: RunRecord | undefined;
+			await waitFor(async () => {
+				second = (await harness.readRuns()).find(
+					(run) => run.stepId === "empty-conflict" && run.id !== first!.id,
+				);
+				return Boolean(second);
+			});
+			assert.ok(second);
+			await harness.waitForChild(second.id);
+			assert.deepEqual(second.tools, [], "explicit empty recorded tools stay empty");
+			assert.deepEqual(second.capabilities, []);
+			assert.deepEqual(second.workerBrief?.grantedTools, []);
+			assert.deepEqual(second.workerBrief?.capabilityCeiling, []);
+			const launch = launchRecordForRun(harness, second.id);
+			assert.deepEqual(launch.tools, []);
+			assert.deepEqual(launch.capabilityCeiling, []);
+			const entry = harness.spawnedRpc.find((candidate) => candidate.runId === second!.id)!;
+			assert.equal(entry.options.args.includes("--tools"), false);
+			assert.equal(entry.options.args.includes("--no-tools"), true);
+		},
+	);
+});
+
+test("R5 reloaded plan retries intersect stale briefs with recorded run and step scopes", async () => {
+	await withTempAgentDir(async (agentDir) => {
+		const cwd = process.cwd();
+		const sessionDir = path.join(agentDir, "subagents", SESSION_ID);
+		await mkdir(sessionDir, { recursive: true, mode: 0o700 });
+		const planId = "plan-retry-intersection";
+		const classification = classifyWorkerFailure({
+			status: "failed",
+			error: "spawn EAGAIN: worker unavailable",
+			failure: { phase: "launch", launchError: true, spawnError: true },
+		});
+		assert.equal(classification.retryable, true);
+		const step = (
+			id: string,
+			tools: string[],
+			capabilities: string[],
+		) => ({
+			id,
+			task: `task ${id}`,
+			cwd,
+			provider: "example",
+			model: "parent/model",
+			thinking: "medium",
+			handoff: "standalone",
+			trusted: false,
+			role: "coder",
+			tools: [...tools],
+			capabilities: [...capabilities],
+			dependsOn: [],
+			retries: 1,
+			attempts: 0,
+			status: "pending" as const,
+			runIds: [],
+		});
+		const plan: PlanRecord = {
+			id: planId,
+			policy: "continue",
+			status: "running",
+			createdAt: Date.now() - 60_000,
+			steps: [
+				step("run-limited", ["read", "write"], ["git:push"]),
+				step("step-limited", ["read"], []),
+			],
+		};
+		const failedRun = (
+			runId: string,
+			stepId: string,
+			tools: string[],
+			capabilities: string[],
+			createdAt: number,
+		): RunRecord => {
+			const runDir = path.join(sessionDir, runId);
+			const run: RunRecord = {
+				id: runId,
+				task: `task ${stepId}`,
+				cwd,
+				provider: "example",
+				model: "parent/model",
+				thinking: "medium",
+				tmuxSession: `pi-agent-${runId}`,
+				tmuxTarget: `pi-agent-${runId}:0.0`,
+				attachCommand: "",
+				runDir,
+				resultPath: path.join(runDir, "result.json"),
+				trusted: false,
+				status: "failed",
+				createdAt,
+				mode: "standalone",
+				attempt: 1,
+				planId,
+				stepId,
+				role: "coder",
+				tools: [...tools],
+				capabilities: [...capabilities] as never,
+				eligibleSkills: [],
+				error: "spawn EAGAIN: worker unavailable",
+				recovery: {
+					operationId: stepId,
+					taskId: stepId,
+					attempt: 1,
+					retryLimit: 1,
+					classification,
+				},
+			};
+			run.workerBrief = buildWorkerBriefFromDecision(
+				resolveWorkerLaunchDecision({
+					parentSessionId: SESSION_ID,
+					workerId: runId,
+					runId,
+					taskId: stepId,
+					repoId: workerRepoId(cwd),
+					briefRepoId: workerRepoId(cwd),
+					role: "coder",
+					mode: "implement",
+					modeSource: "none",
+					requestedTools: ["read", "write"],
+					capabilityCeiling: ["git:push"],
+					briefInputs: {
+						task: run.task,
+						artifactScope: ["."],
+						eligibleSkills: [],
+						inputs: {},
+						completionCriteria: ["Complete the bounded task."],
+						verificationCriteria: ["Run focused verification."],
+						handoff: { mode: "standalone" },
+					},
+				}),
+			);
+			return run;
+		};
+		await writeFile(
+			path.join(sessionDir, "plans.json"),
+			JSON.stringify([plan]),
+			"utf8",
+		);
+		await writeFile(
+			path.join(sessionDir, "runs.json"),
+			JSON.stringify([
+				// Both runs record narrower scope than their stale briefs; the second
+				// also conflicts with the explicit empty ceiling on its plan step.
+				failedRun("run-prior-limited", "run-limited", ["read"], [], Date.now() - 20_000),
+				failedRun(
+					"run-prior-step-limited",
+					"step-limited",
+					["read", "write"],
+					["git:push"],
+					Date.now() - 10_000,
+				),
+			]),
+			"utf8",
+		);
+
+		const h = await createHarness({
+			maxConcurrent: "4",
+			activeTools: ["read", "write", "edit", "bash"],
+		});
+		try {
+			let retried: RunRecord[] = [];
+			await waitFor(async () => {
+				retried = (await h.readRuns()).filter(
+					(run) =>
+						(run.stepId === "run-limited" || run.stepId === "step-limited") &&
+						run.id !== "run-prior-limited" &&
+						run.id !== "run-prior-step-limited",
+				);
+				return (
+					retried.some((run) => run.stepId === "run-limited") &&
+					retried.some((run) => run.stepId === "step-limited")
+				);
+			});
+			const runLimited = retried.find((run) => run.stepId === "run-limited")!;
+			const stepLimited = retried.find((run) => run.stepId === "step-limited")!;
+			await h.waitForChild(runLimited.id);
+			await h.waitForChild(stepLimited.id);
+
+			assert.deepEqual(runLimited.tools, ["read"]);
+			assert.deepEqual(runLimited.capabilities, []);
+			assert.deepEqual(runLimited.workerBrief?.grantedTools, ["read"]);
+			assert.deepEqual(runLimited.workerBrief?.capabilityCeiling, []);
+			const runLimitedLaunch = launchRecordForRun(h, runLimited.id);
+			assert.deepEqual(runLimitedLaunch.tools, ["read"]);
+			assert.deepEqual(runLimitedLaunch.capabilityCeiling, []);
+
+			assert.deepEqual(stepLimited.tools, ["read"], "step scope intersects a wider recorded run");
+			assert.deepEqual(stepLimited.capabilities, [], "explicit empty step capabilities stay empty");
+			assert.deepEqual(stepLimited.workerBrief?.grantedTools, ["read"]);
+			assert.deepEqual(stepLimited.workerBrief?.capabilityCeiling, []);
+			const stepLimitedLaunch = launchRecordForRun(h, stepLimited.id);
+			assert.deepEqual(stepLimitedLaunch.tools, ["read"]);
+			assert.deepEqual(stepLimitedLaunch.capabilityCeiling, []);
+		} finally {
+			await h.shutdown();
+		}
+	});
 });
