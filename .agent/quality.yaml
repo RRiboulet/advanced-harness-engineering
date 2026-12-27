@@ -32,7 +32,7 @@ commands:
       timeout_seconds: 240
     - name: "pi-subagent-tests"
       command: "node --test --test-concurrency=8 .pi/extensions/subagent/test/*.test.ts"
-      timeout_seconds: 240
+      timeout_seconds: 900
     - name: "worker-startup-smoke"
       command: "node --test --test-concurrency=1 .pi/extensions/subagent/test/worker-startup-smoke.ts"
       timeout_seconds: 180

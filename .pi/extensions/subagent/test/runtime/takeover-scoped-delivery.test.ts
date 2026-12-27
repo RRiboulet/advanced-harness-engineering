@@ -9,6 +9,9 @@
 // context as a second fail-closed seam.
 
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
 import { test } from "node:test";
 
 import orchestratorExtension from "../../../orchestrator/index.ts";
@@ -48,24 +51,58 @@ async function triggerLaunchFailure(h: Harness, run: RunRecord): Promise<void> {
 	child.emit("error", new Error("spawn EAGAIN: worker unavailable"));
 }
 
+function isFinalTakeoverState(run: RunRecord | undefined): boolean {
+	const takeover = run?.recovery?.takeover;
+	if (!takeover || takeover.status === "offered") return false;
+	// The pre-execution `approved` record is persisted before the delivery
+	// handler runs; the final approved record carries the handler's output.
+	return takeover.status !== "approved" || Boolean(takeover.output);
+}
+
 async function waitForTakeoverOffer(h: Harness): Promise<RunRecord> {
 	let offered: RunRecord | undefined;
 	await waitFor(async () => {
-		offered = (await h.readRuns()).find((run) => run.recovery?.takeover !== undefined);
-		return offered !== undefined;
+		const candidate = (await h.readRuns()).find((run) => run.recovery?.takeover !== undefined);
+		if (!isFinalTakeoverState(candidate)) return false;
+		offered = candidate;
+		return true;
 	});
 	assert.ok(offered);
 	return offered;
 }
 
+async function waitForDeferredTakeoverApproval(h: Harness, runId: string): Promise<RunRecord> {
+	let deferred: RunRecord | undefined;
+	await waitFor(async () => {
+		const current = (await h.readRuns()).find((candidate) => candidate.id === runId);
+		const takeover = current?.recovery?.takeover;
+		if (takeover?.status !== "approved" || !/deferred/i.test(takeover.output ?? "")) return false;
+		deferred = current;
+		return true;
+	});
+	assert.ok(deferred);
+	return deferred;
+}
+
+async function withIsolatedHarness<T>(fn: (h: Harness) => Promise<T>): Promise<T> {
+	// A non-repository temp cwd keeps settlement from spawning shared-workspace
+	// git snapshots; takeover delivery never depends on repo state.
+	const cwd = await mkdtemp(path.join(tmpdir(), "subagent-takeover-scoped-"));
+	try {
+		return await withHarness({ cwd }, (h) => fn(h));
+	} finally {
+		await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
+}
+
 type Host = ReturnType<typeof createFakeHost>;
 
-async function createParentOrchestrator(): Promise<Host> {
+async function createParentOrchestrator(cwd: string = process.cwd()): Promise<Host> {
 	const host = createFakeHost({
 		sessionId: SESSION_ID,
 		hasUI: false,
 		trusted: true,
-		cwd: process.cwd(),
+		cwd,
 	});
 	const tool = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } });
 	Object.assign(host.pi, {
@@ -83,8 +120,8 @@ async function createParentOrchestrator(): Promise<Host> {
 	return host;
 }
 
-async function assertDeliveredTakeoverIsScoped(message: Record<string, unknown>): Promise<void> {
-	const host = await createParentOrchestrator();
+async function assertDeliveredTakeoverIsScoped(message: Record<string, unknown>, cwd: string): Promise<void> {
+	const host = await createParentOrchestrator(cwd);
 	await host.fire("before_agent_start", {
 		type: "before_agent_start",
 		messageType: "custom",
@@ -111,7 +148,7 @@ async function assertDeliveredTakeoverIsScoped(message: Record<string, unknown>)
 }
 
 test("idle parent receives the default takeover immediately and its scope binds on the fresh run", async () => {
-	await withHarness(undefined, async (h) => {
+	await withIsolatedHarness(async (h) => {
 		const parentState = { idle: true, pending: false };
 		enableParentState(h, parentState);
 		h.setSelectAnswer("Allow parent takeover");
@@ -128,12 +165,12 @@ test("idle parent receives the default takeover immediately and its scope binds 
 		const offered = await waitForTakeoverOffer(h);
 		assert.equal(offered.recovery?.takeover?.status, "approved");
 
-		await assertDeliveredTakeoverIsScoped(delivered.message);
+		await assertDeliveredTakeoverIsScoped(delivered.message, String(h.ctx.cwd));
 	});
 });
 
 test("active parent wait defers the default takeover, sends no unscoped instructions, then starts a distinct scoped run", async () => {
-	await withHarness(undefined, async (h) => {
+	await withIsolatedHarness(async (h) => {
 		const parentState = { idle: true, pending: false };
 		enableParentState(h, parentState);
 		h.setSelectAnswer("Allow parent takeover");
@@ -144,11 +181,7 @@ test("active parent wait defers the default takeover, sends no unscoped instruct
 		await triggerLaunchFailure(h, run);
 		await waiting;
 
-		await waitFor(async () => {
-			const current = (await h.readRuns()).find((candidate) => candidate.id === run.id);
-			return current?.recovery?.takeover?.status === "approved";
-		});
-		const deferred = (await h.readRuns()).find((candidate) => candidate.id === run.id);
+		const deferred = await waitForDeferredTakeoverApproval(h, run.id);
 		assert.match(
 			deferred?.recovery?.takeover?.output ?? "",
 			/deferred/i,
@@ -178,12 +211,12 @@ test("active parent wait defers the default takeover, sends no unscoped instruct
 		await h.fire("agent_settled", { aborted: false });
 		assert.equal(takeoverMessages(h).length, 1, "settlement does not replay the deferred takeover");
 
-		await assertDeliveredTakeoverIsScoped(delivered.message);
+		await assertDeliveredTakeoverIsScoped(delivered.message, String(h.ctx.cwd));
 	});
 });
 
 test("aborted active parent rejects the deferred takeover without injecting unscoped instructions", async () => {
-	await withHarness(undefined, async (h) => {
+	await withIsolatedHarness(async (h) => {
 		const parentState = { idle: true, pending: false };
 		enableParentState(h, parentState);
 		h.setSelectAnswer("Allow parent takeover");
@@ -193,10 +226,7 @@ test("aborted active parent rejects the deferred takeover without injecting unsc
 		const waiting = h.call("subagent_wait", { id: run.id, timeoutMs: 30_000 });
 		await triggerLaunchFailure(h, run);
 		await waiting;
-		await waitFor(async () => {
-			const current = (await h.readRuns()).find((candidate) => candidate.id === run.id);
-			return current?.recovery?.takeover?.status === "approved";
-		});
+		await waitForDeferredTakeoverApproval(h, run.id);
 
 		await h.fire("agent_end", { messages: [] });
 		parentState.idle = true;
@@ -214,7 +244,7 @@ test("aborted active parent rejects the deferred takeover without injecting unsc
 });
 
 test("unknown parent idleness fails closed and delivers no takeover instructions", async () => {
-	await withHarness(undefined, async (h) => {
+	await withIsolatedHarness(async (h) => {
 		// The lifecycle harness context has no isIdle() until a test supplies it.
 		h.setSelectAnswer("Allow parent takeover");
 		const run = await startFailingRun(h);

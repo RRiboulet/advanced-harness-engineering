@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import * as path from "node:path";
-import { after, before, beforeEach, test } from "node:test";
+import { after, afterEach, before, beforeEach, test } from "node:test";
 
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 
@@ -51,6 +51,7 @@ import {
 } from "./workspace-harness.ts";
 
 let fixture: RepoFixture;
+const activeRuntimes: ReturnType<typeof registerWorkspace>[] = [];
 
 before(async () => {
 	fixture = await makeRepoFixture("orchestrator-reservations-");
@@ -58,6 +59,15 @@ before(async () => {
 
 after(async () => {
 	await fixture.cleanup();
+});
+
+afterEach(async () => {
+	// Shut down every runtime the test joined before the next test resets the
+	// store. `shutdown()` clears the timers and awaits its reservation release
+	// and presence removal, so no registry write from this test is still in
+	// flight when the registry directory is removed.
+	const runtimes = activeRuntimes.splice(0);
+	for (const runtime of runtimes) await runtime.shutdown();
 });
 
 beforeEach(async () => {
@@ -106,7 +116,17 @@ async function joinedRuntime(
 	options: { now?: () => number; run?: ReturnType<typeof makeRunner> } = {},
 ): Promise<{ pi: FakePi; runtime: ReturnType<typeof registerWorkspace>; ctx: ReturnType<typeof fakeCtx> }> {
 	const pi = fakePi();
-	const runtime = registerWorkspace(pi as never, { run: options.run ?? makeRunner(), now: options.now });
+	// These tests drive reservations explicitly, not the presence heartbeat or
+	// inbox poller. Keep both timers far outside the test so no unawaited
+	// background write can overlap teardown and the next test's registry reset.
+	const runtime = registerWorkspace(pi as never, {
+		run: options.run ?? makeRunner(),
+		now: options.now,
+		presenceTtlMs: 600_000,
+		heartbeatMs: 600_000,
+		pollMs: 60_000,
+	});
+	activeRuntimes.push(runtime);
 	const ctx = fakeCtx(pi, sessionId, cwd);
 	await runtime.join(ctx as never);
 	return { pi, runtime, ctx };
@@ -685,10 +705,10 @@ test("lockScope repo refuses the other worktree's reservation of the same relati
 	assert.equal(stored[0]!.paths[0]!.pattern, path.join(fixture.root, "src/a.ts"), "the pattern is stored in the shared-root namespace");
 });
 
-test("a repo record and a worktree record conflict on the same relative path, in either direction", async () => {
+test("a repo-scoped holder conflicts with a default-scope reserver on the same relative path", async () => {
 	// A repo-scoped holder and a default-scope reserver do not share a namespace,
-	// so the comparison maps the worktree side through its own root. Both
-	// directions matter: the opt-in and the default session each have to see it.
+	// so the comparison maps the worktree side through its own root. The opt-in
+	// holder must be visible to the default session.
 	await configureLockScope(fixture.linked, "repo");
 	const repoHolder = await joinedRuntime("mixed-repo-holder", fixture.linked);
 	const defaultReserver = await joinedRuntime("mixed-default-reserver");
@@ -696,8 +716,11 @@ test("a repo record and a worktree record conflict on the same relative path, in
 	const refused = await callTool(defaultReserver.pi, "orchestrator_reserve", { action: "reserve", paths: ["src/a.ts"], reason: "default claim second" }, defaultReserver.ctx);
 	assert.match(refused.text, /^Reservation refused:/m);
 	assert.match(refused.text, /mixed-repo-holder/);
+});
 
-	await resetRegistries(fixture);
+test("a default-scope holder conflicts with a repo-scoped reserver on the same relative path", async () => {
+	// The other direction: the default session holds the claim and the opt-in
+	// session must still see it, naming the holder's own absolute pattern.
 	await configureLockScope(fixture.linked, "worktree");
 	const defaultHolder = await joinedRuntime("mixed-default-holder", fixture.linked);
 	await configureLockScope(fixture.root, "repo");
