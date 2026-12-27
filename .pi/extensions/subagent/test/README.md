@@ -35,8 +35,39 @@ regression test.
 
 ## Layout
 
+### Domain layout and discovery
+
+Subagent-specific tests live under domain-boundary directories that mirror the
+production owners (SUB-15):
+
+| Directory | Scope |
+|---|---|
+| `domain/` | planning, handoff, reports, usage, worker launch/brief/policy and pure helpers |
+| `runtime/` | lifecycle, scheduling/plan execution, recovery, takeover, clean/configuration wiring and runtime owners |
+| `authorization/` | worker authorization, guardrails, UCE and security-policy integration |
+| `rpc/` | RPC supervisor, JSONL/transport, activity attribution, owned termination and usage |
+| `persistence/` | persistence coordinator and restart recovery |
+| `presentation/` | cards, status/classifier, list view, widget, TUI formatting and live inspector |
+| `adapters/` | tool adapters, tool validation, wait tool and codemode catalog |
+| `composition/` | entry point, parent composition and compatible export surface |
+| `support/` | subagent harness helpers: `lifecycle-harness.ts`, `rpc-harness.ts`, `worker-startup-fixture.ts` |
+
+The default **Suite** command expands only top-level `test/*.test.ts`. Every
+moved `<name>.test.ts` keeps a top-level `test/<name>.test.ts` entry that
+enables Node's module compile cache and then imports
+`./<domain>/<name>.test.ts` in-process (no wrapper process, same file
+parallelism and equivalent assertions). `test-discovery.test.ts` guards
+that every nested domain test has its discoverable root entry, and the root
+helper paths above remain usable as compatibility re-exports. Unrelated
+repository/harness checks (orchestrator, sibling extensions, skills, tooling,
+architecture, manifest, changelog) remain at the test root.
+
+The table below names test files; a moved subagent test lives in its domain
+directory while the root file of the same name is its discovery entry.
+
 | File | Covers |
 |---|---|
+| `test-discovery.test.ts` | SUB-15 structural guard: every nested domain test has a top-level Suite entry importing it, and moved harness helpers keep root compatibility re-exports |
 | `export.test.ts` | the `__test__` block re-exported by `index.ts` (defined in `composition/compatibility.ts`) still exists (guards a future re-vendor) |
 | `composition-characterization.test.ts` | SUB-14 composition boundary: default/named/`__test__` exports, import purity, attach/legacy-child/parent selection and isolated parent/child surfaces |
 | `entrypoint-composition.test.ts` | SUB-14 structural guard: `index.ts` stays a sub-100-line composition/registration selector |
