@@ -30,7 +30,7 @@
 // marked `interrupted` reports that, whatever the snapshot says. An explicit
 // state beats a guess.
 
-import type { RunStatus } from "./domain/run.ts";
+export { holdsChild, isTerminal } from "./domain/run.ts";
 import {
 	DEFAULT_STALL_AFTER_MS,
 	DEFAULT_TOOL_STALL_AFTER_MS,
@@ -452,26 +452,6 @@ export function statusDetail(snapshot: StatusSnapshot): string {
 			return "starting";
 	}
 }
-export function isTerminal(status: RunStatus): boolean {
-	return status === "completed" || status === "failed" || status === "cancelled" || status === "interrupted";
-}
-
-/**
- * True when a run's child process may still exist, and therefore owns a tmux
- * session, a concurrency slot and an open session file.
- *
- * This is deliberately not `!isTerminal`. `interrupted` is terminal — the run
- * will produce no further result of its own accord, and `subagent_clean` skips
- * it — but its child is still sitting at a prompt with its transcript intact, so
- * anything that would destroy or free that child must consult this predicate
- * instead: auto-reap, shutdown reaping, the concurrency gate,
- * `subagent_resume` (which refuses while a child is alive, and would otherwise
- * open a second writer on the same file), and `subagent_cancel`.
- */
-export function holdsChild(status: RunStatus): boolean {
-	return status === "queued" || status === "running" || status === "interrupted";
-}
-
 /**
  * True when a run has a pane worth SHOWING: a child that is running, or one that
  * was interrupted and is sitting at its prompt with its transcript intact.

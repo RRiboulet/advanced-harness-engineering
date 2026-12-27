@@ -150,3 +150,28 @@ export interface RunRecord {
 	/** UCE-08 recovery operation identity, attempt bound, classification, and takeover consent. */
 	recovery?: RunRecoveryState;
 }
+
+/**
+ * True when a run has reached a terminal lifecycle state.
+ *
+ * This is the "wait is complete" answer, not the "worker is free" answer:
+ * `interrupted` is terminal for waits, clean selection and resume decisions,
+ * while its child process may still be alive (see `holdsChild` and the worker
+ * owner's occupancy query).
+ */
+export function isTerminal(status: RunStatus): boolean {
+	return status === "completed" || status === "failed" || status === "cancelled" || status === "interrupted";
+}
+
+/**
+ * True when a run's child process may still exist, and therefore owns a tmux
+ * session, a concurrency slot and an open session file.
+ *
+ * This is deliberately not `!isTerminal`. `interrupted` is terminal — the run
+ * will produce no further result of its own accord — but its child is still
+ * sitting at a prompt with its transcript intact, so anything that would
+ * destroy or free that child must consult this predicate instead.
+ */
+export function holdsChild(status: RunStatus): boolean {
+	return status === "queued" || status === "running" || status === "interrupted";
+}
