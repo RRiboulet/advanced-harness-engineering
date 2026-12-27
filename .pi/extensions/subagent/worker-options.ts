@@ -20,3 +20,24 @@ export function sanitizeSkills(skills: readonly string[] | undefined): string[] 
 		.filter((skill) => skill.length > 0);
 	return cleaned.length > 0 ? [...new Set(cleaned)] : undefined;
 }
+
+/** Role baseline skills mounted for each built-in role. */
+export const ROLE_BASELINE_SKILLS: Readonly<Record<string, readonly string[]>> = {
+	coder: ["tdd", "commit", "prove-it-works"],
+	reviewer: ["review-change"],
+	"security-reviewer": ["interrogate"],
+	explore: [],
+	research: [],
+	oracle: [],
+};
+const ROLE_BASELINE_SKILL_MAP: Readonly<Record<string, readonly string[]>> = Object.assign(
+	Object.create(null),
+	ROLE_BASELINE_SKILLS,
+);
+
+export function getRoleBaselineSkills(role: string | undefined): readonly string[] {
+	if (typeof role !== "string") return [];
+	const normalized = role.trim().toLowerCase();
+	if (!normalized || !Object.hasOwn(ROLE_BASELINE_SKILL_MAP, normalized)) return [];
+	return ROLE_BASELINE_SKILL_MAP[normalized]!;
+}

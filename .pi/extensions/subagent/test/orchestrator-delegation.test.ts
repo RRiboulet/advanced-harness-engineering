@@ -3352,11 +3352,11 @@ test("evaluateDiscovery and isSubagentArtifactRead accept single string or reado
 });
 
 test("ROLE_BASELINE_SKILLS in subagent/index.ts stays in parity with Delegation Rule 2 in formatDelegationSection", () => {
-	const subagentSource = readFileSync(new URL("../../subagent/index.ts", import.meta.url), "utf8");
+	const subagentSource = readFileSync(new URL("../../subagent/worker-options.ts", import.meta.url), "utf8");
 	const match = subagentSource.match(
 		/const ROLE_BASELINE_SKILLS:\s*Readonly<Record<string,\s*readonly string\[\]>>\s*=\s*(\{[\s\S]*?\n\});/,
 	);
-	assert.ok(match, "ROLE_BASELINE_SKILLS constant must exist in .pi/extensions/subagent/index.ts");
+	assert.ok(match, "ROLE_BASELINE_SKILLS constant must exist in .pi/extensions/subagent/worker-options.ts");
 	const baselineMap = new Function(`return (${match[1]});`)() as Record<string, readonly string[]>;
 
 	const section = formatDelegationSection(enforceConfig());
@@ -4700,9 +4700,9 @@ test("Ticket 01: formatDelegationSection and subagent tool description include o
 	assert.match(section, /\*\*Delegate by default \(`subagent`\):\*\*.*`oracle`/);
 	assert.match(section, /Steer at most 2 times.*`oracle`.*direct parent editing unlocks/s);
 
-	const subagentSource = readFileSync(new URL("../../subagent/index.ts", import.meta.url), "utf8");
+	const subagentSource = readFileSync(new URL("../../subagent/bootstrap/parent.ts", import.meta.url), "utf8");
 	const descMatch = subagentSource.match(/const SUBAGENT_DESCRIPTION =\s*"([^"]+)";/);
-	assert.ok(descMatch, "SUBAGENT_DESCRIPTION must exist in .pi/extensions/subagent/index.ts");
+	assert.ok(descMatch, "SUBAGENT_DESCRIPTION must exist in .pi/extensions/subagent/bootstrap/parent.ts");
 	assert.match(descMatch[1]!, /role \(explore\|research\|oracle\|coder\|reviewer\|security-reviewer\)/);
 });
 

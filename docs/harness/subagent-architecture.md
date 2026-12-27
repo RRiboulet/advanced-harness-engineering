@@ -38,12 +38,12 @@ corresponding pattern or update the checker and this document together.
 | Domain | Current / pattern examples | May import internally |
 |---|---|---|
 | `contracts` | `contracts.ts`, `contracts/*`, `types.ts`, `*-types.ts` | `contracts` |
-| `domain` | `plan.ts`, `planning/*`, `worker-authorization.ts`, `worker-brief.ts`, `handoff.ts`, `report.ts`, `usage.ts`, `recovery.ts`, `turn-budget.ts`, `shell.ts`, `domain/*` (including `domain/status-limits.ts`) | `contracts`, `domain` |
+| `domain` | `plan.ts`, `planning/*`, `worker-authorization.ts`, `worker-brief.ts`, `handoff.ts`, `report.ts`, `usage.ts`, `recovery.ts`, `turn-budget.ts`, `shell.ts`, `domain/*` (including `domain/status-limits.ts`, `domain/worker-launch.ts`, `domain/handoff-session.ts`, `domain/run-text.ts`) | `contracts`, `domain` |
 | `infrastructure` | `rpc-supervisor.ts`, `rpc/*`, `persist*.ts`, `persistence/*`, `storage*.ts`, `store*.ts` | `contracts`, `domain`, `infrastructure` |
 | `presentation` | `cards.ts`, `inspector.ts`, `widget.ts`, `listview.ts`, `tui-format.ts`, `status.ts`, `attach-cli.ts`, `presentation/*` (including `presentation/run-view.ts`), `views/*` | `contracts`, `domain`, `presentation` |
-| `runtime` | `configuration.ts`, `lifecycle*.ts`, `lifecycle/*`, `schedul*.ts` (including `scheduler.ts`), `scheduling/*`, `queue*.ts`, `runtime*.ts`, `registry*.ts`, `planning-execution.ts`, `worker-owner.ts`, `waiter*.ts`, `notification*.ts`, and unclassified modules (including `worker-options.ts`) | `contracts`, `domain`, `infrastructure`, `runtime` |
+| `runtime` | `configuration.ts`, `lifecycle*.ts`, `lifecycle/*`, `schedul*.ts` (including `scheduler.ts`), `scheduling/*`, `queue*.ts`, `runtime*.ts` (including `runtime/helpers.ts`), `registry*.ts`, `planning-execution.ts`, `worker-owner.ts`, `waiter*.ts`, `notification*.ts`, and unclassified modules (including `worker-options.ts`, `worker-skills.ts`) | `contracts`, `domain`, `infrastructure`, `runtime` |
 | `adapters` | `tools*.ts`, `tool-*.ts`, `adapter*.ts`, `adapters/*`, `commands*.ts` | `contracts`, `domain`, `presentation`, `runtime`, `adapters` |
-| `composition` | `index.ts`, `bootstrap*.ts` (including `bootstrap/child.ts`), `composition*.ts`, `extension*.ts`, `register*.ts`, `bootstrap/*`, `composition/*` | all domains |
+| `composition` | `index.ts`, `bootstrap*.ts` (including `bootstrap/child.ts` and `bootstrap/parent.ts`), `composition*.ts`, `extension*.ts`, `register*.ts`, `bootstrap/*`, `composition/*` (including `composition/compatibility.ts`) | all domains |
 
 Special rules:
 
@@ -60,14 +60,18 @@ Special rules:
   (`../orchestrator/events.ts`, plus the existing pure
   `../orchestrator/skipped-tests.ts` helper) are not subagent-internal edges.
 
-Current baseline exceptions: **zero after SUB-11** (held through SUB-13). SUB-09 moved every
+Current baseline exceptions: **zero after SUB-11** (held through SUB-14). SUB-09 moved every
 run-status transition into the lifecycle owner (`lifecycle.ts`), and SUB-11
 moved the last two direct plan-step-status writes out of `index.ts` into
 `plan.ts` (`cancelPreparedPlanStep` and `abandonQueuedPlanStep`). SUB-13 moved
 the tool, management-tool, command and shortcut handlers into `adapters/*`
-behind narrow runtime-operation contracts; the new edges stay within the
-allowed adapters layer and add no violations. The baseline file is now empty;
-any new violation fails.
+behind narrow runtime-operation contracts; SUB-14 moved parent registration and
+runtime into `bootstrap/parent.ts` and split the entry-point helpers into
+`domain/worker-launch.ts`, `domain/handoff-session.ts`, `domain/run-text.ts`,
+`worker-skills.ts`, `runtime/helpers.ts` and `composition/compatibility.ts`,
+leaving `index.ts` as a sub-100-line composition entry point. The new edges stay
+within the allowed graph (73 production files, 227 internal edges) and add no
+violations. The baseline file is now empty; any new violation fails.
 
 SUB-03 removed the earlier `cards.ts -> index.ts` type-only cycle/entry import
 and the `attach-cli.ts`/`inspector.ts -> rpc-supervisor.ts` type-only
@@ -107,7 +111,7 @@ owners below.
     returns its `RpcWorkerHandle`.
   Settlement outcomes are reported to the parent through `onSettled`,
   `onUnexpectedExit` and `onInterrupted`; the RPC tree never mutates run
-  status, which remains owned by `lifecycle.ts` (via `index.ts` callbacks).
+  status, which remains owned by `lifecycle.ts` (via `bootstrap/parent.ts` callbacks).
 - **Run identity/lifecycle/worker ownership** — `domain/run.ts` owns
   `RunRecord`, `RunStatus`, `DeliveryState`, `RunActivity`, `ChildResult` and
   the pure status predicates `isTerminal` (wait completion) and `holdsChild`
@@ -129,8 +133,8 @@ owners below.
   (`RunRecord.deliveryState`, pending-turn ids, operational-warning dedup) and
   once-only run/plan/snapshot announcements plus completion messages and review
   entries through injected side effects. Both observe lifecycle transitions and
-  never mutate `RunRecord.status` or `PlanRecord.status`; `index.ts` supplies
-  persistence, widget refresh, event-host and formatting callbacks and performs
+  never mutate `RunRecord.status` or `PlanRecord.status`; `bootstrap/parent.ts`
+  supplies persistence, widget refresh, event-host and formatting callbacks and performs
   the lifecycle transition before notifying them. Interrupt ordering remains:
   the RPC prompt result precedes status transition, announcement reset,
   persistence, snapshot and widget refresh; interrupt settlement precedes
@@ -148,29 +152,37 @@ owners below.
   runtime instance: the launching window, in-flight drains, capacity-based
   admission and shutdown cancellation around an injected `WorkerTransport`
   contract from `domain/worker-transport.ts`. It does not import plan dependency
-  rules or RPC/process code. `index.ts` supplies the lifecycle admission,
-  persistence and concrete transport callbacks.
+  rules or RPC/process code. `bootstrap/parent.ts` supplies the lifecycle
+  admission, persistence and concrete transport callbacks.
 - **Worker launch/ownership** — `worker-authorization.ts` owns the single
   immutable per-launch `WorkerLaunchDecision` (role, mode, effective tools and
   integrations, capability ceiling, policy fingerprint, brief inputs and fresh
-  grant) plus the two artifact builders that consume it; `worker-brief.ts` owns
-  the final brief shape and last-mile redaction; `worker-options.ts` owns pure
-  role/tool/skill/capability input sanitization and re-exports the shared role
-  normalizer; `handoff.ts` owns session-handoff contracts;
+  grant) plus the two artifact builders that consume it; `domain/worker-launch.ts`
+  owns recorded worker-profile/tool/capability resolution, prepared-decision
+  consumption and brief preparation/writes; `domain/handoff-session.ts` owns
+  inheritance-justification capture and handoff session preparation;
+  `worker-skills.ts` owns exact skill catalog construction and selection;
+  `worker-brief.ts` owns the final brief shape and last-mile redaction;
+  `worker-options.ts` owns pure role/tool/skill/capability input sanitization,
+  `ROLE_BASELINE_SKILLS` and the shared role normalizer; `handoff.ts` owns
+  session-handoff contracts;
   `rpc/worker-coordinator.ts` composes live worker handles with the `rpc/*`
   owners behind `rpc-supervisor.ts`'s compatible exports. The child bootstrap
   parses the serialized launch record and enforces its role/tool/capability
   ceilings independently instead of trusting either parent artifact. `rpc/worker-transport.ts` is the concrete RPC
   transport adapter (`createRpcWorkerTransport`) for per-run launch inputs and
-  handlers, composed by `index.ts` behind the narrow `WorkerTransport` domain
-  contract; scheduling and plan execution depend only on that contract.
+  handlers, composed by `bootstrap/parent.ts` behind the narrow `WorkerTransport`
+  domain contract; scheduling and plan execution depend only on that contract.
 - **Configuration and pure helpers** — `configuration.ts` owns environment reads,
   parent configuration snapshots, child launch environment latch/cleanup, model
   selection environment precedence and worker-extension parsing. Reads happen at
   extension construction or launch time, never at import time; explicit env
   parameters let isolated instances in one process keep independent values.
   `turn-budget.ts` owns turn-budget parsing, margin application and resolution;
-  `domain/status-limits.ts` owns shared stall defaults.
+  `domain/status-limits.ts` owns shared stall defaults; `domain/run-text.ts`
+  owns run text sanitization and assistant text extraction; `runtime/helpers.ts`
+  owns attach/flag parsing, wait bounds, tool-exposure selection, refresh timers,
+  cwd/path validation and child-session discovery.
 - **Recovery** — `recovery.ts` owns failure classification, failure metadata and
   bounded parent-takeover request/state contracts.
 - **Persistence** — `persistence/coordinator.ts` owns session index paths
@@ -192,9 +204,13 @@ owners below.
   contracts module or internal event bus is introduced by these contracts.
 - **Bootstrap** — `bootstrap/child.ts` owns the worker-only registration path
   (enforcement, context-delta runtime, launch environment cleanup, per-child
-  delta and consumed-grant records); `index.ts` owns parent registration and the
-  shared attach-flag/selection entry. Child selection happens when the factory
-  runs, preserving environment-read timing.
+  delta and consumed-grant records); `bootstrap/parent.ts` owns parent
+  registration, runtime operations and the parent-instance closure state;
+  `composition/compatibility.ts` owns the `__test__` compatibility object.
+  `index.ts` is the composition entry point: it registers the shared attach
+  flag, selects attach/parent/child registration when the factory runs and
+  re-exports the compatible public surface. Selection happens at factory
+  invocation, preserving environment-read timing and import purity.
 - **Tool and command adapters** — `adapters/tool-runtime.ts` owns the narrow
   `SubagentToolRuntime` contract and its outcome shapes. The tool definitions
   live in `adapters/subagent-tool.ts`, `adapters/wait-tool.ts`,
@@ -205,15 +221,15 @@ owners below.
   never schedule, persist, mutate run/plan status or install TUI components.
   `adapters/command-runtime.ts` owns the narrower `SubagentCommandRuntime`
   contract used by `adapters/commands.ts` for `/subagent-inspect` and `alt+s`.
-  `index.ts` implements both runtime objects over the existing owners and
-  registers the resulting definitions; the registered tool names, descriptions,
+  `bootstrap/parent.ts` implements both runtime objects over the existing owners
+  and registers the resulting definitions; the registered tool names, descriptions,
   schemas, management exposure, commands and shortcuts remain unchanged.
 
 ## Mutable collection ownership
 
 Ownership is per runtime instance where possible; there is no module-level
-writable runtime bag. The factory closure in `index.ts` remains owner of the
-collections not yet handed to a named owner below:
+writable runtime bag. The parent runtime closure in `bootstrap/parent.ts`
+remains owner of the collections not yet handed to a named owner below:
 
 - **Run identity** (`registry.ts`): `runs` (`id -> RunRecord`) per parent
   instance; the test hook receives its compatibility `records` Map.
@@ -235,7 +251,7 @@ collections not yet handed to a named owner below:
   handles), `reservedResumes` (transcript claims while a resume starts), and
   transcript/run-dir occupancy queries (`runDirOwnsLiveTranscript`,
   occupancy answers). Remaining runtime collections still live in the
-  `index.ts` factory until later extractions: `currentSessionRunIds`,
+  `bootstrap/parent.ts` closure until later extractions: `currentSessionRunIds`,
   `statusStates`, `takeoverClaims`, `standaloneRetryClaims`,
   `pendingParentTakeoverDeliveries`, `streamSubscribers`, `uiPromptReleases`,
   and `preparedWorkerLaunchDecisions`.
@@ -247,10 +263,13 @@ collections not yet handed to a named owner below:
   `statusUi`, `widgetInstalled`), and management-exposure memo variables
   (`appliedManagementExposure`, `managementToolsRegistered`). Plan execution
   (`planning-execution.ts`) owns no mutable collections: it reads the
-  runtime-owned plans/runs and coordinates through injected ports.
+  runtime-owned plans/runs and coordinates through injected ports. The parent
+  closure also retains the inspector/UI prompt locks (`activeInspector`,
+  `suspendedInspector`, `pendingWorkerUiPrompts`, `uiPromptLock`) and
+  management-exposure/parent-takeover session state described above.
 - **Plans** (planning domain `plan.ts`): `PlanRecord` objects and their
   `steps`, `runIds`, derived usage and status transitions; the runtime's
-  `plans` map is the coordination handle in `index.ts`, while waiter and
+  `plans` map is the coordination handle in `bootstrap/parent.ts`, while waiter and
   announcement state live in `waiters.ts` and `notifications.ts`.
 - **Persistence / recovery sequencing** (`persistence/coordinator.ts`): one
   coordinator instance per extension load owns `persistChain`, session id/run
@@ -259,7 +278,7 @@ collections not yet handed to a named owner below:
   owned by `worker-owner.ts`.
 - **Tool/command adapters** (`adapters/*`): no mutable runtime collections or
   module-level state. They receive read-only snapshots/outcome records and call
-  injected runtime operations; runtime objects implemented in `index.ts` keep
+  injected runtime operations; runtime objects implemented in `bootstrap/parent.ts` keep
   the existing ownership of `runs`, `plans`, persistence, scheduling, waiters,
   notifications, worker handles and widget/inspector state. Command/shortcut
   selection uses a read-only copy of run records and routes the action through
@@ -282,7 +301,10 @@ collections not yet handed to a named owner below:
 - **Transcript/inspector buffers** (`attach-cli.ts`): `TranscriptAccumulator`
   line/entry buffers are owned by that instance; no module-level mutable
   collection exists.
-- **Pure helper modules** (`domain/run.ts`, `plan.ts`, `status.ts`,
+- **Pure helper modules** (`domain/run.ts`, `domain/worker-launch.ts`,
+  `domain/handoff-session.ts` (file writes only), `domain/run-text.ts`,
+  `worker-skills.ts`, `runtime/helpers.ts` (timers/process attach only),
+  `plan.ts`, `status.ts`,
   `tui-format.ts`, `cards.ts`, `widget.ts`, `listview.ts`, `usage.ts`,
   `recovery.ts`, `report.ts`, `handoff.ts`, `worker-brief.ts`, `shell.ts`,
   `turn-budget.ts`, `worker-options.ts`, `configuration.ts`,

@@ -37,7 +37,7 @@ regression test.
 
 | File | Covers |
 |---|---|
-| `export.test.ts` | the `__test__` block in `index.ts` still exists (guards a future re-vendor) |
+| `export.test.ts` | the `__test__` block re-exported by `index.ts` (defined in `composition/compatibility.ts`) still exists (guards a future re-vendor) |
 | `pure.test.ts` | `shellQuote` (now in `shell.ts`), `PI_SUBAGENT_*` env parsing, `isSameOrDescendant`, `resolveModel`, `validateCwd`, `--attach-subagent` parsing |
 | `status.test.ts` | `runSummary`, `isTerminal`, `holdsChild`, `runDirOwnsLiveTranscript`, `statusDetail`, `formatDuration`, `truncateToolText`, `textFromAssistant` |
 | `classifier.test.ts` | the status classifier: phase classification, stall/recovery transitions, monotonicity against stale snapshots, `interrupted` authority |
