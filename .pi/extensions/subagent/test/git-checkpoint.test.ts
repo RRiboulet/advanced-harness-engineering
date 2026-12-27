@@ -1702,3 +1702,197 @@ test("session reset clears real user-message associations without relying on evi
 	assert.equal(accept.selects.length, 1);
 	assert.equal(readFileSync(trackedPath, "utf8"), cleanBytes);
 });
+
+
+function createGitShim(t: test.TestContext, options: { failCommand?: string } = {}) {
+	const shimDir = mkdtempSync(path.join(tmpdir(), "pi-git-shim-"));
+	t.after(() => rmSync(shimDir, { recursive: true, force: true }));
+	const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+	const logPath = path.join(shimDir, "git.log");
+	const scriptPath = path.join(shimDir, "git");
+	const failCommand = options.failCommand ?? "";
+	const failCheck = failCommand
+		? `if [ "$1" = "${failCommand}" ]; then echo "fatal: simulated $1 failure" >&2; exit 1; fi`
+		: "";
+	writeFileSync(
+		scriptPath,
+		`#!/bin/sh
+{ printf '%s\\t%s\\t' "\${GIT_INDEX_FILE:-}" "$PWD"; for a in "$@"; do printf '%s\\037' "$a"; done; printf '\\n'; } >> "${logPath}"
+${failCheck}
+exec "${realGit}" "$@"
+`,
+		{ mode: 0o755 },
+	);
+	const calls = () => {
+		if (!existsSync(logPath)) return [] as Array<{ indexPath: string; cwd: string; args: string[] }>;
+		return readFileSync(logPath, "utf8")
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => {
+				// Do not trim the line: an unset GIT_INDEX_FILE leaves a leading tab.
+				const firstTab = line.indexOf("\t");
+				const secondTab = line.indexOf("\t", firstTab + 1);
+				const indexPath = line.slice(0, firstTab);
+				const cwd = line.slice(firstTab + 1, secondTab);
+				const rawArgs = line.slice(secondTab + 1);
+				return {
+					indexPath,
+					cwd,
+					args: rawArgs.split("\x1f").filter((entry, i, arr) => !(i === arr.length - 1 && entry === "")),
+				};
+			});
+	};
+	const withPath = async <T>(fn: () => Promise<T> | T): Promise<T> => {
+		const previous = process.env.PATH;
+		process.env.PATH = `${shimDir}:${previous ?? ""}`;
+		try {
+			return await fn();
+		} finally {
+			process.env.PATH = previous;
+		}
+	};
+	return { calls, withPath };
+}
+
+test("ordinary successful capture launches one fewer Git process after consolidating HEAD and HEAD tree probes", async (t) => {
+	const repo = createTempGitRepo(t);
+	const shim = createGitShim(t);
+	const result = await shim.withPath(() =>
+		__test__.captureShadowSnapshot({ cwd: repo, label: "count", nextId: () => "cp-1" }),
+	);
+	assert.equal(result.status, "created");
+	const calls = shim.calls();
+	const revParseCalls = calls.filter((call) => call.args[0] === "rev-parse");
+	assert.equal(calls.length, 6, `expected 6 Git launches, got: ${JSON.stringify(calls.map((call) => call.args))}`);
+	assert.equal(revParseCalls.length, 3);
+	assert.ok(
+		!calls.some((call) => call.args.includes("HEAD^{tree}") && !call.args.includes("--revs-only")),
+		"HEAD tree must be observed in a combined rev-parse call",
+	);
+	assert.ok(
+		calls.some(
+			(call) =>
+				call.args[0] === "rev-parse" &&
+				call.args.includes("--revs-only") &&
+				call.args.includes("HEAD") &&
+				call.args.includes("HEAD^{tree}"),
+		),
+		"combined rev-parse must request both HEAD and HEAD^{tree}",
+	);
+});
+
+test("capture maps an existing HEAD with an unresolved tree to no-head without notifying", async (t) => {
+	const repo = createTempGitRepo(t);
+	const badCommit = execFileSync("git", ["hash-object", "-t", "commit", "-w", "--stdin"], {
+		cwd: repo,
+		encoding: "utf8",
+		input: `tree ${"1".repeat(40)}\nauthor T <t@e> 0 +0000\ncommitter T <t@e> 0 +0000\n\nunresolved tree\n`,
+	}).trim();
+	git(repo, "update-ref", "--no-deref", "HEAD", badCommit);
+
+	const result = await __test__.captureShadowSnapshot({ cwd: repo, label: "unresolved", nextId: () => "cp-1" });
+	assert.equal(result.status, "no-head");
+
+	const harness = createMockPi();
+	gitCheckpointExtension(harness.pi);
+	const { ctx, notifications } = createMockCtx({ cwd: repo, hasUI: true });
+	await harness.emit("turn_start", { type: "turn_start", turnIndex: 0 }, ctx);
+	assert.equal(notifications.length, 0);
+	await harness.runCommand("checkpoint", "list", ctx);
+	assert.match(notifications[0].message, /No checkpoints recorded/);
+});
+
+test("failed shadow writes report the error, notify, and clean up the temporary index", async (t) => {
+	const repo = createTempGitRepo(t);
+	const indexPath = path.join(repo, ".git", "index");
+	const indexBefore = sha256File(indexPath);
+	for (const failCommand of ["add", "write-tree"]) {
+		const shim = createGitShim(t, { failCommand });
+		const result = await shim.withPath(() =>
+			__test__.captureShadowSnapshot({ cwd: repo, label: `fail-${failCommand}`, nextId: () => "cp-fail" }),
+		);
+		assert.equal(result.status, "error");
+		assert.match(result.message, /simulated/);
+		const shadowIndexes = new Set(
+			shim
+				.calls()
+				.map((call) => call.indexPath)
+				.filter((entry) => entry.includes("pi-git-checkpoint-")),
+		);
+		assert.ok(shadowIndexes.size > 0, `expected shadow index env on failed ${failCommand}`);
+		for (const shadowIndex of shadowIndexes) {
+			assert.equal(existsSync(shadowIndex), false, `temporary index leaked: ${shadowIndex}`);
+		}
+		assert.equal(sha256File(indexPath), indexBefore);
+		const harness = createMockPi();
+		gitCheckpointExtension(harness.pi);
+		const { ctx, notifications } = createMockCtx({ cwd: repo, hasUI: true });
+		await shim.withPath(() => harness.emit("turn_start", { type: "turn_start", turnIndex: 0 }, ctx));
+		assert.equal(notifications.length, 1);
+		assert.match(notifications[0].message, /^Checkpoint capture failed: /);
+		assert.match(notifications[0].message, /simulated/);
+		assert.equal(notifications[0].level, "error");
+	}
+});
+
+test("capture and restore in a linked worktree use its own index and leave real indexes untouched", async (t) => {
+	const main = createTempGitRepo(t);
+	const linked = path.join(path.dirname(main), `pi-linked-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+	t.after(() => rmSync(linked, { recursive: true, force: true }));
+	git(main, "worktree", "add", "-q", "-b", "linked-branch", linked);
+
+	writeFileSync(path.join(main, "tracked.txt"), "main-change\n");
+	writeFileSync(path.join(linked, "tracked.txt"), "linked-change\n");
+	writeFileSync(path.join(linked, "linked-only.txt"), "linked-only\n");
+	const mainIndex = path.join(main, ".git", "index");
+	const linkedIndexRaw = execFileSync("git", ["rev-parse", "--git-path", "index"], {
+		cwd: linked,
+		encoding: "utf8",
+	}).trim();
+	const linkedIndex = path.isAbsolute(linkedIndexRaw) ? linkedIndexRaw : path.resolve(linked, linkedIndexRaw);
+	const mainBefore = sha256File(mainIndex);
+	const linkedBefore = sha256File(linkedIndex);
+
+	const result = await __test__.captureShadowSnapshot({ cwd: linked, label: "linked", nextId: () => "cp-1" });
+	assert.equal(result.status, "created");
+	assert.equal(git(linked, "show", `${result.checkpoint.sha}:tracked.txt`), "linked-change");
+	assert.equal(git(linked, "show", `${result.checkpoint.sha}:linked-only.txt`), "linked-only");
+	assert.equal(sha256File(mainIndex), mainBefore);
+	assert.equal(sha256File(linkedIndex), linkedBefore);
+
+	writeFileSync(path.join(linked, "tracked.txt"), "mutated\n");
+	const restored = await __test__.restoreSnapshot(linked, result.checkpoint.sha);
+	assert.equal(restored.ok, true, restored.error);
+	assert.equal(readFileSync(path.join(linked, "tracked.txt"), "utf8"), "linked-change\n");
+	assert.equal(sha256File(mainIndex), mainBefore);
+	assert.equal(sha256File(linkedIndex), linkedBefore);
+});
+
+test("capture and review evidence reobserve HEAD and edits after a branch switch", async (t) => {
+	const { collectGitReviewEvidence } = await import("../../orchestrator/delegation-runtime.ts");
+	const repo = createTempGitRepo(t);
+	writeFileSync(path.join(repo, "tracked.txt"), "before-switch\n");
+	const first = await __test__.captureShadowSnapshot({ cwd: repo, label: "before-switch", nextId: () => "cp-1" });
+	assert.equal(first.status, "created");
+	const head1 = git(repo, "rev-parse", "HEAD");
+	assert.equal(git(repo, "rev-parse", `${first.checkpoint.sha}^`), head1);
+	const evidenceBefore = (await collectGitReviewEvidence(repo)).diffStat;
+	assert.match(evidenceBefore, /tracked\.txt/);
+
+	git(repo, "checkout", "-q", "-b", "other");
+	writeFileSync(path.join(repo, "branch-added.txt"), "branch\n");
+	git(repo, "add", "branch-added.txt");
+	git(repo, "commit", "-q", "-m", "branch commit");
+	const head2 = git(repo, "rev-parse", "HEAD");
+	writeFileSync(path.join(repo, "tracked.txt"), "after-switch\n");
+	const evidenceAfter = (await collectGitReviewEvidence(repo)).diffStat;
+	assert.match(evidenceAfter, /tracked\.txt/);
+	assert.doesNotMatch(evidenceAfter, /branch-added\.txt/);
+
+	const second = await __test__.captureShadowSnapshot({ cwd: repo, label: "after-switch", nextId: () => "cp-2" });
+	assert.equal(second.status, "created");
+	assert.equal(git(repo, "rev-parse", `${second.checkpoint.sha}^`), head2);
+	assert.equal(git(repo, "show", `${second.checkpoint.sha}:tracked.txt`), "after-switch");
+	assert.equal(git(repo, "show", `${second.checkpoint.sha}:branch-added.txt`), "branch");
+	assert.notEqual(second.checkpoint.treeSha, first.checkpoint.treeSha);
+});
