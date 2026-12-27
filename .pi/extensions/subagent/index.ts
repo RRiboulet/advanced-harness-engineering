@@ -152,13 +152,12 @@
 //     as in the status list; the record retains the last snapshot, so
 //     `subagent_status({ id })` can still show it. On timeout it returns the
 //     current record plus the latest pane, never an error (a run still queued
-//     is reported as `queued`). It adds NO second poll loop: waiters are
-//     resolved by the
-//     terminal transitions the existing settle watcher — and cancel, interrupt
-//     and shutdown — already drive (`settleWaiters`/`notifyWaiters`), so the
-//     500 ms watcher cadence is the only latency. The tool descriptions that
-//     used to teach polling now teach "start, then wait once"; `subagent_status`
-//     stays for the live "what is it doing right now" question.
+//     is reported as `queued`). It adds NO second poll loop: `waiters.ts` resolves
+//     pending calls from the terminal transitions that finalize, cancel, interrupt,
+//     shutdown and plan completion already drive, so update latency is the existing
+//     500 ms watcher tick where one applies. The tool descriptions that used to
+//     teach polling now teach "start, then wait once"; `subagent_status` stays for
+//     the live "what is it doing right now" question.
 //
 // 20. Report artifact (see report.ts): every child is asked to end with a
 //     fenced `subagent-report` envelope (status/summary/files/commands/
@@ -246,7 +245,9 @@ import {
 	type RunStatus,
 } from "./domain/run.ts";
 import { createRunLifecycleService } from "./lifecycle.ts";
+import { createNotificationOwner, RESULT_MESSAGE_TYPE, REVIEW_RESULT_ENTRY_TYPE } from "./notifications.ts";
 import { createRunRegistry } from "./registry.ts";
+import { createWaiterOwner } from "./waiters.ts";
 import { createWorkerOwner, runDirOwnsLiveTranscript } from "./worker-owner.ts";
 import {
 	defaultSpawnRpc,
@@ -301,7 +302,7 @@ import {
 	truncateToolText,
 } from "./presentation/run-view.ts";
 import { formatRunLabel } from "./tui-format.ts";
-import { formatUsage, isCompleteUsage, readSessionUsage, reconcileUsageSnapshots, type RunUsage } from "./usage.ts";
+import { isCompleteUsage, readSessionUsage, reconcileUsageSnapshots, type RunUsage } from "./usage.ts";
 import {
 	buildChildTaskPrompt,
 	buildRunReport,
@@ -449,7 +450,6 @@ import {
 	requestWorkerPolicySync,
 	resetLoopTurn,
 	resolveSubagentWaitRef,
-	reviewChangeKey,
 	subscribeOrchestrationEvent,
 	type AuthorizationContext,
 	type AuthorizationDecision,
@@ -515,8 +515,6 @@ const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "ma
 /** Selectable handoff modes for the `subagent` tool; `resume` is not selectable. */
 const HANDOFF_MODES = ["standalone", "lineage", "fork"] as const;
 const EXTENSION_PATH = fileURLToPath(import.meta.url);
-const RESULT_MESSAGE_TYPE = "subagent-result";
-const REVIEW_RESULT_ENTRY_TYPE = "subagent-review-result";
 const PARENT_TAKEOVER_OPTIONS = ["Allow parent takeover", "Deny"] as const;
 
 /**
@@ -1609,12 +1607,12 @@ function registerParentExtension(
 			throw new Error(res.error ?? "RPC prompt failed");
 		}
 		if (!lifecycle.resumeInterrupted(run)) return;
-		announcedRuns.delete(run.id);
+		notifications.resetRunAnnouncement(run.id);
 		await persist();
 		// The interrupt's settlement removed this run from the parent's live set.
 		// Re-publish the snapshot after a successful in-place re-prompt so the
 		// parent parks again while the resumed worker is still executing.
-		publishRunsSnapshot();
+		notifications.publishRunsSnapshot();
 		refreshStatusWidget();
 	};
 	const steerRun = async (runId: string, message: string): Promise<boolean> => {
@@ -1835,48 +1833,6 @@ function registerParentExtension(
 	 * next to the runs it points at.
 	 */
 	const plans = new Map<string, PlanRecord>();
-	/**
-	 * Plans whose terminal settlement has already been published (patch 22).
-	 *
-	 * A plan can be reduced after it is already terminal — a late settlement
-	 * records a step without changing the plan — and `applyPlanAdvance` runs for
-	 * those too. The set is what makes `orchestrator:plan-settled` mean "this plan
-	 * became terminal", not "a reduction touched a terminal plan".
-	 */
-	const announcedPlans = new Set<string>();
-	/**
-	 * Runs whose terminal lifecycle event has already been published.
-	 *
-	 * Every terminal path (a child result, a cancel, an interrupt, a shutdown
-	 * kill) reports the same event, and a few of them can observe the same run —
-	 * an interrupt marker folded twice, a cancel after an interrupt. The set makes
-	 * `orchestrator:run-settled` mean "this run reached a terminal state", once.
-	 */
-	const announcedRuns = new Set<string>();
-	/**
-	 * Resolvers for pending `subagent_wait` calls (local patch 19), keyed by run id.
-	 *
-	 * The settle watcher is the extension's only poll loop; a wait adds none. These
-	 * resolvers are invoked by the terminal transitions that already exist —
-	 * `finalizeRun` and `markRunFailed` (both watcher-driven), `subagent_cancel`,
-	 * `noteInterrupt` and `session_shutdown` — so a waiter wakes within one 500 ms
-	 * tick of the run actually settling. A waiter that never gets a transition is
-	 * released by its own timeout instead, which returns the current record.
-	 */
-	const settleWaiters = new Map<string, Set<(run: RunRecord) => void>>();
-	/**
-	 * Resolvers for pending `subagent_wait({ plan })` calls, keyed by plan id.
-	 *
-	 * A plan spans several waves, so its later run ids do not exist when the reply
-	 * is written and cannot be named there. The plan id is therefore the handle
-	 * that covers the whole thing (finding 3 from ticket 05), and this is where a
-	 * waiter on it is held. Resolved by the same place that makes the plan
-	 * terminal — `applyPlanAdvance`, the cancel cascade — so no wait adds a timer.
-	 */
-	const planWaiters = new Map<string, Set<() => void>>();
-	// Released at session end, before kill-on-shutdown flips any status: a waiter
-	// pending when the session ends must say "ended", never "settled".
-	const endWaiters = new Set<() => void>();
 	// Per-run classifier state (local patch 14). Pure state, kept here because it
 	// is derived from run.activity and thrown away with the run.
 	const statusStates = new Map<string, SubagentStatusState>();
@@ -1891,94 +1847,6 @@ function registerParentExtension(
 	// when the last run finishes; TUI-only, and dropped at shutdown.
 	let statusUi: ExtensionContext | undefined;
 	let widgetInstalled = false;
-
-	/**
-	 * Release every `subagent_wait` call registered for `run` (local patch 19).
-	 *
-	 * Called only where a run REACHES a terminal state, which is the only thing a
-	 * waiter is waiting for: the tool reads no status before registering, so
-	 * there is no check-to-registration gap to lose a transition in, and one
-	 * that is never woken at all is caught by its timeout, which returns the
-	 * current record rather than an error.
-	 */
-	const notifyWaiters = (run: RunRecord): void => {
-		const waiters = settleWaiters.get(run.id);
-		if (!waiters) return;
-		settleWaiters.delete(run.id);
-		for (const waiter of waiters) waiter(run);
-	};
-
-	/**
-	 * Release every `subagent_wait({ plan })` call once the plan is over.
-	 *
-	 * A plan is over when nothing is running or pending, which only `plan.ts` can
-	 * decide; every caller that applies a reduction calls this afterwards. Called
-	 * only on a terminal plan: a plan that is still running has nothing to report
-	 * yet, and its waiters keep waiting on later waves.
-	 */
-	const notifyPlanWaiters = (plan: PlanRecord): void => {
-		if (plan.status === "running") return;
-		const waiters = planWaiters.get(plan.id);
-		if (!waiters) return;
-		planWaiters.delete(plan.id);
-		for (const waiter of waiters) waiter();
-	};
-
-	/**
-	 * Wait until a plan is terminal, or `timeoutMs` elapses, whichever first.
-	 *
-	 * The plan-level wait from ticket 05's finding 3: a dependency plan's reply
-	 * can only name the first wave's run ids, because later waves do not exist yet,
-	 * so the plan id is the only handle that covers the whole graph. One registered
-	 * resolver, no poll: `notifyPlanWaiters` releases it from whichever path made
-	 * the plan terminal — a settlement, a cancel, a reconciliation at load.
-	 *
-	 * Same contract as `waitForRunsSettled`: a timeout returns the current state
-	 * rather than an error, a session end releases the call early, and an aborted
-	 * tool call rejects.
-	 */
-	const claimRunForWait = (run: RunRecord): void => {
-		if ((run.deliveryState ?? "unconsumed") === "unconsumed") {
-			run.deliveryState = "wait_claimed";
-		}
-	};
-
-	const claimPlanForWait = (plan: PlanRecord): void => {
-		for (const step of plan.steps) {
-			for (const runId of step.runIds) {
-				const run = runs.get(runId);
-				if (run) claimRunForWait(run);
-			}
-		}
-		for (const run of runs.values()) {
-			if (run.planId === plan.id) claimRunForWait(run);
-		}
-	};
-
-	const releaseUnsettledClaim = (run: RunRecord): void => {
-		if (lifecycle.isWaitComplete(run) || run.deliveryState !== "wait_claimed") return;
-		const heldByRunWaiter = (settleWaiters.get(run.id)?.size ?? 0) > 0;
-		const heldByPlanWaiter = run.planId ? (planWaiters.get(run.planId)?.size ?? 0) > 0 : false;
-		if (!heldByRunWaiter && !heldByPlanWaiter) {
-			run.deliveryState = "unconsumed";
-		}
-	};
-
-	const releaseSettledClaimOnAbort = (run: RunRecord): void => {
-		if (!lifecycle.isWaitComplete(run) || run.deliveryState !== "wait_claimed") return;
-		const heldByRunWaiter = (settleWaiters.get(run.id)?.size ?? 0) > 0;
-		const heldByPlanWaiter = run.planId ? (planWaiters.get(run.planId)?.size ?? 0) > 0 : false;
-		if (!heldByRunWaiter && !heldByPlanWaiter) {
-			run.deliveryState = "unconsumed";
-			void notifyCompletion(run);
-		}
-	};
-
-	const consumeSettledRun = (run: RunRecord): boolean => {
-		if (!lifecycle.isWaitComplete(run) || run.deliveryState === "consumed") return false;
-		run.deliveryState = "consumed";
-		return true;
-	};
 
 	const formatActiveRunAbortLine = (run: RunRecord, stepId?: string): string => {
 		const elapsedText = formatDuration(run.startedAt ?? run.createdAt) ?? "0s";
@@ -2027,150 +1895,6 @@ function registerParentExtension(
 		].join("\n");
 	};
 
-	const waitForPlanSettled = (
-		plan: PlanRecord,
-		timeoutMs: number,
-		signal: AbortSignal | undefined,
-	): Promise<{ timedOut: boolean; ended: boolean }> =>
-		new Promise<{ timedOut: boolean; ended: boolean }>((resolve, reject) => {
-			claimPlanForWait(plan);
-			if (plan.status !== "running") return resolve({ timedOut: false, ended: false });
-			let settled = false;
-			let sawEnded = false;
-			const waiter = (): void => finish(false);
-			const cleanup = (): void => {
-				const set = planWaiters.get(plan.id);
-				if (set) {
-					set.delete(waiter);
-					if (set.size === 0) planWaiters.delete(plan.id);
-				}
-				endWaiters.delete(end);
-				clearTimeout(timer);
-				signal?.removeEventListener("abort", onAbort);
-				for (const step of plan.steps) {
-					for (const runId of step.runIds) {
-						const run = runs.get(runId);
-						if (run) releaseUnsettledClaim(run);
-					}
-				}
-				for (const run of runs.values()) {
-					if (run.planId === plan.id) releaseUnsettledClaim(run);
-				}
-			};
-			const timer = setTimeout(() => finish(true), Math.max(0, timeoutMs));
-			const end = (): void => {
-				sawEnded = true;
-				finish(false);
-			};
-			const finish = (timedOut: boolean): void => {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				resolve({ timedOut, ended: sawEnded });
-			};
-			const onAbort = (): void => {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				for (const step of plan.steps) {
-					for (const runId of step.runIds) {
-						const run = runs.get(runId);
-						if (run) releaseSettledClaimOnAbort(run);
-					}
-				}
-				for (const run of runs.values()) {
-					if (run.planId === plan.id) releaseSettledClaimOnAbort(run);
-				}
-				reject(new Error(formatPlanAbortMessage(plan)));
-			};
-			if (signal?.aborted) {
-				onAbort();
-				return;
-			}
-			endWaiters.add(end);
-			let set = planWaiters.get(plan.id);
-			if (!set) {
-				set = new Set();
-				planWaiters.set(plan.id, set);
-			}
-			set.add(waiter);
-			signal?.addEventListener("abort", onAbort, { once: true });
-		});
-
-	/**
-	 * Wait until every named run is terminal, or `timeoutMs` elapses, whichever
-	 * first. Resolves `{ timedOut, ended }`; it never rejects except on tool-call abort.
-	 *
-	 * One registered waiter per still-live run: whichever settles last releases
-	 * the whole call. The filter at entry is the terminal check — the tool makes
-	 * no earlier status read to race with, and the registration loop below is
-	 * synchronous, so no transition can land between the two.
-	 */
-	const waitForRunsSettled = (
-		targets: RunRecord[],
-		timeoutMs: number,
-		signal: AbortSignal | undefined,
-	): Promise<{ timedOut: boolean; ended: boolean }> =>
-		new Promise<{ timedOut: boolean; ended: boolean }>((resolve, reject) => {
-			for (const run of targets) claimRunForWait(run);
-			const pending = new Set(targets.filter((run) => !lifecycle.isWaitComplete(run)));
-			if (pending.size === 0) return resolve({ timedOut: false, ended: false });
-			let settled = false;
-			const registered = new Map<string, (run: RunRecord) => void>();
-			const cleanup = (): void => {
-				for (const [runId, waiter] of registered) {
-					const set = settleWaiters.get(runId);
-					if (set) {
-						set.delete(waiter);
-						if (set.size === 0) settleWaiters.delete(runId);
-					}
-				}
-				registered.clear();
-				endWaiters.delete(end);
-				clearTimeout(timer);
-				signal?.removeEventListener("abort", onAbort);
-				for (const run of targets) releaseUnsettledClaim(run);
-			};
-			const timer = setTimeout(() => finish(true), Math.max(0, timeoutMs));
-			let sawEnded = false;
-			const end = (): void => {
-				sawEnded = true;
-				finish(false);
-			};
-			const finish = (timedOut: boolean): void => {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				resolve({ timedOut, ended: sawEnded });
-			};
-			const onAbort = (): void => {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				for (const run of targets) releaseSettledClaimOnAbort(run);
-				reject(new Error(formatRunsAbortMessage(targets)));
-			};
-			if (signal?.aborted) {
-				onAbort();
-				return;
-			}
-			endWaiters.add(end);
-			for (const run of pending) {
-				const waiter = (): void => {
-					pending.delete(run);
-					if (pending.size === 0) finish(false);
-				};
-				let set = settleWaiters.get(run.id);
-				if (!set) {
-					set = new Set();
-					settleWaiters.set(run.id, set);
-				}
-				set.add(waiter);
-				registered.set(run.id, waiter);
-			}
-			signal?.addEventListener("abort", onAbort, { once: true });
-		});
-
 	/**
 	 * A run that is terminal AND owns no live child has nothing left to settle.
 	 *
@@ -2186,8 +1910,6 @@ function registerParentExtension(
 	// ever clear again. The flag lives in the factory closure, so it starts false
 	// again for every fresh extension load.
 	let shuttingDown = false;
-	let agentBusy = false;
-	const pendingNotificationIds = new Set<string>();
 	/**
 	 * The context the current tool call or session belongs to. Held so a plan
 	 * advance triggered by a settlement can prepare a retry's handoff session
@@ -2195,17 +1917,6 @@ function registerParentExtension(
 	 * entry point calls before doing anything else.
 	 */
 	let sessionContext: ExtensionContext | undefined;
-	const operationalWarningKeys = new Set<string>();
-	const notifyOperationalWarning = (message: string): void => {
-		const safe = sanitizeRunText(message).replace(/\s+/g, " ").trim().slice(0, 240);
-		if (!safe || operationalWarningKeys.has(safe) || operationalWarningKeys.size >= 16) return;
-		operationalWarningKeys.add(safe);
-		try {
-			sessionContext?.ui?.notify?.(safe, "warning");
-		} catch {
-			// A soft warning must never stop otherwise authorized work.
-		}
-	};
 	let parentExecutionMode: ExecutionModeInfo = defaultExecutionModeInfo();
 	const refreshParentExecutionMode = async (
 		ctx: ExtensionContext | undefined = sessionContext,
@@ -2221,102 +1932,30 @@ function registerParentExtension(
 	});
 	const persist = (): Promise<void> => persistence.persist();
 
+	const notifications = createNotificationOwner({
+		pi,
+		notifyOnCompletion,
+		getRuns: () => runs,
+		persist,
+		refreshStatusWidget: () => refreshStatusWidget(),
+		isShuttingDown: () => shuttingDown,
+		isWaitComplete: (run) => lifecycle.isWaitComplete(run),
+		getSessionContext: () => sessionContext,
+		sanitizeText: sanitizeRunText,
+		reportSummaryDigestChars: REPORT_SUMMARY_DIGEST_CHARS,
+		sendMessage: (message, messageOptions) => pi.sendMessage(message as never, messageOptions as never),
+		appendEntry: (customType, data) => pi.appendEntry(customType, data),
+	});
+	const waiters = createWaiterOwner({
+		delivery: notifications,
+		isWaitComplete: (run) => lifecycle.isWaitComplete(run),
+		getRun: (id) => runs.get(id),
+		getRuns: () => runs.values(),
+		formatRunsAbortMessage,
+		formatPlanAbortMessage,
+	});
+
 	const activeCount = (): number => workerOwner.activeSlotCount();
-
-	const formatCompactReportDigest = (run: RunRecord): string[] => {
-		const lines: string[] = [];
-		if (run.report?.status) {
-			const normalized = run.report.summary?.trim().replace(/\s+/g, " ");
-			const digest =
-				normalized && normalized.length > REPORT_SUMMARY_DIGEST_CHARS
-					? `${normalized.slice(0, REPORT_SUMMARY_DIGEST_CHARS - 1)}…`
-					: normalized;
-			lines.push(`Report: ${run.report.status}${digest ? ` — ${digest}` : ""}`);
-		}
-		if (run.report?.artifactPath) {
-			lines.push(`Report file: ${run.report.artifactPath}`);
-		}
-		return lines;
-	};
-
-	const notifyCompletion = async (run: RunRecord, options?: { wakeClaimed?: boolean }): Promise<void> => {
-		if (!notifyOnCompletion || shuttingDown) return;
-		if ((run.deliveryState ?? "unconsumed") !== "unconsumed") return;
-		if (options?.wakeClaimed) {
-			run.deliveryState = "consumed";
-			await persist();
-			refreshStatusWidget();
-			return;
-		}
-		if (run.source === "review-command") {
-			run.deliveryState = "consumed";
-			await persist();
-			if (shuttingDown) return;
-			refreshStatusWidget();
-			const label = run.status === "completed" ? "finished" : run.status;
-			const usage = formatUsage(run.usage);
-			const taskLine = run.task.split("\n", 1)[0]?.slice(0, 140) ?? run.task;
-			const text = [
-				`Review ${run.id} ${label}.`,
-				`Task: ${taskLine}`,
-				`Status: ${run.status}${usage ? ` · ${usage}` : ""}${run.error ? ` — ${run.error}` : ""}`,
-				...formatCompactReportDigest(run),
-			].join("\n");
-			try {
-				pi.appendEntry(REVIEW_RESULT_ENTRY_TYPE, {
-					id: run.id,
-					status: run.status,
-					task: taskLine,
-					...(usage ? { usage } : {}),
-					...(run.error ? { error: run.error } : {}),
-					...(run.report?.status ? { reportStatus: run.report.status } : {}),
-					...(run.report?.summary ? { summary: run.report.summary } : {}),
-					...(run.report?.artifactPath ? { reportPath: run.report.artifactPath } : {}),
-					...(run.report
-						? { findings: Array.isArray(run.report.findings) ? run.report.findings : [] }
-						: {}),
-					...(typeof run.report?.revision === "string" ? { revision: run.report.revision } : {}),
-					...(run.report?.unresolved ? { unresolved: run.report.unresolved } : {}),
-					...(run.cwd ? { changeKey: reviewChangeKey(run.cwd) } : {}),
-					content: text,
-				});
-			} catch (error) {
-				console.error(`[subagent] Failed to append review entry for ${run.id}: ${error instanceof Error ? error.message : String(error)}`);
-			}
-			return;
-		}
-		if (agentBusy) {
-			pendingNotificationIds.add(run.id);
-			return;
-		}
-		run.deliveryState = "consumed";
-		await persist();
-		if (shuttingDown) return;
-		refreshStatusWidget();
-		const label = run.status === "completed" ? "finished" : run.status;
-		const usage = formatUsage(run.usage);
-		const text = [
-			`Subagent ${run.id} ${label}.`,
-			`Task: ${run.task.split("\n", 1)[0]?.slice(0, 140) ?? run.task}`,
-			`Status: ${run.status}${usage ? ` · ${usage}` : ""}${run.error ? ` — ${run.error}` : ""}`,
-			...formatCompactReportDigest(run),
-			`Collect the result with subagent_status({ id: "${run.id}" }).`,
-		].join("\n");
-		try {
-			await pi.sendMessage(
-				{
-					customType: RESULT_MESSAGE_TYPE,
-					content: text,
-					display: true,
-					details: { id: run.id, status: run.status, error: run.error },
-				},
-				{ deliverAs: "nextTurn", triggerTurn: false },
-			);
-		} catch (error) {
-			// The session may be shutting down; state is still on disk.
-			console.error(`[subagent] Failed to notify about ${run.id}: ${error instanceof Error ? error.message : String(error)}`);
-		}
-	};
 
 	/**
 	 * Read the usage a run has burned so far, honouring its inherited-context
@@ -2343,139 +1982,6 @@ function registerParentExtension(
 		// subagent_status and subagent_clean, which otherwise would not know one
 		// exists until the run reported a result.
 		if (sessionFile) run.sessionFile = sessionFile;
-	};
-
-	/**
-	 * Publish that a run was admitted (ticket 02). One event per run id: plan
-	 * retries create new ids and therefore publish their own start. Total by
-	 * construction: `publishOrchestrationEvent` never throws and its result is
-	 * deliberately ignored.
-	 */
-	const publishRunStarted = (run: RunRecord): void => {
-		const startedAt = run.startedAt ?? run.createdAt;
-		publishOrchestrationEvent(pi, ORCHESTRATION_EVENTS.runStarted, {
-			runId: run.id,
-			status: run.status === "running" ? "running" : "queued",
-			...(run.cwd ? { cwd: run.cwd } : {}),
-			...(run.resumeOf ? { resumeOf: run.resumeOf } : {}),
-			...(run.planId ? { planId: run.planId } : {}),
-			...(run.stepId ? { stepId: run.stepId } : {}),
-			...(run.role ? { role: run.role } : {}),
-			...(run.provider ? { provider: run.provider } : {}),
-			...(run.model ? { model: run.model } : {}),
-			...(startedAt !== undefined ? { startedAt } : {}),
-			at: run.createdAt ?? Date.now(),
-		});
-	};
-
-	/**
-	 * Publish the current live runs: on reload, so a parent that starts after a
-	 * restart knows what is in flight before its first settlement, and after a
-	 * successful in-place resume, so an interrupted worker's restored `running`
-	 * state re-enters the parent's live set. A terminal run is omitted: it is not
-	 * live, and its own settlement event already said so.
-	 */
-	const toSnapshotMetadata = (run: RunRecord): { role?: string; resumeOf?: string } => {
-		const role = typeof run.role === "string" && run.role.trim() ? run.role.trim().toLowerCase() : undefined;
-		const resumeOf = typeof run.resumeOf === "string" && run.resumeOf.trim() ? run.resumeOf.trim() : undefined;
-		return {
-			...(role ? { role } : {}),
-			...(resumeOf ? { resumeOf } : {}),
-		};
-	};
-
-	const publishRunsSnapshot = (): void => {
-		// `interrupted` is deliberately NOT live here. In-process its settlement
-		// event already released the park, and a reloaded parent that treated it as
-		// live would park with no wake left: the interrupt marker does not publish
-		// again. The run keeps its watcher and can still finalize later; that is a
-		// normal `run-settled`, not a reason to wait for this one.
-		const allRuns = [...runs.values()];
-		const live = allRuns
-			.filter((run) => run.status === "queued" || run.status === "running")
-			.map((run) => ({
-				runId: run.id,
-				status: run.status as "queued" | "running",
-				...(run.cwd ? { cwd: run.cwd } : {}),
-				...toSnapshotMetadata(run),
-			}));
-		const knownRuns = allRuns.map((run) => ({
-			runId: run.id,
-			...toSnapshotMetadata(run),
-		}));
-		publishOrchestrationEvent(pi, ORCHESTRATION_EVENTS.runsSnapshot, {
-			runs: live,
-			...(knownRuns.length > 0 ? { knownRuns } : {}),
-			at: Date.now(),
-		});
-	};
-
-	/**
-	 * Publish a run's terminal transition (patch 22, extended by ticket 02).
-	 *
-	 * Every terminal status is reported — completed, failed, cancelled and
-	 * interrupted — because a parked parent is released by whichever one happens
-	 * last, not only by a child that reported an answer. Published at most once per
-	 * run id: the terminal paths can observe the same run twice (an interrupt
-	 * marker folded again, a cancel after an interrupt). Called after `persist`
-	 * where the path persists, so a subscriber reading `runs.json` sees the same
-	 * status. Total by construction: `publishOrchestrationEvent` never throws and
-	 * its result is deliberately ignored.
-	 */
-	const publishRunSettled = (run: RunRecord): boolean => {
-		if (announcedRuns.has(run.id)) return false;
-		const status =
-			run.status === "completed" || run.status === "failed" || run.status === "cancelled" || run.status === "interrupted"
-				? run.status
-				: null;
-		if (!status) return false;
-		announcedRuns.add(run.id);
-		let wakeClaimed = false;
-		const startedAt = run.startedAt ?? run.createdAt;
-		const normalizedStatus: "ok" | "blocked" | "failed" | undefined =
-			run.report?.status === "ok" || run.report?.status === "blocked" || run.report?.status === "failed"
-				? run.report.status
-				: undefined;
-		const parsedReport = normalizedStatus
-			? {
-					status: normalizedStatus,
-					...(run.report?.summary ? { summary: run.report.summary } : {}),
-					...(run.report?.unresolved ? { unresolved: run.report.unresolved } : {}),
-					...(Array.isArray(run.report?.findings) ? { findings: run.report.findings } : {}),
-					...(typeof run.report?.revision === "string" ? { revision: run.report.revision } : {}),
-				}
-			: undefined;
-		publishOrchestrationEvent(pi, ORCHESTRATION_EVENTS.runSettled, {
-			runId: run.id,
-			status,
-			...(run.cwd ? { cwd: run.cwd } : {}),
-			...(run.planId ? { planId: run.planId } : {}),
-			...(run.stepId ? { stepId: run.stepId } : {}),
-			...(run.role ? { role: run.role } : {}),
-			...(run.provider ? { provider: run.provider } : {}),
-			...(run.model ? { model: run.model } : {}),
-			...(startedAt !== undefined ? { startedAt } : {}),
-			...(run.activitySummary ? { activitySummary: run.activitySummary } : {}),
-			...(run.error ? { error: run.error } : {}),
-			...(parsedReport ? { report: parsedReport } : {}),
-			finishedAt: run.finishedAt ?? Date.now(),
-			claimWake: () => {
-				wakeClaimed = true;
-			},
-		});
-		return wakeClaimed;
-	};
-
-	/** Publish a plan's terminal transition at most once (patch 22). */
-	const publishPlanSettled = (plan: PlanRecord): void => {
-		if (plan.status === "running" || announcedPlans.has(plan.id)) return;
-		announcedPlans.add(plan.id);
-		publishOrchestrationEvent(pi, ORCHESTRATION_EVENTS.planSettled, {
-			planId: plan.id,
-			status: plan.status === "completed" || plan.status === "failed" ? plan.status : "cancelled",
-			...(plan.reason ? { reason: plan.reason } : {}),
-			finishedAt: plan.finishedAt ?? Date.now(),
-		});
 	};
 
 	/**
@@ -2508,7 +2014,7 @@ function registerParentExtension(
 			});
 		} catch (error) {
 			// Usage accounting must never block run settlement, but degradation stays visible.
-			notifyOperationalWarning(
+			notifications.notifyOperationalWarning(
 				`Subagent usage accounting degraded: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
@@ -2520,8 +2026,8 @@ function registerParentExtension(
 		await captureRunUsage(run);
 		recordSubagentUsage(run);
 		await persist();
-		const wakeClaimed = publishRunSettled(run);
-		await notifyCompletion(run, { wakeClaimed });
+		const wakeClaimed = notifications.publishRunSettled(run);
+		await notifications.notifyCompletion(run, { wakeClaimed });
 		refreshStatusWidget();
 	};
 
@@ -2963,8 +2469,8 @@ function registerParentExtension(
 		run.error = sanitizeRunText(message);
 		run.finishedAt = Date.now();
 		registry.register(run);
-		publishRunSettled(run);
-		notifyWaiters(run);
+		notifications.publishRunSettled(run);
+		waiters.notifyRunWaiters(run);
 		void persist();
 	};
 
@@ -3074,7 +2580,7 @@ function registerParentExtension(
 		}
 		const state = run.recovery;
 		if (classification.retryable && state && state.attempt <= state.retryLimit && !shuttingDown) {
-			notifyOperationalWarning(
+			notifications.notifyOperationalWarning(
 				`Worker retry scheduled for try ${state.attempt + 1}/${state.retryLimit + 1} after ${classification.kind}; original scope preserved. ${classification.remedy}`,
 			);
 			await persist();
@@ -3157,7 +2663,7 @@ function registerParentExtension(
 		if (isSettledRun(run)) return;
 		if (!lifecycle.settle(run, result.status === "completed" ? "completed" : "failed")) return;
 		await settleRun(run);
-		notifyWaiters(run);
+		waiters.notifyRunWaiters(run);
 		if (run.status === "failed") {
 			await handleRunFailureRecovery(run, result.failure);
 		} else {
@@ -3189,7 +2695,7 @@ function registerParentExtension(
 		run.report = await publishRunReport(run, safeMessage, resolveChildReport(undefined, ""));
 		if (failure) run.failure = failure;
 		await settleRun(run);
-		notifyWaiters(run);
+		waiters.notifyRunWaiters(run);
 		await handleRunFailureRecovery(run, failure);
 	};
 
@@ -3675,8 +3181,8 @@ const installWidget = (): void => {
 		if (!lifecycle.cancel(run)) return;
 		run.finishedAt = Date.now();
 		run.error ??= "Cancelled: session shut down before launch.";
-		publishRunSettled(run);
-		notifyWaiters(run);
+		notifications.publishRunSettled(run);
+		waiters.notifyRunWaiters(run);
 		await persist();
 	};
 
@@ -3694,7 +3200,7 @@ const installWidget = (): void => {
 				const extraExtensions = extensionPlan.extensions;
 				for (const diagnostic of extensionPlan.diagnostics) {
 					console.warn(`[subagent] ${diagnostic}`);
-					notifyOperationalWarning(diagnostic);
+					notifications.notifyOperationalWarning(diagnostic);
 				}
 				const launchContext = sessionContext;
 				if (!launchContext) {
@@ -3804,7 +3310,7 @@ const installWidget = (): void => {
 							run.cleanupIncomplete = [...existing, entry].slice(-8);
 							void persist();
 						}
-						notifyOperationalWarning(
+						notifications.notifyOperationalWarning(
 							`Subagent ${info.runId} cleanup incomplete during ${info.phase}${signal}${pids}: ${info.reason}`,
 						);
 					},
@@ -3910,13 +3416,13 @@ const installWidget = (): void => {
 						try {
 							await captureRunUsage(run);
 						} catch (error) {
-							notifyOperationalWarning(
+							notifications.notifyOperationalWarning(
 								`Subagent usage capture degraded during interrupt: ${error instanceof Error ? error.message : String(error)}`,
 							);
 						}
 						await persist();
-						publishRunSettled(run);
-						notifyWaiters(run);
+						notifications.publishRunSettled(run);
+						waiters.notifyRunWaiters(run);
 						refreshStatusWidget();
 					},
 					onUnexpectedExit: async ({ code, signal, stderrTail, usage, activitySummary, failure }) => {
@@ -4017,7 +3523,7 @@ const installWidget = (): void => {
 		currentSessionRunIds.add(run.id);
 		// Announced before the queue admits it: the parent's live set must include a
 		// run from the moment the tool returned its id, queued or not.
-		publishRunStarted(run);
+		notifications.publishRunStarted(run);
 		await persist();
 		await drainQueue();
 		// Show the run in the widget now rather than up to 500ms later on the first
@@ -4354,7 +3860,7 @@ const installWidget = (): void => {
 			}
 		}
 		const run = buildPlanRun(plan, step);
-		if (planWaiters.has(plan.id)) claimRunForWait(run);
+		if (waiters.hasPlanWaiter(plan.id)) notifications.claimRunForWait(run);
 		if (!markStepLaunched(plan, step.id, run.id)) return;
 		try {
 			await mkdir(run.runDir, { recursive: true, mode: 0o700 });
@@ -4403,13 +3909,13 @@ const installWidget = (): void => {
 				run.finishedAt = Date.now();
 				run.error = run.error ?? step.error ?? plan.reason ?? "Cancelled before launch.";
 				registry.register(run);
-				publishRunSettled(run);
-				notifyWaiters(run);
+				notifications.publishRunSettled(run);
+				waiters.notifyRunWaiters(run);
 				if (!shuttingDown && plan.status === "running") {
 					await applyPlanAdvance(plan, resolvePlan(plan));
 				} else {
-					publishPlanSettled(plan);
-					notifyPlanWaiters(plan);
+					notifications.publishPlanSettled(plan);
+					waiters.notifyPlanWaiters(plan);
 					await persist();
 					refreshStatusWidget();
 				}
@@ -4465,8 +3971,8 @@ const installWidget = (): void => {
 		run.finishedAt = Date.now();
 		run.error = run.error ?? reason;
 		// A queued run is live to a parked parent too: abandoning it is terminal.
-		publishRunSettled(run);
-		notifyWaiters(run);
+		notifications.publishRunSettled(run);
+		waiters.notifyRunWaiters(run);
 	};
 
 	/**
@@ -4480,7 +3986,7 @@ const installWidget = (): void => {
 		// Whatever this reduction did, a plan that is no longer running releases the
 		// callers waiting on `subagent_wait({ plan })`. Done before the early return
 		// so a reduction that only recorded a late step outcome still releases them.
-		notifyPlanWaiters(plan);
+		waiters.notifyPlanWaiters(plan);
 		if (!advance.changed) return;
 
 		if (advance.stop) {
@@ -4500,7 +4006,7 @@ const installWidget = (): void => {
 		}
 
 		await persist();
-		publishPlanSettled(plan);
+		notifications.publishPlanSettled(plan);
 
 		for (const stepId of advance.launch) {
 			if (plan.status !== "running") break;
@@ -4511,7 +4017,7 @@ const installWidget = (): void => {
 			// the only truthful state to launch from.
 			if (!step || step.status !== "pending") continue;
 			if (step.attempts > 0) {
-				notifyOperationalWarning(
+				notifications.notifyOperationalWarning(
 					`Plan step "${step.id}" retry ${step.attempts + 1}/${step.retries + 1} scheduled after a retryable failure; original scope preserved.`,
 				);
 			}
@@ -4533,7 +4039,7 @@ const installWidget = (): void => {
 				maxAttempts: step.retries + 1,
 			});
 		}
-		notifyPlanWaiters(plan);
+		waiters.notifyPlanWaiters(plan);
 		refreshStatusWidget();
 	};
 
@@ -4596,7 +4102,7 @@ const installWidget = (): void => {
 		// file survives the tmux kill, so this is still readable.
 		await captureRunUsage(run);
 		// Cancellation is terminal for a parked parent, not only for status/wait.
-		publishRunSettled(run);
+		notifications.publishRunSettled(run);
 		return true;
 	};
 
@@ -4650,9 +4156,7 @@ const installWidget = (): void => {
 			},
 			restoreRun: (run) => {
 				let mutated = false;
-				if (run.deliveryState === "wait_claimed") {
-					run.deliveryState = "unconsumed";
-				}
+				notifications.resetWaitClaim(run);
 				if (run.rpcTerminatedOnShutdown) {
 					delete run.rpcTerminatedOnShutdown;
 					if (run.status === "running") {
@@ -4678,7 +4182,7 @@ const installWidget = (): void => {
 		// The reload rebuild: whatever is still queued, running or interrupted after
 		// reconciliation and the drain is the live set a parent needs before its
 		// first settlement in this session.
-		publishRunsSnapshot();
+		notifications.publishRunsSnapshot();
 		void persistence.gcRunDirectories(gcDays);
 	};
 
@@ -4690,20 +4194,12 @@ const installWidget = (): void => {
 	});
 
 	pi.on("agent_start", () => {
-		agentBusy = true;
+		notifications.setAgentBusy(true);
 	});
 
 	pi.on("agent_end", async () => {
-		agentBusy = false;
-		if (shuttingDown || pendingNotificationIds.size === 0) return;
-		const ids = [...pendingNotificationIds];
-		for (const id of ids) {
-			if (shuttingDown || agentBusy) break;
-			pendingNotificationIds.delete(id);
-			const run = runs.get(id);
-			if (!run || (run.deliveryState ?? "unconsumed") !== "unconsumed") continue;
-			await notifyCompletion(run);
-		}
+		notifications.setAgentBusy(false);
+		await notifications.flushPendingNotifications();
 	});
 
 	pi.on("agent_settled", (event) => {
@@ -4717,8 +4213,8 @@ const installWidget = (): void => {
 	});
 
 	pi.on("session_switch", () => {
-		agentBusy = false;
-		pendingNotificationIds.clear();
+		notifications.setAgentBusy(false);
+		notifications.clearPendingNotifications();
 		failPendingParentTakeoverDeliveries(
 			"Parent takeover was not delivered because the parent session switched before a distinct scoped run could start.",
 		);
@@ -4805,7 +4301,7 @@ const installWidget = (): void => {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		operationalWarningKeys.clear();
+		notifications.clearOperationalWarnings();
 		registerManagementTools();
 		await ensureSessionPaths(ctx);
 		// Remember where the widget would live, but do not install it yet: pi
@@ -4817,14 +4313,14 @@ const installWidget = (): void => {
 
 	pi.on("session_shutdown", async () => {
 		shuttingDown = true;
-		agentBusy = false;
-		pendingNotificationIds.clear();
+		notifications.setAgentBusy(false);
+		notifications.clearPendingNotifications();
 		failPendingParentTakeoverDeliveries(
 			"Parent takeover was not delivered because the parent session shut down before a distinct scoped run could start.",
 		);
 		// First, before any kill-on-shutdown flip: every pending wait is ending,
 		// and none of them settled, whatever the run status becomes below.
-		for (const end of [...endWaiters]) end();
+		waiters.endAllWaiters();
 		// The widget and its ticker are parent-session furniture: both must go when
 		// the session does, or the ticker keeps the event loop alive (local patch 10).
 		stopWidgetTimer();
@@ -4854,8 +4350,8 @@ const installWidget = (): void => {
 				lifecycle.cancel(run);
 				run.finishedAt = Date.now();
 				await captureRunUsage(run);
-				publishRunSettled(run);
-				notifyWaiters(run);
+				notifications.publishRunSettled(run);
+				waiters.notifyRunWaiters(run);
 			}
 		}
 		for (const [id, handle] of [...workerOwner.handleEntries()]) {
@@ -4885,7 +4381,7 @@ const installWidget = (): void => {
 
 	deps.onTestHooks?.({
 		finalizeRun,
-		notifyCompletion,
+		notifyCompletion: notifications.notifyCompletion,
 		runs: registry.records,
 		plans,
 		ensureSessionPaths,
@@ -5150,10 +4646,10 @@ const installWidget = (): void => {
 					const id = resolveSubagentWaitRef(effectivePlanRaw, "plan");
 					const plan = plans.get(id);
 					if (!plan) throw new Error(`Unknown subagent plan: ${id}`);
-					const { timedOut, ended } = await waitForPlanSettled(plan, timeoutMs, signal);
+					const { timedOut, ended } = await waiters.waitForPlanSettled(plan, timeoutMs, signal);
 					let consumedAny = false;
 					for (const run of runs.values()) {
-						if (run.planId === plan.id && consumeSettledRun(run)) consumedAny = true;
+						if (run.planId === plan.id && notifications.consumeSettledRun(run)) consumedAny = true;
 					}
 					if (consumedAny) {
 						await persist();
@@ -5206,8 +4702,8 @@ const installWidget = (): void => {
 					const id = resolveSubagentWaitRef(params.id, "run");
 					const run = runs.get(id);
 					if (!run) throw new Error(`Unknown subagent run: ${id}`);
-					const { timedOut, ended } = await waitForRunsSettled([run], timeoutMs, signal);
-					if (consumeSettledRun(run)) {
+					const { timedOut, ended } = await waiters.waitForRunsSettled([run], timeoutMs, signal);
+					if (notifications.consumeSettledRun(run)) {
 						await persist();
 						refreshStatusWidget();
 					}
@@ -5239,10 +4735,10 @@ const installWidget = (): void => {
 						}
 						targets.push(run);
 					}
-					const { timedOut, ended } = await waitForRunsSettled(targets, timeoutMs, signal);
+					const { timedOut, ended } = await waiters.waitForRunsSettled(targets, timeoutMs, signal);
 					let consumedAny = false;
 					for (const run of targets) {
-						if (consumeSettledRun(run)) consumedAny = true;
+						if (notifications.consumeSettledRun(run)) consumedAny = true;
 					}
 					if (consumedAny) {
 						await persist();
@@ -5310,7 +4806,7 @@ const installWidget = (): void => {
 				if (params.id) {
 					const run = runs.get(resolveSubagentWaitRef(params.id, "run"));
 					if (run) {
-						if (consumeSettledRun(run)) {
+						if (notifications.consumeSettledRun(run)) {
 							await persist();
 							refreshStatusWidget();
 						}
@@ -5336,7 +4832,7 @@ const installWidget = (): void => {
 						for (const step of plan.steps) {
 							const runId = step.runIds.at(-1);
 							const stepRun = runId ? runs.get(runId) : undefined;
-							if (stepRun && consumeSettledRun(stepRun)) consumedAny = true;
+							if (stepRun && notifications.consumeSettledRun(stepRun)) consumedAny = true;
 						}
 						if (consumedAny) {
 							await persist();
@@ -5467,9 +4963,9 @@ const installWidget = (): void => {
 						if (run && (await cancelRunRecord(run, `Cancelled: plan ${plan.id} was cancelled.`))) cancelledRuns.push(run);
 					}
 					await persist();
-					publishPlanSettled(plan);
-					for (const run of cancelledRuns) notifyWaiters(run);
-					notifyPlanWaiters(plan);
+					notifications.publishPlanSettled(plan);
+					for (const run of cancelledRuns) waiters.notifyRunWaiters(run);
+					waiters.notifyPlanWaiters(plan);
 					refreshStatusWidget();
 					void drainQueue();
 					const lines = [
@@ -5494,7 +4990,7 @@ const installWidget = (): void => {
 				}
 				await cancelRunRecord(run);
 				await persist();
-				notifyWaiters(run);
+				waiters.notifyRunWaiters(run);
 				// The cancel path is the second place that knows a step ended: settle it,
 				// or a plan whose only step was cancelled waits forever for a result that
 				// will never exist.

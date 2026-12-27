@@ -94,6 +94,20 @@ owners below.
   transcript. `status.ts` remains the display classifier and re-exports the
   pure predicates for compatibility. Presentation (`cards.ts`) imports the
   type contract directly rather than the entry point.
+- **Waiters and notifications** — `waiters.ts` owns pending run/plan/session-end
+  wait registrations and wait promise resolution (`waitForRunsSettled`,
+  `waitForPlanSettled`, `notifyRunWaiters`, `notifyPlanWaiters`,
+  `endAllWaiters`), preserving overlap, timeout, abort and end semantics.
+  `notifications.ts` owns completion-delivery claims and suppression
+  (`RunRecord.deliveryState`, pending-turn ids, operational-warning dedup) and
+  once-only run/plan/snapshot announcements plus completion messages and review
+  entries through injected side effects. Both observe lifecycle transitions and
+  never mutate `RunRecord.status` or `PlanRecord.status`; `index.ts` supplies
+  persistence, widget refresh, event-host and formatting callbacks and performs
+  the lifecycle transition before notifying them. Interrupt ordering remains:
+  the RPC prompt result precedes status transition, announcement reset,
+  persistence, snapshot and widget refresh; interrupt settlement precedes
+  persistence, announcement, waiter resolution and widget refresh in that order.
 - **Planning** — `plan.ts` owns `PlanRecord`, step/attempt and failure-policy
   contracts and pure dependency/reconciliation rules.
 - **Worker launch/ownership** — `worker-authorization.ts` owns the single
@@ -133,37 +147,43 @@ owners below.
   rendered, not inside a view. No shared writable runtime bag, catch-all
   contracts module or internal event bus is introduced by these contracts.
 - **Bootstrap** — `bootstrap/child.ts` owns the worker-only registration path
-  (enforcement, context-delta runtime, launch environment cleanup); `index.ts`
-  owns parent registration and the shared attach-flag/selection entry. Child
-  selection happens when the factory runs, preserving environment-read timing.
+  (enforcement, context-delta runtime, launch environment cleanup, per-child
+  delta and consumed-grant records); `index.ts` owns parent registration and the
+  shared attach-flag/selection entry. Child selection happens when the factory
+  runs, preserving environment-read timing.
 
 ## Mutable collection ownership
 
 Ownership is per runtime instance where possible; there is no module-level
-writable runtime bag. The current factory closure in `index.ts` is the
-pre-refactor owner of the following and must hand each collection to its new
-owner during migration:
+writable runtime bag. The factory closure in `index.ts` remains owner of the
+collections not yet handed to a named owner below:
 
 - **Run identity** (`registry.ts`): `runs` (`id -> RunRecord`) per parent
   instance; the test hook receives its compatibility `records` Map.
 - **Run lifecycle** (`lifecycle.ts`): validates and mutates `RunRecord.status`
   for start, interrupt/re-prompt, terminal settlement, failure, cancellation
-  and reload recovery. `announcedRuns`, waiters/notifications
-  (`settleWaiters`, `endWaiters`, `pendingNotificationIds`) remain runtime
-  observation state in `index.ts` until SUB-10 and do not mutate run status.
+  and reload recovery. Waiters and notifications observe these transitions
+  through their own owners without mutating run status.
+- **Waiter state** (`waiters.ts`): `settleWaiters`, `planWaiters` and
+  `endWaiters` maps/sets plus the pending wait promise registration, cleanup and
+  abort/timeout/end handling. This owner does not write `RunRecord.status`,
+  `PlanRecord.status` or `deliveryState`; release decisions are delegated to the
+  notification owner with the current waiter-hold answer.
+- **Notification state** (`notifications.ts`): pending delivery claims
+  (`RunRecord.deliveryState`), `pendingNotificationIds`, `agentBusy` turn
+  suppression, `operationalWarningKeys`, `announcedRuns` and `announcedPlans`.
+  It owns completion messages/review entries and run/plan/snapshot event
+  publication, and never mutates run or plan status.
 - **Worker/transcript ownership** (`worker-owner.ts`): `rpcHandles` (live RPC
   handles), `reservedResumes` (transcript claims while a resume starts), and
   transcript/run-dir occupancy queries (`runDirOwnsLiveTranscript`,
   occupancy answers). Remaining runtime collections still live in the
-  `index.ts` factory until later extractions: `announcedRuns`,
-  `operationalWarningKeys`, `currentSessionRunIds`, `statusStates`,
-  `consumedWorkerGrantIds`, `takeoverClaims`, `standaloneRetryClaims`,
-  `streamSubscribers`, `uiPromptReleases`, `latestChildDeltas`,
-  `planExecutionModeSources`.
+  `index.ts` factory until later extractions: `currentSessionRunIds`,
+  `statusStates`, `takeoverClaims`, `standaloneRetryClaims`,
+  `pendingParentTakeoverDeliveries`, `streamSubscribers`, `uiPromptReleases`,
+  and `preparedWorkerLaunchDecisions`.
 - **Scheduling / launch queue** (currently `index.ts`; target scheduler
-  modules): `launching`, `inFlightDrains`,
-  `preparedWorkerLaunchDecisions` (immutable per-run decisions prepared with the
-  brief and consumed once at launch), `shuttingDown`, `agentBusy`,
+  modules): `launching`, `inFlightDrains`, `shuttingDown`,
   `activeInspector`, `suspendedInspector`,
   `pendingWorkerUiPrompts`, `uiPromptLock`, widget timer/state variables
   (`widgetTui`, `widgetTimer`, `widgetTimerIntervalMs`, `spinnerTick`,
@@ -171,8 +191,8 @@ owner during migration:
   (`appliedManagementExposure`, `managementToolsRegistered`).
 - **Plans** (planning domain `plan.ts`): `PlanRecord` objects and their
   `steps`, `runIds`, derived usage and status transitions; the runtime's
-  `plans`, `announcedPlans` and `planWaiters` are the coordination handles
-  currently in `index.ts`.
+  `plans` map is the coordination handle in `index.ts`, while waiter and
+  announcement state live in `waiters.ts` and `notifications.ts`.
 - **Persistence / recovery sequencing** (`persistence/coordinator.ts`): one
   coordinator instance per extension load owns `persistChain`, session id/run
   dir, legacy/canonical index paths, the one-shot reload latch and GC of
@@ -209,8 +229,9 @@ patterns manually against the ownership inventory:
 - Whole-record replacement/spread (`runs.set(id, { ...run, status })`) and
   mutations inside callbacks or aliases that hide the receiver name.
 - Direct Map/Set/array mutations (`runs.set/delete/clear`, `plans.set`,
-  `rpcHandles.set/delete`, `waiters.forEach`, `splice`, `push` into plan steps)
-  outside the documented owner.
+  `rpcHandles.set/delete`, waiter/suppression maps and sets in `waiters.ts` and
+  `notifications.ts`, `splice`, `push` into plan steps) outside the documented
+  owner.
 - Non-literal import/re-export specifiers, `require`/loader indirection, and
   runtime object wiring that bypasses static imports.
 - Presentation components receiving writable runtime objects instead of
