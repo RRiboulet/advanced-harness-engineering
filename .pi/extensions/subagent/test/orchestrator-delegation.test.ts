@@ -147,6 +147,7 @@ async function startOrchestrator(
 }
 
 async function runPrompt(host: FakeHost, prompt: string, sections: Record<string, string> = {}) {
+	await host.fire("input", { text: prompt, source: "interactive" });
 	const event = {
 		type: "before_agent_start",
 		messageType: "user",

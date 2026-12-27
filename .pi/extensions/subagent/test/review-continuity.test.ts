@@ -711,3 +711,280 @@ test("R9 security: a blocking report fallback summary is redacted before gate no
 	const gate = evaluateCompletionGate(state, config);
 	assert.equal(gate.reason.includes(secret), false, "gate reason must not leak secrets");
 });
+
+test("R9 security: colliding long finding ids stay distinct with their dispositions through serialize and restore", () => {
+	const key = "change-long-ids";
+	const prefix = "L".repeat(300);
+	const openId = `${prefix}-open`;
+	const fixedId = `${prefix}-fixed`;
+	// Both ids exceed the id bound and share the first bounded characters.
+	let ledger = mergeReviewFindings([], {
+		status: "blocked",
+		findings: [
+			finding(openId, { severity: "P1", disposition: "open" }),
+			finding(fixedId, {
+				severity: "P1",
+				disposition: "fixed",
+				supportingEvidence: "regression test passed at rev-2",
+				revision: "rev-2",
+			}),
+		],
+	}, { changeKey: key, revision: "rev-2", now: 1 });
+	assert.equal(ledger.length, 2, "colliding long ids must not collapse into one ledger record");
+	assert.notEqual(ledger[0]?.id, ledger[1]?.id);
+	assert.equal(ledger.filter((item) => item.disposition === "open").length, 1);
+	assert.equal(ledger.filter((item) => item.disposition === "fixed").length, 1);
+	assert.equal(hasUnaccountedBlockingFindings(ledger, key), true);
+
+	const snapshot = serializeReviewFindings(key, ledger);
+	assert.ok(snapshot.findings.every((item) => item.id.length <= 256 && !item.id.includes("L".repeat(10))), "transformed ids must be bounded and secret-free");
+	const restored = restoreReviewFindings([{
+		type: "custom",
+		customType: REVIEW_FINDINGS_ENTRY_TYPE,
+		data: snapshot,
+	}], key);
+	assert.equal(restored.length, 2);
+	assert.deepEqual(restored.map((item) => item.id).sort(), ledger.map((item) => item.id).sort());
+	assert.equal(restored.filter((item) => item.disposition === "open").length, 1);
+	assert.equal(restored.filter((item) => item.disposition === "fixed").length, 1);
+	assert.equal(hasUnaccountedBlockingFindings(restored, key), true);
+
+	// Reloading the serialized snapshot again keeps the same stable ids.
+	const reloaded = restoreReviewFindings([{
+		type: "custom",
+		customType: REVIEW_FINDINGS_ENTRY_TYPE,
+		data: serializeReviewFindings(key, restored),
+	}], key);
+	assert.deepEqual(reloaded.map((item) => item.id).sort(), ledger.map((item) => item.id).sort());
+	assert.equal(hasUnaccountedBlockingFindings(reloaded, key), true);
+
+	// An ordinary id equal to the old truncated form stays distinct and cannot
+	// replace the still-open long finding when it is marked fixed.
+	const craftedTruncatedId = `${prefix.slice(0, 253)}...`;
+	ledger = mergeReviewFindings(reloaded, {
+		status: "ok",
+		findings: [finding(craftedTruncatedId, {
+			disposition: "fixed",
+			supportingEvidence: "crafted ordinary id was verified",
+			revision: "rev-3",
+		})],
+	}, { changeKey: key, revision: "rev-3", now: 2 });
+	assert.equal(ledger.length, 3);
+	assert.ok(ledger.some((item) => item.id === craftedTruncatedId), "ordinary id must be retained unchanged");
+	assert.equal(ledger.find((item) => item.id === craftedTruncatedId)?.disposition, "fixed");
+	assert.equal(ledger.filter((item) => item.disposition === "open").length, 1);
+	assert.equal(hasUnaccountedBlockingFindings(ledger, key), true);
+});
+
+test("R9 security: secret finding ids do not collapse or alias crafted ordinary ids across restore and reload", () => {
+	const key = "change-secret-ids";
+	const secretA = "SYNTHETIC_REVIEW_ID_SECRET_A_71c3";
+	const secretB = "SYNTHETIC_REVIEW_ID_SECRET_B_9e42";
+	const idA = `finding password=${secretA}`;
+	const idB = `finding password=${secretB}`;
+	const redactedOrdinaryId = "finding password=[redacted]";
+	let ledger = mergeReviewFindings([], {
+		status: "blocked",
+		findings: [
+			finding(idA, { severity: "P1", disposition: "open", summary: "open secret finding A" }),
+			finding(idB, {
+				severity: "P1",
+				disposition: "fixed",
+				summary: "fixed secret finding B",
+				supportingEvidence: "unit test passed at rev-2",
+				revision: "rev-2",
+			}),
+			finding(redactedOrdinaryId, {
+				severity: "P1",
+				disposition: "open",
+				summary: "ordinary redacted-shaped finding",
+			}),
+		],
+	}, { changeKey: key, revision: "rev-2", now: 1 });
+	assert.equal(ledger.length, 3, "distinct secret ids must not collapse to one redacted id");
+	assert.equal(new Set(ledger.map((item) => item.id)).size, 3);
+	assert.equal(ledger.some((item) => item.id === redactedOrdinaryId), true, "ordinary id must be retained");
+	assert.equal(ledger.filter((item) => item.disposition === "open").length, 2);
+	assert.equal(ledger.filter((item) => item.disposition === "fixed").length, 1);
+	assert.equal(hasUnaccountedBlockingFindings(ledger, key), true);
+	for (const item of ledger) {
+		assert.equal(item.id.includes(secretA), false);
+		assert.equal(item.id.includes(secretB), false);
+		assert.ok(item.id.length <= 256);
+	}
+
+	const serialized = serializeReviewFindings(key, ledger);
+	const serializedJson = JSON.stringify(serialized);
+	assert.equal(serializedJson.includes(secretA), false);
+	assert.equal(serializedJson.includes(secretB), false);
+	const restored = restoreReviewFindings([{
+		type: "custom",
+		customType: REVIEW_FINDINGS_ENTRY_TYPE,
+		data: serialized,
+	}], key);
+	assert.equal(restored.length, 3);
+	assert.deepEqual(restored.map((item) => item.id).sort(), ledger.map((item) => item.id).sort());
+	assert.equal(restored.filter((item) => item.disposition === "open").length, 2);
+	assert.equal(restored.filter((item) => item.disposition === "fixed").length, 1);
+	assert.equal(hasUnaccountedBlockingFindings(restored, key), true);
+
+	// A later report naming the original raw secret id targets only that record,
+	// not the crafted ordinary id or the other secret id.
+	ledger = mergeReviewFindings(restored, {
+		status: "ok",
+		findings: [finding(idA, {
+			severity: "P1",
+			disposition: "fixed",
+			summary: "open secret finding A",
+			supportingEvidence: "verified at rev-3",
+			revision: "rev-3",
+		})],
+	}, { changeKey: key, revision: "rev-3", now: 2 });
+	assert.equal(ledger.length, 3);
+	const fixedA = ledger.find((item) => item.id === restored.find((entry) => entry.summary === "open secret finding A")?.id);
+	assert.equal(fixedA?.disposition, "fixed");
+	assert.equal(ledger.find((item) => item.id === redactedOrdinaryId)?.disposition, "open");
+	assert.equal(ledger.find((item) => item.id === restored.find((entry) => entry.summary === "fixed secret finding B")?.id)?.disposition, "fixed");
+	assert.equal(ledger.filter((item) => item.disposition === "open").length, 1);
+	assert.equal(hasUnaccountedBlockingFindings(ledger, key), true);
+});
+
+test("R9 security: valid ordinary finding ids are retained unchanged through serialize and restore", () => {
+	const key = "change-ordinary-ids";
+	const ids = ["R2", "finding-42", "finding with spaces", "F-0123456789ab", "id/with:punct.*", "x".repeat(256)];
+	const ledger = mergeReviewFindings([], {
+		status: "blocked",
+		findings: ids.map((id) => finding(id)),
+	}, { changeKey: key, revision: "rev-1", now: 1 });
+	assert.deepEqual(ledger.map((item) => item.id).sort(), [...ids].sort());
+	const restored = restoreReviewFindings([{
+		type: "custom",
+		customType: REVIEW_FINDINGS_ENTRY_TYPE,
+		data: serializeReviewFindings(key, ledger),
+	}], key);
+	assert.deepEqual(restored.map((item) => item.id).sort(), [...ids].sort());
+	assert.equal(hasUnaccountedBlockingFindings(restored, key), true);
+});
+
+test("R9: a fresh review reopens a fixed finding while preserving the original revision; replay cannot", () => {
+	const key = "change-reopen";
+	const roundTrip = (ledger: ReturnType<typeof mergeReviewFindings>) => restoreReviewFindings([{
+		type: "custom",
+		customType: REVIEW_FINDINGS_ENTRY_TYPE,
+		data: serializeReviewFindings(key, ledger),
+	}], key);
+	const blockedReport = {
+		status: "blocked" as const,
+		findings: [finding("R2", { revision: "rev-1", evidence: "original evidence for R2" })],
+	};
+	let ledger = mergeReviewFindings([], blockedReport, {
+		changeKey: key,
+		revision: "rev-1",
+		now: 1,
+		runId: "review-r1",
+	});
+	ledger = roundTrip(ledger);
+	ledger = mergeReviewFindings(ledger, {
+		status: "ok",
+		findings: [finding("R2", {
+			disposition: "fixed",
+			supportingEvidence: "regression test passed at rev-2",
+			revision: "rev-1",
+			evidence: "original evidence for R2",
+		})],
+	}, { changeKey: key, revision: "rev-2", now: 2, runId: "review-r2" });
+	assert.equal(ledger[0]?.disposition, "fixed");
+	assert.equal(ledger[0]?.revision, "rev-1");
+	ledger = roundTrip(ledger);
+
+	// Replaying the original blocked report (same run id) after persistence
+	// cannot reopen the fixed record.
+	ledger = mergeReviewFindings(ledger, blockedReport, {
+		changeKey: key,
+		revision: "rev-1",
+		now: 3,
+		runId: "review-r1",
+	});
+	assert.equal(ledger[0]?.disposition, "fixed", "replayed earlier review must not reopen a fixed finding");
+	assert.equal(ledger[0]?.revision, "rev-1");
+
+	// A genuinely fresh review run that follows the contract (original finding
+	// revision preserved and explicit open) does reopen the finding.
+	ledger = mergeReviewFindings(ledger, blockedReport, {
+		changeKey: key,
+		revision: "rev-3",
+		now: 4,
+		runId: "review-r3",
+	});
+	assert.equal(ledger[0]?.disposition, "open", "fresh review must reopen the fixed finding");
+	assert.equal(ledger[0]?.revision, "rev-1", "original finding revision must be preserved");
+	assert.equal(ledger[0]?.evidence, "original evidence for R2", "original evidence must be preserved");
+	assert.equal(ledger[0]?.supportingEvidence, undefined, "stale fix evidence must be cleared on reopen");
+	assert.equal(hasUnaccountedBlockingFindings(ledger, key), true);
+
+	// Replaying the earlier fix report after a reopen cannot re-close it, even
+	// after the reopened ledger has been persisted and restored.
+	ledger = roundTrip(ledger);
+	ledger = mergeReviewFindings(ledger, {
+		status: "ok",
+		findings: [finding("R2", {
+			disposition: "fixed",
+			supportingEvidence: "regression test passed at rev-2",
+			revision: "rev-1",
+		})],
+	}, { changeKey: key, revision: "rev-2", now: 5, runId: "review-r2" });
+	assert.equal(ledger[0]?.disposition, "open", "replayed fix report must not re-close a reopened finding");
+	assert.equal(ledger[0]?.revision, "rev-1");
+
+	// A later fresh review closes it; replaying the earlier open report after
+	// another persistence round trip still cannot reopen it.
+	ledger = mergeReviewFindings(ledger, {
+		status: "ok",
+		findings: [finding("R2", {
+			disposition: "fixed",
+			supportingEvidence: "regression test passed at rev-4",
+			revision: "rev-1",
+		})],
+	}, { changeKey: key, revision: "rev-4", now: 6, runId: "review-r4" });
+	assert.equal(ledger[0]?.disposition, "fixed");
+	ledger = roundTrip(ledger);
+	ledger = mergeReviewFindings(ledger, blockedReport, {
+		changeKey: key,
+		revision: "rev-3",
+		now: 7,
+		runId: "review-r3",
+	});
+	assert.equal(ledger[0]?.disposition, "fixed", "replayed open report must not reopen after persistence");
+	assert.equal(ledger[0]?.revision, "rev-1");
+});
+
+test("R9: fresh review revision can reopen without a run id while preserving original revision", () => {
+	const key = "change-reopen-revision";
+	let ledger = mergeReviewFindings([], {
+		status: "blocked",
+		findings: [finding("R2", { revision: "rev-1" })],
+	}, { changeKey: key, revision: "rev-1", now: 1 });
+	ledger = mergeReviewFindings(ledger, {
+		status: "ok",
+		findings: [finding("R2", {
+			disposition: "fixed",
+			supportingEvidence: "verified at rev-2",
+			revision: "rev-1",
+		})],
+	}, { changeKey: key, revision: "rev-2", now: 2 });
+	assert.equal(ledger[0]?.disposition, "fixed");
+	// Same report revision replay cannot reopen.
+	ledger = mergeReviewFindings(ledger, {
+		status: "blocked",
+		findings: [finding("R2", { revision: "rev-1" })],
+	}, { changeKey: key, revision: "rev-2", now: 3 });
+	assert.equal(ledger[0]?.disposition, "fixed");
+	// New report revision explicitly reporting open reopens with original revision.
+	ledger = mergeReviewFindings(ledger, {
+		status: "blocked",
+		findings: [finding("R2", { revision: "rev-1" })],
+	}, { changeKey: key, revision: "rev-3", now: 4 });
+	assert.equal(ledger[0]?.disposition, "open");
+	assert.equal(ledger[0]?.revision, "rev-1");
+	assert.equal(ledger[0]?.evidence, "original evidence for R2");
+});

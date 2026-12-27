@@ -465,6 +465,46 @@ path_identity_entry() {
 	return 1
 }
 
+# Identity and permissions read from an already-open descriptor, not by
+# resolving its pathname again.
+fd_identity_entry() {
+	local fd="$1" out=""
+	if out="$(stat -L -c '%d:%i:%f:%s:%y:%h' "/dev/fd/$fd" 2>/dev/null)"; then
+		printf '%s\n' "$out"
+		return 0
+	fi
+	if out="$(stat -L -f '%d:%i:%p:%z:%m:%l' "/dev/fd/$fd" 2>/dev/null)"; then
+		printf '%s\n' "$out"
+		return 0
+	fi
+	return 1
+}
+
+fd_mode() {
+	local fd="$1"
+	stat -L -c %a "/dev/fd/$fd" 2>/dev/null || stat -L -f %OLp "/dev/fd/$fd" 2>/dev/null
+}
+
+seek_fd_start() {
+	python3 -c 'import os,sys; os.lseek(int(sys.argv[1]), 0, os.SEEK_SET)' "$1"
+}
+
+# Create a private stage and return its path and the identity read from the
+# descriptor opened as part of creation. The initial identity is never
+# recaptured by statting a mktemp pathname.
+create_private_stage() {
+	local parent="$1" prefix="$2" kind="$3" helper="$REPO/scripts/install-fs.py"
+	if ! command -v python3 >/dev/null 2>&1; then
+		printf 'error: python3 is required to create private staging safely\n' >&2
+		return 1
+	fi
+	if [ ! -f "$helper" ]; then
+		printf 'error: missing staging helper: %s\n' "$helper" >&2
+		return 1
+	fi
+	python3 "$helper" create "$kind" "$parent" "$prefix"
+}
+
 # Exact, no-clobber rename: never move a stage inside an existing directory
 # and never replace an unexpected entry that appeared at the live name.
 GNU_MV_EXACT=0
@@ -795,12 +835,11 @@ install_skill() {
 		swap_into_place "$link_tmp" "$target" before-swap "$link_id" link "$src" "$dest_present" "$dest_id"
 		say "  linked $name"
 	else
-		local stage_id="" copy_status=0
-		stage="$(mktemp -d "$dest_dir/.agent-skills-stage.XXXXXX")" || die "could not stage $name"
-		stage_id="$(path_identity "$stage")" || {
-			rm -rf -- "$stage"
-			die "could not identify stage for $name"
-		}
+		local stage_id="" stage_info="" copy_status=0
+		stage_info="$(create_private_stage "$dest_dir" ".agent-skills-stage." dir)" || die "could not stage $name"
+		stage="${stage_info%%$'\t'*}"
+		stage_id="${stage_info#*$'\t'}"
+		[ -n "$stage" ] && [ -n "$stage_id" ] && [ "$stage" != "$stage_info" ] || die "could not stage $name"
 		if ! stage_path_owned "$stage" "$stage_id"; then
 			cleanup_stage "$stage" "$stage_id" copy
 			die "staging path for $name was replaced"
@@ -899,10 +938,68 @@ for dest in ${dests[@]+"${dests[@]}"}; do
 	fi
 done
 
+instruction_marker_state() {
+	awk -v b="$BEGIN_MARK" -v e="$END_MARK" "$AWK_NORM"'
+		{ l = norm($0) }
+		l == b { if (seen || open) bad = 1; open = 1; seen = 1; next }
+		l == e { if (!open) bad = 1; open = 0 }
+		END { print (bad || open) ? "bad" : (seen ? "one" : "none") }'
+}
+
+instruction_remove_block() {
+	awk -v b="$BEGIN_MARK" -v e="$END_MARK" "$AWK_NORM"'
+		{ l = norm($0) }
+		l == b { skip = 1; next }
+		skip && l == e { skip = 0; next }
+		skip { next }
+		{ lines[++n] = $0 }
+		END {
+			while (n > 0 && norm(lines[n]) == "") n--
+			for (i = 1; i <= n; i++) print lines[i]
+		}'
+}
+
+instruction_render_block() {
+	# Match the file's line endings so a CRLF file stays CRLF.
+	awk -v b="$BEGIN_MARK" -v e="$END_MARK" -v snippet="$SNIPPET" -v loc="$skills_location" "$AWK_NORM"'
+		NR == 1 && /\r$/ { eol = "\r" }
+		function emit(   i) {
+			print b eol
+			for (i = 1; i <= m; i++) print block[i] eol
+			if (loc != "") {
+				print "" eol
+				print "Skill files: `" loc "/<name>/SKILL.md`." eol
+			}
+			print e eol
+		}
+		BEGIN { while ((getline line < snippet) > 0) block[++m] = line }
+		{ l = norm($0) }
+		l == b { emit(); skip = 1; done = 1; next }
+		skip && l == e { skip = 0; next }
+		skip { next }
+		{ print; last = l; n++ }
+		END {
+			if (!done) {
+				if (n > 0 && last != "") print "" eol
+				emit()
+			}
+		}'
+}
+
+instruction_fd_matches_path() {
+	local fd="$1" real="$2" expected="$3" actual=""
+	actual="$(fd_identity_entry "$fd" 2>/dev/null || true)"
+	[ -n "$actual" ] && [ "$actual" = "$expected" ] || return 1
+	[ ! -L "$real" ] && [ -f "$real" ] || return 1
+	[ "$(path_identity_entry "$real" 2>/dev/null || true)" = "$expected" ]
+}
+
 # Rewrite FILE with the snippet block added or refreshed in place, or removed.
-# Writes through any symlink and keeps the file's permissions.
+# Writes through any symlink and keeps the file's permissions. The destination
+# is opened once before validation; validation, rendering and publication all
+# use that verified object and its captured identity.
 update_instructions() {
-	local file="$1" state="none" real="" input="" stage="" stage_id="" mode_bits="" resolve_rc=0 missing=0 write_status=0 dest_present=0 dest_id=""
+	local file="$1" state="none" real="" stage="" stage_id="" stage_info="" mode_bits="" resolve_rc=0 missing=0 write_status=0 dest_present=0 dest_id="" fd_open=0
 
 	case "$file" in
 		*$'\n'*) die "instruction path contains a newline; refusing" ;;
@@ -937,99 +1034,98 @@ update_instructions() {
 		[ "$dry" -eq 1 ] || die "$file is not a regular file"
 	fi
 	if [ -f "$real" ]; then
-		input="$real"
-		state="$(awk -v b="$BEGIN_MARK" -v e="$END_MARK" "$AWK_NORM"'
-			{ l = norm($0) }
-			l == b { if (seen || open) bad = 1; open = 1; seen = 1; next }
-			l == e { if (!open) bad = 1; open = 0 }
-			END { print (bad || open) ? "bad" : (seen ? "one" : "none") }' "$real")"
+		if ! exec 9<"$real"; then
+			die "cannot open instruction file $file"
+		fi
+		fd_open=1
+		dest_present=1
+		dest_id="$(fd_identity_entry 9)" || {
+			exec 9<&- 2>/dev/null || true
+			die "cannot identify $real"
+		}
+		mode_bits="$(fd_mode 9)" || {
+			exec 9<&- 2>/dev/null || true
+			die "cannot read permissions of $real"
+		}
+		if ! instruction_fd_matches_path 9 "$real" "$dest_id"; then
+			exec 9<&- 2>/dev/null || true
+			die "$file changed while opening instructions; leaving the current entry intact"
+		fi
+		state="$(instruction_marker_state <&9)"
 	else
-		input="/dev/null"
+		mode_bits="$(new_file_mode)"
 	fi
-	[ "$state" != "bad" ] || die "$file has misordered, unbalanced, or repeated agent-skills markers; fix them by hand"
+	[ "$state" != "bad" ] || {
+		[ "$fd_open" -eq 0 ] || exec 9<&- 2>/dev/null || true
+		die "$file has misordered, unbalanced, or repeated agent-skills markers; fix them by hand"
+	}
+	if [ "$fd_open" -eq 1 ] && ! instruction_fd_matches_path 9 "$real" "$dest_id"; then
+		exec 9<&- 2>/dev/null || true
+		die "$file changed during validation; leaving the current entry intact"
+	fi
 	if [ "$dry" -eq 1 ]; then
 		if [ "$uninstall" -eq 1 ]; then
 			say "[dry-run] remove the agent-skills block from $file"
 		else
 			say "[dry-run] add or refresh the agent-skills block in $file"
 		fi
+		if [ "$fd_open" -eq 1 ]; then exec 9<&- 2>/dev/null || true; fi
 		return 0
 	fi
-	if [ -e "$real" ] || [ -L "$real" ]; then
-		dest_present=1
-		dest_id="$(path_identity_entry "$real")" || die "cannot identify $real"
-	else
-		dest_present=0
-	fi
-	if [ -f "$real" ]; then
-		mode_bits="$(file_mode "$real")" || die "cannot read permissions of $real"
-	else
-		mode_bits="$(new_file_mode)"
-	fi
-	stage="$(mktemp "$(dirname "$real")/.agent-skills-instructions.XXXXXX")" || die "could not stage instructions for $file"
-	stage_id="$(path_identity "$stage")" || {
-		rm -f -- "$stage"
-		die "could not identify stage for $file"
-	}
+	stage_info="$(create_private_stage "$(dirname "$real")" ".agent-skills-instructions." file)" || die "could not stage instructions for $file"
+	stage="${stage_info%%$'\t'*}"
+	stage_id="${stage_info#*$'\t'}"
+	[ -n "$stage" ] && [ -n "$stage_id" ] && [ "$stage" != "$stage_info" ] || die "could not stage instructions for $file"
 	if ! verify_stage_owned "$stage" "$stage_id" file; then
 		cleanup_stage "$stage" "$stage_id" file
+		if [ "$fd_open" -eq 1 ]; then exec 9<&- 2>/dev/null || true; fi
 		die "staging path for instructions was replaced"
+	fi
+	if [ "$fd_open" -eq 1 ]; then
+		if ! seek_fd_start 9 || ! instruction_fd_matches_path 9 "$real" "$dest_id"; then
+			cleanup_stage "$stage" "$stage_id" file
+			exec 9<&- 2>/dev/null || true
+			die "$file changed before rendering; leaving the current entry intact"
+		fi
 	fi
 	write_status=0
 	if [ "$uninstall" -eq 1 ]; then
-		awk -v b="$BEGIN_MARK" -v e="$END_MARK" "$AWK_NORM"'
-			{ l = norm($0) }
-			l == b { skip = 1; next }
-			skip && l == e { skip = 0; next }
-			skip { next }
-			{ lines[++n] = $0 }
-			END {
-				while (n > 0 && norm(lines[n]) == "") n--
-				for (i = 1; i <= n; i++) print lines[i]
-			}' "$input" | write_stage_nofollow "$stage" "$stage_id" "$mode_bits" || write_status=$?
+		if [ "$fd_open" -eq 1 ]; then
+			instruction_remove_block <&9 | write_stage_nofollow "$stage" "$stage_id" "$mode_bits" || write_status=$?
+		else
+			instruction_remove_block </dev/null | write_stage_nofollow "$stage" "$stage_id" "$mode_bits" || write_status=$?
+		fi
 		if [ "$write_status" -eq 0 ]; then
 			say "Instructions: removed the agent-skills block from $file"
 		fi
 	else
-		# Match the file's line endings so a CRLF file stays CRLF.
-		awk -v b="$BEGIN_MARK" -v e="$END_MARK" -v snippet="$SNIPPET" -v loc="$skills_location" "$AWK_NORM"'
-			NR == 1 && /\r$/ { eol = "\r" }
-			function emit(   i) {
-				print b eol
-				for (i = 1; i <= m; i++) print block[i] eol
-				if (loc != "") {
-					print "" eol
-					print "Skill files: `" loc "/<name>/SKILL.md`." eol
-				}
-				print e eol
-			}
-			BEGIN { while ((getline line < snippet) > 0) block[++m] = line }
-			{ l = norm($0) }
-			l == b { emit(); skip = 1; done = 1; next }
-			skip && l == e { skip = 0; next }
-			skip { next }
-			{ print; last = l; n++ }
-			END {
-				if (!done) {
-					if (n > 0 && last != "") print "" eol
-					emit()
-				}
-			}' "$input" | write_stage_nofollow "$stage" "$stage_id" "$mode_bits" || write_status=$?
+		if [ "$fd_open" -eq 1 ]; then
+			instruction_render_block <&9 | write_stage_nofollow "$stage" "$stage_id" "$mode_bits" || write_status=$?
+		else
+			instruction_render_block </dev/null | write_stage_nofollow "$stage" "$stage_id" "$mode_bits" || write_status=$?
+		fi
 		if [ "$write_status" -eq 0 ]; then
 			say "Instructions: added or refreshed the agent-skills block in $file"
 		fi
 	fi
 	if [ "$write_status" -ne 0 ]; then
 		cleanup_stage "$stage" "$stage_id" file
+		if [ "$fd_open" -eq 1 ]; then exec 9<&- 2>/dev/null || true; fi
 		if [ "$write_status" -eq 42 ]; then
 			die "staging path for instructions was replaced"
 		fi
 		die "could not stage instructions for $file"
 	fi
+	if [ "$fd_open" -eq 1 ] && ! instruction_fd_matches_path 9 "$real" "$dest_id"; then
+		cleanup_stage "$stage" "$stage_id" file
+		exec 9<&- 2>/dev/null || true
+		die "$file changed before publication; leaving the current entry intact"
+	fi
 	if [ "${AGENT_SKILLS_FAILPOINT:-}" = "instructions-replace" ]; then
 		die "failpoint instructions-replace"
 	fi
 	swap_into_place "$stage" "$real" "instructions-replace" "$stage_id" file "" "$dest_present" "$dest_id"
+	if [ "$fd_open" -eq 1 ]; then exec 9<&- 2>/dev/null || true; fi
 }
 
 skills_location=""

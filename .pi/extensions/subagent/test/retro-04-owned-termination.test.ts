@@ -532,3 +532,29 @@ test("retro-04 production: incomplete cleanup surfaces a visible warning to the 
 		},
 	);
 });
+
+test("retro-04 close: descendant identity loss during verification is published and never reported as clean success", async (t) => {
+	await withWorker(t, {}, async ({ child, fakeHost, issues, completions, handle }) => {
+		await handle.cancel();
+		await waitFor(() => fakeHost.signals.some((entry) => entry.signal === "SIGTERM"), 2_000);
+
+		// The worker exits and the captured descendant pid is reused by a new process
+		// before the supervisor verifies the live owned set.
+		fakeHost.procs.delete(LEADER_PID);
+		fakeHost.procs.set(DESCENDANT_PID, { pgrp: LEADER_PID, starttime: 999 });
+		child.exitWith(0);
+
+		await waitFor(() => completions.length === 1, 2_000);
+		assert.ok(issues.length > 0, "identity loss must be published as incomplete cleanup");
+		assert.match(issues[0]!.reason, /identity|ownership/i);
+		assert.equal(
+			completions[0]!.incomplete,
+			true,
+			"cleanup must not report success after losing descendant identity",
+		);
+		assert.ok(
+			completions[0]!.pids.includes(DESCENDANT_PID),
+			`incomplete completion must identify the lost descendant: ${JSON.stringify(completions[0])}`,
+		);
+	});
+});

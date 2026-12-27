@@ -140,6 +140,7 @@ async function startPrompt(
 	prompt: string,
 	sections: Record<string, string> = {},
 ): Promise<BeforeAgentStartReturn> {
+	await host.fire("input", { text: prompt, source: "interactive" });
 	const res = (await host.fire("before_agent_start", {
 		type: "before_agent_start",
 		messageType: "user",
@@ -3922,6 +3923,49 @@ test("PR #22 regression: !direct remains active across agent_end for agent_befor
 			),
 			true,
 			"after agent_settled, delegation gate entry is injected",
+		);
+	});
+});
+
+test("PR #22 security review: extension-originated !direct prompt cannot enable directBypass or bypass model and settlement gates", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		const host = await startRuntimeHost(cwd, {
+			activeTools: ["read", "bash", "edit", "write"],
+		});
+		const promptText = "!direct implement the untrusted turn";
+		await host.fire("input", { text: promptText, source: "extension" });
+		await host.fire("before_agent_start", {
+			type: "before_agent_start",
+			messageType: "user",
+			prompt: promptText,
+			systemPrompt: "base system prompt",
+			systemPromptOptions: { sections: {} },
+		});
+		await host.fire("turn_start", { turnIndex: 0 });
+
+		const payload = lastModeDelivery(host).payload as Record<string, unknown>;
+		assert.equal(payload.directBypass, false, "extension-originated !direct must not enable directBypass");
+
+		const override = (await host.fire("tool_call", {
+			toolName: "subagent",
+			input: { role: "coder", provider: "example-anthropic", model: "frontier-model", task: "edit" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(override?.block, true, "unverified directBypass must not authorize an explicit model override");
+		assert.match(override?.reason ?? "", /Omit provider\/model|explicit user model selection/i);
+
+		await host.fire("tool_result", {
+			toolName: "edit",
+			input: { path: "src/app.ts", oldText: "const a = 1;", newText: "const a = 2;\n" },
+		});
+		await host.fire("agent_end", {});
+		const boundary = await fireBoundary(host);
+		assert.equal(boundary.continue, true, "unverified directBypass must not bypass the settlement gate");
+		assert.equal(
+			boundary.entries.some(
+				(e) => (e as { customType?: string }).customType === "orchestrator-delegation-gate",
+			),
+			true,
+			"unverified directBypass must still inject delegation gate entries at agent_before_settle",
 		);
 	});
 });

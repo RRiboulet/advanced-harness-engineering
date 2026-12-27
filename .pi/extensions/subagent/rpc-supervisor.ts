@@ -467,15 +467,21 @@ function isNonMutatingBashCommand(command: string): boolean {
 	);
 }
 
-function splitShellCommandTokens(command: string): string[] {
-	const tokens: string[] = [];
+interface ShellCommandToken {
+	value: string;
+	/** True only for unquoted, unescaped shell syntax characters. */
+	operator: boolean;
+}
+
+function splitShellCommandTokens(command: string): ShellCommandToken[] {
+	const tokens: ShellCommandToken[] = [];
 	let current = "";
 	let hasToken = false;
 	let quote: "'" | '"' | null = null;
 	let escaped = false;
 	const flush = (): void => {
 		if (!hasToken) return;
-		tokens.push(current);
+		tokens.push({ value: current, operator: false });
 		current = "";
 		hasToken = false;
 	};
@@ -512,12 +518,12 @@ function splitShellCommandTokens(command: string): string[] {
 		}
 		if (";|&<>()".includes(ch)) {
 			flush();
-			tokens.push(ch);
+			tokens.push({ value: ch, operator: true });
 			continue;
 		}
 		if (ch === "\n" || ch === "\r") {
 			flush();
-			tokens.push(";");
+			tokens.push({ value: ";", operator: true });
 			continue;
 		}
 		if (/\s/.test(ch)) {
@@ -736,7 +742,7 @@ function processMutatingCommandSegment(
 }
 
 /** Paths explicitly targeted by shell mutation syntax/commands; readers stay unknown. */
-function extractMutatingBashPaths(tokens: string[], cwd: string | undefined): string[] {
+function extractMutatingBashPaths(tokens: ShellCommandToken[], cwd: string | undefined): string[] {
 	const paths = new Set<string>();
 	let commandTokens: string[] = [];
 	const flush = (): void => {
@@ -745,51 +751,55 @@ function extractMutatingBashPaths(tokens: string[], cwd: string | undefined): st
 	};
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i]!;
-		if (/^[;&|()]+$/.test(token)) {
+		if (token.operator && /^[;&|()]+$/.test(token.value)) {
 			flush();
 			continue;
 		}
-		if (token === ">" || token === ">>" || token === ">|") {
-			while (i + 1 < tokens.length && /^>+$/.test(tokens[i + 1]!)) i++;
+		if (token.operator && (token.value === ">" || token.value === ">>" || token.value === ">|")) {
+			while (i + 1 < tokens.length) {
+				const next = tokens[i + 1]!;
+				if (next.operator && /^>+$/.test(next.value)) i++;
+				else break;
+			}
 			const target = tokens[i + 1];
-			if (target && !/^[;&|()<>]+$/.test(target)) {
-				const candidate = shellPathCandidate(target, cwd);
+			if (target && !target.operator && !/^[;&|()<>]+$/.test(target.value)) {
+				const candidate = shellPathCandidate(target.value, cwd);
 				if (candidate) paths.add(candidate);
 				i++;
 			}
 			continue;
 		}
-		if (token === "<" || token === "<<" || token === "<<<") {
+		if (token.operator && (token.value === "<" || token.value === "<<" || token.value === "<<<")) {
 			i++;
 			continue;
 		}
-		commandTokens.push(token);
+		commandTokens.push(token.value);
 	}
 	flush();
 	return [...paths];
 }
 
-function extractGitImplicitPathEvidence(tokens: string[], cwd: string | undefined): string[] {
+function extractGitImplicitPathEvidence(tokens: ShellCommandToken[], cwd: string | undefined): string[] {
 	if (!cwd) return [];
 	let mutatesHead = false;
 	let atCommandStart = true;
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i]!;
-		if (/^[;|&()]$/.test(token)) {
+		if (token.operator && /^[;|&()]+$/.test(token.value)) {
 			atCommandStart = true;
 			continue;
 		}
-		if (token === "<" || token === ">") continue;
+		if (token.operator && (token.value === "<" || token.value === ">")) continue;
 		if (!atCommandStart) continue;
-		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) continue;
+		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token.value)) continue;
 		atCommandStart = false;
-		if (token !== "git" && !token.endsWith("/git")) continue;
+		if (token.value !== "git" && !token.value.endsWith("/git")) continue;
 		let j = i + 1;
-		while (j < tokens.length && tokens[j]!.startsWith("-")) {
-			const opt = tokens[j]!;
+		while (j < tokens.length && tokens[j]!.value.startsWith("-")) {
+			const opt = tokens[j]!.value;
 			j += opt === "-C" || opt === "-c" || opt === "--git-dir" || opt === "--work-tree" ? 2 : 1;
 		}
-		const subcommand = tokens[j]?.toLowerCase();
+		const subcommand = tokens[j]?.value.toLowerCase();
 		if (subcommand && ["cherry-pick", "revert", "merge", "commit", "am"].includes(subcommand)) {
 			mutatesHead = true;
 		}
@@ -1735,7 +1745,7 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 
 	const reportCleanupIncomplete = (
 		phase: CleanupIncompleteInfo["phase"],
-		result: OwnedSignalResult,
+		result: Pick<OwnedSignalResult, "incomplete" | "skipped" | "reasons">,
 		signal?: NodeJS.Signals,
 	): void => {
 		if (!result.incomplete) return;
@@ -1787,6 +1797,17 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		}
 		if (!terminateInitiated) return;
 		const live = ownedProcesses.listLiveOwnedPids();
+		const recordedIncomplete = ownedProcesses.collectIncompleteOwnership();
+		if (
+			recordedIncomplete.incomplete &&
+			(recordedIncomplete.reasons.some((reason) => !cleanupIncompleteReasons.has(reason)) ||
+				recordedIncomplete.skipped.some((entry) => !cleanupIncompletePids.has(entry.pid)))
+		) {
+			reportCleanupIncomplete(
+				delayedKillAttempted ? "delayed-kill" : "terminate",
+				recordedIncomplete,
+			);
+		}
 		if (live.length === 0) {
 			completeCleanup();
 			return;

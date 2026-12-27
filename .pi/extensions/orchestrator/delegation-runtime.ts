@@ -972,9 +972,11 @@ let pendingInputSource: "user" | "extension" | undefined;
 				configuredModelsFromRegistry(ctx.modelRegistry),
 			);
 			if (!verifiedUserTurn) {
-				// Only a verified user prompt can authorize an explicit model selection.
+				// Only a verified user prompt can authorize an explicit model selection
+				// or direct-mode bypass; extension-originated prompts are not trusted.
 				classification.userModelSelection = undefined;
 				classification.promptHasModelMention = false;
+				classification.directBypass = false;
 			}
 			if (pendingDirectTurn && verifiedUserTurn) {
 				pendingDirectTurn = false;

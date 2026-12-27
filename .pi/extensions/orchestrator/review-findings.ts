@@ -27,6 +27,7 @@ export const MAX_REVIEW_FINDING_SUMMARY_CHARS = 2_000;
 export const MAX_REVIEW_FINDING_EVIDENCE_CHARS = 4_000;
 export const MAX_REVIEW_FINDING_REVISION_CHARS = 512;
 export const MAX_REVIEW_FINDING_SUPPORT_CHARS = 2_000;
+const MAX_REVIEW_FINDING_REPORT_KEYS = 32;
 
 /** Heading used by both /review and ordinary reviewer dispatch prompts. */
 export const REVIEW_FINDINGS_CONTRACT_HEADER = "## Machine-readable findings";
@@ -48,6 +49,10 @@ export interface ReviewFindingRecord {
 	supportingEvidence?: string;
 	acceptedBy?: string;
 	legacy?: boolean;
+	/** Bounded identities of review reports that have already delivered this
+	 *  finding. They distinguish a fresh review run from duplicate delivery or
+	 *  replay, even when the finding's original revision is preserved. */
+	seenReportKeys?: string[];
 	firstSeenAt: number;
 	updatedAt: number;
 }
@@ -101,9 +106,75 @@ function sanitizeFindingText(value: unknown, maxChars: number): string {
 	return boundText(redactSecrets(raw), maxChars);
 }
 
+const TRANSFORMED_FINDING_ID_PREFIX = "finding-id-sha256-";
+const TRANSFORMED_FINDING_ID_PATTERN = /^finding-id-sha256-[0-9a-f]{64}$/;
+
+/**
+ * Preserve an ordinary id verbatim, but derive a stable, secret-free,
+ * collision-resistant id whenever redaction or truncation would change it.
+ * Earlier transformed ids round-trip unchanged so reload/update is idempotent.
+ */
+function sanitizeFindingId(value: unknown): string {
+	const raw = asString(value);
+	if (!raw) return "";
+	if (TRANSFORMED_FINDING_ID_PATTERN.test(raw)) return raw;
+	const bounded = boundText(redactSecrets(raw), MAX_REVIEW_FINDING_ID_CHARS);
+	if (bounded === raw && !raw.startsWith(TRANSFORMED_FINDING_ID_PREFIX)) return raw;
+	const digest = createHash("sha256").update("review-finding-id\0").update(raw).digest("hex");
+	return `${TRANSFORMED_FINDING_ID_PREFIX}${digest}`;
+}
+
 function stableFindingId(summary: string, evidence: string): string {
 	const digest = createHash("sha256").update(`${summary.trim()}\0${evidence.trim()}`).digest("hex");
 	return `F-${digest.slice(0, 12)}`;
+}
+
+function sanitizeReportKey(value: unknown): string {
+	const raw = asString(value);
+	if (!raw) return "";
+	return sanitizeFindingId(raw);
+}
+
+function sanitizeReportKeys(value: unknown): string[] {
+	if (!Array.isArray(value)) return [];
+	const keys: string[] = [];
+	const seen = new Set<string>();
+	for (const item of value) {
+		const key = sanitizeReportKey(item);
+		if (!key || seen.has(key)) continue;
+		seen.add(key);
+		keys.push(key);
+		if (keys.length > MAX_REVIEW_FINDING_REPORT_KEYS) {
+			const dropped = keys.shift();
+			if (dropped) seen.delete(dropped);
+		}
+	}
+	return keys;
+}
+
+function appendReportKey(existing: unknown, key: string): string[] {
+	const keys = sanitizeReportKeys(existing);
+	const normalized = sanitizeReportKey(key);
+	if (!normalized || keys.includes(normalized)) return keys;
+	keys.push(normalized);
+	if (keys.length > MAX_REVIEW_FINDING_REPORT_KEYS) {
+		keys.splice(0, keys.length - MAX_REVIEW_FINDING_REPORT_KEYS);
+	}
+	return keys;
+}
+
+function mergeReportKeys(first: unknown, second: unknown): string[] {
+	let keys = sanitizeReportKeys(first);
+	for (const key of sanitizeReportKeys(second)) {
+		keys = appendReportKey(keys, key);
+	}
+	return keys;
+}
+
+function reviewReportKey(runId: unknown, revision: string): string {
+	const rawRunId = asString(runId);
+	if (rawRunId) return sanitizeFindingId(`run:${rawRunId}`);
+	return sanitizeFindingId(`revision:${revision}`);
 }
 
 export type PriorReviewFinding = Pick<
@@ -116,7 +187,7 @@ export function formatPriorReviewFindingsSection(findings: readonly PriorReviewF
 	if (findings.length === 0) return "";
 	const lines = findings.map(
 		(finding) =>
-			`- ${sanitizeFindingText(finding.id, MAX_REVIEW_FINDING_ID_CHARS)} [${sanitizeFindingText(finding.severity, 8)}] ${sanitizeFindingText(finding.summary, MAX_REVIEW_FINDING_SUMMARY_CHARS)} (evidence: ${sanitizeFindingText(finding.evidence, MAX_REVIEW_FINDING_EVIDENCE_CHARS)}; revision: ${sanitizeFindingText(finding.revision, MAX_REVIEW_FINDING_REVISION_CHARS)})`,
+			`- ${sanitizeFindingId(finding.id)} [${sanitizeFindingText(finding.severity, 8)}] ${sanitizeFindingText(finding.summary, MAX_REVIEW_FINDING_SUMMARY_CHARS)} (evidence: ${sanitizeFindingText(finding.evidence, MAX_REVIEW_FINDING_EVIDENCE_CHARS)}; revision: ${sanitizeFindingText(finding.revision, MAX_REVIEW_FINDING_REVISION_CHARS)})`,
 	);
 	const body = boundText(lines.join("\n"), 3000);
 	return `\n\n## Earlier findings for this change\nExplicitly account for every finding below by id in your findings array (fixed with verification evidence, disproved with reasoning, or open). Do not omit them.\n${body}`;
@@ -229,8 +300,7 @@ function normalizeInputFinding(
 		sanitizeFindingText(input.evidence, MAX_REVIEW_FINDING_EVIDENCE_CHARS) ||
 		sanitizeFindingText(input.reason, MAX_REVIEW_FINDING_EVIDENCE_CHARS) ||
 		summary;
-	const id =
-		sanitizeFindingText(input.id, MAX_REVIEW_FINDING_ID_CHARS) || stableFindingId(summary, evidence);
+	const id = sanitizeFindingId(input.id) || stableFindingId(summary, evidence);
 	let supportingEvidence =
 		sanitizeFindingText(input.supportingEvidence, MAX_REVIEW_FINDING_SUPPORT_CHARS) ||
 		sanitizeFindingText(input.verification, MAX_REVIEW_FINDING_SUPPORT_CHARS) ||
@@ -280,8 +350,9 @@ function sanitizeFindingRecord(finding: ReviewFindingRecord): ReviewFindingRecor
 		finding.acceptedBy === undefined
 			? undefined
 			: sanitizeFindingText(finding.acceptedBy, MAX_REVIEW_FINDING_ID_CHARS);
+	const seenReportKeys = sanitizeReportKeys(finding.seenReportKeys);
 	return {
-		id: sanitizeFindingText(finding.id, MAX_REVIEW_FINDING_ID_CHARS),
+		id: sanitizeFindingId(finding.id),
 		changeKey: finding.changeKey,
 		severity: finding.severity,
 		summary: sanitizeFindingText(finding.summary, MAX_REVIEW_FINDING_SUMMARY_CHARS),
@@ -291,6 +362,7 @@ function sanitizeFindingRecord(finding: ReviewFindingRecord): ReviewFindingRecor
 		...(supportingEvidence !== undefined ? { supportingEvidence } : {}),
 		...(acceptedBy !== undefined ? { acceptedBy } : {}),
 		...(finding.legacy === true ? { legacy: true } : {}),
+		...(seenReportKeys.length > 0 ? { seenReportKeys } : {}),
 		firstSeenAt: finding.firstSeenAt,
 		updatedAt: finding.updatedAt,
 	};
@@ -413,11 +485,13 @@ export function mergeReviewFindings(
 	const acceptedIds = new Set<string>();
 	if (options.userAcceptedFindingIds) {
 		for (const id of options.userAcceptedFindingIds) {
-			if (typeof id === "string" && id.trim()) acceptedIds.add(id.trim());
+			const normalizedId = sanitizeFindingId(id);
+			if (normalizedId) acceptedIds.add(normalizedId);
 		}
 	}
 	const trustedUserAcceptance =
 		acceptedIds.size > 0 ? { ids: acceptedIds, evidence: options.userAcceptanceEvidence } : undefined;
+	const reportKey = reviewReportKey(options.runId, revision);
 	const incomingRaw = Array.isArray(report?.findings) ? report.findings : [];
 	const incoming: ReviewFindingInput[] = incomingRaw.filter(
 		(item): item is ReviewFindingInput => isRecord(item) || typeof item === "string",
@@ -429,10 +503,18 @@ export function mergeReviewFindings(
 			(finding) => finding.changeKey === changeKey && finding.id === normalized.id,
 		);
 		if (index < 0) {
-			next.push(normalized);
+			next.push({ ...normalized, seenReportKeys: appendReportKey([], reportKey) });
 			return;
 		}
 		const previous = next[index]!;
+		const seenReportKeys = sanitizeReportKeys(previous.seenReportKeys);
+		// Duplicate delivery or replay of a report that already delivered this
+		// finding is a no-op, including after persistence.
+		if (reportKey && seenReportKeys.includes(reportKey)) return;
+		const isFreshReview =
+			seenReportKeys.length > 0 ||
+			normalized.revision !== previous.revision ||
+			revision !== previous.revision;
 		// A review report can never lower an earlier finding's severity, with or
 		// without additional evidence. Only an evidenced fix/disproof or explicit
 		// user acceptance removes its blocking effect.
@@ -447,16 +529,17 @@ export function mergeReviewFindings(
 			disposition: normalized.disposition === "open" ? previous.disposition : normalized.disposition,
 			...(normalized.supportingEvidence ? { supportingEvidence: normalized.supportingEvidence } : {}),
 			...(normalized.acceptedBy ? { acceptedBy: normalized.acceptedBy } : {}),
+			seenReportKeys: appendReportKey(seenReportKeys, reportKey),
 			updatedAt: now,
 		};
-		// Reopening is allowed when a new report explicitly returns an open
-		// finding, but duplicate delivery of the same revision must not undo a
-		// disposition recorded for that revision.
+		// Reopening is allowed when a genuinely fresh review explicitly returns
+		// an open finding, even if it preserved the finding's original revision
+		// as the continuity contract requires. Replays were eliminated above.
 		if (
 			normalized.disposition === "open" &&
+			isFreshReview &&
 			typeof input !== "string" &&
-			(asString(input.disposition) || asString(input.status)) &&
-			normalized.revision !== previous.revision
+			(asString(input.disposition) || asString(input.status))
 		) {
 			updated.disposition = "open";
 			delete updated.supportingEvidence;
@@ -515,10 +598,11 @@ export function acceptReviewFindingsByUser(
 	if (options.findingIds !== undefined) {
 		acceptedIds = new Set<string>();
 		for (const id of options.findingIds) {
-			if (typeof id === "string" && id.trim()) acceptedIds.add(id.trim());
+			const normalizedId = sanitizeFindingId(id);
+			if (normalizedId) acceptedIds.add(normalizedId);
 		}
 	} else {
-		acceptedIds = new Set(parseFindingAcceptanceDirective(reason)?.ids ?? []);
+		acceptedIds = new Set((parseFindingAcceptanceDirective(reason)?.ids ?? []).map(sanitizeFindingId));
 	}
 	if (acceptedIds.size === 0) return findings.map((finding) => finding);
 	const evidence = sanitizeFindingText(reason, MAX_REVIEW_FINDING_SUPPORT_CHARS) || "explicit user acceptance";
@@ -556,7 +640,7 @@ export function summarizeOpenFindings(
 	const summary = open
 		.map(
 			(finding) =>
-				`${sanitizeFindingText(finding.id, MAX_REVIEW_FINDING_ID_CHARS)} [${sanitizeFindingText(finding.severity, 8)}] ${sanitizeFindingText(finding.summary, MAX_REVIEW_FINDING_SUMMARY_CHARS)}`,
+				`${sanitizeFindingId(finding.id)} [${sanitizeFindingText(finding.severity, 8)}] ${sanitizeFindingText(finding.summary, MAX_REVIEW_FINDING_SUMMARY_CHARS)}`,
 		)
 		.join("; ");
 	return boundText(summary, 300);
@@ -585,11 +669,12 @@ function restartFindingsFromEntry(
 		if (!isRecord(raw)) continue;
 		const summary = sanitizeFindingText(raw.summary, MAX_REVIEW_FINDING_SUMMARY_CHARS);
 		const evidence = sanitizeFindingText(raw.evidence, MAX_REVIEW_FINDING_EVIDENCE_CHARS);
-		const id = sanitizeFindingText(raw.id, MAX_REVIEW_FINDING_ID_CHARS);
+		const id = sanitizeFindingId(raw.id);
 		if (!id || !summary || !evidence) continue;
 		const disposition = normalizeDisposition(raw.disposition);
 		const supportingEvidence = sanitizeFindingText(raw.supportingEvidence, MAX_REVIEW_FINDING_SUPPORT_CHARS);
 		const acceptedBy = sanitizeFindingText(raw.acceptedBy, MAX_REVIEW_FINDING_ID_CHARS);
+		const seenReportKeys = sanitizeReportKeys(raw.seenReportKeys);
 		const effectiveDisposition: ReviewFindingDisposition =
 			(disposition === "fixed" || disposition === "disproved") && !supportingEvidence
 				? "open"
@@ -607,6 +692,7 @@ function restartFindingsFromEntry(
 			...(supportingEvidence ? { supportingEvidence } : {}),
 			...(acceptedBy ? { acceptedBy } : {}),
 			...(raw.legacy === true ? { legacy: true } : {}),
+			...(seenReportKeys.length > 0 ? { seenReportKeys } : {}),
 			firstSeenAt: typeof raw.firstSeenAt === "number" ? raw.firstSeenAt : 0,
 			updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
 		});
@@ -629,10 +715,8 @@ function legacyFindingsFromReviewResult(
 		sanitizeFindingText(data.summary, MAX_REVIEW_FINDING_SUMMARY_CHARS) ||
 		sanitizeFindingText(data.content, MAX_REVIEW_FINDING_SUMMARY_CHARS) ||
 		"legacy review result";
-	const id =
-		sanitizeFindingText(data.id, MAX_REVIEW_FINDING_ID_CHARS) ||
-		stableFindingId(summary, "legacy-review-result");
-	const legacyId = boundText(`legacy-${id}`, MAX_REVIEW_FINDING_ID_CHARS);
+	const id = sanitizeFindingId(data.id) || stableFindingId(summary, "legacy-review-result");
+	const legacyId = sanitizeFindingId(`legacy-${id}`);
 	if (Array.isArray(data.findings)) {
 		// Newer review-result entries carry structured finding evidence; rebuild
 		// them without treating the record as legacy. Older records lack this
@@ -711,11 +795,13 @@ function mergeRestoredFindings(
 		}
 		const previous = next[index]!;
 		const newer = record.updatedAt >= previous.updatedAt;
+		const seenReportKeys = mergeReportKeys(previous.seenReportKeys, record.seenReportKeys);
 		const updated: ReviewFindingRecord = {
 			...previous,
 			evidence: previous.evidence || record.evidence,
 			revision: previous.revision || record.revision,
 			summary: previous.summary || record.summary,
+			...(seenReportKeys.length > 0 ? { seenReportKeys } : {}),
 			firstSeenAt:
 				previous.firstSeenAt > 0 && record.firstSeenAt > 0
 					? Math.min(previous.firstSeenAt, record.firstSeenAt)

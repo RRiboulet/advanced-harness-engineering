@@ -26,6 +26,7 @@ import {
 	WORKER_LAUNCH_ENV,
 	buildWorkerBriefFromDecision,
 	resolveWorkerLaunchDecision,
+	workerRepoId,
 	type WorkerLaunchRecord,
 } from "../worker-authorization.ts";
 import type { WorkerBrief } from "../worker-brief.ts";
@@ -566,20 +567,23 @@ test("plan steps persist execution-mode provenance and reload honors explicit an
 	});
 });
 
-function priorPlanBrief(tools: string[], capabilityCeiling: string[]): WorkerBrief {
+function priorPlanBrief(run: RunRecord, tools: string[], capabilityCeiling: string[]): WorkerBrief {
+	const repoId = workerRepoId(run.cwd);
 	return buildWorkerBriefFromDecision(
 		resolveWorkerLaunchDecision({
-			parentSessionId: "session:plan-retry",
-			workerId: "worker:prior",
-			runId: "run:prior",
-			taskId: "task:prior",
-			repoId: "repo:plan-retry",
-			briefRepoId: "repo:plan-retry",
-			role: "coder",
+			parentSessionId: SESSION_ID,
+			workerId: run.id,
+			runId: run.id,
+			taskId: run.recovery?.taskId ?? run.stepId ?? run.id,
+			repoId,
+			briefRepoId: repoId,
+			role: run.role ?? "coder",
+			mode: run.executionMode ?? "implement",
+			modeSource: run.executionModeSource ?? "none",
 			requestedTools: tools,
 			capabilityCeiling,
 			briefInputs: {
-				task: "prior plan attempt",
+				task: run.task,
 				artifactScope: ["."],
 				eligibleSkills: [],
 				inputs: {},
@@ -620,8 +624,8 @@ test("reload adopts a stale failed plan attempt and preserves its effective gran
 			failure: { phase: "launch", launchError: true, spawnError: true },
 		});
 		assert.equal(classification.retryable, true, "fixture failure must be retryable for plan reconciliation");
-		const failed = (stepId: string, runId: string, tools: string[], capabilities: string[], createdAt: number) =>
-			runFixture(agentDir, {
+		const failed = (stepId: string, runId: string, tools: string[], capabilities: string[], createdAt: number) => {
+			const run = runFixture(agentDir, {
 				id: runId,
 				status: "failed",
 				planId: plan.id,
@@ -631,7 +635,6 @@ test("reload adopts a stale failed plan attempt and preserves its effective gran
 				createdAt,
 				tools: [...tools],
 				capabilities: [...capabilities] as never,
-				workerBrief: priorPlanBrief(tools, capabilities),
 				recovery: {
 					operationId: stepId,
 					taskId: stepId,
@@ -640,6 +643,8 @@ test("reload adopts a stale failed plan attempt and preserves its effective gran
 					classification,
 				},
 			});
+			return { ...run, workerBrief: priorPlanBrief(run, tools, capabilities) };
+		};
 		await seedSession(
 			agentDir,
 			[
@@ -709,6 +714,113 @@ test("reload adopts a stale failed plan attempt and preserves its effective gran
 			const emptyArgs = h.spawnedRpc.find((entry) => entry.runId === empty.id)!.options.args;
 			assert.equal(emptyArgs.includes("--tools"), false);
 			assert.equal(emptyArgs.includes("--no-tools"), true);
+		} finally {
+			await h.shutdown();
+		}
+	});
+});
+
+test("reload plan retry fails closed on stale wider briefs against empty or absent recorded scope", async () => {
+	await withTempAgentDir(async (agentDir) => {
+		const plan = planFixture("plan-retry-stale-scope", [
+			{ id: "stale-empty", retries: 1, tools: ["read", "fixture_write"], capabilities: ["git:push"] },
+			{ id: "stale-absent", retries: 1, tools: ["read"], capabilities: ["git:push"] },
+		]);
+		const classification = classifyWorkerFailure({
+			status: "failed",
+			error: "spawn EAGAIN: worker unavailable",
+			failure: { phase: "launch", launchError: true, spawnError: true },
+		});
+		assert.equal(classification.retryable, true, "fixture failure must be retryable for plan reconciliation");
+
+		const staleEmpty = runFixture(agentDir, {
+			id: "run-prior-stale-empty",
+			status: "failed",
+			planId: plan.id,
+			stepId: "stale-empty",
+			task: "task stale-empty",
+			error: "spawn EAGAIN: worker unavailable",
+			createdAt: Date.now() - 20_000,
+			tools: [],
+			capabilities: [] as never,
+			recovery: {
+				operationId: "stale-empty",
+				taskId: "stale-empty",
+				attempt: 1,
+				retryLimit: 1,
+				classification,
+			},
+		});
+		staleEmpty.workerBrief = priorPlanBrief(staleEmpty, ["read", "fixture_write"], ["git:push"]);
+
+		const staleAbsent = runFixture(agentDir, {
+			id: "run-prior-stale-absent",
+			status: "failed",
+			planId: plan.id,
+			stepId: "stale-absent",
+			task: "task stale-absent",
+			error: "spawn EAGAIN: worker unavailable",
+			createdAt: Date.now() - 10_000,
+			recovery: {
+				operationId: "stale-absent",
+				taskId: "stale-absent",
+				attempt: 1,
+				retryLimit: 1,
+				classification,
+			},
+		});
+		const foreignRun = runFixture(agentDir, {
+			id: "run-foreign-brief",
+			planId: "plan-other",
+			stepId: "stale-absent",
+			task: "foreign task",
+			recovery: {
+				operationId: "foreign",
+				taskId: "foreign-task",
+				attempt: 1,
+				retryLimit: 1,
+				classification,
+			},
+		});
+		staleAbsent.workerBrief = priorPlanBrief(foreignRun, ["read", "fixture_write"], ["git:push"]);
+
+		await seedSession(agentDir, [staleEmpty, staleAbsent], [plan]);
+
+		const h = await createHarness({
+			maxConcurrent: "4",
+			activeTools: ["read", "write", "edit", "bash"],
+			extensionDeps: { capabilityRegistry: registryWithFixtureWrite() } as never,
+		});
+		try {
+			let retried: RunRecord[] = [];
+			await waitFor(async () => {
+				retried = (await readRunsFrom(agentDir)).filter(
+					(run) =>
+						(run.stepId === "stale-empty" || run.stepId === "stale-absent") &&
+						run.id !== "run-prior-stale-empty" &&
+						run.id !== "run-prior-stale-absent",
+				);
+				return (
+					retried.some((run) => run.stepId === "stale-empty") &&
+					retried.some((run) => run.stepId === "stale-absent")
+				);
+			});
+			for (const stepId of ["stale-empty", "stale-absent"]) {
+				const retry = retried.find((run) => run.stepId === stepId)!;
+				await h.waitForChild(retry.id);
+				assert.deepEqual(retry.tools, [], `${stepId}: stale or foreign brief tools must not widen empty scope`);
+				assert.deepEqual(retry.capabilities, [], `${stepId}: stale or foreign brief capabilities must stay empty`);
+				assert.deepEqual(retry.workerBrief?.grantedTools, []);
+				assert.deepEqual(retry.workerBrief?.capabilityCeiling, []);
+				const launch = JSON.parse(
+					String(h.spawnedRpc.find((entry) => entry.runId === retry.id)!.options.env[WORKER_LAUNCH_ENV]),
+				) as WorkerLaunchRecord;
+				assert.deepEqual(launch.tools, []);
+				assert.deepEqual(launch.capabilityCeiling, []);
+				const args = h.spawnedRpc.find((entry) => entry.runId === retry.id)!.options.args;
+				assert.equal(args.includes("--tools"), false);
+				assert.equal(args.includes("--no-tools"), true);
+			}
 		} finally {
 			await h.shutdown();
 		}

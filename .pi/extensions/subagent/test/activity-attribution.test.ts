@@ -464,3 +464,69 @@ test("restored run state keeps worker-specific activity attribution after reload
 		await rm(repo, { recursive: true, force: true });
 	}
 });
+
+test("activity tracker treats quoted and escaped redirection characters as literal search arguments", () => {
+	let nowMs = 1000;
+	const tracker = createChildActivityTracker(() => (nowMs += 10));
+	for (const command of [
+		'grep ">" ticket.md',
+		"grep '>' ticket.md",
+		"grep \\> ticket.md",
+		'grep ">>" ticket.md',
+		"rg 'a > b' ticket.md",
+	]) {
+		const id = `quoted-${nowMs}`;
+		tracker.onStart({ toolCallId: id, toolName: "bash", args: { command } });
+		tracker.onEnd({ toolCallId: id, toolName: "bash", isError: false });
+	}
+	assert.deepEqual(
+		tracker.getMutatingBashPathEvidence(),
+		[],
+		"quoted/escaped redirection text must not identify a mutation target",
+	);
+
+	tracker.onStart({ toolCallId: "real-redirect", toolName: "bash", args: { command: "echo done > ticket.md" } });
+	tracker.onEnd({ toolCallId: "real-redirect", toolName: "bash", isError: false });
+	assert.deepEqual(
+		tracker.getMutatingBashPathEvidence().map((entry) => entry.path),
+		["ticket.md"],
+		"a real unquoted redirection still targets its destination",
+	);
+});
+
+test("a coder reader searching for quoted redirection text does not claim another worker's shared git edit", async () => {
+	const repo = await mkdtemp(path.join(os.tmpdir(), "activity-attribution-quoted-redirect-"));
+	try {
+		await git(repo, "init");
+		await git(repo, "config", "user.email", "test@example.com");
+		await git(repo, "config", "user.name", "Test User");
+		const ticket = path.join(repo, "ticket.md");
+		await writeFile(ticket, "status: ready\n", "utf8");
+		await git(repo, "add", "ticket.md");
+		await git(repo, "commit", "-m", "add ticket");
+
+		const payload = await runFakeWorker({
+			role: "coder",
+			cwd: repo,
+			onReady: async (child) => {
+				toolPair(child, "grep-quoted", "bash", { command: 'grep ">" ticket.md' }, {
+					content: [{ type: "text", text: "" }],
+				});
+				toolPair(child, "grep-escaped", "bash", { command: "grep \\> ticket.md" }, {
+					content: [{ type: "text", text: "" }],
+				});
+				toolPair(child, "grep-double", "bash", { command: "grep '>>' ticket.md" }, {
+					content: [{ type: "text", text: "" }],
+				});
+				await writeFile(ticket, "status: done\n", "utf8");
+			},
+		});
+		assert.deepEqual(
+			(payload?.activitySummary?.editedFiles ?? []).map((entry) => entry.path),
+			[],
+			"quoted/escaped redirection search text must not attribute another worker's edit",
+		);
+	} finally {
+		await rm(repo, { recursive: true, force: true });
+	}
+});
