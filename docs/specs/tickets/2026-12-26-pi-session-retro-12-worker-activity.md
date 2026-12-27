@@ -39,3 +39,4 @@ Do not change worker permissions or infer authorship from the reported incident.
   - `node --test --test-concurrency=1 .pi/extensions/subagent/test/rpc-supervisor-git-diff.test.ts` → 26 passed, 0 failed.
   - `node --test --test-concurrency=1 .pi/extensions/subagent/test/activity-attribution.test.ts` → 6 passed, 0 failed.
   - `node --test --test-concurrency=1 .pi/extensions/subagent/test/architecture.test.ts` → 9 passed, 0 failed.
+- Follow-up security review: shell attribution now respects quoting and escaping before recognizing redirection, so a read-only command that merely mentions `>` cannot acquire another worker's edit. Added a red-before regression to the attribution suite. Integrated verification is tracked by retro-13.
