@@ -12,6 +12,14 @@ import { test } from "node:test";
 import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 
 import { ORCHESTRATION_EVENTS } from "../../../orchestrator/events.ts";
+import {
+	REVIEW_FINDINGS_ENTRY_TYPE,
+	hasUnaccountedBlockingFindings,
+	mergeReviewFindings,
+	restoreReviewFindings,
+	reviewChangeKey,
+	serializeReviewFindings,
+} from "../../../orchestrator/review-findings.ts";
 import type { RunRecord } from "../../index.ts";
 import { CHILD_REPORT_VERSION, REPORT_FENCE, REPORT_FILE_NAME } from "../../report.ts";
 import { waitFor } from "../helpers.ts";
@@ -251,6 +259,153 @@ test("structured findings and revision are sanitized and bounded in runs.json, r
 		const entryData = reviewEntry.data as { findings?: unknown; revision?: unknown };
 		assertSanitizedAndBounded("review session entry", entryData);
 		assert.equal(JSON.stringify(reviewEntry.data).includes(secret), false);
+	});
+});
+
+test("review finding identities survive RPC settlement, report parsing, notification delivery and ledger reload", async () => {
+	await withHarness(undefined, async (h) => {
+		const appended: Array<{ customType: string; data: unknown }> = [];
+		(h.pi as Record<string, unknown>).appendEntry = (customType: string, data: unknown) => {
+			appended.push({ customType, data });
+		};
+		const secretA = "SYNTHETIC_REVIEW_ID_SECRET_A_71c3";
+		const secretB = "SYNTHETIC_REVIEW_ID_SECRET_B_9e42";
+		const idA = `finding password=${secretA}`;
+		const idB = `finding password=${secretB}`;
+		const redactedOrdinaryId = "finding password=[redacted]";
+		const findings = [
+			{
+				id: idA,
+				severity: "P1",
+				summary: "open secret finding A",
+				evidence: "src/a.ts:1",
+				revision: "rev-1",
+				disposition: "open",
+			},
+			{
+				id: idB,
+				severity: "P1",
+				summary: "fixed secret finding B",
+				evidence: "src/b.ts:2",
+				revision: "rev-1",
+				disposition: "fixed",
+				supportingEvidence: "unit test passed at rev-2",
+			},
+			{
+				id: redactedOrdinaryId,
+				severity: "P1",
+				summary: "ordinary redacted-shaped finding",
+				evidence: "src/c.ts:3",
+				revision: "rev-1",
+				disposition: "open",
+			},
+		];
+		const output = withEnvelope(
+			report({ status: "blocked", summary: "three findings", revision: "rev-2", findings }),
+			"Review complete.",
+		);
+		let dispatchedRunId: string | undefined;
+		h.pi.events.emit(ORCHESTRATION_EVENTS.subagentDispatch, {
+			task: "Review the change",
+			role: "reviewer",
+			source: "review-command",
+			onDispatched: (res: { ok: boolean; runId?: string }) => {
+				if (res.ok) dispatchedRunId = res.runId;
+			},
+		});
+		await waitFor(() => dispatchedRunId !== undefined);
+		const run = (await h.readRuns()).find((candidate) => candidate.id === dispatchedRunId);
+		assert.ok(run, "review-command dispatch persisted a run");
+
+		await h.completeRun(run, { output });
+		const completed = await waitForRunStatus(h, "completed");
+		const assertDistinctSecretFree = (label: string, value: unknown): void => {
+			const serialized = JSON.stringify(value);
+			assert.equal(serialized.includes(secretA), false, `${label} leaked secret A`);
+			assert.equal(serialized.includes(secretB), false, `${label} leaked secret B`);
+			const entries = value as unknown[];
+			assert.equal(Array.isArray(entries), true, `${label} must keep the findings array`);
+			const ids = entries.map((entry) => (entry as Record<string, unknown>).id as string);
+			assert.equal(entries.length, 3, `${label} must preserve all three findings`);
+			assert.equal(new Set(ids).size, 3, `${label} must preserve three distinct finding identities`);
+			assert.ok(ids.every((id) => typeof id === "string" && id.length <= 256), `${label} must keep bounded string ids`);
+		};
+		assertDistinctSecretFree("completed.report.findings", completed.report?.findings);
+
+		await waitFor(() =>
+			h.events.some(
+				(event) =>
+					event.channel === ORCHESTRATION_EVENTS.runSettled &&
+					(event.data as { runId?: string }).runId === run.id,
+			),
+		);
+		const settled = h.events.find(
+			(event) =>
+				event.channel === ORCHESTRATION_EVENTS.runSettled &&
+				(event.data as { runId?: string }).runId === run.id,
+		);
+		const settledReport = (settled?.data as { report?: { findings?: unknown[]; revision?: string } }).report;
+		assertDistinctSecretFree("run-settled report.findings", settledReport?.findings);
+
+		await waitFor(() => appended.length > 0);
+		const reviewEntry = appended.find((entry) => entry.customType === "subagent-review-result");
+		assert.ok(reviewEntry, "review-command appended its session entry");
+		const entryData = reviewEntry.data as {
+			id?: string;
+			findings?: unknown[];
+			revision?: string;
+			changeKey?: string;
+		};
+		assertDistinctSecretFree("review session entry findings", entryData.findings);
+
+		const changeKey = reviewChangeKey(run.cwd);
+		assert.equal(entryData.changeKey, changeKey);
+		let ledger = mergeReviewFindings(
+			[],
+			{
+				status: "blocked",
+				summary: "three findings",
+				findings: settledReport?.findings,
+				revision: settledReport?.revision,
+			},
+			{ changeKey, revision: "rev-2", now: 1, runId: run.id },
+		);
+		assert.equal(ledger.length, 3);
+		assert.equal(new Set(ledger.map((item) => item.id)).size, 3);
+		assert.equal(ledger.some((item) => item.id === redactedOrdinaryId), true);
+		assert.equal(ledger.filter((item) => item.disposition === "open").length, 2);
+		assert.deepEqual(
+			ledger.filter((item) => item.disposition === "open").map((item) => item.summary).sort(),
+			["open secret finding A", "ordinary redacted-shaped finding"],
+		);
+		assert.equal(ledger.filter((item) => item.disposition === "fixed").length, 1);
+		assert.equal(hasUnaccountedBlockingFindings(ledger, changeKey), true);
+
+		const persistedEntry = {
+			type: "custom",
+			customType: REVIEW_FINDINGS_ENTRY_TYPE,
+			data: serializeReviewFindings(changeKey, ledger),
+		};
+		assert.equal(JSON.stringify(persistedEntry).includes(secretA), false);
+		assert.equal(JSON.stringify(persistedEntry).includes(secretB), false);
+		const restored = restoreReviewFindings([persistedEntry], changeKey);
+		assert.equal(restored.length, 3);
+		assert.deepEqual(restored.map((item) => item.id).sort(), ledger.map((item) => item.id).sort());
+		assert.equal(restored.filter((item) => item.disposition === "open").length, 2);
+		assert.deepEqual(
+			restored.filter((item) => item.disposition === "open").map((item) => item.summary).sort(),
+			["open secret finding A", "ordinary redacted-shaped finding"],
+		);
+		assert.equal(hasUnaccountedBlockingFindings(restored, changeKey), true);
+
+		const restoredFromEntry = restoreReviewFindings(
+			[{ type: "custom", customType: "subagent-review-result", data: entryData }],
+			changeKey,
+		);
+		assert.equal(restoredFromEntry.length, 3);
+		assert.equal(new Set(restoredFromEntry.map((item) => item.id)).size, 3);
+		assert.equal(restoredFromEntry.filter((item) => item.disposition === "open").length, 2);
+		assert.equal(hasUnaccountedBlockingFindings(restoredFromEntry, changeKey), true);
 	});
 });
 

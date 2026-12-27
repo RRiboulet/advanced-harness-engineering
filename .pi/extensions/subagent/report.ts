@@ -44,12 +44,16 @@ import { randomUUID } from "node:crypto";
 import { open, rename, rm, stat, writeFile } from "node:fs/promises";
 
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-works/pi-coding-agent";
-import { redactSecrets } from "../orchestrator/events.ts";
+import { normalizeReviewFindingId, redactSecrets } from "../orchestrator/events.ts";
 import { sanitizeWorkerContext, type WorkerBrief } from "./worker-brief.ts";
 
-function sanitizeReportText(value: string): string {
+function sanitizePlainReportText(value: string): string {
 	const sanitized = sanitizeWorkerContext(value);
 	return typeof sanitized === "string" ? sanitized : redactSecrets(value);
+}
+
+function sanitizeReportText(value: string): string {
+	return sanitizeReportTextPreservingFindings(value, sanitizePlainReportText);
 }
 
 /** The report contract version this build understands. */
@@ -165,6 +169,19 @@ function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
 	const prototype = Object.getPrototypeOf(value);
 	return prototype === Object.prototype || prototype === null;
+}
+
+/** Preserve distinct, secret-free finding identities before string redaction. */
+function canonicalizeFindingIds(entries: unknown[]): unknown[] {
+	let changed = false;
+	const next = entries.map((entry) => {
+		if (!isPlainJsonObject(entry) || typeof entry.id !== "string") return entry;
+		const id = normalizeReviewFindingId(entry.id);
+		if (!id || id === entry.id) return entry;
+		changed = true;
+		return { ...entry, id };
+	});
+	return changed ? next : entries;
 }
 
 /** Validate that a structured finding is JSON-safe and bounded in depth. */
@@ -373,7 +390,7 @@ function sanitizeAndBoundFindings(raw: unknown[]): SanitizedFindings {
 		const detail = validateFindingEntry(retained[index]);
 		if (detail) return { ok: false, error: `entry ${index + 1} ${detail}` };
 	}
-	const sanitized = sanitizeWorkerContext(retained);
+	const sanitized = sanitizeWorkerContext(canonicalizeFindingIds(retained));
 	if (!Array.isArray(sanitized)) return { ok: false, error: "could not be sanitized as an array" };
 	const blockingFlags: boolean[] = [];
 	const bounded: unknown[] = [];
@@ -513,6 +530,69 @@ export function validateChildReport(value: unknown): ChildReportValidation {
 	return candidate.version === CHILD_REPORT_VERSION
 		? { ok: true, report, ...(truncated ? { truncated: true } : {}) }
 		: { ok: true, report, skew: { writer: candidate.version, reader: CHILD_REPORT_VERSION }, ...(truncated ? { truncated: true } : {}) };
+}
+
+interface ReportBlockRange {
+	start: number;
+	end: number;
+}
+
+/** Offsets of the last report block's JSON content, matching extractReportBlock. */
+function findLastReportBlockRange(text: string): ReportBlockRange | undefined {
+	let found: ReportBlockRange | undefined;
+	let open: { start: number } | undefined;
+	let lineStart = 0;
+	while (lineStart <= text.length) {
+		const newline = text.indexOf("\n", lineStart);
+		const lineEnd = newline === -1 ? text.length : newline;
+		const rawLine = text.slice(lineStart, lineEnd);
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		const trimmed = line.trim();
+		if (open === undefined) {
+			const opener = /^(```+|~~~+)\s*(.*)$/.exec(trimmed);
+			if (opener && opener[2]?.toLowerCase().split(/\s+/, 1)[0] === REPORT_FENCE) {
+				open = { start: newline === -1 ? text.length : newline + 1 };
+			}
+		} else if (/^(```+|~~~+)\s*$/.test(trimmed)) {
+			found = { start: open.start, end: lineStart };
+			open = undefined;
+		}
+		if (newline === -1) break;
+		lineStart = newline + 1;
+	}
+	if (open !== undefined) found = { start: open.start, end: text.length };
+	return found;
+}
+
+/**
+ * Sanitize text while treating a report's findings structurally. Generic string
+ * redaction would otherwise collapse distinct finding ids before the ledger
+ * can hash them, or corrupt a JSON block that already contains `[redacted]`.
+ */
+export function sanitizeReportTextPreservingFindings(
+	text: string,
+	sanitizeText: (value: string) => string,
+): string {
+	const range = findLastReportBlockRange(text);
+	if (!range) return sanitizeText(text);
+	const rawBlock = text.slice(range.start, range.end);
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawBlock);
+	} catch {
+		return sanitizeText(text);
+	}
+	if (!isPlainJsonObject(parsed) || !Array.isArray(parsed.findings)) return sanitizeText(text);
+	const prepared = { ...parsed, findings: canonicalizeFindingIds(parsed.findings) };
+	const sanitized = sanitizeWorkerContext(prepared);
+	if (!isPlainJsonObject(sanitized)) return sanitizeText(text);
+	const trailing = /\r?\n$/.exec(rawBlock)?.[0] ?? "";
+	return (
+		sanitizeText(text.slice(0, range.start)) +
+		JSON.stringify(sanitized) +
+		trailing +
+		sanitizeText(text.slice(range.end))
+	);
 }
 
 /**

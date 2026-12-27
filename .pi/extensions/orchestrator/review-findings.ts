@@ -124,6 +124,11 @@ function sanitizeFindingId(value: unknown): string {
 	return `${TRANSFORMED_FINDING_ID_PREFIX}${digest}`;
 }
 
+/** Stable, secret-free finding identity shared by report and ledger boundaries. */
+export function normalizeReviewFindingId(value: unknown): string {
+	return sanitizeFindingId(value);
+}
+
 function stableFindingId(summary: string, evidence: string): string {
 	const digest = createHash("sha256").update(`${summary.trim()}\0${evidence.trim()}`).digest("hex");
 	return `F-${digest.slice(0, 12)}`;

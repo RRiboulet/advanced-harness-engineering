@@ -560,6 +560,7 @@ export {
 	formatReviewContinuityPrompt,
 	hasUnaccountedBlockingFindings,
 	mergeReviewFindings,
+	normalizeReviewFindingId,
 	openBlockingFindings,
 	restoreReviewFindings,
 	reviewChangeKey,

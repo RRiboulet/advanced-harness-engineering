@@ -9,6 +9,7 @@ import {
 	isReadOnlyWorkerBashRole,
 	redactSecrets,
 } from "../../orchestrator/events.ts";
+import { sanitizeReportTextPreservingFindings } from "../report.ts";
 import { sanitizeWorkerContext } from "../worker-brief.ts";
 
 export function textFromAssistant(message: Record<string, unknown>): string {
@@ -23,9 +24,13 @@ export function textFromAssistant(message: Record<string, unknown>): string {
 		.join("\n");
 }
 
-export function sanitizeRunText(value: string): string {
+function sanitizePlainRunText(value: string): string {
 	const sanitized = sanitizeWorkerContext(value);
 	return typeof sanitized === "string" ? sanitized : redactSecrets(value);
+}
+
+export function sanitizeRunText(value: string): string {
+	return sanitizeReportTextPreservingFindings(value, sanitizePlainRunText);
 }
 
 export function isReadOnlySubagentRole(role?: string): boolean {

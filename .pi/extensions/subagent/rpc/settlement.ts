@@ -8,6 +8,7 @@
 import type { ChildActivitySummary } from "../../orchestrator/events.ts";
 import { redactSecrets } from "../../orchestrator/events.ts";
 import { extractTextFromContent } from "../../orchestrator/skipped-tests.ts";
+import { sanitizeReportTextPreservingFindings } from "../report.ts";
 import type { RpcSettledPayload } from "./messages.ts";
 import type { RunFailureMetadata } from "../recovery.ts";
 import type { RunUsage } from "../usage.ts";
@@ -62,7 +63,10 @@ export function buildAgentSettlement(input: {
 			: lastAgentError
 				? redactSecrets(lastAgentError)
 				: undefined;
-	const output = redactSecrets(lastAssistant ? extractTextFromContent(lastAssistant.content) : "");
+	const output = sanitizeReportTextPreservingFindings(
+		lastAssistant ? extractTextFromContent(lastAssistant.content) : "",
+		redactSecrets,
+	);
 	const failed =
 		maxTurnsExceeded ||
 		aborted ||
