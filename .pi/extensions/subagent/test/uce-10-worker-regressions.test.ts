@@ -319,7 +319,22 @@ test("UCE-10 finding 8: explicit empty single and plan lists remain empty ceilin
 test("UCE-10 finding 8: production accepts more than 64 active catalog tools", async () => {
 	await withProject(["read"], async (cwd) => {
 		const tools = Array.from({ length: 65 }, (_, index) => `fixture-tool-${index}`);
-		await withHarness({ cwd, activeTools: tools }, async (harness) => {
+		const registry = createCapabilityRegistry();
+		registry.registerIntegration({
+			id: "fixture-tools",
+			defaultClass: "unknown",
+			tools,
+			activation: "Enable the fixture tool catalog.",
+		});
+		for (const tool of tools) {
+			registry.registerTool({
+				id: tool,
+				integrationId: "fixture-tools",
+				defaultClass: "unknown",
+				activation: `Approve the exact ${tool} operation.`,
+			});
+		}
+		await withHarness({ cwd, activeTools: tools, extensionDeps: { capabilityRegistry: registry } }, async (harness) => {
 			const expected = (harness.pi.getActiveTools as () => string[])();
 			assert.equal(expected.length >= 65, true);
 			const run = (await harness.call("subagent", { task: "large catalog" })).details as RunRecord;

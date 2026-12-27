@@ -350,7 +350,10 @@ test("completion gate generated security-reviewer task with many pending paths a
 	recordFileMutation(smallState, cfg, "src/handler.ts", 3, 50);
 	recordPassedCommand(smallState, cfg, "npm test", 60);
 	const smallGate = evaluateCompletionGate(smallState, cfg);
-	assert.match(smallGate.reason, /security-reviewer", task: "Verify prior blocking review findings \(Validate empty payload\) are resolved in the delta files: src\/handler\.ts"/);
+	assert.match(
+		smallGate.reason,
+		/security-reviewer", task: "Verify prior blocking review findings \(F-[0-9a-f]{12} \[P[0-3]\] Validate empty payload\) are resolved in the delta files: src\/handler\.ts"/,
+	);
 });
 
 test("runtime review handoff bounds generated context and preserves the original user task", async () => {

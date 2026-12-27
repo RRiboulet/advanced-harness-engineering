@@ -20,6 +20,7 @@ import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 
 import {
 	CHILD_REPORT_VERSION,
+	MAX_REPORT_FINDINGS,
 	REPORT_FENCE,
 	boundChildReport,
 	buildChildTaskPrompt,
@@ -275,6 +276,56 @@ test("readReportHead leaves a short artifact whole", async () => {
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
+});
+
+test("boundChildReport limits finding counts and nested collection sizes", () => {
+	const findings = Array.from({ length: MAX_REPORT_FINDINGS + 25 }, (_, index) => ({
+		id: `P3-${index}`,
+		severity: "P3",
+		summary: "non-blocking note",
+		evidence: "docs/notes.md",
+		disposition: "open",
+	}));
+	const bounded = boundChildReport({ version: 1, status: "ok", summary: "done", findings });
+	assert.equal(bounded.truncated, true);
+	assert.equal(bounded.status, "ok", "dropping non-blocking findings does not fail the report");
+	assert.equal(bounded.findings?.length, MAX_REPORT_FINDINGS);
+
+	const hugeCollection = Array.from({ length: 200 }, (_, index) => `item-${index}`);
+	const hugeObject = Object.fromEntries(Array.from({ length: 200 }, (_, index) => [`key-${index}`, index]));
+	const nested = boundChildReport({
+		version: 1,
+		status: "ok",
+		summary: "done",
+		findings: [
+			{
+				id: "P3-nested",
+				severity: "P3",
+				summary: "non-blocking note",
+				evidence: "docs/notes.md",
+				disposition: "open",
+				nested: { items: hugeCollection, fields: hugeObject },
+			},
+		],
+	});
+	assert.equal(nested.truncated, true);
+	const first = nested.findings?.[0] as { nested: { items: unknown[]; fields: Record<string, unknown> } };
+	assert.ok(first.nested.items.length < hugeCollection.length);
+	assert.ok(Object.keys(first.nested.fields).length < Object.keys(hugeObject).length);
+
+	const blocking = boundChildReport({
+		version: 1,
+		status: "ok",
+		summary: "done",
+		findings: Array.from({ length: MAX_REPORT_FINDINGS + 1 }, (_, index) => ({
+			id: `P1-${index}`,
+			severity: "P1",
+			summary: "blocking issue",
+			evidence: "src/a.ts:1",
+			disposition: "open",
+		})),
+	});
+	assert.notEqual(blocking.status, "ok", "dropping a blocking finding fails closed");
 });
 
 test("the child task prompt carries the task and the envelope instruction", () => {

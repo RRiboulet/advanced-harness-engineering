@@ -37,7 +37,9 @@ import {
 	type RejectionRecord,
 } from "./rejection-suppression.ts";
 import {
+	defaultWorkerPolicyModeSource,
 	fingerprintWorkerPolicyUpdate,
+	normalizeWorkerPolicyModeUpdate,
 	validateWorkerPolicySyncRequest,
 	validateWorkerPolicyUpdate,
 	workerPolicyRejection,
@@ -94,6 +96,7 @@ import {
 	formatWorkerAuthorizationPrompt,
 	createExactWorkerGrant,
 	validateWorkerAuthorizationRequest,
+	workerLaunchModeSource,
 	type WorkerAuthorizationChannelInfo,
 	type WorkerAuthorizationDecision,
 	type WorkerAuthorizationRequest,
@@ -585,14 +588,16 @@ function readerPathOperands(cmdName: string, tokens: readonly string[]): { paths
 function readerPathTargetsSkillsRoot(
 	rawPath: string,
 	cwdHint: string | null,
-	cwd?: string,
+	_cwd?: string,
 ): boolean {
 	const unixPath = rawPath.replace(/\\/g, "/");
 	const effective = cwdHint && !unixPath.startsWith("/")
 		? path.posix.normalize(path.posix.join(cwdHint, unixPath))
 		: unixPath;
-	if (targetsSkillsRoot(effective)) return true;
-	return isSkillsAncestorPath(effective, cwd);
+	// A reader aimed at the repository root (for example `find .` or `rg --files .`)
+	// is an ordinary source/test inventory request, not access to a locked skill.
+	// Only an explicit `skills` directory operand targets the skill catalog.
+	return targetsSkillsRoot(effective);
 }
 
 function isPlausibleBashPathToken(token: string): boolean {
@@ -675,8 +680,10 @@ export function detectLockedSkillAccess(
 			if (LOCKED_SKILL_READERS.has(cmdName)) {
 				const lockedSkill = firstLockedSkill(userOnlySkills, unlockedSkills);
 				if (lockedSkill) {
-					const { paths, omitted } = readerPathOperands(cmdName, stripped.tokens);
-					if (omitted) return lockedSkill;
+					const { paths } = readerPathOperands(cmdName, stripped.tokens);
+					// Omitted path operands mean stdin (for example `git log | head` or `ls`),
+					// not access to a locked skill. Explicit locked paths were already checked
+					// above, including shell redirections such as `cat <skills/arena/SKILL.md`.
 					for (const operand of paths) {
 						const { values: expandedPaths, truncated } = expandSimpleBraces(operand);
 						for (const expanded of expandedPaths) {
@@ -2184,15 +2191,21 @@ function isReadOnlyRoleName(role: string): boolean {
 	return READ_ONLY_ROLE_IDS.has(normalizedRoleName(role));
 }
 
-function roleProfileCeilingName(role: string): "read-only" | "ordinary" | "sensitive" {
+function roleProfileCeilingName(
+	role: string,
+	actor: AuthorizationContext["actor"] = "parent",
+): "read-only" | "ordinary" | "sensitive" {
 	const normalized = normalizedRoleName(role);
 	if (READ_ONLY_ROLE_IDS.has(normalized)) return "read-only";
-	if (normalized === "coder" || normalized === "parent") return "sensitive";
+	if (normalized === "coder") return "sensitive";
+	// The parent role name only carries the sensitive ceiling when the actual
+	// actor is the parent. A worker cannot claim parent privilege by role name.
+	if (normalized === "parent") return actor === "parent" ? "sensitive" : "ordinary";
 	return "ordinary";
 }
 
-function roleCeilingRank(role: string): number {
-	return ROLE_CEILING_RANK[roleProfileCeilingName(role)] ?? 0;
+function roleCeilingRank(role: string, actor: AuthorizationContext["actor"] = "parent"): number {
+	return ROLE_CEILING_RANK[roleProfileCeilingName(role, actor)] ?? 0;
 }
 
 const READ_ONLY_ROLE_SHELL_COMMANDS = new Set([
@@ -2817,9 +2830,10 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		if (actor === "worker" && workerPolicyMetadata.mode !== undefined) {
 			return (
 				workerPolicyMetadata.modeSource ??
-				(workerPolicyMetadata.mode === "review" || workerPolicyMetadata.mode === "plan"
-					? "explicit"
-					: executionModeSource)
+				defaultWorkerPolicyModeSource(
+					workerPolicyMetadata.role ?? effectiveRole(),
+					workerPolicyMetadata.mode,
+				)
 			);
 		}
 		return executionModeSource;
@@ -3030,7 +3044,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 						equivalenceKey: `role:read-only:${normalized}:v1`,
 					});
 				}
-			} else if (roleProfileCeilingName(context.role) === "ordinary") {
+			} else if (roleProfileCeilingName(context.role, context.actor) === "ordinary") {
 				const normalized = normalizedRoleName(context.role);
 				const sensitiveCapability = details.capabilities.some((capability) =>
 					(ALL_CAPABILITIES as readonly string[]).includes(capability),
@@ -3156,14 +3170,14 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 						}
 						if (typeof item.role === "string" && item.role.trim()) {
 							const requestedRole = normalizedRoleName(item.role);
-							if (roleCeilingRank(requestedRole) > roleCeilingRank(context.role)) {
+							if (roleCeilingRank(requestedRole, "worker") > roleCeilingRank(context.role, context.actor)) {
 								ceilings.push({
 									ruleId: `worker:delegation:role:${requestedRole}`,
 									code: "role-denied",
 									source: "role",
 									decidedBy: "default",
 									retryable: false,
-									remedy: `Nested delegation cannot request role ${requestedRole} above the worker role ceiling ${roleProfileCeilingName(context.role)}.`,
+									remedy: `Nested delegation cannot request role ${requestedRole} above the worker role ceiling ${roleProfileCeilingName(context.role, context.actor)}.`,
 									equivalenceKey: `worker:delegation:role:${requestedRole}:v1`,
 								});
 							}
@@ -3216,27 +3230,51 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 						`capability ${outsideCapabilities.join(", ")} is outside approved capabilities [${scope.capabilities.join(", ") || "none"}]`,
 					);
 				}
+				const scopeToolId = context.toolId.trim().toLowerCase();
+				const scopeShellTool = ["bash", "powershell", "shell"].includes(scopeToolId);
+				const scopeShellCommand =
+					isRecord(details.input) && typeof details.input.command === "string"
+						? details.input.command
+						: "";
 				if (scope.role) {
-					const scopeCeiling = roleProfileCeilingName(scope.role);
+					// Takeover scope describes the original worker, never the parent.
+					const scopeCeiling = roleProfileCeilingName(scope.role, "worker");
 					const sensitiveRequest =
 						details.operationClass === "sensitive" ||
 						details.capabilities.some((capability) =>
 							(ALL_CAPABILITIES as readonly string[]).includes(capability),
 						);
-					if (
-						scopeCeiling === "read-only" &&
-						(details.operationClass !== "ordinary" || READ_ONLY_OPERATION_TOOLS.has(context.toolId))
-					) {
-						violations.push(`approved role ${scope.role} is read-only`);
+					if (scopeCeiling === "read-only") {
+						const readOnlyToolAllowed = READ_ONLY_ROLE_TOOL_IDS.has(scopeToolId);
+						const readOnlyShellAllowed =
+							(scopeToolId !== "bash" && scopeToolId !== "powershell") ||
+							isReadOnlyRoleShellCommandAllowed(scopeShellCommand, scopeToolId);
+						if (
+							details.operationClass !== "ordinary" ||
+							READ_ONLY_OPERATION_TOOLS.has(context.toolId) ||
+							!readOnlyToolAllowed ||
+							!readOnlyShellAllowed
+						) {
+							violations.push(`approved role ${scope.role} is read-only`);
+						}
 					} else if (scopeCeiling === "ordinary" && sensitiveRequest) {
 						violations.push(`approved role ${scope.role} has an ordinary ceiling`);
 					}
 				}
-				if (
-					(scope.mode === "review" || scope.mode === "plan") &&
-					(details.operationClass !== "ordinary" || READ_ONLY_OPERATION_TOOLS.has(context.toolId))
-				) {
-					violations.push(`approved mode ${scope.mode} excludes this operation`);
+				if (scope.mode === "review" || scope.mode === "plan") {
+					const scopeMutatingTool =
+						READ_ONLY_OPERATION_TOOLS.has(context.toolId) ||
+						["apply_patch", "notebook_edit", "delete", "move", "rename"].includes(scopeToolId);
+					// Read-only role profiles infer review mode; only an explicit scoped
+					// review/plan mode carries the stricter no-shell ceiling.
+					const scopeExplicitRestrictedMode = scope.modeSource !== "inferred";
+					if (
+						details.operationClass !== "ordinary" ||
+						scopeMutatingTool ||
+						(scopeExplicitRestrictedMode && scopeShellTool)
+					) {
+						violations.push(`approved mode ${scope.mode} excludes this operation`);
+					}
 				}
 				if (violations.length > 0) {
 					ceilings.push({
@@ -4690,10 +4728,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			workerId: launch.workerId,
 			role: policyId("role", launch.role),
 			mode: launch.mode,
-			modeSource:
-				request.context.modeSource ??
-				launch.modeSource ??
-				(launch.mode === "review" || launch.mode === "plan" ? "explicit" : "none"),
+			modeSource: workerLaunchModeSource(launch),
 			toolId: policyId("tool", request.toolId),
 			integrationId: policyId("integration", request.integrationId),
 			...(request.context.parentToolCallId
@@ -4722,10 +4757,14 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 				consumeApproval: false,
 				unknownOperationFloor,
 			});
-		const roleNamesForCeiling = (): Set<string> => {
-			const names = new Set<string>([launch.role.toLowerCase()]);
-			if (options.role) names.add(options.role.trim().toLowerCase());
-			return names;
+		const roleEntriesForCeiling = (): { roleName: string; actor: AuthorizationContext["actor"] }[] => {
+			const entries: { roleName: string; actor: AuthorizationContext["actor"] }[] = [
+				{ roleName: launch.role.toLowerCase(), actor: "worker" },
+			];
+			if (options.role) {
+				entries.push({ roleName: options.role.trim().toLowerCase(), actor: "parent" });
+			}
+			return entries;
 		};
 		const modeNamesForCeiling = (): Set<string> => {
 			const names = new Set<string>([launch.mode]);
@@ -4736,14 +4775,18 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		};
 		const ceilingReasons = (decision: AuthorizationDecision): string[] => {
 			const reasons: string[] = [];
-			const roleNames = roleNamesForCeiling();
+			const roleEntries = roleEntriesForCeiling();
 			const modeNames = modeNamesForCeiling();
-			const readOnlyRole = [...roleNames].some((roleName) => READ_ONLY_WORKER_ROLES.has(roleName));
-			const ordinaryRole = [...roleNames].find(
-				(roleName) => roleProfileCeilingName(roleName) === "ordinary",
-			);
+			const readOnlyRole = roleEntries.some(({ roleName }) => READ_ONLY_WORKER_ROLES.has(roleName));
+			const ordinaryRole = roleEntries.find(
+				({ roleName, actor }) => roleProfileCeilingName(roleName, actor) === "ordinary",
+			)?.roleName;
 			const mutatingTool = READ_ONLY_OPERATION_TOOLS.has(request.toolId);
-			if (readOnlyRole && (decision.operationClass !== "ordinary" || mutatingTool)) {
+			const readOnlyShellRequest =
+				readOnlyRole &&
+				(request.toolId === "bash" || request.toolId === "powershell") &&
+				request.operation === "shell:ordinary";
+			if (readOnlyRole && (decision.operationClass !== "ordinary" || mutatingTool || readOnlyShellRequest)) {
 				reasons.push(
 					`role-denied: read-only role ${launch.role} cannot approve ${decision.operationClass} operation ${request.operation} with tool ${request.toolId}`,
 				);
@@ -4759,7 +4802,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 				);
 			}
 			const restrictedMode = modeNames.has("plan") ? "plan" : modeNames.has("review") ? "review" : undefined;
-			if (restrictedMode && (decision.operationClass !== "ordinary" || mutatingTool)) {
+			if (restrictedMode && (decision.operationClass !== "ordinary" || mutatingTool || readOnlyShellRequest)) {
 				reasons.push(
 					`mode-denied: explicit ${restrictedMode} mode ceiling cannot approve ${decision.operationClass} operation ${request.operation} with tool ${request.toolId}`,
 				);
@@ -4944,8 +4987,11 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		const targets = analysis.targets;
 		const repos = analysis.repos.length > 0 ? analysis.repos : [{ repoId }];
 		const explicitRestrictedMode =
-			effectiveExecutionModeSource() === "explicit" &&
-			(effectiveExecutionMode() === "review" || effectiveExecutionMode() === "plan");
+			(effectiveExecutionModeSource() === "explicit" &&
+				(effectiveExecutionMode() === "review" || effectiveExecutionMode() === "plan")) ||
+			(parentTakeoverScope !== undefined &&
+				(parentTakeoverScope.mode === "review" || parentTakeoverScope.mode === "plan") &&
+				parentTakeoverScope.modeSource !== "inferred");
 		// In explicit review/plan a shell command with classified sensitive targets
 		// must compose those target capability/role/mode/repo ceilings first; an
 		// early ordinary-shell mode denial would hide the stricter applicable rules.
@@ -5109,20 +5155,25 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		livePolicyVersion = checked.update.policyVersion;
 		livePolicyFingerprint = checked.update.policyFingerprint;
 		liveRestrictions = checked.update.restrictions.map((rule) => structuredClone(rule));
+		const normalizedUpdate = normalizeWorkerPolicyModeUpdate(checked.update, {
+			mode: effectiveExecutionMode(),
+			modeSource: effectiveExecutionModeSource(),
+			role: effectiveRole(),
+		});
 		workerPolicyMetadata = {
-			...(checked.update.mode ? { mode: checked.update.mode } : {}),
-			...(checked.update.modeSource ? { modeSource: checked.update.modeSource } : {}),
-			...(checked.update.role ? { role: checked.update.role } : {}),
-			...(checked.update.skillState ? { skillState: checked.update.skillState } : {}),
-			...(checked.update.catalogVersion !== undefined
-				? { catalogVersion: checked.update.catalogVersion }
+			...(normalizedUpdate.mode ? { mode: normalizedUpdate.mode } : {}),
+			...(normalizedUpdate.modeSource ? { modeSource: normalizedUpdate.modeSource } : {}),
+			...(normalizedUpdate.role ? { role: normalizedUpdate.role } : {}),
+			...(normalizedUpdate.skillState ? { skillState: normalizedUpdate.skillState } : {}),
+			...(normalizedUpdate.catalogVersion !== undefined
+				? { catalogVersion: normalizedUpdate.catalogVersion }
 				: {}),
-			...(checked.update.catalogRestrictions
-				? { catalogRestrictions: [...checked.update.catalogRestrictions] }
+			...(normalizedUpdate.catalogRestrictions
+				? { catalogRestrictions: [...normalizedUpdate.catalogRestrictions] }
 				: {}),
 		};
 		workerPolicyPause = undefined;
-		return checked;
+		return { ok: true, update: normalizedUpdate };
 	};
 
 	const getWorkerPolicyStatus = () => ({
@@ -5255,8 +5306,7 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		const workerModeSource =
 			parentMode.modeSource === "explicit"
 				? "explicit"
-				: launch.modeSource ??
-					(launch.mode === "review" || launch.mode === "plan" ? "explicit" : "none");
+				: workerLaunchModeSource(launch);
 		const baseUpdate: Omit<WorkerPolicyUpdate, "policyFingerprint"> = {
 			contractVersion: WORKER_POLICY_SYNC_CONTRACT_VERSION,
 			parentSessionId: launch.parentSessionId,

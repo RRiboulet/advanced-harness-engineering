@@ -271,6 +271,23 @@ function validMode(value: unknown): value is AuthorizationContext["mode"] {
 	return value === "auto" || value === "plan" || value === "implement" || value === "review";
 }
 
+const READ_ONLY_REVIEW_ROLES = new Set([
+	"reviewer",
+	"security-reviewer",
+	"explore",
+	"research",
+	"oracle",
+]);
+
+/** Trusted mode provenance for a launch, deriving a legacy default when omitted. */
+export function workerLaunchModeSource(launch: WorkerLaunchRecord): AuthorizationContext["modeSource"] {
+	if (launch.modeSource !== undefined) return launch.modeSource;
+	if (launch.mode !== "review" && launch.mode !== "plan") return "none";
+	return launch.mode === "review" && READ_ONLY_REVIEW_ROLES.has(launch.role.trim().toLowerCase())
+		? "inferred"
+		: "explicit";
+}
+
 function boundedPath(value: unknown, field: string): string {
 	if (typeof value !== "string" || !value.trim()) throw new Error(`${field} must be a non-empty path`);
 	const safe = redactSecrets(value.trim());
@@ -514,6 +531,10 @@ export function validateWorkerAuthorizationRequest(
 	if (context.mode !== undefined && context.mode !== launch.mode) {
 		return { ok: false, reason: "mode ceiling mismatch" };
 	}
+	const expectedModeSource = workerLaunchModeSource(launch);
+	if (context.modeSource !== undefined && context.modeSource !== expectedModeSource) {
+		return { ok: false, reason: "mode provenance mismatch" };
+	}
 	if (context.actor !== undefined && context.actor !== "worker") {
 		return { ok: false, reason: "actor must be worker" };
 	}
@@ -567,6 +588,7 @@ export function bindRequestToLaunch(
 			repoId: launch.repoId,
 			role: launch.role,
 			mode: launch.mode,
+			modeSource: workerLaunchModeSource(launch),
 			actor: "worker",
 		},
 	};
@@ -845,7 +867,8 @@ export function authorizationContextMatchesLaunch(
 		context.taskId === launch.taskId &&
 		context.repoId === launch.repoId &&
 		context.role === launch.role &&
-		context.mode === launch.mode
+		context.mode === launch.mode &&
+		context.modeSource === workerLaunchModeSource(launch)
 	);
 }
 

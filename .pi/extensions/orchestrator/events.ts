@@ -133,6 +133,8 @@ export interface RunSettledPayload {
 		status: "ok" | "blocked" | "failed";
 		summary?: string;
 		unresolved?: string[];
+		findings?: unknown[];
+		revision?: string;
 	};
 	finishedAt: number;
 	claimWake?: () => void;
@@ -504,8 +506,10 @@ export {
 	buildStaleWorkerPolicyRejection,
 	buildUnavailableWorkerPolicyRejection,
 	buildWorkerPolicySyncRequest,
+	defaultWorkerPolicyModeSource,
 	fingerprintWorkerPolicyUpdate,
 	getWorkerPolicySyncHandler,
+	normalizeWorkerPolicyModeUpdate,
 	parseWorkerPolicySyncRequest,
 	parseWorkerPolicySyncResponse,
 	parseWorkerPolicySyncTitle,
@@ -542,3 +546,29 @@ export {
 	type LoopEvidence,
 	type LoopState,
 } from "./loop.ts";
+
+/** Review finding continuity contract and persistence shared across extensions
+ *  (review + subagent use the documented events.ts boundary). */
+export {
+	REVIEW_FINDINGS_CONTRACT,
+	REVIEW_FINDINGS_CONTRACT_HEADER,
+	REVIEW_FINDINGS_ENTRY_TYPE,
+	REVIEW_FINDINGS_VERSION,
+	acceptReviewFindingsByUser,
+	findingIsBlocking,
+	formatPriorReviewFindingsSection,
+	formatReviewContinuityPrompt,
+	hasUnaccountedBlockingFindings,
+	mergeReviewFindings,
+	openBlockingFindings,
+	restoreReviewFindings,
+	reviewChangeKey,
+	reviewRevision,
+	serializeReviewFindings,
+	summarizeOpenFindings,
+	type PriorReviewFinding,
+	type ReviewFindingDisposition,
+	type ReviewFindingRecord,
+	type ReviewFindingSeverity,
+	type ReviewReportLike,
+} from "./review-findings.ts";

@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 1,
+  "description": "Shrinking SUB-02 migration baseline. Each entry is one current architecture violation; new violations are rejected even if the total count is unchanged, and stale entries must be removed as violations disappear. Must be empty at the end of the refactor.",
+  "entries": [
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|lifecycle|next.status = \"running\"",
+      "file": "index.ts",
+      "location": "index.ts:4843",
+      "description": "direct lifecycle write outside lifecycle service (lifecycle.ts / lifecycle/*): line 4843: next.status = \"running\""
+    },
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|lifecycle|run.status = \"cancelled\"",
+      "file": "index.ts",
+      "location": "index.ts:4580",
+      "description": "direct lifecycle write outside lifecycle service (lifecycle.ts / lifecycle/*): line 4580: run.status = \"cancelled\""
+    },
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|lifecycle|run.status = \"cancelled\"#2",
+      "file": "index.ts",
+      "location": "index.ts:5166",
+      "description": "direct lifecycle write outside lifecycle service (lifecycle.ts / lifecycle/*): line 5166: run.status = \"cancelled\""
+    },
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|lifecycle|run.status = \"cancelled\"#3",
+      "file": "index.ts",
+      "location": "index.ts:5228",
+      "description": "direct lifecycle write outside lifecycle service (lifecycle.ts / lifecycle/*): line 5228: run.status = \"cancelled\""
+    },
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|lifecycle|run.status = \"cancelled\"#4",
+      "file": "index.ts",
+      "location": "index.ts:5356",
+      "description": "direct lifecycle write outside lifecycle service (lifecycle.ts / lifecycle/*): line 5356: run.status = \"cancelled\""
+    },
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|lifecycle|run.status = \"cancelled\"#5",
+      "file": "index.ts",
+      "location": "index.ts:5399",
+      "description": "direct lifecycle write outside lifecycle service (lifecycle.ts / lifecycle/*): line 5399: run.status = \"cancelled\""
+    },
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|lifecycle|run.status = \"cancelled\"#6",
+      "file": "index.ts",
+      "location": "index.ts:5679",
+      "description": "direct lifecycle write outside lifecycle service (lifecycle.ts / lifecycle/*): line 5679: run.status = \"cancelled\""
+    },
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|lifecycle|run.status = \"failed\"",
+      "file": "index.ts",
+      "location": "index.ts:3888",
+      "description": "direct lifecycle write outside lifecycle service (lifecycle.ts / lifecycle/*): line 3888: run.status = \"failed\""
+    },
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|lifecycle|run.status = \"failed\"#2",
+      "file": "index.ts",
+      "location": "index.ts:4087",
+      "description": "direct lifecycle write outside lifecycle service (lifecycle.ts / lifecycle/*): line 4087: run.status = \"failed\""
+    },
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|lifecycle|run.status = \"failed\"#3",
+      "file": "index.ts",
+      "location": "index.ts:5394",
+      "description": "direct lifecycle write outside lifecycle service (lifecycle.ts / lifecycle/*): line 5394: run.status = \"failed\""
+    },
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|lifecycle|run.status = \"interrupted\"",
+      "file": "index.ts",
+      "location": "index.ts:4765",
+      "description": "direct lifecycle write outside lifecycle service (lifecycle.ts / lifecycle/*): line 4765: run.status = \"interrupted\""
+    },
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|lifecycle|run.status = \"running\"",
+      "file": "index.ts",
+      "location": "index.ts:2624",
+      "description": "direct lifecycle write outside lifecycle service (lifecycle.ts / lifecycle/*): line 2624: run.status = \"running\""
+    },
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|lifecycle|run.status = \"running\"#2",
+      "file": "index.ts",
+      "location": "index.ts:4803",
+      "description": "direct lifecycle write outside lifecycle service (lifecycle.ts / lifecycle/*): line 4803: run.status = \"running\""
+    },
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|lifecycle|run.status = result.status === \"completed\" ? \"completed\" : \"failed\"",
+      "file": "index.ts",
+      "location": "index.ts:4065",
+      "description": "direct lifecycle write outside lifecycle service (lifecycle.ts / lifecycle/*): line 4065: run.status = result.status === \"completed\" ? \"completed\" : \"failed\""
+    },
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|planning|step.status = \"cancelled\"",
+      "file": "index.ts",
+      "location": "index.ts:5157",
+      "description": "direct planning write outside planning domain (plan.ts / planning/*): line 5157: step.status = \"cancelled\""
+    },
+    {
+      "rule": "direct-lifecycle-write",
+      "key": "direct-lifecycle-write|index.ts|planning|step.status = \"cancelled\"#2",
+      "file": "index.ts",
+      "location": "index.ts:5226",
+      "description": "direct planning write outside planning domain (plan.ts / planning/*): line 5226: step.status = \"cancelled\""
+    }
+  ]
+}

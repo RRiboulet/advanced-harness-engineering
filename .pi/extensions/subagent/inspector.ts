@@ -21,7 +21,7 @@ import {
 	type InspectorRunView,
 	type TranscriptEntry,
 } from "./attach-cli.ts";
-import type { RpcStreamEvent } from "./rpc-supervisor.ts";
+import type { RpcStreamEvent } from "./contracts/rpc.ts";
 import type { SubagentStatusKind } from "./status.ts";
 import { formatRunLabel, sanitizeAnsiForTui, SPINNER_FRAMES, statusGlyph } from "./tui-format.ts";
 

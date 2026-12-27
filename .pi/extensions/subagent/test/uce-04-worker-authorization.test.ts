@@ -439,9 +439,10 @@ test("UCE-04 parent launch carries trusted launch identity for worker scope", as
 		assert.equal(launch.repoId, resolveRepoPolicyContext(run.cwd).id);
 		assert.equal(launch.role, "explore");
 		assert.equal(launch.mode, "review");
-		assert.deepEqual(launch.capabilityCeiling, ["git:push"]);
+		assert.equal(launch.modeSource, "inferred");
+		assert.deepEqual(launch.capabilityCeiling, [], "read-only role clamps requested capabilities");
 		assert.ok(launch.tools.includes("read"));
-		assert.ok(launch.integrations.includes("git"));
+		assert.equal(launch.integrations.includes("git"), false, "clamped ceiling cannot add the git integration");
 		await harness.completeRun(run as never);
 	});
 });

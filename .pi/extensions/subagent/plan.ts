@@ -65,7 +65,7 @@
 // edges, where one child failing must not abandon unrelated children. A caller
 // that wants fail-fast plan semantics asks for `stop` explicitly.
 
-import { isCanonicalExactId, redactSecrets } from "../orchestrator/events.ts";
+import { isCanonicalExactId, redactSecrets, type AuthorizationContext } from "../orchestrator/events.ts";
 import {
 	classifyWorkerFailure,
 	type RecoveryRecord,
@@ -114,6 +114,7 @@ export interface PlanStepSpec {
 	skills?: string[];
 	eligibleSkills?: string[];
 	executionMode?: "auto" | "plan" | "implement" | "review";
+	executionModeSource?: AuthorizationContext["modeSource"];
 	capabilities?: string[];
 	maxTurns?: number;
 	dependsOn?: string[];
@@ -142,6 +143,7 @@ export interface PlanStepState {
 	skills?: string[];
 	eligibleSkills?: string[];
 	executionMode?: "auto" | "plan" | "implement" | "review";
+	executionModeSource?: AuthorizationContext["modeSource"];
 	capabilities?: string[];
 	maxTurns?: number;
 	dependsOn: string[];
@@ -376,7 +378,10 @@ export function buildPlan(id: string, specs: PlanStepSpec[], options: PlanOption
 			...(skills ? { skills } : {}),
 			eligibleSkills: [...(spec.eligibleSkills ?? [])],
 			executionMode: spec.executionMode,
-			...(spec.capabilities && spec.capabilities.length > 0 ? { capabilities: [...spec.capabilities] } : {}),
+			...(spec.executionModeSource !== undefined
+				? { executionModeSource: spec.executionModeSource }
+				: {}),
+			...(spec.capabilities !== undefined ? { capabilities: [...spec.capabilities] } : {}),
 			...(spec.maxTurns !== undefined ? { maxTurns: spec.maxTurns } : {}),
 			dependsOn: [...new Set((spec.dependsOn ?? []).map((dep) => {
 				const raw = dep.trim();

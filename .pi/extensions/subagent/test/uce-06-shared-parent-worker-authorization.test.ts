@@ -425,6 +425,7 @@ test("UCE-06 role, mode, and repo ceilings intersect identically in parent and w
 			const launch = launchRecord(cwd, {
 				role: "explore",
 				mode: "review",
+				modeSource: "explicit",
 				tools: ["read", "bash"],
 				integrations: ["local", "git"],
 				capabilityCeiling: ["git:push"],

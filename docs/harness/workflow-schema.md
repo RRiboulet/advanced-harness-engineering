@@ -354,7 +354,7 @@ A configured settlement gate can block on open todos, repeated failures, loop
 evidence, or its verification command. This repository commits no
 `.pi/orchestrator.json`, so those checks are report-only here.
 
-An explicit user `/gate override <reason>` is a recorded one-shot soft workflow escape hatch, not proof; it cannot bypass authorization or hard-host ceilings. A cap or timeout that
+An explicit user `/gate override <reason>` is a recorded one-shot soft workflow escape hatch, not proof; it cannot bypass authorization or hard-host ceilings. To accept specific open review findings as deferred risk, the user must use the unambiguous `/gate override --accept-findings <id> [<id> ...] -- <reason>` syntax; ids in ordinary override prose do not accept findings. A cap or timeout that
 fails open is not a pass. A missing credential or unavailable check is a reported
 limitation, never fabricated success.
 

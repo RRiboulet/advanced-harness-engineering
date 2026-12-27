@@ -608,8 +608,15 @@ function normalizeCheckFields(item, name, stage) {
 	};
 }
 
-function digestEffectiveEnvironment(environment, key) {
+function effectiveEnvironment(environment) {
 	const effective = { ...process.env, ...(environment ?? {}) };
+	// Node's test-runner marker makes nested `node --test` runs skip files silently.
+	delete effective.NODE_TEST_CONTEXT;
+	return effective;
+}
+
+function digestEffectiveEnvironment(environment, key) {
+	const effective = effectiveEnvironment(environment);
 	const sortedKeys = Object.keys(effective).sort();
 	const entries = sortedKeys.map((name) => [name, String(effective[name])]);
 	return crypto.createHmac("sha256", key).update(JSON.stringify(entries)).digest("hex");
@@ -1697,8 +1704,9 @@ function receiptMatchesIdentity(r, receipt) {
 	);
 }
 
-async function recordReceipt(gitDir, receipt) {
-	const deadline = Date.now() + RECEIPT_LOCK_TIMEOUT_MS;
+async function recordReceipt(gitDir, receipt, { deadline: deadlineOverride = null } = {}) {
+	const ownDeadline = Date.now() + RECEIPT_LOCK_TIMEOUT_MS;
+	const deadline = Number.isFinite(deadlineOverride) ? Math.min(ownDeadline, deadlineOverride) : ownDeadline;
 	for (;;) {
 		if (Date.now() >= deadline) {
 			console.error("[quality-gate] warning: receipt lock deadline reached; skipping receipt write");
@@ -1820,6 +1828,110 @@ function tailOutput(text, maxChars = JSON_TAIL_CHARS) {
 	return text.slice(-maxChars);
 }
 
+function appendBoundedTracked(buf, chunk, truncated) {
+	const next = buf + chunk;
+	if (next.length <= MAX_CAPTURED_OUTPUT_CHARS) return { text: next, truncated };
+	return { text: next.slice(-MAX_CAPTURED_OUTPUT_CHARS), truncated: true };
+}
+
+const COUNT_FIELDS = ["tests", "pass", "fail", "cancelled", "skipped", "todo", "suites"];
+const COUNT_FIELD_ALIASES = {
+	tests: "tests",
+	suites: "suites",
+	pass: "pass",
+	fail: "fail",
+	cancelled: "cancelled",
+	skipped: "skipped",
+	todo: "todo",
+};
+
+function stripAnsi(text) {
+	return text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+}
+
+function normalizeCounts(summary) {
+	const counts = {};
+	for (const key of COUNT_FIELDS) {
+		counts[key] = Number.isFinite(summary[key]) ? summary[key] : null;
+	}
+	return counts;
+}
+
+// Parses the final summary block emitted by Node's test runner (spec or TAP)
+// and by shell suites that print `all N tests passed`. Only the last block is
+// used, so duplicated/echoed summaries cannot count a suite twice. Lines are
+// scanned as chunks arrive, so a bounded diagnostic tail cannot hide counts.
+function createCountsParser() {
+	let summary = {};
+	let sawField = false;
+	const pending = { stdout: "", stderr: "" };
+
+	function applyLine(rawLine) {
+		const line = stripAnsi(rawLine).trim();
+		if (!line) return;
+		let match = line.match(/^all\s+(\d+)\s+tests\s+passed$/i);
+		if (match) {
+			const n = Number(match[1]);
+			summary = { tests: n, pass: n, fail: 0, cancelled: 0, skipped: 0, todo: 0, suites: null };
+			sawField = true;
+			return;
+		}
+		match = line.match(/^(?:ℹ|#)\s+(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\s+([0-9]+(?:\.[0-9]+)?)$/);
+		if (!match) return;
+		const key = match[1];
+		const value = Number(match[2]);
+		if (key === "tests") {
+			summary = { tests: value };
+			sawField = true;
+			return;
+		}
+		if (key === "duration_ms") {
+			summary.durationMs = value;
+			sawField = true;
+			return;
+		}
+		const alias = COUNT_FIELD_ALIASES[key];
+		if (alias) {
+			summary[alias] = value;
+			sawField = true;
+		}
+	}
+
+	function push(stream, chunk) {
+		pending[stream] += chunk;
+		let newline;
+		while ((newline = pending[stream].indexOf("\n")) !== -1) {
+			const line = pending[stream].slice(0, newline);
+			pending[stream] = pending[stream].slice(newline + 1);
+			applyLine(line);
+		}
+		if (pending[stream].length > 8192) {
+			pending[stream] = pending[stream].slice(-4096);
+		}
+	}
+
+	function finish() {
+		for (const stream of ["stdout", "stderr"]) {
+			if (pending[stream]) applyLine(pending[stream]);
+			pending[stream] = "";
+		}
+		const hasField = Object.keys(summary).length > 0;
+		const requiredFields = ["tests", "pass", "fail", "cancelled", "skipped", "todo"];
+		const hasRequiredFields = requiredFields.every((field) => Number.isFinite(summary[field]));
+		const hasSuites = summary.suites === null || Number.isFinite(summary.suites);
+		const complete = hasRequiredFields && hasSuites;
+		if (complete) {
+			return { counts: normalizeCounts(summary), countsStatus: "complete" };
+		}
+		if (hasField || sawField) {
+			return { counts: normalizeCounts(summary), countsStatus: "partial" };
+		}
+		return { counts: null, countsStatus: "unknown" };
+	}
+
+	return { push, finish };
+}
+
 function killProcessTree(child, signal) {
 	if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
 		try {
@@ -1836,57 +1948,97 @@ function killProcessTree(child, signal) {
 	}
 }
 
-function executeShellCommand(command, { cwd, env, timeoutMs, capture }) {
+function executeShellCommand(command, { cwd, env, timeoutMs, wrapperDeadlineMs = null }) {
 	return new Promise((resolve) => {
 		const start = Date.now();
 		let timedOut = false;
+		let timeoutKind = null;
 		let stdout = "";
 		let stderr = "";
+		let stdoutTruncated = false;
+		let stderrTruncated = false;
+		const parser = createCountsParser();
+		let parserFinished = false;
+
+		const finish = (payload) => {
+			let parsed = { counts: null, countsStatus: "unknown" };
+			if (!parserFinished) {
+				parserFinished = true;
+				parsed = parser.finish();
+			}
+			resolve({
+				...payload,
+				timeoutKind,
+				stdoutTruncated,
+				stderrTruncated,
+				outputTruncated: stdoutTruncated || stderrTruncated,
+				counts: parsed.counts,
+				countsStatus: parsed.countsStatus,
+			});
+		};
 
 		const spawnWithShell = (shellBin, shellArgs) => {
 			let settled = false;
 			const child = spawn(shellBin, shellArgs, {
 				cwd,
-				env: env ? { ...process.env, ...env } : process.env,
+				env: effectiveEnvironment(env),
 				detached: process.platform !== "win32",
-				stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit",
+				stdio: ["ignore", "pipe", "pipe"],
 			});
 			activeChildren.add(child);
 
-			let timer = null;
+			let suiteTimer = null;
+			let wrapperTimer = null;
 			let killTimer = null;
-			if (timeoutMs > 0) {
-				timer = setTimeout(() => {
+			const clearTimers = () => {
+				if (suiteTimer) clearTimeout(suiteTimer);
+				if (wrapperTimer) clearTimeout(wrapperTimer);
+				if (killTimer) clearTimeout(killTimer);
+			};
+			const armTimeout = (delayMs, kind) => {
+				const t = setTimeout(() => {
+					if (settled || timedOut) return;
 					timedOut = true;
+					timeoutKind = kind;
 					killProcessTree(child, "SIGTERM");
 					killTimer = setTimeout(() => {
 						killProcessTree(child, "SIGKILL");
 					}, 1500);
 					killTimer.unref?.();
-				}, timeoutMs);
-				timer.unref?.();
+				}, Math.max(0, delayMs));
+				t.unref?.();
+				return t;
+			};
+			if (timeoutMs > 0) suiteTimer = armTimeout(timeoutMs, "suite");
+			if (wrapperDeadlineMs !== null && Number.isFinite(wrapperDeadlineMs)) {
+				wrapperTimer = armTimeout(wrapperDeadlineMs - Date.now(), "wrapper");
 			}
 
-			if (capture) {
-				child.stdout?.on("data", (chunk) => {
-					stdout = appendBounded(stdout, chunk.toString("utf8"));
-				});
-				child.stderr?.on("data", (chunk) => {
-					stderr = appendBounded(stderr, chunk.toString("utf8"));
-				});
-			}
+			child.stdout?.on("data", (chunk) => {
+				const text = chunk.toString("utf8");
+				parser.push("stdout", text);
+				const next = appendBoundedTracked(stdout, text, stdoutTruncated);
+				stdout = next.text;
+				stdoutTruncated = next.truncated;
+			});
+			child.stderr?.on("data", (chunk) => {
+				const text = chunk.toString("utf8");
+				parser.push("stderr", text);
+				const next = appendBoundedTracked(stderr, text, stderrTruncated);
+				stderr = next.text;
+				stderrTruncated = next.truncated;
+			});
 
 			child.on("error", (err) => {
 				if (settled) return;
 				settled = true;
 				activeChildren.delete(child);
-				if (timer) clearTimeout(timer);
-				if (killTimer) clearTimeout(killTimer);
+				clearTimers();
 				if (err && err.code === "ENOENT" && shellBin === "bash") {
 					spawnWithShell("sh", ["-c", command]);
 					return;
 				}
-				resolve({
+				finish({
 					exitCode: 1,
 					durationMs: Date.now() - start,
 					timedOut,
@@ -1899,9 +2051,8 @@ function executeShellCommand(command, { cwd, env, timeoutMs, capture }) {
 				if (settled) return;
 				settled = true;
 				activeChildren.delete(child);
-				if (timer) clearTimeout(timer);
-				if (killTimer) clearTimeout(killTimer);
-				resolve({
+				clearTimers();
+				finish({
 					exitCode: timedOut ? 124 : (code ?? (signal ? 1 : 0)),
 					durationMs: Date.now() - start,
 					timedOut,
@@ -1915,6 +2066,84 @@ function executeShellCommand(command, { cwd, env, timeoutMs, capture }) {
 	});
 }
 
+function emptyCountTotals() {
+	return { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0, suites: 0, steps: 0 };
+}
+
+function addCountTotals(totals, counts) {
+	for (const key of COUNT_FIELDS) {
+		if (Number.isFinite(counts[key])) totals[key] += counts[key];
+	}
+	totals.steps += 1;
+}
+
+function buildGateSummary(results, { ok, stepCount, wrapperExpired }) {
+	const steps = {
+		total: results.length,
+		required: 0,
+		executed: 0,
+		cached: 0,
+		notRun: 0,
+		passed: 0,
+		failed: 0,
+		timeout: 0,
+		wrapperTimeout: 0,
+	};
+	const counts = {
+		executed: emptyCountTotals(),
+		cached: emptyCountTotals(),
+		unknownSteps: [],
+		partialSteps: [],
+		truncatedSteps: [],
+	};
+	const seen = new Set();
+	for (const result of results) {
+		if (seen.has(result.name)) continue;
+		seen.add(result.name);
+		if (result.required !== false) steps.required += 1;
+		if (result.execution === "executed") steps.executed += 1;
+		else if (result.execution === "cached") steps.cached += 1;
+		else if (result.execution === "not_run") steps.notRun += 1;
+		if (result.outcome === "pass") steps.passed += 1;
+		else if (result.outcome === "fail") steps.failed += 1;
+		else if (result.status === "timeout") steps.timeout += 1;
+		else if (result.status === "wrapper_timeout") steps.wrapperTimeout += 1;
+		if (result.outputTruncated) counts.truncatedSteps.push(result.name);
+		if (result.execution === "not_run") continue;
+		if (result.countsStatus === "complete" && result.counts) {
+			addCountTotals(result.execution === "cached" ? counts.cached : counts.executed, result.counts);
+		} else if (result.countsStatus === "partial") {
+			counts.partialSteps.push(result.name);
+		} else {
+			counts.unknownSteps.push(result.name);
+		}
+	}
+	const outputTruncated = results.some((result) => result.outputTruncated);
+	const incompleteTruncated = results.some(
+		(result) => result.outputTruncated && result.countsStatus !== "complete",
+	);
+	const unresolvedWrapper =
+		wrapperExpired || results.some((result) => result.status === "wrapper_timeout" || result.reason === "wrapper_expired");
+	return {
+		ok,
+		complete:
+			!unresolvedWrapper &&
+			!incompleteTruncated &&
+			results.length === stepCount &&
+			steps.notRun === 0 &&
+			counts.partialSteps.length === 0,
+		outputTruncated,
+		diagnosticsComplete: !outputTruncated,
+		wrapperExpired,
+		steps,
+		counts,
+	};
+}
+
+function formatCountTotals(totals) {
+	return `tests=${totals.tests} pass=${totals.pass} fail=${totals.fail} cancelled=${totals.cancelled} skipped=${totals.skipped} todo=${totals.todo} steps=${totals.steps}`;
+}
+
 export async function runQualityGate(options = {}) {
 	const {
 		stage,
@@ -1924,7 +2153,16 @@ export async function runQualityGate(options = {}) {
 		noCache = false,
 		keepGoing = false,
 		json = false,
+		wrapperTimeoutMs = null,
 	} = options;
+	if (
+		wrapperTimeoutMs !== null &&
+		(typeof wrapperTimeoutMs !== "number" || !Number.isFinite(wrapperTimeoutMs) || wrapperTimeoutMs <= 0)
+	) {
+		throw new Error("wrapperTimeoutMs must be a positive number");
+	}
+	const gateStartedAt = Date.now();
+	const wrapperDeadline = wrapperTimeoutMs === null ? null : gateStartedAt + wrapperTimeoutMs;
 
 	const config = loadQualityConfig(cwd, configPath);
 	const steps = resolveSteps(config, { stage, check });
@@ -1951,9 +2189,44 @@ export async function runQualityGate(options = {}) {
 
 	const results = [];
 	let ok = true;
+	let wrapperExpired = false;
+	const wrapperHasExpired = () => wrapperDeadline !== null && Date.now() >= wrapperDeadline;
+	const expireWrapper = () => {
+		wrapperExpired = true;
+		ok = false;
+	};
+
+	const pushNotRun = (fromIndex, reason) => {
+		for (let index = fromIndex; index < steps.length; index++) {
+			const pendingStep = steps[index];
+			results.push({
+				name: pendingStep.name,
+				stage: pendingStep.stage,
+				required: pendingStep.required !== false,
+				status: "not_run",
+				execution: "not_run",
+				outcome: "not_run",
+				reason,
+				exitCode: null,
+				durationMs: 0,
+				timeoutSeconds: pendingStep.timeoutSeconds,
+				counts: null,
+				countsStatus: "unknown",
+				outputTruncated: false,
+				stdoutTruncated: false,
+				stderrTruncated: false,
+			});
+		}
+	};
 
 	try {
-		for (const step of steps) {
+		for (let index = 0; index < steps.length; index++) {
+			const step = steps[index];
+			if (wrapperHasExpired()) {
+				expireWrapper();
+				pushNotRun(index, "wrapper_expired");
+				break;
+			}
 			const commandHash = computeCheckHash({ ...step, envKey });
 			const hit = !noCache && tree ? findMatchingReceipt(receipts, tree.hash, step.name, commandHash) : null;
 
@@ -1961,12 +2234,35 @@ export async function runQualityGate(options = {}) {
 				if (!json) {
 					console.log(`[receipt HIT] ${step.name} (tree ${tree.shortHash}) — skipped`);
 				}
+				const hitCounts =
+					hit.counts && typeof hit.counts === "object" ? normalizeCounts(hit.counts) : null;
+				let hitCountsStatus = "unknown";
+				if (hit.countsStatus === "complete" || hit.countsStatus === "partial" || hit.countsStatus === "unknown") {
+					hitCountsStatus = hit.countsStatus;
+				} else if (hitCounts && Number.isFinite(hitCounts.tests) && Number.isFinite(hitCounts.pass)) {
+					// Legacy receipts only stored complete counts.
+					hitCountsStatus = "complete";
+				}
+				if (!hitCounts) hitCountsStatus = "unknown";
+				const hitOutputTruncated = hit.outputTruncated === true;
+				const hitStdoutTruncated = hit.stdoutTruncated === true;
+				const hitStderrTruncated = hit.stderrTruncated === true;
 				results.push({
 					name: step.name,
 					stage: step.stage,
+					required: step.required !== false,
 					status: "hit",
+					execution: "cached",
+					outcome: "pass",
 					exitCode: 0,
 					durationMs: 0,
+					timeoutSeconds: step.timeoutSeconds,
+					...(Number.isFinite(hit.durationMs) ? { cachedDurationMs: hit.durationMs } : {}),
+					counts: hitCountsStatus === "unknown" ? null : hitCounts,
+					countsStatus: hitCountsStatus,
+					outputTruncated: hitOutputTruncated,
+					stdoutTruncated: hitStdoutTruncated,
+					stderrTruncated: hitStderrTruncated,
 				});
 				continue;
 			}
@@ -1978,10 +2274,27 @@ export async function runQualityGate(options = {}) {
 				cwd: resolvedStepCwds.get(step.name),
 				env: step.environment,
 				timeoutMs: step.timeoutSeconds * 1000,
-				capture: json,
+				wrapperDeadlineMs: wrapperDeadline,
 			});
 
 			if (execRes.exitCode === 0) {
+				const passedResult = {
+					name: step.name,
+					stage: step.stage,
+					required: step.required !== false,
+					status: "passed",
+					execution: "executed",
+					outcome: "pass",
+					exitCode: 0,
+					durationMs: execRes.durationMs,
+					timeoutSeconds: step.timeoutSeconds,
+					counts: execRes.countsStatus === "unknown" ? null : execRes.counts,
+					countsStatus: execRes.countsStatus,
+					outputTruncated: execRes.outputTruncated,
+					stdoutTruncated: execRes.stdoutTruncated,
+					stderrTruncated: execRes.stderrTruncated,
+				};
+				results.push(passedResult);
 				if (tree) {
 					const postTree = computeTreeHash(cwd);
 					if (postTree && postTree.hash === tree.hash) {
@@ -1997,9 +2310,19 @@ export async function runQualityGate(options = {}) {
 								stage: step.stage,
 								passedAt: new Date().toISOString(),
 								durationMs: execRes.durationMs,
+								countsStatus: execRes.countsStatus,
+								...(execRes.countsStatus !== "unknown" && execRes.counts
+									? { counts: execRes.counts }
+									: {}),
+								outputTruncated: execRes.outputTruncated,
+								stdoutTruncated: execRes.stdoutTruncated,
+								stderrTruncated: execRes.stderrTruncated,
 							};
 							try {
-								if (await recordReceipt(tree.gitDir, newReceipt)) {
+								if (
+									(await recordReceipt(tree.gitDir, newReceipt, { deadline: wrapperDeadline })) &&
+									!wrapperHasExpired()
+								) {
 									receipts.push(newReceipt);
 								}
 							} catch (err) {
@@ -2012,16 +2335,14 @@ export async function runQualityGate(options = {}) {
 						tree = postTree;
 					}
 				}
-				results.push({
-					name: step.name,
-					stage: step.stage,
-					status: "passed",
-					exitCode: 0,
-					durationMs: execRes.durationMs,
-				});
 			} else {
 				const isRequired = step.required !== false;
-				if (isRequired) {
+				const isWrapperTimeout = execRes.timedOut && execRes.timeoutKind === "wrapper";
+				const status = execRes.timedOut ? (isWrapperTimeout ? "wrapper_timeout" : "timeout") : "failed";
+				if (isWrapperTimeout) {
+					wrapperExpired = true;
+					ok = false;
+				} else if (isRequired) {
 					ok = false;
 				}
 				if (tree && (keepGoing || !isRequired)) {
@@ -2030,28 +2351,56 @@ export async function runQualityGate(options = {}) {
 				}
 				if (!json) {
 					if (execRes.timedOut) {
-						console.error(`[timeout] ${step.name} exceeded ${step.timeoutSeconds}s`);
+						if (isWrapperTimeout) {
+							console.error(
+								`[wrapper_timeout] ${step.name} expired the wrapper deadline (${wrapperTimeoutMs}ms)`,
+							);
+						} else {
+							console.error(`[timeout] ${step.name} exceeded ${step.timeoutSeconds}s`);
+						}
 					}
 					if (!isRequired) {
 						console.error(`[warn] optional check ${step.name} failed (exit ${execRes.exitCode})`);
+					}
+					if (execRes.stdout) {
+						console.error(
+							`[diagnostics] ${step.name} stdout${execRes.stdoutTruncated ? " (truncated)" : ""}:\n${tailOutput(execRes.stdout)}`,
+						);
+					}
+					if (execRes.stderr) {
+						console.error(
+							`[diagnostics] ${step.name} stderr${execRes.stderrTruncated ? " (truncated)" : ""}:\n${tailOutput(execRes.stderr)}`,
+						);
 					}
 				}
 				const entry = {
 					name: step.name,
 					stage: step.stage,
-					status: execRes.timedOut ? "timeout" : "failed",
+					required: isRequired,
+					status,
+					execution: "executed",
+					outcome: status === "failed" ? "fail" : status,
 					exitCode: execRes.exitCode,
 					durationMs: execRes.durationMs,
-					...(isRequired ? {} : { required: false }),
-					...(json
-						? {
-								stdout: tailOutput(execRes.stdout),
-								stderr: tailOutput(execRes.stderr),
-							}
-						: {}),
+					timeoutSeconds: step.timeoutSeconds,
+					...(execRes.timedOut ? { timeoutKind: execRes.timeoutKind ?? "suite" } : {}),
+					counts: execRes.countsStatus === "unknown" ? null : execRes.counts,
+					countsStatus: execRes.countsStatus,
+					outputTruncated: execRes.outputTruncated,
+					stdoutTruncated: execRes.stdoutTruncated,
+					stderrTruncated: execRes.stderrTruncated,
+					stdout: tailOutput(execRes.stdout),
+					stderr: tailOutput(execRes.stderr),
 				};
 				results.push(entry);
-				if (isRequired && !keepGoing) break;
+				if (isWrapperTimeout) {
+					pushNotRun(index + 1, "wrapper_expired");
+					break;
+				}
+				if (isRequired && !keepGoing) {
+					pushNotRun(index + 1, "previous_failure");
+					break;
+				}
 			}
 		}
 	} finally {
@@ -2059,11 +2408,29 @@ export async function runQualityGate(options = {}) {
 		process.off("SIGTERM", onSignal);
 	}
 
+	if (wrapperHasExpired()) expireWrapper();
+	const wrapper = {
+		budgetMs: wrapperTimeoutMs,
+		elapsedMs: Date.now() - gateStartedAt,
+		expired: wrapperExpired,
+	};
+	const summary = buildGateSummary(results, { ok, stepCount: steps.length, wrapperExpired });
+	if (!json) {
+		console.log(
+			`[summary] ok=${summary.ok} complete=${summary.complete} wrapper_expired=${summary.wrapperExpired} steps=${summary.steps.total} required=${summary.steps.required} executed=${summary.steps.executed} cached=${summary.steps.cached} not_run=${summary.steps.notRun} passed=${summary.steps.passed} failed=${summary.steps.failed} timeout=${summary.steps.timeout} wrapper_timeout=${summary.steps.wrapperTimeout} elapsed_ms=${wrapper.elapsedMs}${wrapper.budgetMs !== null ? `/${wrapper.budgetMs}` : ""}`,
+		);
+		console.log(
+			`[counts] executed ${formatCountTotals(summary.counts.executed)} | cached ${formatCountTotals(summary.counts.cached)} | unknown=${summary.counts.unknownSteps.join(",") || "none"} partial=${summary.counts.partialSteps.join(",") || "none"} truncated=${summary.counts.truncatedSteps.join(",") || "none"}`,
+		);
+	}
+
 	return {
 		ok,
 		treeHash: tree?.hash ?? null,
 		shortHash: tree?.shortHash ?? null,
 		results,
+		summary,
+		wrapper,
 	};
 }
 
@@ -2080,6 +2447,7 @@ function usage() {
   --config <path>    path to quality.yaml (default: <cwd>/.agent/quality.yaml)
   --no-cache         ignore cached receipts and force re-run
   --keep-going       continue running remaining checks after a failure
+  --wrapper-timeout <seconds>  overall gate deadline; reports wrapper expiry separately from per-suite timeouts
   --status           print passing checks/stages for the current tree hash
   --list             list stages and checks from quality.yaml
   --json             emit machine-readable JSON output
@@ -2093,6 +2461,7 @@ function parseCliArgs(argv) {
 		cwd: process.cwd(),
 		noCache: false,
 		keepGoing: false,
+		wrapperTimeoutMs: null,
 		status: false,
 		list: false,
 		json: false,
@@ -2112,6 +2481,15 @@ function parseCliArgs(argv) {
 			case "--config": args.configPath = next(); break;
 			case "--no-cache": args.noCache = true; break;
 			case "--keep-going": args.keepGoing = true; break;
+			case "--wrapper-timeout": {
+				const raw = next();
+				const seconds = Number(raw);
+				if (!Number.isFinite(seconds) || seconds <= 0) {
+					throw new Error("--wrapper-timeout requires a positive number of seconds");
+				}
+				args.wrapperTimeoutMs = seconds * 1000;
+				break;
+			}
 			case "--status": args.status = true; break;
 			case "--list": args.list = true; break;
 			case "--json": args.json = true; break;
@@ -2177,6 +2555,7 @@ async function main() {
 		noCache: args.noCache,
 		keepGoing: args.keepGoing,
 		json: args.json,
+		wrapperTimeoutMs: args.wrapperTimeoutMs,
 	});
 
 	if (args.json) {

@@ -177,7 +177,7 @@ async function emitWorkerRequest(
 					actor: "worker",
 					role: launch.role,
 					mode: launch.mode,
-					modeSource: "none",
+					modeSource: launch.modeSource ?? "none",
 					toolId: overrides.toolId ?? "bash",
 					integrationId: overrides.integrationId ?? "git",
 					policyVersion: launch.policyVersion ?? 1,

@@ -48,6 +48,7 @@ python3 scripts/validate.py                               # skill portability, l
 bash scripts/test.sh                                      # installer + validator self-tests
 bash .pi/extensions/subagent/test/setup-deps.sh              # once: link pi's packages
 node --test --test-concurrency=8 .pi/extensions/subagent/test/*.test.ts
+node --test --test-concurrency=1 .pi/extensions/subagent/test/worker-startup-smoke.ts  # isolated real Pi worker startup smoke
 node --test skills/prevent-recurrence/scripts/test/*.test.mjs  # rule-table checker
 node skills/prevent-recurrence/scripts/rule-table.mjs check AGENTS.md  # the rule table; must exit 0
 node tools/skills-index.mjs --check                     # the README's skill index; must exit 0

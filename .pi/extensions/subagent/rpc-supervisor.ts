@@ -1,7 +1,7 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { EventEmitter } from "node:events";
-import { readFileSync, readdirSync, realpathSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { appendFile, readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -11,6 +11,7 @@ import { redactSecrets, isCanonicalExactId, sanitizeStructuredValue } from "../o
 import {
 	WORKER_POLICY_SYNC_PREFIX,
 	buildUnavailableWorkerPolicyRejection,
+	normalizeWorkerPolicyModeUpdate,
 	parseWorkerPolicySyncTitle,
 	serializeWorkerPolicySyncResponse,
 	validateWorkerPolicySyncRequest,
@@ -21,7 +22,21 @@ import {
 import type { ChildActivitySummary, ChildPassedCommandSummary } from "../orchestrator/events.ts";
 import { extractNonZeroSkippedTestCount, extractTextFromContent } from "../orchestrator/skipped-tests.ts";
 import type { ExternalMutationEvidence, RunFailureMetadata } from "./recovery.ts";
+import type {
+	RpcStreamEvent,
+	SubagentActivityPhase,
+	SubagentActivityScope,
+} from "./contracts/rpc.ts";
+export type { RpcStreamEvent, SubagentActivityPhase, SubagentActivityScope };
+import {
+	createOwnedProcessTracker,
+	defaultProcessHost,
+	type OwnedProcessTracker,
+	type OwnedSignalResult,
+	type ProcessHost,
+} from "./rpc/owned-termination.ts";
 import { createUsageAccumulator, sumUsage as addRunUsage, usageFromProvider, type RunUsage } from "./usage.ts";
+import { canAttributeGitObservedChanges } from "./rpc/activity-attribution.ts";
 import {
 	WORKER_AUTHORIZATION_OPTIONS,
 	WORKER_AUTHORIZATION_PREFIX,
@@ -38,9 +53,6 @@ import {
 	type WorkerAuthorizationResponse,
 	type WorkerLaunchRecord,
 } from "./worker-authorization.ts";
-
-export type SubagentActivityPhase = "starting" | "active" | "waiting" | "done";
-export type SubagentActivityScope = "agent" | "provider" | "streaming" | "tool";
 
 export interface RpcChildProcess extends EventEmitter {
 	stdin: NodeJS.WritableStream | null;
@@ -77,13 +89,6 @@ export interface RpcResponse {
 	success: boolean;
 	data?: Record<string, unknown>;
 	error?: string;
-}
-
-export interface RpcStreamEvent {
-	runId: string;
-	ts: number;
-	seq?: number;
-	record: Record<string, unknown>;
 }
 
 export interface RpcLiveSnapshot {
@@ -150,6 +155,14 @@ export interface RpcSupervisorOptions {
 	isShuttingDown?: () => boolean;
 	uiHooks?: RpcWorkerUiHooks;
 	terminateGraceMs?: number;
+	/** Test seam for detached process ownership; defaults to OS process APIs. */
+	processHost?: ProcessHost;
+	/** Test seam that enables detached ownership with an injected spawnRpc. */
+	detachedProcessGroup?: boolean;
+	/** Surfaces cleanup that could not be verified/completed rather than claiming success. */
+	onCleanupIncomplete?: (info: CleanupIncompleteInfo) => void;
+	/** Fires once when worker/process-group cleanup has finished (successfully or incomplete). */
+	onCleanupComplete?: (info: CleanupCompleteInfo) => void;
 	onState?: (state: { sessionFile?: string; sessionId?: string }) => void | Promise<void>;
 	onSnapshot?: (snapshot: RpcLiveSnapshot) => void | Promise<void>;
 	onStreamEvent?: (event: RpcStreamEvent) => void;
@@ -164,6 +177,21 @@ export interface RpcSupervisorOptions {
 		/** Trusted supervisor evidence for UCE-08 recovery classification. */
 		failure?: RunFailureMetadata;
 	}) => void | Promise<void>;
+}
+
+export interface CleanupIncompleteInfo {
+	runId: string;
+	phase: "terminate" | "reap" | "exit-cleanup" | "delayed-kill";
+	signal?: NodeJS.Signals;
+	reason: string;
+	pids: number[];
+}
+
+export interface CleanupCompleteInfo {
+	runId: string;
+	incomplete: boolean;
+	reasons: string[];
+	pids: number[];
 }
 
 export interface RpcWorkerHandle {
@@ -192,7 +220,7 @@ const GIT_FINGERPRINT_CONCURRENCY = 16;
 const GIT_EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const GIT_EMPTY_TREE_SHA256 = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 const GIT_SHA_RE = /^[0-9a-f]{40,64}$/i;
-const READ_ONLY_GIT_SNAPSHOT_ROLES = new Set(["reviewer", "security-reviewer"]);
+const READ_ONLY_GIT_SNAPSHOT_ROLES = new Set(["reviewer", "security-reviewer", "explore", "research", "oracle"]);
 const SHELL_METACHAR_RE = /&&|\|\||[&;|><`\r\n#]|\$\(/;
 const LEADING_ENV_RE =
 	/^(?:(?:env(?:\s+-[iu0]+|\s+--ignore-environment)*|[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*))\s+)*/;
@@ -376,6 +404,51 @@ function isReadOnlyGitInspectionCommand(command: string): boolean {
 	return true;
 }
 
+const READ_ONLY_FILE_COMMANDS = new Set([
+	"cat",
+	"head",
+	"tail",
+	"less",
+	"more",
+	"ls",
+	"pwd",
+	"stat",
+	"file",
+	"wc",
+	"grep",
+	"egrep",
+	"fgrep",
+	"rg",
+	"ag",
+	"diff",
+	"cmp",
+	"basename",
+	"dirname",
+	"realpath",
+	"readlink",
+	"which",
+	"type",
+	"echo",
+	"printf",
+	"date",
+	"uname",
+	"whoami",
+	"id",
+]);
+
+function isReadOnlyFileInspectionCommand(cmdBody: string): boolean {
+	const tokens = tokenizeShellWords(cmdBody);
+	if (!tokens || tokens.length === 0) return false;
+	const command = path.basename(tokens[0]!.toLowerCase());
+	if (READ_ONLY_FILE_COMMANDS.has(command)) return true;
+	if (command === "find") {
+		return !tokens.some((token) =>
+			/^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)(?:$|=)/.test(token),
+		);
+	}
+	return false;
+}
+
 function isNonMutatingBashCommand(command: string): boolean {
 	const trimmed = command.trim();
 	if (!trimmed) return false;
@@ -387,7 +460,362 @@ function isNonMutatingBashCommand(command: string): boolean {
 	}
 	const cmdBody = trimmed.slice(envPrefix.length);
 	if (!cmdBody) return false;
-	return isReadOnlyVerificationCommand(cmdBody) || isReadOnlyGitInspectionCommand(cmdBody);
+	return (
+		isReadOnlyVerificationCommand(cmdBody) ||
+		isReadOnlyGitInspectionCommand(cmdBody) ||
+		isReadOnlyFileInspectionCommand(cmdBody)
+	);
+}
+
+function splitShellCommandTokens(command: string): string[] {
+	const tokens: string[] = [];
+	let current = "";
+	let hasToken = false;
+	let quote: "'" | '"' | null = null;
+	let escaped = false;
+	const flush = (): void => {
+		if (!hasToken) return;
+		tokens.push(current);
+		current = "";
+		hasToken = false;
+	};
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i]!;
+		if (escaped) {
+			current += ch;
+			hasToken = true;
+			escaped = false;
+			continue;
+		}
+		if (quote === "'") {
+			if (ch === "'") quote = null;
+			else current += ch;
+			hasToken = true;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === '"') quote = null;
+			else if (ch === "\\") escaped = true;
+			else current += ch;
+			hasToken = true;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			hasToken = true;
+			continue;
+		}
+		if (ch === "\\") {
+			escaped = true;
+			hasToken = true;
+			continue;
+		}
+		if (";|&<>()".includes(ch)) {
+			flush();
+			tokens.push(ch);
+			continue;
+		}
+		if (ch === "\n" || ch === "\r") {
+			flush();
+			tokens.push(";");
+			continue;
+		}
+		if (/\s/.test(ch)) {
+			flush();
+			continue;
+		}
+		current += ch;
+		hasToken = true;
+	}
+	flush();
+	return tokens;
+}
+
+function shellPathCandidate(token: string, cwd: string | undefined): string | undefined {
+	if (!token) return undefined;
+	if (/^[;&|<>()]+$/.test(token) || token.startsWith("#") || token === "--") return undefined;
+	let candidate = token;
+	if (candidate.startsWith("-")) {
+		const eq = candidate.indexOf("=");
+		if (eq <= 0) return undefined;
+		candidate = candidate.slice(eq + 1);
+	}
+	if (!candidate) return undefined;
+	if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(candidate)) return undefined;
+	if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(candidate)) return undefined;
+	if (candidate === "." || candidate === "..") return candidate;
+	if (candidate.includes("/") || /\.[A-Za-z0-9]+$/.test(candidate)) return candidate;
+	if (cwd) {
+		try {
+			const st = statSync(path.resolve(cwd, candidate));
+			if (st.isFile() || st.isDirectory()) return candidate;
+		} catch {
+			// Path was created and removed within the command; require a path-like token shape.
+		}
+	}
+	return undefined;
+}
+
+const MUTATING_SHELL_COMMANDS = new Set([
+	"rm",
+	"rmdir",
+	"mv",
+	"cp",
+	"ln",
+	"install",
+	"mkdir",
+	"mkfifo",
+	"touch",
+	"truncate",
+	"chmod",
+	"chown",
+	"chgrp",
+	"tee",
+	"dd",
+	"patch",
+	"unzip",
+]);
+
+const MUTATING_GIT_SUBCOMMANDS = new Set([
+	"add",
+	"rm",
+	"mv",
+	"restore",
+	"checkout",
+	"switch",
+	"reset",
+	"clean",
+	"commit",
+	"merge",
+	"rebase",
+	"cherry-pick",
+	"revert",
+	"am",
+	"apply",
+	"stash",
+	"branch",
+	"tag",
+	"init",
+	"pull",
+]);
+
+const GIT_VALUE_FLAGS = new Set([
+	"-m",
+	"--message",
+	"-F",
+	"--file",
+	"-C",
+	"-c",
+	"--author",
+	"--date",
+	"--git-dir",
+	"--work-tree",
+	"-t",
+	"-b",
+	"-B",
+	"--onto",
+	"--strategy",
+	"-s",
+	"--strategy-option",
+	"-X",
+]);
+
+function shellSegmentPathArgs(args: string[], cwd: string | undefined): string[] {
+	const paths: string[] = [];
+	for (let i = 0; i < args.length; i++) {
+		const token = args[i]!;
+		if (token === "--" || token === "-") continue;
+		if (token.startsWith("-")) continue;
+		const candidate = shellPathCandidate(token, cwd);
+		if (candidate) paths.push(candidate);
+	}
+	return paths;
+}
+
+function processMutatingCommandSegment(
+	tokens: string[],
+	cwd: string | undefined,
+	paths: Set<string>,
+): void {
+	let start = 0;
+	while (start < tokens.length) {
+		const token = tokens[start]!;
+		if (token === "env" || token === "sudo" || token === "command") {
+			start++;
+			continue;
+		}
+		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
+			start++;
+			continue;
+		}
+		break;
+	}
+	if (start >= tokens.length) return;
+	const command = path.basename(tokens[start]!.toLowerCase());
+	const args = tokens.slice(start + 1);
+
+	if (command === "git") {
+		let i = 0;
+		while (i < args.length && args[i]!.startsWith("-")) {
+			const flag = args[i]!;
+			i += flag === "-C" || flag === "-c" || flag === "--git-dir" || flag === "--work-tree" ? 2 : 1;
+		}
+		const subcommand = args[i]?.toLowerCase();
+		if (!subcommand) return;
+		const rest = args.slice(i + 1);
+		for (let j = 0; j < rest.length; j++) {
+			const token = rest[j]!;
+			if (token.startsWith("--output=")) {
+				const candidate = shellPathCandidate(token.slice("--output=".length), cwd);
+				if (candidate) paths.add(candidate);
+			} else if ((token === "--output" || token === "-o") && rest[j + 1]) {
+				const candidate = shellPathCandidate(rest[j + 1]!, cwd);
+				if (candidate) paths.add(candidate);
+				j++;
+			}
+		}
+		if (!MUTATING_GIT_SUBCOMMANDS.has(subcommand)) return;
+		for (let j = 0; j < rest.length; j++) {
+			const token = rest[j]!;
+			if (token === "--" || token === "-") continue;
+			if (token.startsWith("-")) {
+				if (GIT_VALUE_FLAGS.has(token) && rest[j + 1] !== undefined) j++;
+				continue;
+			}
+			if (GIT_VALUE_FLAGS.has(rest[j - 1] ?? "")) continue;
+			const candidate = shellPathCandidate(token, cwd);
+			if (candidate) paths.add(candidate);
+		}
+		return;
+	}
+
+	if (command === "sed" || command === "perl") {
+		const inPlace = args.some(
+			(flag) => flag === "--in-place" || flag.startsWith("--in-place=") || /^-i/.test(flag),
+		);
+		if (!inPlace) return;
+		let hasExpressionFlag = false;
+		let scriptSkipped = false;
+		for (let i = 0; i < args.length; i++) {
+			const token = args[i]!;
+			if (token === "-e" || token === "--expression" || token === "-f" || token === "--file") {
+				hasExpressionFlag = true;
+				i++;
+				continue;
+			}
+			if (token === "--" || token.startsWith("-")) continue;
+			if (!hasExpressionFlag && !scriptSkipped) {
+				scriptSkipped = true;
+				continue;
+			}
+			const candidate = shellPathCandidate(token, cwd);
+			if (candidate) paths.add(candidate);
+		}
+		return;
+	}
+
+	if (command === "dd") {
+		for (const token of args) {
+			if (token.startsWith("of=")) {
+				const candidate = shellPathCandidate(token.slice(3), cwd);
+				if (candidate) paths.add(candidate);
+			}
+		}
+		return;
+	}
+
+	if (command === "echo" || command === "printf") return;
+	if (!MUTATING_SHELL_COMMANDS.has(command)) return;
+	const pathArgs = shellSegmentPathArgs(args, cwd);
+	if (command === "cp") {
+		const destination = pathArgs.at(-1);
+		if (destination) paths.add(destination);
+		return;
+	}
+	for (const candidate of pathArgs) paths.add(candidate);
+}
+
+/** Paths explicitly targeted by shell mutation syntax/commands; readers stay unknown. */
+function extractMutatingBashPaths(tokens: string[], cwd: string | undefined): string[] {
+	const paths = new Set<string>();
+	let commandTokens: string[] = [];
+	const flush = (): void => {
+		if (commandTokens.length > 0) processMutatingCommandSegment(commandTokens, cwd, paths);
+		commandTokens = [];
+	};
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i]!;
+		if (/^[;&|()]+$/.test(token)) {
+			flush();
+			continue;
+		}
+		if (token === ">" || token === ">>" || token === ">|") {
+			while (i + 1 < tokens.length && /^>+$/.test(tokens[i + 1]!)) i++;
+			const target = tokens[i + 1];
+			if (target && !/^[;&|()<>]+$/.test(target)) {
+				const candidate = shellPathCandidate(target, cwd);
+				if (candidate) paths.add(candidate);
+				i++;
+			}
+			continue;
+		}
+		if (token === "<" || token === "<<" || token === "<<<") {
+			i++;
+			continue;
+		}
+		commandTokens.push(token);
+	}
+	flush();
+	return [...paths];
+}
+
+function extractGitImplicitPathEvidence(tokens: string[], cwd: string | undefined): string[] {
+	if (!cwd) return [];
+	let mutatesHead = false;
+	let atCommandStart = true;
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i]!;
+		if (/^[;|&()]$/.test(token)) {
+			atCommandStart = true;
+			continue;
+		}
+		if (token === "<" || token === ">") continue;
+		if (!atCommandStart) continue;
+		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) continue;
+		atCommandStart = false;
+		if (token !== "git" && !token.endsWith("/git")) continue;
+		let j = i + 1;
+		while (j < tokens.length && tokens[j]!.startsWith("-")) {
+			const opt = tokens[j]!;
+			j += opt === "-C" || opt === "-c" || opt === "--git-dir" || opt === "--work-tree" ? 2 : 1;
+		}
+		const subcommand = tokens[j]?.toLowerCase();
+		if (subcommand && ["cherry-pick", "revert", "merge", "commit", "am"].includes(subcommand)) {
+			mutatesHead = true;
+		}
+	}
+	if (!mutatesHead) return [];
+	try {
+		const top = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+			cwd,
+			encoding: "utf8",
+			timeout: 2_000,
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		if (!top) return [];
+		const output = execFileSync(
+			"git",
+			["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"],
+			{ cwd, encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"] },
+		);
+		return output
+			.split("\0")
+			.map((entry) => entry.trim())
+			.filter((entry) => entry.length > 0)
+			.map((entry) => path.join(top, entry));
+	} catch {
+		return [];
+	}
 }
 
 async function runWithConcurrency<T>(
@@ -721,6 +1149,7 @@ export function createChildActivityTracker(now: () => number = Date.now, cwd?: s
 	const inFlight = new Map<string, { toolName: string; args: unknown }>();
 	const editedFiles = new Map<string, { changedLines: number; lastEditAt: number; postEditHash: string | null }>();
 	const passedCommands: ChildPassedCommandSummary[] = [];
+	const mutatingBashPathEvidence = new Map<string, number>();
 	let lastEditAt: number | undefined;
 	let lastMutatingBashAt: number | undefined;
 
@@ -747,6 +1176,18 @@ export function createChildActivityTracker(now: () => number = Date.now, cwd?: s
 				const completedAt = now();
 				if (!isNonMutatingBashCommand(rawCommand)) {
 					lastMutatingBashAt = completedAt;
+					// Shell text is evidence only for paths explicitly targeted by a
+					// mutating shell operation. Reading or inspecting the shared tree
+					// (cat, grep, failed/unknown readers) must not claim concurrent edits.
+					const tokens = splitShellCommandTokens(rawCommand);
+					for (const candidate of extractMutatingBashPaths(tokens, canonicalCwd)) {
+						mutatingBashPathEvidence.set(candidate, completedAt);
+					}
+					if (event.isError !== true) {
+						for (const gitPath of extractGitImplicitPathEvidence(tokens, canonicalCwd)) {
+							mutatingBashPathEvidence.set(gitPath, completedAt);
+						}
+					}
 				}
 				if (event.isError === true) return;
 				const outputText = extractToolResultText(event.result);
@@ -801,6 +1242,9 @@ export function createChildActivityTracker(now: () => number = Date.now, cwd?: s
 		},
 		getLastMutatingBashAt(): number | undefined {
 			return lastMutatingBashAt;
+		},
+		getMutatingBashPathEvidence(): Array<{ path: string; at: number }> {
+			return Array.from(mutatingBashPathEvidence, ([evidencePath, at]) => ({ path: evidencePath, at }));
 		},
 		getPostEditHashes(): Map<string, string | null> {
 			const latestByResolved = new Map<string, { lastEditAt: number; postEditHash: string | null }>();
@@ -898,84 +1342,6 @@ export function clampUiPromptText(
 	return trimmed ? `${trimmed}${separator}${UI_PROMPT_TRUNCATE_SUFFIX}` : UI_PROMPT_TRUNCATE_SUFFIX;
 }
 
-interface OwnedProcessIdentity {
-	pid: number;
-	/** Linux /proc starttime. Absent when the platform cannot provide one. */
-	starttime?: number;
-}
-
-function parseProcIdentity(stat: string): { pgrp: number; starttime: number } | undefined {
-	const end = stat.lastIndexOf(")");
-	if (end < 0) return undefined;
-	const fields = stat.slice(end + 2).trim().split(/\s+/);
-	const pgrp = Number(fields[2]);
-	const starttime = Number(fields[19]);
-	if (!Number.isInteger(pgrp) || pgrp <= 0) return undefined;
-	if (!Number.isInteger(starttime) || starttime < 0) return undefined;
-	return { pgrp, starttime };
-}
-
-/** pgrp of a live process, plus Linux starttime so a reused pid is not treated as ours. */
-function readProcessIdentity(pid: number): { pgrp: number; starttime?: number } | undefined {
-	if (!Number.isInteger(pid) || pid <= 1 || process.platform === "win32") return undefined;
-	if (process.platform === "linux") {
-		try {
-			return parseProcIdentity(readFileSync(`/proc/${pid}/stat`, "utf8"));
-		} catch {
-			return undefined;
-		}
-	}
-	try {
-		const out = execFileSync("ps", ["-o", "pid=,pgid=", "-p", String(pid)], {
-			encoding: "utf8",
-			timeout: 2_000,
-		});
-		const parts = out.trim().split(/\s+/);
-		const found = Number(parts[0]);
-		const pgrp = Number(parts[1]);
-		if (found !== pid || !Number.isInteger(pgrp) || pgrp <= 0) return undefined;
-		return { pgrp };
-	} catch {
-		return undefined;
-	}
-}
-
-/** Members of pgid except the leader. A pid outside this group is unrelated and must not be signaled. */
-function listProcessGroupMembers(pgid: number): number[] {
-	if (!Number.isInteger(pgid) || pgid <= 1 || process.platform === "win32") return [];
-	if (process.platform === "linux") {
-		let entries: string[];
-		try {
-			entries = readdirSync("/proc");
-		} catch {
-			return [];
-		}
-		const members: number[] = [];
-		for (const entry of entries) {
-			if (!/^[1-9]\d*$/.test(entry)) continue;
-			const pid = Number(entry);
-			if (pid === pgid || pid === process.pid || pid <= 1) continue;
-			const ident = readProcessIdentity(pid);
-			if (ident?.pgrp === pgid) members.push(pid);
-		}
-		return members;
-	}
-	try {
-		const out = execFileSync("ps", ["-axo", "pid=,pgid="], { encoding: "utf8", timeout: 2_000 });
-		const members: number[] = [];
-		for (const line of out.split("\n")) {
-			const parts = line.trim().split(/\s+/);
-			if (parts.length < 2) continue;
-			const pid = Number(parts[0]);
-			const group = Number(parts[1]);
-			if (pid > 1 && pid !== pgid && pid !== process.pid && group === pgid) members.push(pid);
-		}
-		return members;
-	} catch {
-		return [];
-	}
-}
-
 export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 	const spawnFn = options.spawnRpc ?? defaultSpawnRpc;
 	let trustedLaunch: WorkerLaunchRecord | undefined;
@@ -1020,7 +1386,9 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 			launchRecordFailure = error instanceof Error ? error.message : String(error);
 		}
 	}
-	const spawnedDetached = process.platform !== "win32" && spawnFn === defaultSpawnRpc;
+	const spawnedDetached =
+		process.platform !== "win32" && (options.detachedProcessGroup ?? spawnFn === defaultSpawnRpc);
+	const processHost = options.processHost ?? defaultProcessHost;
 	const streamPath = path.join(options.runDir, STREAM_FILE_NAME);
 	let child: RpcChildProcess;
 	try {
@@ -1039,13 +1407,9 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		/* ignore EPIPE on fast-exiting child */
 	});
 
-	let workerIdentity: OwnedProcessIdentity | undefined;
+	let ownedProcesses: OwnedProcessTracker | undefined;
 	if (spawnedDetached && typeof child.pid === "number" && child.pid > 0) {
-		const ident = readProcessIdentity(child.pid);
-		workerIdentity = {
-			pid: child.pid,
-			...(ident?.starttime !== undefined ? { starttime: ident.starttime } : {}),
-		};
+		ownedProcesses = createOwnedProcessTracker(child.pid, processHost);
 	}
 
 	let reqSeq = 0;
@@ -1089,6 +1453,13 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 	let uiRequestChain: Promise<void> = Promise.resolve();
 	let killGraceTimer: NodeJS.Timeout | undefined;
 	let terminateInitiated = false;
+	let childFinished = false;
+	let delayedKillAttempted = false;
+	let cleanupCompleteReported = false;
+	let cleanupVerificationTimer: NodeJS.Timeout | undefined;
+	let cleanupVerificationStartedAt: number | undefined;
+	const cleanupIncompleteReasons = new Set<string>();
+	const cleanupIncompletePids = new Set<number>();
 
 	const scheduleStreamDrain = (): Promise<void> => {
 		if (!streamDrainPromise) {
@@ -1116,12 +1487,50 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		}
 	};
 
+	const streamingDeltas = new Map<string, { raw: string; unsafe: boolean }>();
+	const sanitizeStreamingText = (text: string): string => {
+		const redacted = redactSecrets(text);
+		return redacted
+			.replace(
+				/\b(?:sk-[A-Za-z0-9_-]*|gh[pousr]_[A-Za-z0-9]*|github_pat_[A-Za-z0-9_]*|AKIA[0-9A-Z]*|xox[baprs]-[A-Za-z0-9-]*|Bearer\s+[A-Za-z0-9._~+/=-]+|Basic\s+[A-Za-z0-9+/=]+)/giu,
+				(match) => {
+					if (/^bearer\s/iu.test(match)) return "Bearer [redacted]";
+					if (/^basic\s/iu.test(match)) return "Basic [redacted]";
+					return "[redacted]";
+				},
+			)
+			.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]*:[^\s/@]*/gu, "$1[redacted]");
+	};
+	const normalizeRecordEnvelope = (raw: Record<string, unknown>): Record<string, unknown> | null => {
+		const rawType = typeof raw.type === "string" ? raw.type.trim() : "";
+		if (!rawType) return null;
+		const { ts: _ignoredTs, seq: _ignoredSeq, ...rest } = raw;
+		const record: Record<string, unknown> = { ...rest, type: rawType };
+		if (rawType === "turn_start" || rawType === "message_end" || rawType === "agent_settled") {
+			streamingDeltas.clear();
+		}
+		if (record.type !== "message_update") return record;
+		const event = isRecord(record.assistantMessageEvent) ? record.assistantMessageEvent : undefined;
+		if (!event || typeof event.type !== "string" || !event.type.endsWith("_delta")) return record;
+		const streamKey = event.type;
+		const state = streamingDeltas.get(streamKey) ?? { raw: "", unsafe: false };
+		state.raw += typeof event.delta === "string" ? event.delta : "";
+		if (sanitizeStreamingText(state.raw) !== state.raw) state.unsafe = true;
+		streamingDeltas.set(streamKey, state);
+		if (state.unsafe) {
+			// Focused streaming deltas can split a credential across records. Suppress
+			// the raw fragment here and let the sanitized complete message_end render.
+			const { delta: _delta, partial: _partial, ...safeEvent } = event;
+			return { ...record, assistantMessageEvent: safeEvent };
+		}
+		return record;
+	};
+
 	const appendStreamRecord = (record: Record<string, unknown>): void => {
 		const ts = Date.now();
 		const seq = ++streamSeq;
-		const stamped = { ts, seq, ...record };
-		const sanitized = sanitizeStructuredValue(stamped);
-		const safeRecord = isRecord(sanitized) ? sanitized : { ts, seq };
+		const sanitized = sanitizeStructuredValue({ ts, seq, ...record });
+		const safeRecord = isRecord(sanitized) ? { ...sanitized, ts, seq } : { ts, seq };
 		options.onStreamEvent?.({ runId: options.runId, ts, seq, record: safeRecord });
 		pendingStreamLines.push(`${JSON.stringify(safeRecord)}\n`);
 		void scheduleStreamDrain();
@@ -1187,15 +1596,44 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 	const buildSettledActivitySummary = async (): Promise<ChildActivitySummary | undefined> => {
 		const base = activityTracker.getSummary();
 		if (!captureGit) return base;
+		const pathEvidence = activityTracker.getMutatingBashPathEvidence();
+		const hadMutatingTool = pathEvidence.length > 0;
+		if (
+			!canAttributeGitObservedChanges({
+				role: options.role ?? options.env?.PI_SUBAGENT_ROLE,
+				hadMutatingTool,
+			})
+		) {
+			// Shared working-tree changes are not evidence about this worker. Keep
+			// only worker-specific tool-event attribution; leave the rest unknown.
+			return base;
+		}
 		const [pre, post] = await Promise.all([
 			preGitSnapshotPromise,
 			captureGitSnapshot(options.cwd).catch(() => undefined),
 		]);
-		const gitEdits = await diffGitSnapshots(pre, post, canonicalCwd);
+		const allGitEdits = await diffGitSnapshots(pre, post, canonicalCwd);
+		const canonicalEvidence = pathEvidence.map((entry) => ({
+			canonical: resolveCanonicalPath(canonicalCwd, entry.path),
+			at: entry.at,
+		}));
+		const evidenceAtFor = (resolvedPath: string): number | undefined => {
+			let matchedAt: number | undefined;
+			for (const evidence of canonicalEvidence) {
+				const rel = path.relative(evidence.canonical, resolvedPath);
+				const isWithin = rel === "" || (rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel));
+				if (!isWithin) continue;
+				matchedAt = matchedAt === undefined ? evidence.at : Math.max(matchedAt, evidence.at);
+			}
+			return matchedAt;
+		};
+		const gitEdits = allGitEdits.flatMap((edit) => {
+			const at = evidenceAtFor(resolveCanonicalPath(canonicalCwd, edit.path));
+			return at === undefined ? [] : [{ ...edit, evidenceAt: at }];
+		});
 		if (gitEdits.length === 0 && (!base || base.editedFiles.length === 0)) return base;
 
 		const settledAt = Date.now();
-		const gitEditAt = activityTracker.getLastMutatingBashAt() ?? settledAt;
 		const postEditHashes = activityTracker.getPostEditHashes();
 		const mergedEditedFiles = base ? base.editedFiles.map((f) => ({ ...f })) : [];
 		const indexByResolved = new Map<string, number>();
@@ -1220,18 +1658,20 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 			mergedEditedFiles.push({
 				path: ge.path,
 				changedLines: ge.changedLines,
-				lastEditAt: gitEditAt,
+				lastEditAt: ge.evidenceAt,
 			});
-			latestGitEditAt = Math.max(latestGitEditAt ?? 0, gitEditAt);
+			latestGitEditAt = Math.max(latestGitEditAt ?? 0, ge.evidenceAt);
 			changedAny = true;
 		}
 		for (const entry of mergedEditedFiles) {
 			const resolved = resolveCanonicalPath(canonicalCwd, entry.path);
 			if (!postEditHashes.has(resolved)) continue;
+			const evidenceAt = evidenceAtFor(resolved);
+			if (evidenceAt === undefined) continue;
 			const storedHash = postEditHashes.get(resolved);
 			const currentHash = await computeFileSha256(resolved);
 			if (currentHash !== storedHash) {
-				const bumpedAt = Math.max(entry.lastEditAt, gitEditAt);
+				const bumpedAt = Math.max(entry.lastEditAt, evidenceAt);
 				if (bumpedAt > entry.lastEditAt) {
 					entry.lastEditAt = bumpedAt;
 				}
@@ -1293,34 +1733,97 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		});
 	};
 
-	const isProcessGroupAlive = (pgid: number): boolean => {
+	const reportCleanupIncomplete = (
+		phase: CleanupIncompleteInfo["phase"],
+		result: OwnedSignalResult,
+		signal?: NodeJS.Signals,
+	): void => {
+		if (!result.incomplete) return;
+		const reasons = result.reasons.length > 0 ? result.reasons : ["cleanup ownership could not be established"];
+		const pids = result.skipped.map((entry) => entry.pid);
+		for (const reason of reasons) cleanupIncompleteReasons.add(reason);
+		for (const pid of pids) cleanupIncompletePids.add(pid);
 		try {
-			process.kill(-pgid, 0);
-			return true;
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code === "ESRCH") {
-				return false;
-			}
-			return true;
+			options.onCleanupIncomplete?.({
+				runId: options.runId,
+				phase,
+				...(signal ? { signal } : {}),
+				reason: reasons.join("; "),
+				pids,
+			});
+		} catch {
+			// Diagnostics must never break termination.
 		}
 	};
 
-	const signalChildTree = (signal: NodeJS.Signals): void => {
-		if (spawnedDetached && typeof child.pid === "number" && child.pid > 0) {
-			try {
-				process.kill(-child.pid, signal);
-				return;
-			} catch (err) {
-				if ((err as NodeJS.ErrnoException).code === "ESRCH") {
-					return;
-				}
-				// Fall back to direct child.kill if process group signaling fails for another reason
-			}
+	const completeCleanup = (): void => {
+		if (cleanupCompleteReported) return;
+		cleanupCompleteReported = true;
+		if (cleanupVerificationTimer) {
+			clearTimeout(cleanupVerificationTimer);
+			cleanupVerificationTimer = undefined;
+		}
+		if (killGraceTimer) {
+			clearTimeout(killGraceTimer);
+			killGraceTimer = undefined;
 		}
 		try {
-			child.kill(signal);
+			options.onCleanupComplete?.({
+				runId: options.runId,
+				incomplete: cleanupIncompleteReasons.size > 0 || cleanupIncompletePids.size > 0,
+				reasons: [...cleanupIncompleteReasons],
+				pids: [...cleanupIncompletePids].sort((a, b) => a - b),
+			});
 		} catch {
-			// ignore
+			// Diagnostics must never break termination.
+		}
+	};
+
+	const maybeCompleteCleanup = (): void => {
+		if (cleanupCompleteReported || !childFinished) return;
+		if (!spawnedDetached || !ownedProcesses) {
+			completeCleanup();
+			return;
+		}
+		if (!terminateInitiated) return;
+		const live = ownedProcesses.listLiveOwnedPids();
+		if (live.length === 0) {
+			completeCleanup();
+			return;
+		}
+		if (!delayedKillAttempted) {
+			armKillGraceTimer();
+			return;
+		}
+		// The delayed SIGKILL was sent. Give the verified processes a brief
+		// window to disappear before reporting cleanup complete.
+		if (cleanupVerificationStartedAt === undefined) cleanupVerificationStartedAt = Date.now();
+		if (Date.now() - cleanupVerificationStartedAt >= 2_000) {
+			for (const pid of live) {
+				const reason = `process ${pid} is still alive after SIGKILL cleanup`;
+				cleanupIncompleteReasons.add(reason);
+				cleanupIncompletePids.add(pid);
+				try {
+					options.onCleanupIncomplete?.({
+						runId: options.runId,
+						phase: "delayed-kill",
+						signal: "SIGKILL",
+						reason,
+						pids: [pid],
+					});
+				} catch {
+					// Diagnostics must never break termination.
+				}
+			}
+			completeCleanup();
+			return;
+		}
+		if (!cleanupVerificationTimer) {
+			cleanupVerificationTimer = setTimeout(() => {
+				cleanupVerificationTimer = undefined;
+				maybeCompleteCleanup();
+			}, 25);
+			cleanupVerificationTimer.unref?.();
 		}
 	};
 
@@ -1329,18 +1832,19 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		const graceMs = options.terminateGraceMs ?? DEFAULT_TERMINATE_GRACE_MS;
 		killGraceTimer = setTimeout(() => {
 			killGraceTimer = undefined;
-			if (spawnedDetached && typeof child.pid === "number" && child.pid > 0) {
-				const pgid = child.pid;
-				if (isProcessGroupAlive(pgid)) {
-					try {
-						process.kill(-pgid, "SIGKILL");
-					} catch {
-						// ignore
-					}
+			if (spawnedDetached) {
+				if (ownedProcesses) {
+					const result = ownedProcesses.signalOwned("SIGKILL", { includeLeader: true, rescan: true });
+					reportCleanupIncomplete("delayed-kill", result, "SIGKILL");
 				}
+				delayedKillAttempted = true;
+				maybeCompleteCleanup();
 				return;
 			}
-			if (!alive) return;
+			if (!alive) {
+				maybeCompleteCleanup();
+				return;
+			}
 			try {
 				child.kill("SIGKILL");
 			} catch {
@@ -1358,44 +1862,35 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		}
 		if (!alive) return;
 		terminateInitiated = true;
-		signalChildTree("SIGTERM");
+		if (spawnedDetached) {
+			if (ownedProcesses) {
+				ownedProcesses.captureOwnedGroup({ allowAfterLeaderExit: true });
+				const result = ownedProcesses.signalOwned("SIGTERM", { includeLeader: true, rescan: true });
+				reportCleanupIncomplete("terminate", result, "SIGTERM");
+			}
+		} else {
+			try {
+				child.kill("SIGTERM");
+			} catch {
+				// ignore
+			}
+		}
 		armKillGraceTimer();
 	};
 
-	const workerStillOwnsGroup = (): OwnedProcessIdentity | undefined => {
-		if (!spawnedDetached || !workerIdentity) return undefined;
-		const current = readProcessIdentity(workerIdentity.pid);
-		if (!current || current.pgrp !== workerIdentity.pid) return undefined;
-		if (workerIdentity.starttime !== undefined && current.starttime !== workerIdentity.starttime) return undefined;
-		return workerIdentity;
-	};
-
-	// Signal descendants that stayed in the worker's process group. Skip the leader.
-	// Re-check pgrp immediately before kill so a reused pid outside the group is not signaled.
-	const signalOwnedDescendants = (signal: NodeJS.Signals): void => {
-		const identity = workerStillOwnsGroup();
-		if (!identity) return;
-		const pgid = identity.pid;
-		for (const pid of listProcessGroupMembers(pgid)) {
-			if (pid === pgid || pid === process.pid || pid <= 1) continue;
-			const member = readProcessIdentity(pid);
-			if (!member || member.pgrp !== pgid) continue;
-			try {
-				process.kill(pid, signal);
-			} catch {
-				// ignore; do not fall back to a group-wide or unrelated signal
-			}
-		}
-	};
-
 	const reapOwnedDescendants = async (): Promise<void> => {
+		if (!ownedProcesses) return;
+		ownedProcesses.captureOwnedGroup({ allowAfterLeaderExit: false });
+		let result = ownedProcesses.signalOwned("SIGTERM", { includeLeader: false, rescan: true });
+		reportCleanupIncomplete("reap", result, "SIGTERM");
 		const graceMs = options.terminateGraceMs ?? DEFAULT_TERMINATE_GRACE_MS;
-		signalOwnedDescendants("SIGTERM");
 		await new Promise<void>((resolve) => {
 			const timer = setTimeout(resolve, graceMs);
 			timer.unref?.();
 		});
-		signalOwnedDescendants("SIGKILL");
+		result = ownedProcesses.signalOwned("SIGKILL", { includeLeader: false, rescan: true });
+		reportCleanupIncomplete("reap", result, "SIGKILL");
+		maybeCompleteCleanup();
 	};
 
 	const settleFailedRun = (info: { error: string; failure: RunFailureMetadata }): void => {
@@ -1695,22 +2190,30 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		if (
 			decision.ok &&
 			decision.update &&
-			(decision.update.mode === "auto" ||
+			typeof decision.update === "object" &&
+			(decision.update.mode === undefined ||
+				decision.update.mode === "auto" ||
 				decision.update.mode === "plan" ||
 				decision.update.mode === "implement" ||
-				decision.update.mode === "review")
-		) {
-			const nextModeSource =
+				decision.update.mode === "review") &&
+			(decision.update.modeSource === undefined ||
 				decision.update.modeSource === "explicit" ||
 				decision.update.modeSource === "inferred" ||
-				decision.update.modeSource === "none"
-					? decision.update.modeSource
-					: trustedLaunch.modeSource;
-			trustedLaunch = {
-				...trustedLaunch,
-				mode: decision.update.mode,
-				...(nextModeSource !== undefined ? { modeSource: nextModeSource } : {}),
-			};
+				decision.update.modeSource === "none")
+		) {
+			const normalizedUpdate = normalizeWorkerPolicyModeUpdate(decision.update, {
+				mode: trustedLaunch.mode,
+				modeSource: trustedLaunch.modeSource,
+				role: trustedLaunch.role,
+			});
+			decision = { ...decision, update: normalizedUpdate };
+			if (normalizedUpdate.mode !== undefined && normalizedUpdate.modeSource !== undefined) {
+				trustedLaunch = {
+					...trustedLaunch,
+					mode: normalizedUpdate.mode,
+					modeSource: normalizedUpdate.modeSource,
+				};
+			}
 		}
 		writeWorkerPolicySyncResponse(id, decision);
 	};
@@ -1829,7 +2332,9 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 		uiRequestChain = uiRequestChain.then(() => handleUiRequest(record)).catch(() => undefined);
 	};
 
-	const handleRecord = (record: Record<string, unknown>): void => {
+	const handleRecord = (rawRecord: Record<string, unknown>): void => {
+		const record = normalizeRecordEnvelope(rawRecord);
+		if (!record) return;
 		const type = typeof record.type === "string" ? record.type : "";
 		appendStreamRecord(record);
 
@@ -2030,8 +2535,12 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 			activeScope = undefined;
 			const stopReason = typeof lastAssistant?.stopReason === "string" ? lastAssistant.stopReason : undefined;
 			const assistantError =
-				typeof lastAssistant?.errorMessage === "string" ? lastAssistant.errorMessage : lastAgentError;
-			const output = lastAssistant ? extractTextFromContent(lastAssistant.content) : "";
+				typeof lastAssistant?.errorMessage === "string"
+					? redactSecrets(lastAssistant.errorMessage)
+					: lastAgentError
+						? redactSecrets(lastAgentError)
+						: undefined;
+			const output = redactSecrets(lastAssistant ? extractTextFromContent(lastAssistant.content) : "");
 			const failed =
 				maxTurnsExceeded ||
 				aborted ||
@@ -2139,21 +2648,12 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 	};
 
 	const cleanupDetachedGroupOnExit = (): void => {
-		if (!spawnedDetached || terminateInitiated || typeof child.pid !== "number" || child.pid <= 0) {
-			return;
-		}
+		if (!spawnedDetached || terminateInitiated || !ownedProcesses) return;
 		terminateInitiated = true;
-		const pgid = child.pid;
-		let signaledGroup = false;
-		try {
-			process.kill(-pgid, "SIGTERM");
-			signaledGroup = true;
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code !== "ESRCH") {
-				signaledGroup = true;
-			}
-		}
-		if (signaledGroup) {
+		const captured = ownedProcesses.captureOwnedGroup({ allowAfterLeaderExit: true });
+		const result = ownedProcesses.signalOwned("SIGTERM", { includeLeader: true, rescan: false });
+		reportCleanupIncomplete("exit-cleanup", result, "SIGTERM");
+		if (captured.length > 0 || result.incomplete) {
 			armKillGraceTimer();
 		}
 	};
@@ -2164,6 +2664,7 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 
 	child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
 		alive = false;
+		childFinished = true;
 		if (!spawnedDetached) {
 			if (killGraceTimer) {
 				clearTimeout(killGraceTimer);
@@ -2173,11 +2674,12 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 			if (!terminateInitiated) {
 				cleanupDetachedGroupOnExit();
 			}
-			if (killGraceTimer && typeof child.pid === "number" && child.pid > 0 && !isProcessGroupAlive(child.pid)) {
+			if (killGraceTimer && ownedProcesses && !ownedProcesses.hasLiveOwned()) {
 				clearTimeout(killGraceTimer);
 				killGraceTimer = undefined;
 			}
 		}
+		maybeCompleteCleanup();
 		rejectPendingCommands(new Error(`RPC child exited (code=${code}, signal=${signal})`));
 		if (!settled && !cancelled) {
 			settled = true;
@@ -2201,6 +2703,9 @@ export function startRpcWorker(options: RpcSupervisorOptions): RpcWorkerHandle {
 
 	child.on("error", (err: Error) => {
 		alive = false;
+		childFinished = true;
+		cleanupDetachedGroupOnExit();
+		maybeCompleteCleanup();
 		rejectPendingCommands(err);
 		if (!settled && !cancelled) {
 			settled = true;

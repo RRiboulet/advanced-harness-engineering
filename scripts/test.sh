@@ -6,12 +6,163 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 INSTALL="$REPO/scripts/install.sh"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/agent-skills-test.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
 
 export HOME="$WORK/home"
 export XDG_STATE_HOME="$WORK/state"
 mkdir -p "$HOME"
 
+source_snapshot() {
+	python3 - "$1" <<'PY'
+import hashlib, json, os, stat, sys
+root = sys.argv[1]
+records = []
+def walk(path, rel):
+    st = os.lstat(path)
+    mode = oct(stat.S_IMODE(st.st_mode))
+    if stat.S_ISLNK(st.st_mode):
+        link_record = [rel, "link", mode, os.readlink(path)]
+        try:
+            target_stat = os.stat(path)
+        except OSError:
+            target_stat = None
+        if target_stat is not None and stat.S_ISREG(target_stat.st_mode):
+            target_hash = hashlib.sha256()
+            with open(path, "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    target_hash.update(chunk)
+            link_record += [
+                "referent-file",
+                oct(stat.S_IMODE(target_stat.st_mode)),
+                target_stat.st_size,
+                target_hash.hexdigest(),
+            ]
+        elif target_stat is not None and stat.S_ISDIR(target_stat.st_mode):
+            link_record += ["referent-dir", oct(stat.S_IMODE(target_stat.st_mode))]
+        else:
+            link_record.append("referent-missing")
+        records.append(link_record)
+    elif stat.S_ISDIR(st.st_mode):
+        records.append([rel, "dir", mode])
+        for name in sorted(os.listdir(path)):
+            walk(os.path.join(path, name), os.path.join(rel, name))
+    elif stat.S_ISREG(st.st_mode):
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        records.append([rel, "file", mode, st.st_size, h.hexdigest()])
+    else:
+        records.append([rel, "other", mode, stat.S_IFMT(st.st_mode)])
+walk(root, ".")
+records.sort(key=lambda r: r[0])
+print(json.dumps(records))
+PY
+}
+source_drift_report() {
+	python3 - "$1" "$2" <<'PY'
+import json, sys
+with open(sys.argv[1]) as fh:
+    before = {r[0]: r for r in json.load(fh)}
+with open(sys.argv[2]) as fh:
+    after = {r[0]: r for r in json.load(fh)}
+issues = []
+for path in sorted(set(before) | set(after)):
+    if path not in after:
+        issues.append("removed: %s" % path)
+    elif path not in before:
+        issues.append("added: %s" % path)
+    elif before[path] != after[path]:
+        issues.append("changed: %s (%r -> %r)" % (path, before[path][1:], after[path][1:]))
+if issues:
+    print("\n".join(issues))
+    sys.exit(1)
+PY
+}
+# Before writing a fixture path, reject symlinked ancestors and materialize a
+# symlinked final file as an independent regular file in the copied tree.
+fixture_prepare_file() {
+	python3 - "$1" "$2" <<'PY'
+import os, stat, sys, tempfile
+
+root = os.path.abspath(sys.argv[1])
+rel = sys.argv[2]
+parts = [part for part in rel.split("/") if part not in ("", ".")]
+if not parts or any(part == ".." for part in parts):
+    sys.stderr.write("error: invalid fixture path %r\n" % rel)
+    sys.exit(1)
+cur = root
+for part in parts[:-1]:
+    cur = os.path.join(cur, part)
+    try:
+        st = os.lstat(cur)
+    except FileNotFoundError:
+        os.mkdir(cur, 0o755)
+        continue
+    if stat.S_ISLNK(st.st_mode):
+        sys.stderr.write("error: fixture ancestor %s is a symlink; refusing to write\n" % cur)
+        sys.exit(1)
+    if not stat.S_ISDIR(st.st_mode):
+        sys.stderr.write("error: fixture ancestor %s is not a directory\n" % cur)
+        sys.exit(1)
+final = os.path.join(cur, parts[-1])
+if os.path.lexists(final):
+    st = os.lstat(final)
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            with open(final, "rb") as fh:
+                data = fh.read()
+            mode = stat.S_IMODE(os.stat(final).st_mode)
+        except OSError as exc:
+            sys.stderr.write("error: cannot materialize fixture symlink %s: %s\n" % (final, exc))
+            sys.exit(1)
+        fd, tmp = tempfile.mkstemp(prefix=".fixture-", dir=cur)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            os.chmod(tmp, mode)
+            os.replace(tmp, final)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    elif not stat.S_ISREG(st.st_mode):
+        sys.stderr.write("error: fixture path %s is not a regular file\n" % final)
+        sys.exit(1)
+PY
+}
+
+source_skills_before="$WORK/source-skills.before.json"
+source_skills_after="$WORK/source-skills.after.json"
+cleanup() {
+	local rc=$? report="" report_rc=0
+	set +e
+	trap - EXIT INT TERM HUP
+	if ! source_snapshot "$REPO/skills" >"$source_skills_after"; then
+		printf 'FAIL: could not snapshot source skills on exit\n' >&2
+		rc=1
+	elif report="$(source_drift_report "$source_skills_before" "$source_skills_after")"; then
+		:
+	else
+		report_rc=$?
+		printf 'FAIL: source skills changed during tests (pre-existing dirt is kept, not restored):\n%s\n' "$report" >&2
+		rc=1
+	fi
+	[ "$report_rc" -eq 0 ] || rc=1
+	rm -rf "$WORK"
+	exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+source_snapshot "$REPO/skills" >"$source_skills_before" || {
+	printf 'FAIL: could not snapshot source skills on entry\n' >&2
+	exit 1
+}
 passed=0
 fail() {
 	printf 'FAIL: %s\n' "$*" >&2
@@ -23,9 +174,76 @@ ok() {
 }
 quiet() { "$@" >/dev/null 2>&1; }
 mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %OLp "$1"; }
+COPY_MARKER=".agent-skills-install"
 
 skill_count="$(find "$REPO/skills" -mindepth 2 -maxdepth 2 -name SKILL.md | wc -l | tr -d ' ')"
 dest="$HOME/.agents/skills"
+
+# --- source integrity helper --------------------------------------------------
+integrity_fixture="$WORK/source-integrity-fixture"
+mkdir -p "$integrity_fixture/skill" "$integrity_fixture/removed"
+printf 'original-bytes\n' >"$integrity_fixture/skill/SKILL.md"
+chmod 644 "$integrity_fixture/skill/SKILL.md"
+ln -s SKILL.md "$integrity_fixture/skill/link"
+source_snapshot "$integrity_fixture" >"$WORK/fixture.before.json"
+source_snapshot "$integrity_fixture" >"$WORK/fixture.same.json"
+source_drift_report "$WORK/fixture.before.json" "$WORK/fixture.same.json" ||
+	fail "unchanged fixture reported source drift"
+printf 'changed-bytes\n' >"$integrity_fixture/skill/SKILL.md"
+source_snapshot "$integrity_fixture" >"$WORK/fixture.bytes.json"
+if report="$(source_drift_report "$WORK/fixture.before.json" "$WORK/fixture.bytes.json" 2>&1)"; then
+	fail "source byte change was not reported"
+fi
+grep -qF 'changed: ./skill/SKILL.md' <<<"$report" || fail "source byte change was not identified"
+printf 'original-bytes\n' >"$integrity_fixture/skill/SKILL.md"
+chmod 755 "$integrity_fixture/skill/SKILL.md"
+source_snapshot "$integrity_fixture" >"$WORK/fixture.mode.json"
+if source_drift_report "$WORK/fixture.before.json" "$WORK/fixture.mode.json" >/dev/null 2>&1; then
+	fail "source mode change was not reported"
+fi
+chmod 644 "$integrity_fixture/skill/SKILL.md"
+ln -sfn other-target "$integrity_fixture/skill/link"
+source_snapshot "$integrity_fixture" >"$WORK/fixture.link.json"
+if source_drift_report "$WORK/fixture.before.json" "$WORK/fixture.link.json" >/dev/null 2>&1; then
+	fail "source link target change was not reported"
+fi
+ln -sfn SKILL.md "$integrity_fixture/skill/link"
+mkdir -p "$integrity_fixture/extra"
+source_snapshot "$integrity_fixture" >"$WORK/fixture.added.json"
+if source_drift_report "$WORK/fixture.before.json" "$WORK/fixture.added.json" >/dev/null 2>&1; then
+	fail "source path addition was not reported"
+fi
+rmdir "$integrity_fixture/removed"
+source_snapshot "$integrity_fixture" >"$WORK/fixture.removed.json"
+if source_drift_report "$WORK/fixture.before.json" "$WORK/fixture.removed.json" >/dev/null 2>&1; then
+	fail "source path removal was not reported"
+fi
+rm -rf "$integrity_fixture" "$WORK/fixture.removed.json"
+ok "source snapshot detects byte, mode, link-target and path drift without restoring fixture edits"
+
+# --- fixture isolation --------------------------------------------------------
+fixture_iso="$WORK/fixture-isolation"
+outside_iso="$WORK/fixture-outside"
+mkdir -p "$fixture_iso/dir" "$outside_iso"
+printf 'outside-original\n' >"$outside_iso/SKILL.md"
+chmod 600 "$outside_iso/SKILL.md"
+ln -s "$outside_iso/SKILL.md" "$fixture_iso/dir/SKILL.md"
+fixture_prepare_file "$fixture_iso" "dir/SKILL.md"
+printf 'fixture-changed\n' >"$fixture_iso/dir/SKILL.md"
+[ ! -L "$fixture_iso/dir/SKILL.md" ] && [ -f "$fixture_iso/dir/SKILL.md" ] ||
+	fail "fixture symlink was not materialized as an independent regular file"
+[ "$(cat "$fixture_iso/dir/SKILL.md")" = "fixture-changed" ] ||
+	fail "fixture write did not update the materialized copy"
+[ "$(cat "$outside_iso/SKILL.md")" = "outside-original" ] &&
+	[ "$(mode_of "$outside_iso/SKILL.md")" = "600" ] ||
+	fail "fixture write followed a symlink into an outside file"
+ln -s "$outside_iso" "$fixture_iso/linkdir"
+if quiet fixture_prepare_file "$fixture_iso" "linkdir/SKILL.md"; then
+	fail "fixture accepted a symlinked ancestor directory"
+fi
+[ "$(cat "$outside_iso/SKILL.md")" = "outside-original" ] ||
+	fail "rejected fixture ancestor wrote into an outside directory"
+ok "writable fixtures materialize symlink files and reject symlink ancestor directories"
 
 # --- validator --------------------------------------------------------------
 python3 "$REPO/scripts/validate.py" >/dev/null || fail "validate.py reports problems"
@@ -34,6 +252,7 @@ ok "validate.py passes on the repository"
 copy="$WORK/repo-copy"
 mkdir -p "$copy"
 (cd "$REPO" && tar --exclude=.git --exclude=.worktrees -cf - .) | (cd "$copy" && tar -xf -)
+fixture_prepare_file "$copy" "skills/tdd/SKILL.md"
 printf -- '---\nname: tdd\ndescription: "x"\nargument-hint: "y"\n---\nbody\n' >"$copy/skills/tdd/SKILL.md"
 errors="$(python3 "$copy/scripts/validate.py" 2>&1)" && fail "validate.py accepted a broken skill"
 printf '%s' "$errors" | grep -q "'argument-hint' is not portable" || fail "validate.py missed the non-portable key"
@@ -41,6 +260,7 @@ printf '%s' "$errors" | grep -q "needs 'Use when:' triggers" || fail "validate.p
 ok "validate.py rejects non-portable frontmatter and missing triggers"
 
 (cd "$REPO" && tar --exclude=.git --exclude=.worktrees -cf - .) | (cd "$copy" && tar -xf -)
+fixture_prepare_file "$copy" "skills/tdd/SKILL.md"
 # shellcheck disable=SC2016 # the backticks are literal Markdown
 printf '\nLoad the `implement` skill.\n' >>"$copy/skills/tdd/SKILL.md"
 errors="$(python3 "$copy/scripts/validate.py" 2>&1)" && fail "validate.py accepted loading a user-invoked skill"
@@ -48,6 +268,7 @@ printf '%s' "$errors" | grep -q "loads user-invoked skill 'implement'" || fail "
 ok "validate.py rejects a model-invoked skill loading a user-invoked one"
 
 (cd "$REPO" && tar --exclude=.git --exclude=.worktrees -cf - .) | (cd "$copy" && tar -xf -)
+fixture_prepare_file "$copy" "skills/tdd/SKILL.md"
 # shellcheck disable=SC2016 # the backticks are literal Markdown
 printf '\nThen run `handoff`.\n' >>"$copy/skills/tdd/SKILL.md"
 errors="$(python3 "$copy/scripts/validate.py" 2>&1)" && fail "validate.py accepted a bare user-invoked name"
@@ -55,15 +276,17 @@ printf '%s' "$errors" | grep -q "refers to user-invoked skill as \`handoff\`" ||
 ok "validate.py rejects other wording that points a model-invoked skill at a user-invoked one"
 
 (cd "$REPO" && tar --exclude=.git --exclude=.worktrees -cf - .) | (cd "$copy" && tar -xf -)
-mkdir -p "$copy/.worktrees/stale-worker"
+fixture_prepare_file "$copy" ".worktrees/stale-worker/NOTES.md"
 printf '# Stale worker checkout\n\nSee [the moved doc](no-such-file.md).\n' >"$copy/.worktrees/stale-worker/NOTES.md"
 quiet python3 "$copy/scripts/validate.py" || fail "validate.py tripped on a stale .worktrees checkout"
+fixture_prepare_file "$copy" "AGENTS.md"
 printf '\n[also gone](docs/no-such-doc.md)\n' >>"$copy/AGENTS.md"
 errors="$(python3 "$copy/scripts/validate.py" 2>&1)" && fail "validate.py accepted a broken link in a tracked doc"
 printf '%s' "$errors" | grep -q "broken link 'docs/no-such-doc.md'" || fail "validate.py missed a broken link in a tracked doc"
 ok "validate.py gates tracked docs and skips .worktrees/"
 
 (cd "$REPO" && tar --exclude=.git --exclude=.worktrees -cf - .) | (cd "$copy" && tar -xf -)
+fixture_prepare_file "$copy" "instructions/AGENTS.md"
 # shellcheck disable=SC2016 # the backticks are literal Markdown
 printf '\n- Trigger: `native-web-search` (note: see docs).\n- Multi: `deleted-a`, (`deleted-b`); `/deleted-bullet-cmd`.\n' >>"$copy/instructions/AGENTS.md"
 errors="$(python3 "$copy/scripts/validate.py" 2>&1)" && fail "validate.py accepted deleted skill bullets in instructions/AGENTS.md"
@@ -74,6 +297,7 @@ printf '%s' "$errors" | grep -q "references unknown skill \`/deleted-bullet-cmd\
 ok "validate.py rejects deleted or unknown skill bullets in instructions/AGENTS.md"
 
 (cd "$REPO" && tar --exclude=.git --exclude=.worktrees -cf - .) | (cd "$copy" && tar -xf -)
+fixture_prepare_file "$copy" "instructions/AGENTS.md"
 # shellcheck disable=SC2016 # the backticks are literal Markdown
 printf '\nAlso see `/deleted-cmd` anywhere in the section.\n' >>"$copy/instructions/AGENTS.md"
 errors="$(python3 "$copy/scripts/validate.py" 2>&1)" && fail "validate.py accepted a deleted slash skill in instructions/AGENTS.md"
@@ -81,6 +305,7 @@ printf '%s' "$errors" | grep -q "references unknown skill \`/deleted-cmd\`" || f
 ok "validate.py rejects deleted or unknown slash skills anywhere in Coding skills"
 
 (cd "$REPO" && tar --exclude=.git --exclude=.worktrees -cf - .) | (cd "$copy" && tar -xf -)
+fixture_prepare_file "$copy" "instructions/AGENTS.md"
 python3 - "$copy/instructions/AGENTS.md" <<'PY'
 import sys
 p = sys.argv[1]
@@ -138,16 +363,20 @@ quiet "$INSTALL" --target "$WORK/dry" --dry-run --instructions "$WORK/dry.md" ||
 [ ! -e "$WORK/dry" ] && [ ! -e "$WORK/dry.md" ] || fail "--dry-run changed the filesystem"
 ok "--dry-run changes nothing"
 
-quiet "$INSTALL" --target "$REPO/skills" && fail "install into the repository was allowed"
-ln -s "$REPO" "$WORK/repo-link"
-quiet "$INSTALL" --target "$WORK/repo-link/nested" && fail "install through a symlink into the repository was allowed"
-[ ! -e "$REPO/nested" ] || fail "install wrote into the repository"
+repo_probe="$WORK/repo-probe"
+mkdir -p "$repo_probe"
+(cd "$REPO" && tar --exclude=.git --exclude=.worktrees -cf - .) | (cd "$repo_probe" && tar -xf -)
+quiet "$repo_probe/scripts/install.sh" --target "$repo_probe/skills" && fail "install into the repository was allowed"
+ln -s "$repo_probe" "$WORK/repo-link"
+quiet "$repo_probe/scripts/install.sh" --target "$WORK/repo-link/nested" && fail "install through a symlink into the repository was allowed"
+[ ! -e "$repo_probe/nested" ] || fail "install wrote into the repository"
 ok "install refuses destinations that resolve inside the repository"
 
 # --- copy mode ---------------------------------------------------------------
 quiet "$INSTALL" --copy --target "$WORK/copies" || fail "--copy install failed"
 [ -d "$WORK/copies/tdd" ] && [ ! -L "$WORK/copies/tdd" ] || fail "--copy did not copy"
 [ -x "$WORK/copies/show-me-your-work/scripts/log.sh" ] || fail "--copy lost the executable bit"
+fixture_prepare_file "$WORK/copies" "tdd/stale.txt"
 printf 'stale\n' >"$WORK/copies/tdd/stale.txt"
 quiet "$INSTALL" --copy --target "$WORK/copies" || fail "--copy refresh failed"
 [ ! -e "$WORK/copies/tdd/stale.txt" ] || fail "--copy refresh kept stale files"
@@ -261,6 +490,7 @@ ok "--uninstall removes only this repository's links"
 
 # --- atomic skill and instruction replace ---------------------------------------
 quiet "$INSTALL" --copy --target "$WORK/atomic-copies" --skills tdd || fail "atomic copy baseline failed"
+fixture_prepare_file "$WORK/atomic-copies" "tdd/SKILL.md"
 printf 'kept-bytes\n' >"$WORK/atomic-copies/tdd/SKILL.md"
 real_cp="$(command -v cp)"
 real_mv="$(command -v mv)"
@@ -292,12 +522,13 @@ ok "--copy --force with failing cp leaves the foreign entry in place"
 
 quiet "$INSTALL" --copy --target "$WORK/mixed" --skills tdd,handoff || fail "mixed copy baseline failed"
 printf 'stale-tdd\n' >"$WORK/mixed/tdd/stale.txt"
+fixture_prepare_file "$WORK/mixed" "handoff/SKILL.md"
 printf 'keep-handoff\n' >"$WORK/mixed/handoff/SKILL.md"
 cat >"$WORK/bin/cp" <<EOF
 #!/bin/sh
 for arg in "\$@"; do
   case "\$arg" in
-    */handoff|*/handoff/) echo "injected handoff cp failure" >&2; exit 1 ;;
+    */handoff|*/handoff/|*/handoff/.) echo "injected handoff cp failure" >&2; exit 1 ;;
   esac
 done
 exec "$real_cp" "\$@"
@@ -377,6 +608,7 @@ fi
 ok "AGENT_SKILLS_FAILPOINT is not in help text"
 
 quiet "$INSTALL" --copy --target "$WORK/swap-fail" --skills tdd || fail "swap-fail baseline failed"
+fixture_prepare_file "$WORK/swap-fail" "tdd/SKILL.md"
 printf 'restore-me\n' >"$WORK/swap-fail/tdd/SKILL.md"
 cat >"$WORK/bin/mv" <<EOF
 #!/bin/sh
@@ -846,6 +1078,492 @@ else
 		fail "unsearchable traversal rejection changed the intended target"
 	ok "instruction paths fail through unsearchable directories without replacement"
 fi
+
+# --- exact destination and private copy stage --------------------------------
+real_cp="$(command -v cp)"
+real_mv="$(command -v mv)"
+
+# R2: a directory appearing just before copy publication must not swallow the stage.
+exact_copy="$WORK/exact-copy"
+quiet "$INSTALL" --copy --target "$exact_copy" --skills tdd || fail "exact copy baseline failed"
+fixture_prepare_file "$exact_copy" "tdd/SKILL.md"
+printf 'previous-bytes\n' >"$exact_copy/tdd/SKILL.md"
+cat >"$WORK/bin/mv" <<EOF
+#!/bin/sh
+src=""; dest=""
+for arg in "\$@"; do
+  case "\$arg" in -*) ;; *) src="\$dest"; dest="\$arg" ;; esac
+done
+case "\$src" in
+  */.agent-skills-stage.*)
+    case "\$dest" in
+      */tdd)
+        mkdir "\$dest" && printf 'unexpected-entry\n' >"\$dest/sentinel"
+        ;;
+    esac
+    ;;
+esac
+exec "$real_mv" "\$@"
+EOF
+chmod +x "$WORK/bin/mv"
+out="$(PATH="$WORK/bin:$PATH" "$INSTALL" --copy --target "$exact_copy" --skills tdd 2>&1)" &&
+	fail "publication into an unexpected directory exited 0"
+[ -d "$exact_copy/tdd" ] || fail "unexpected publication directory was not preserved"
+[ "$(cat "$exact_copy/tdd/sentinel" 2>/dev/null)" = "unexpected-entry" ] ||
+	fail "unexpected publication entry was modified"
+find "$exact_copy/tdd" -mindepth 1 -maxdepth 1 ! -name sentinel | grep -q . &&
+	fail "publication left a nested stage inside the unexpected directory"
+recovery="$(printf '%s\n' "$out" | sed -n 's/.*retained at \(.*\)$/\1/p' | head -n 1)"
+[ -n "$recovery" ] && [ "$(cat "$recovery/SKILL.md" 2>/dev/null)" = "previous-bytes" ] ||
+	fail "previous copy was not retained at a reported recovery path"
+ok "copy publication rejects an unexpected directory and reports the previous copy"
+
+# R2: a directory appearing during rollback must not swallow the previous copy.
+exact_rollback="$WORK/exact-rollback"
+quiet "$INSTALL" --copy --target "$exact_rollback" --skills tdd || fail "rollback baseline failed"
+fixture_prepare_file "$exact_rollback" "tdd/SKILL.md"
+printf 'rollback-previous\n' >"$exact_rollback/tdd/SKILL.md"
+cat >"$WORK/bin/mv" <<EOF
+#!/bin/sh
+src=""; dest=""
+for arg in "\$@"; do
+  case "\$arg" in -*) ;; *) src="\$dest"; dest="\$arg" ;; esac
+done
+case "\$src" in
+  */.agent-skills-stage.*) echo "injected publish failure" >&2; exit 1 ;;
+  */.agent-skills-aside.*|*/.agent-skills-aside.*/previous)
+    mkdir "\$dest" && printf 'rollback-unexpected\n' >"\$dest/sentinel"
+    ;;
+esac
+exec "$real_mv" "\$@"
+EOF
+chmod +x "$WORK/bin/mv"
+out="$(PATH="$WORK/bin:$PATH" "$INSTALL" --copy --target "$exact_rollback" --skills tdd 2>&1)" &&
+	fail "rollback into an unexpected directory exited 0"
+[ "$(cat "$exact_rollback/tdd/sentinel" 2>/dev/null)" = "rollback-unexpected" ] ||
+	fail "rollback modified the unexpected directory"
+find "$exact_rollback/tdd" -mindepth 1 -maxdepth 1 ! -name sentinel | grep -q . &&
+	fail "rollback left a nested aside directory"
+recovery="$(printf '%s\n' "$out" | sed -n 's/.*retained at \(.*\)$/\1/p' | head -n 1)"
+[ -n "$recovery" ] && [ "$(cat "$recovery/SKILL.md" 2>/dev/null)" = "rollback-previous" ] ||
+	fail "rollback did not retain the previous copy at a reported recovery path"
+ok "rollback rejects an unexpected directory and reports the previous copy"
+
+# R2: exact-target semantics also apply to links and instructions.
+exact_link="$WORK/exact-link"
+quiet "$INSTALL" --target "$exact_link" --skills tdd || fail "link baseline failed"
+ln -sfn "$REPO/skills/handoff" "$exact_link/tdd"
+cat >"$WORK/bin/mv" <<EOF
+#!/bin/sh
+src=""; dest=""
+for arg in "\$@"; do
+  case "\$arg" in -*) ;; *) src="\$dest"; dest="\$arg" ;; esac
+done
+case "\$src" in
+  */.agent-skills-link.*)
+    mkdir "\$dest" && printf 'link-unexpected\n' >"\$dest/sentinel"
+    ;;
+esac
+exec "$real_mv" "\$@"
+EOF
+chmod +x "$WORK/bin/mv"
+out="$(PATH="$WORK/bin:$PATH" "$INSTALL" --target "$exact_link" --skills tdd 2>&1)" &&
+	fail "link publication into an unexpected directory exited 0"
+[ "$(cat "$exact_link/tdd/sentinel" 2>/dev/null)" = "link-unexpected" ] ||
+	fail "link publication modified the unexpected directory"
+find "$exact_link/tdd" -mindepth 1 -maxdepth 1 ! -name sentinel | grep -q . &&
+	fail "link publication left a nested stage"
+recovery="$(printf '%s\n' "$out" | sed -n 's/.*retained at \(.*\)$/\1/p' | head -n 1)"
+[ -n "$recovery" ] && [ -L "$recovery" ] && [ "$(readlink "$recovery")" = "$REPO/skills/handoff" ] ||
+	fail "link publication did not retain the previous link at a reported recovery path"
+ok "link publication rejects an unexpected directory and reports the previous link"
+
+exact_md="$WORK/exact-instructions.md"
+printf 'instruction-previous\n' >"$exact_md"
+chmod 640 "$exact_md"
+cat >"$WORK/bin/mv" <<EOF
+#!/bin/sh
+src=""; dest=""
+for arg in "\$@"; do
+  case "\$arg" in -*) ;; *) src="\$dest"; dest="\$arg" ;; esac
+done
+case "\$src" in
+  */.agent-skills-instructions.*)
+    if [ -e "\$dest" ] && [ ! -d "\$dest" ]; then mv "\$dest" "\$dest.concurrent"; fi
+    mkdir "\$dest" && printf 'instruction-unexpected\n' >"\$dest/sentinel"
+    ;;
+esac
+exec "$real_mv" "\$@"
+EOF
+chmod +x "$WORK/bin/mv"
+out="$(PATH="$WORK/bin:$PATH" "$INSTALL" --instructions-only "$exact_md" 2>&1)" &&
+	fail "instruction publication into an unexpected directory exited 0"
+[ "$(cat "$exact_md/sentinel" 2>/dev/null)" = "instruction-unexpected" ] ||
+	fail "instruction publication modified the unexpected directory"
+find "$exact_md" -mindepth 1 -maxdepth 1 ! -name sentinel | grep -q . &&
+	fail "instruction publication left a nested stage"
+recovery="$(printf '%s\n' "$out" | sed -n 's/.*retained at \(.*\)$/\1/p' | head -n 1)"
+[ -n "$recovery" ] && [ "$(cat "$recovery" 2>/dev/null)" = "instruction-previous" ] &&
+	[ "$(mode_of "$recovery")" = "640" ] ||
+	fail "instruction publication did not retain the previous file and mode at a reported recovery path"
+ok "instruction publication rejects an unexpected directory and reports the previous file"
+
+# R2: a concurrent destination replacement before the aside operation must not be deleted.
+exact_before_aside="$WORK/exact-before-aside"
+quiet "$INSTALL" --copy --target "$exact_before_aside" --skills tdd ||
+	fail "before-aside baseline failed"
+fixture_prepare_file "$exact_before_aside" "tdd/SKILL.md"
+printf 'before-aside-previous\n' >"$exact_before_aside/tdd/SKILL.md"
+cat >"$WORK/bin/cp" <<EOF
+#!/bin/sh
+"$real_cp" "\$@" || exit 1
+case "\$*" in
+  *skills/tdd/.*)
+    rm -rf "$exact_before_aside/tdd"
+    mkdir "$exact_before_aside/tdd"
+    printf 'foreign-before-aside\n' >"$exact_before_aside/tdd/sentinel"
+    ;;
+esac
+EOF
+chmod +x "$WORK/bin/cp"
+if PATH="$WORK/bin:$PATH" "$INSTALL" --copy --target "$exact_before_aside" --skills tdd >/dev/null 2>&1; then
+	fail "a destination replaced before the aside operation exited 0"
+fi
+[ -d "$exact_before_aside/tdd" ] &&
+	[ "$(cat "$exact_before_aside/tdd/sentinel" 2>/dev/null)" = "foreign-before-aside" ] ||
+	fail "the unexpected destination replacement was modified or deleted"
+[ -z "$(find "$exact_before_aside" -maxdepth 1 -name '.agent-skills-*' -print -quit)" ] ||
+	fail "destination replacement left temporary stages behind"
+ok "a destination replacement before the aside operation is left intact and fails"
+
+# R2: a destination appearing where none existed before staging must not be deleted.
+exact_before_aside_absent="$WORK/exact-before-aside-absent"
+cat >"$WORK/bin/cp" <<EOF
+#!/bin/sh
+"$real_cp" "\$@" || exit 1
+case "\$*" in
+  *skills/tdd/.*)
+    mkdir -p "$exact_before_aside_absent/tdd"
+    printf 'appeared-before-aside\n' >"$exact_before_aside_absent/tdd/sentinel"
+    ;;
+esac
+EOF
+chmod +x "$WORK/bin/cp"
+if PATH="$WORK/bin:$PATH" "$INSTALL" --copy --target "$exact_before_aside_absent" --skills tdd >/dev/null 2>&1; then
+	fail "a destination appearing before the aside operation exited 0"
+fi
+[ -d "$exact_before_aside_absent/tdd" ] &&
+	[ "$(cat "$exact_before_aside_absent/tdd/sentinel" 2>/dev/null)" = "appeared-before-aside" ] ||
+	fail "the destination entry that appeared before the aside operation was modified or deleted"
+[ -z "$(find "$exact_before_aside_absent" -maxdepth 1 -name '.agent-skills-*' -print -quit)" ] ||
+	fail "appearing destination left temporary stages behind"
+ok "a destination appearing before the aside operation is left intact and fails"
+
+# R2: replacing the destination inside the aside move restores it intact and fails.
+exact_displaced="$WORK/exact-displaced"
+quiet "$INSTALL" --copy --target "$exact_displaced" --skills tdd ||
+	fail "displaced baseline failed"
+fixture_prepare_file "$exact_displaced" "tdd/SKILL.md"
+printf 'displaced-previous\n' >"$exact_displaced/tdd/SKILL.md"
+cat >"$WORK/bin/mv" <<EOF
+#!/bin/sh
+src=""; dest=""
+for arg in "\$@"; do
+  case "\$arg" in -*) ;; *) src="\$dest"; dest="\$arg" ;; esac
+done
+case "\$src" in
+  "$exact_displaced/tdd")
+    rm -rf "\$src"
+    mkdir "\$src"
+    printf 'displaced-unexpected\n' >"\$src/sentinel"
+    ;;
+esac
+exec "$real_mv" "\$@"
+EOF
+chmod +x "$WORK/bin/mv"
+if PATH="$WORK/bin:$PATH" "$INSTALL" --copy --target "$exact_displaced" --skills tdd >/dev/null 2>&1; then
+	fail "a destination replaced during the aside move exited 0"
+fi
+[ -d "$exact_displaced/tdd" ] &&
+	[ "$(cat "$exact_displaced/tdd/sentinel" 2>/dev/null)" = "displaced-unexpected" ] ||
+	fail "the entry displaced during the aside move was deleted instead of restored"
+[ -z "$(find "$exact_displaced" -maxdepth 1 -name '.agent-skills-*' -print -quit)" ] ||
+	fail "displaced destination replacement left temporary stages behind"
+ok "a destination replaced during the aside move is restored intact and fails"
+
+# R2: instruction destination identity is checked before the aside move too.
+exact_md_replaced="$WORK/exact-instructions-replaced"
+mkdir -p "$exact_md_replaced"
+exact_md_replaced_file="$exact_md_replaced/AGENTS.md"
+printf 'instruction-before-replace\n' >"$exact_md_replaced_file"
+chmod 640 "$exact_md_replaced_file"
+cat >"$WORK/bin/mv" <<EOF
+#!/bin/sh
+src=""; dest=""
+for arg in "\$@"; do
+  case "\$arg" in -*) ;; *) src="\$dest"; dest="\$arg" ;; esac
+done
+case "\$src" in
+  "$exact_md_replaced_file")
+    rm -f "\$src"
+    mkdir "\$src"
+    printf 'instruction-replaced-unexpected\n' >"\$src/sentinel"
+    ;;
+esac
+exec "$real_mv" "\$@"
+EOF
+chmod +x "$WORK/bin/mv"
+if PATH="$WORK/bin:$PATH" "$INSTALL" --instructions-only "$exact_md_replaced_file" >/dev/null 2>&1; then
+	fail "an instruction destination replaced during the aside move exited 0"
+fi
+[ -d "$exact_md_replaced_file" ] &&
+	[ "$(cat "$exact_md_replaced_file/sentinel" 2>/dev/null)" = "instruction-replaced-unexpected" ] ||
+	fail "the replaced instruction destination was modified or deleted"
+[ -z "$(find "$exact_md_replaced" -maxdepth 1 -name '.agent-skills-*' -print -quit)" ] ||
+	fail "instruction destination replacement left temporary stages behind"
+ok "an instruction destination replaced during the aside move is restored intact and fails"
+
+# R3: an instruction staging path replaced by a symlink must not be written or published.
+instr_sub_dir="$WORK/instructions-stage-substitution"
+mkdir -p "$instr_sub_dir"
+instr_sub_target="$instr_sub_dir/AGENTS.md"
+printf 'instruction-previous-bytes\n' >"$instr_sub_target"
+chmod 640 "$instr_sub_target"
+instr_sub_outside="$WORK/outside-instructions-target.md"
+printf 'outside-instruction-bytes\n' >"$instr_sub_outside"
+chmod 644 "$instr_sub_outside"
+real_awk="$(command -v awk)"
+instr_awk_bin="$WORK/instr-awk-bin"
+mkdir -p "$instr_awk_bin"
+cat >"$instr_awk_bin/awk" <<EOF
+#!/bin/sh
+for stage in "$instr_sub_dir"/.agent-skills-instructions.*; do
+  [ -e "\$stage" ] || [ -L "\$stage" ] || continue
+  rm -f "\$stage"
+  ln -s "$instr_sub_outside" "\$stage"
+done
+exec "$real_awk" "\$@"
+EOF
+chmod +x "$instr_awk_bin/awk"
+if PATH="$instr_awk_bin:$PATH" "$INSTALL" --instructions-only "$instr_sub_target" >/dev/null 2>&1; then
+	fail "substituted instruction staging published successfully"
+fi
+[ ! -L "$instr_sub_target" ] && [ -f "$instr_sub_target" ] ||
+	fail "substituted instruction staging replaced the live instruction file"
+[ "$(cat "$instr_sub_target")" = "instruction-previous-bytes" ] &&
+	[ "$(mode_of "$instr_sub_target")" = "640" ] ||
+	fail "substituted instruction staging changed the live instruction bytes or mode"
+[ "$(cat "$instr_sub_outside")" = "outside-instruction-bytes" ] &&
+	[ "$(mode_of "$instr_sub_outside")" = "644" ] ||
+	fail "substituted instruction staging wrote through the symlink to an external file"
+ok "substituted instruction staging is refused without outside writes or replacing the live file"
+
+# Remove the publication faults and verify normal refresh still succeeds.
+quiet "$INSTALL" --copy --target "$WORK/exact-refresh" --skills tdd,show-me-your-work ||
+	fail "normal exact-target baseline failed"
+printf 'stale\n' >"$WORK/exact-refresh/tdd/stale.txt"
+quiet "$INSTALL" --copy --target "$WORK/exact-refresh" --skills tdd,show-me-your-work ||
+	fail "normal exact-target refresh failed"
+[ ! -e "$WORK/exact-refresh/tdd/stale.txt" ] || fail "normal refresh kept stale files"
+[ -x "$WORK/exact-refresh/show-me-your-work/scripts/log.sh" ] ||
+	fail "normal refresh lost executable bits"
+printf '# Clean\n' >"$WORK/exact-clean.md"
+chmod 640 "$WORK/exact-clean.md"
+quiet "$INSTALL" --instructions-only "$WORK/exact-clean.md" || fail "normal instruction refresh failed"
+grep -qxF '<!-- agent-skills:begin -->' "$WORK/exact-clean.md" && [ "$(mode_of "$WORK/exact-clean.md")" = "640" ] ||
+	fail "normal instruction refresh changed content or mode"
+ok "normal copy, link and instruction refresh succeeds with mode and executable bits"
+
+# R3: the former release/recreate staging window must not write outside or publish a link.
+outside="$WORK/outside-stage"
+mkdir -p "$outside"
+printf 'outside-sentinel\n' >"$outside/sentinel.txt"
+private_copy="$WORK/private-copy"
+quiet "$INSTALL" --copy --target "$private_copy" --skills tdd,show-me-your-work ||
+	fail "private-stage baseline failed"
+fixture_prepare_file "$private_copy" "tdd/SKILL.md"
+printf 'live-private\n' >"$private_copy/tdd/SKILL.md"
+cat >"$WORK/bin/cp" <<EOF
+#!/bin/sh
+dest=""
+for arg in "\$@"; do
+  case "\$arg" in -*) ;; *) dest="\$arg" ;; esac
+done
+stage="\${dest%/.}"
+if [ -n "\$stage" ] && [ "\$stage" != "." ] && [ ! -e "\$stage" ] && [ ! -L "\$stage" ]; then
+  ln -s "$outside" "\$stage"
+fi
+exec "$real_cp" "\$@"
+EOF
+chmod +x "$WORK/bin/cp"
+quiet env PATH="$WORK/bin:$PATH" "$INSTALL" --copy --target "$private_copy" --skills tdd,show-me-your-work ||
+	fail "private staging refresh failed"
+[ "$(cat "$outside/sentinel.txt")" = "outside-sentinel" ] || fail "outside sentinel was modified"
+[ -z "$(find "$outside" -mindepth 1 ! -name sentinel.txt -print -quit 2>/dev/null)" ] ||
+	fail "copy wrote into an external destination through the staging window"
+[ ! -e "$outside/$COPY_MARKER" ] && [ ! -L "$outside/$COPY_MARKER" ] ||
+	fail "copy marker was written outside the stage"
+[ "$(cat "$private_copy/tdd/SKILL.md")" != "live-private" ] &&
+	cmp -s "$private_copy/tdd/SKILL.md" "$REPO/skills/tdd/SKILL.md" ||
+	fail "private staging refresh did not update the live skill"
+[ -x "$private_copy/show-me-your-work/scripts/log.sh" ] ||
+	fail "private staging refresh lost executable bits"
+[ -z "$(find "$private_copy" -maxdepth 1 -name '.agent-skills-*' -print -quit)" ] ||
+	fail "successful private staging left temporary stages behind"
+ok "copy staging keeps private ownership through copy, marker creation and executable publication"
+
+# R3: substituting the staging path while cp runs must not write outside or touch the live copy.
+private_take="$WORK/private-copy-takeover"
+quiet "$INSTALL" --copy --target "$private_take" --skills tdd || fail "takeover baseline failed"
+fixture_prepare_file "$private_take" "tdd/SKILL.md"
+printf 'live-takeover\n' >"$private_take/tdd/SKILL.md"
+cat >"$WORK/bin/cp" <<EOF
+#!/bin/sh
+stage="\$(pwd -P)"
+case "\$stage" in
+  */.agent-skills-stage.*)
+    mv "\$stage" "\$stage.moved"
+    ln -s "$outside" "\$stage"
+    ;;
+esac
+exec "$real_cp" "\$@"
+EOF
+chmod +x "$WORK/bin/cp"
+if PATH="$WORK/bin:$PATH" "$INSTALL" --copy --target "$private_take" --skills tdd >/dev/null 2>&1; then
+	fail "staging path substitution during cp exited 0"
+fi
+[ "$(cat "$outside/sentinel.txt")" = "outside-sentinel" ] || fail "staging substitution modified the outside sentinel"
+[ -z "$(find "$outside" -mindepth 1 ! -name sentinel.txt -print -quit 2>/dev/null)" ] ||
+	fail "staging substitution modified an external destination"
+[ ! -e "$outside/$COPY_MARKER" ] && [ ! -L "$outside/$COPY_MARKER" ] ||
+	fail "staging substitution wrote a marker outside"
+[ "$(cat "$private_take/tdd/SKILL.md")" = "live-takeover" ] ||
+	fail "staging substitution discarded the live installation"
+[ -z "$(find "$private_take" -maxdepth 1 -name '.agent-skills-*' -print -quit)" ] ||
+	fail "staging substitution left temporary stages behind"
+ok "copy staging rejects a substituted stage without modifying outside or the live copy"
+
+# R3: a copy failure after the former release/recreate window keeps external and live state intact.
+private_fail="$WORK/private-copy-fail"
+quiet "$INSTALL" --copy --target "$private_fail" --skills tdd || fail "private-fail baseline failed"
+fixture_prepare_file "$private_fail" "tdd/SKILL.md"
+printf 'live-failure\n' >"$private_fail/tdd/SKILL.md"
+cat >"$WORK/bin/cp" <<EOF
+#!/bin/sh
+dest=""
+for arg in "\$@"; do
+  case "\$arg" in -*) ;; *) dest="\$arg" ;; esac
+done
+stage="\${dest%/.}"
+if [ -n "\$stage" ] && [ "\$stage" != "." ] && [ ! -e "\$stage" ] && [ ! -L "\$stage" ]; then
+  ln -s "$outside" "\$stage"
+fi
+if ! "$real_cp" "\$@" >/dev/null 2>&1; then exit 1; fi
+echo "injected copy failure" >&2
+exit 1
+EOF
+chmod +x "$WORK/bin/cp"
+if PATH="$WORK/bin:$PATH" "$INSTALL" --copy --target "$private_fail" --skills tdd >/dev/null 2>&1; then
+	fail "staging copy failure exited 0"
+fi
+[ "$(cat "$outside/sentinel.txt")" = "outside-sentinel" ] || fail "failed copy modified the outside sentinel"
+[ -z "$(find "$outside" -mindepth 1 ! -name sentinel.txt -print -quit 2>/dev/null)" ] ||
+	fail "failed copy modified an external destination"
+[ ! -e "$outside/$COPY_MARKER" ] && [ ! -L "$outside/$COPY_MARKER" ] ||
+	fail "failed copy wrote an external marker"
+[ "$(cat "$private_fail/tdd/SKILL.md")" = "live-failure" ] ||
+	fail "failed copy discarded the live installation"
+ok "failed copy staging leaves external files and the live installation intact"
+
+# R3: replacing the private stage between copy and marker must be detected.
+private_mark="$WORK/private-copy-marker"
+quiet "$INSTALL" --copy --target "$private_mark" --skills tdd || fail "private-marker baseline failed"
+fixture_prepare_file "$private_mark" "tdd/SKILL.md"
+printf 'live-marker\n' >"$private_mark/tdd/SKILL.md"
+cat >"$WORK/bin/cp" <<EOF
+#!/bin/sh
+"$real_cp" "\$@" || exit 1
+stage="\$(pwd -P)"
+case "\$stage" in
+  */.agent-skills-stage.*)
+    mv "\$stage" "\$stage.moved"
+    ln -s "$outside" "\$stage"
+    ;;
+esac
+exit 0
+EOF
+chmod +x "$WORK/bin/cp"
+if PATH="$WORK/bin:$PATH" "$INSTALL" --copy --target "$private_mark" --skills tdd >/dev/null 2>&1; then
+	fail "stage substitution before marker exited 0"
+fi
+[ "$(cat "$outside/sentinel.txt")" = "outside-sentinel" ] || fail "stage substitution modified the outside sentinel"
+[ ! -e "$outside/$COPY_MARKER" ] && [ ! -L "$outside/$COPY_MARKER" ] ||
+	fail "stage substitution wrote a marker outside"
+[ -z "$(find "$outside" -mindepth 1 ! -name sentinel.txt -print -quit 2>/dev/null)" ] ||
+	fail "stage substitution modified an external destination"
+[ "$(cat "$private_mark/tdd/SKILL.md")" = "live-marker" ] ||
+	fail "stage substitution discarded the live installation"
+[ -z "$(find "$private_mark" -maxdepth 1 -name '.agent-skills-*' -print -quit)" ] ||
+	fail "stage substitution left temporary stages behind"
+ok "stage substitution before marker is rejected without external writes"
+
+# R3: link staging must not precreate and release a temporary pathname.
+private_link="$WORK/private-link"
+link_bin="$WORK/link-bin"
+mkdir -p "$link_bin"
+real_mktemp="$(command -v mktemp)"
+cat >"$link_bin/mktemp" <<EOF
+#!/bin/sh
+case "\$1" in
+  */.agent-skills-link.*)
+    echo "link staging reused a released mktemp pathname" >&2
+    exit 99
+    ;;
+esac
+exec "$real_mktemp" "\$@"
+EOF
+chmod +x "$link_bin/mktemp"
+if ! out="$(PATH="$link_bin:$PATH" "$INSTALL" --target "$private_link" --skills tdd 2>&1)"; then
+	printf '%s\n' "$out" >&2
+	fail "link staging failed with a private new pathname"
+fi
+[ -L "$private_link/tdd" ] && [ "$(readlink "$private_link/tdd")" = "$REPO/skills/tdd" ] ||
+	fail "link staging did not publish the repository symlink"
+[ -z "$(find "$private_link" -maxdepth 1 -name '.agent-skills-*' -print -quit)" ] ||
+	fail "link staging left temporary entries behind"
+ok "link staging creates a new private symlink without reusing a mktemp pathname"
+
+# R3: a substituted staging link is quarantined instead of published.
+link_swap="$WORK/link-swap-substitution"
+quiet "$INSTALL" --target "$link_swap" --skills tdd || fail "link-swap baseline failed"
+ln -sfn "$REPO/skills/handoff" "$link_swap/tdd"
+link_swap_bin="$WORK/link-swap-bin"
+mkdir -p "$link_swap_bin"
+cat >"$link_swap_bin/mv" <<EOF
+#!/bin/sh
+src=""; dest=""
+for arg in "\$@"; do
+  case "\$arg" in -*) ;; *) src="\$dest"; dest="\$arg" ;; esac
+done
+case "\$src" in
+  */.agent-skills-link.*)
+    rm -f "\$src"
+    ln -s "$outside" "\$src"
+    ;;
+esac
+exec "$real_mv" "\$@"
+EOF
+chmod +x "$link_swap_bin/mv"
+if out="$(PATH="$link_swap_bin:$PATH" "$INSTALL" --target "$link_swap" --skills tdd 2>&1)"; then
+	fail "substituted link staging published successfully"
+fi
+[ -L "$link_swap/tdd" ] && [ "$(readlink "$link_swap/tdd")" = "$REPO/skills/handoff" ] ||
+	fail "substituted link staging did not restore the previous link"
+[ "$(cat "$outside/sentinel.txt")" = "outside-sentinel" ] || fail "substituted link staging modified outside sentinel"
+quarantine="$(printf '%s\n' "$out" | sed -n 's/.*unexpected entry retained at \(.*\)$/\1/p' | head -n 1)"
+[ -n "$quarantine" ] && [ -L "$quarantine" ] && [ "$(readlink "$quarantine")" = "$outside" ] ||
+	fail "substituted link was not retained at a reported quarantine path"
+ok "substituted link staging is rejected and quarantined without replacing the live link"
 
 # --- show-me-your-work log helper ----------------------------------------------
 log="$WORK/log/decisions.tsv"

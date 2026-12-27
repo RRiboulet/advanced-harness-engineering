@@ -319,6 +319,61 @@ test("/review dispatches an isolated reviewer subagent with rubric, guidelines, 
 	});
 });
 
+test("/review prompt carries prior open findings for the change and forbids self-accepted deferrals", async () => {
+	const reviewExtension = await loadReviewExtension();
+	const { reviewChangeKey, REVIEW_FINDINGS_ENTRY_TYPE } = await import("../../orchestrator/review-findings.ts");
+	await withTempDir(async (cwd) => {
+		const changeKey = reviewChangeKey(cwd);
+		const branch = [{
+			type: "custom",
+			id: "ledger-1",
+			customType: REVIEW_FINDINGS_ENTRY_TYPE,
+			data: {
+				version: 1,
+				changeKey,
+				findings: [{
+					id: "R2",
+					changeKey,
+					severity: "P1",
+					summary: "Null check missing",
+					evidence: "src/app.ts:10",
+					revision: "rev-1",
+					disposition: "open",
+					firstSeenAt: 1,
+					updatedAt: 1,
+				}],
+			},
+		}];
+		const host = createFakeHost({
+			cwd,
+			hasUI: true,
+			model: { provider: "example-anthropic", id: "frontier-model" },
+			branch,
+			exec: async (command, args) => {
+				if (command === "git" && args[0] === "rev-parse" && args[1] === "--git-dir") {
+					return { stdout: ".git\n", stderr: "", code: 0, killed: false, truncated: false };
+				}
+				return { stdout: "", stderr: "", code: 0, killed: false, truncated: false };
+			},
+		});
+		const dispatched: SubagentDispatchPayload[] = [];
+		subscribeOrchestrationEvent(host.pi, ORCHESTRATION_EVENTS.subagentDispatch, (raw) => {
+			const payload = raw as unknown as SubagentDispatchPayload;
+			dispatched.push(payload);
+			payload.onAccepted?.();
+			payload.onDispatched?.({ ok: true, runId: "rev-run-prior" });
+		});
+		reviewExtension(host.pi);
+		await host.fire("session_start", {});
+		await host.runCommand("review", "uncommitted");
+		assert.equal(dispatched.length, 1);
+		const task = dispatched[0]!.task;
+		assert.match(task, /Earlier findings for this change/);
+		assert.match(task, /R2 \[P1\] Null check missing \(evidence: src\/app\.ts:10; revision: rev-1\)/);
+		assert.match(task, /Do not claim user acceptance for deferred risk yourself/);
+	});
+});
+
 test("/review drops /end-review, loop-fixing, and parent-session branch prompts", async () => {
 	const reviewExtension = await loadReviewExtension();
 	await withTempDir(async (cwd) => {
