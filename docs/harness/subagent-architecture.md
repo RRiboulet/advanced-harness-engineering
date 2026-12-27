@@ -41,7 +41,7 @@ corresponding pattern or update the checker and this document together.
 | `domain` | `plan.ts`, `planning/*`, `worker-authorization.ts`, `worker-brief.ts`, `handoff.ts`, `report.ts`, `usage.ts`, `recovery.ts`, `turn-budget.ts`, `shell.ts`, `domain/*` (including `domain/status-limits.ts`) | `contracts`, `domain` |
 | `infrastructure` | `rpc-supervisor.ts`, `rpc/*`, `persist*.ts`, `persistence/*`, `storage*.ts`, `store*.ts` | `contracts`, `domain`, `infrastructure` |
 | `presentation` | `cards.ts`, `inspector.ts`, `widget.ts`, `listview.ts`, `tui-format.ts`, `status.ts`, `attach-cli.ts`, `presentation/*` (including `presentation/run-view.ts`), `views/*` | `contracts`, `domain`, `presentation` |
-| `runtime` | `configuration.ts`, `lifecycle*.ts`, `lifecycle/*`, `schedul*.ts`, `scheduling/*`, `queue*.ts`, `runtime*.ts`, `registry*.ts`, `worker-owner.ts`, `waiter*.ts`, `notification*.ts`, and unclassified modules (including `worker-options.ts`) | `contracts`, `domain`, `infrastructure`, `runtime` |
+| `runtime` | `configuration.ts`, `lifecycle*.ts`, `lifecycle/*`, `schedul*.ts` (including `scheduler.ts`), `scheduling/*`, `queue*.ts`, `runtime*.ts`, `registry*.ts`, `planning-execution.ts`, `worker-owner.ts`, `waiter*.ts`, `notification*.ts`, and unclassified modules (including `worker-options.ts`) | `contracts`, `domain`, `infrastructure`, `runtime` |
 | `adapters` | `tools*.ts`, `tool-*.ts`, `adapter*.ts`, `adapters/*`, `commands*.ts` | `contracts`, `domain`, `presentation`, `runtime`, `adapters` |
 | `composition` | `index.ts`, `bootstrap*.ts` (including `bootstrap/child.ts`), `composition*.ts`, `extension*.ts`, `register*.ts`, `bootstrap/*`, `composition/*` | all domains |
 
@@ -60,14 +60,11 @@ Special rules:
   (`../orchestrator/events.ts`, plus the existing pure
   `../orchestrator/skipped-tests.ts` helper) are not subagent-internal edges.
 
-Current baseline exceptions (2 entries after SUB-09, expected to shrink to
-zero):
-
-- 2 direct plan-step-status writes in `index.ts` outside the planning owner.
-  SUB-09 moved every run-status transition into the lifecycle owner
-  (`lifecycle.ts`), so all 14 lifecycle baseline entries are removed. The
-  remaining planning writes are outside SUB-09 scope and stay recorded until
-  the scheduling/plan-execution extraction.
+Current baseline exceptions: **zero after SUB-11**. SUB-09 moved every
+run-status transition into the lifecycle owner (`lifecycle.ts`), and SUB-11
+moved the last two direct plan-step-status writes out of `index.ts` into
+`plan.ts` (`cancelPreparedPlanStep` and `abandonQueuedPlanStep`). The baseline
+file is now empty; any new violation fails.
 
 SUB-03 removed the earlier `cards.ts -> index.ts` type-only cycle/entry import
 and the `attach-cli.ts`/`inspector.ts -> rpc-supervisor.ts` type-only
@@ -109,7 +106,20 @@ owners below.
   persistence, snapshot and widget refresh; interrupt settlement precedes
   persistence, announcement, waiter resolution and widget refresh in that order.
 - **Planning** — `plan.ts` owns `PlanRecord`, step/attempt and failure-policy
-  contracts and pure dependency/reconciliation rules.
+  contracts and every pure dependency/reconciliation/abandonment rule
+  (`buildPlan`, readiness, settlement, failure policy, retries, cancellation,
+  `reconcilePlan`, `cancelPreparedPlanStep`, `abandonQueuedPlanStep`).
+  `planning-execution.ts` owns runtime plan execution coordination (starting
+  ready steps, applying advances, settling runs into steps, abandoning queued
+  attempts and one-shot reload reconciliation) behind injected run,
+  notification, role-check and takeover ports; it never writes step status
+  directly and does not import RPC/process transport.
+- **Scheduling** — `scheduler.ts` owns queue/concurrency decisions for one
+  runtime instance: the launching window, in-flight drains, capacity-based
+  admission and shutdown cancellation around an injected `WorkerTransport`
+  contract from `domain/worker-transport.ts`. It does not import plan dependency
+  rules or RPC/process code. `index.ts` supplies the lifecycle admission,
+  persistence and concrete transport callbacks.
 - **Worker launch/ownership** — `worker-authorization.ts` owns the single
   immutable per-launch `WorkerLaunchDecision` (role, mode, effective tools and
   integrations, capability ceiling, policy fingerprint, brief inputs and fresh
@@ -119,7 +129,10 @@ owners below.
   normalizer; `handoff.ts` owns session-handoff contracts; `rpc-supervisor.ts`
   owns live worker handles. The child bootstrap parses the serialized launch
   record and enforces its role/tool/capability ceilings independently instead of
-  trusting either parent artifact.
+  trusting either parent artifact. `rpc/worker-transport.ts` is the concrete RPC
+  transport adapter (`createRpcWorkerTransport`) for per-run launch inputs and
+  handlers, composed by `index.ts` behind the narrow `WorkerTransport` domain
+  contract; scheduling and plan execution depend only on that contract.
 - **Configuration and pure helpers** — `configuration.ts` owns environment reads,
   parent configuration snapshots, child launch environment latch/cleanup, model
   selection environment precedence and worker-extension parsing. Reads happen at
@@ -182,13 +195,15 @@ collections not yet handed to a named owner below:
   `statusStates`, `takeoverClaims`, `standaloneRetryClaims`,
   `pendingParentTakeoverDeliveries`, `streamSubscribers`, `uiPromptReleases`,
   and `preparedWorkerLaunchDecisions`.
-- **Scheduling / launch queue** (currently `index.ts`; target scheduler
-  modules): `launching`, `inFlightDrains`, `shuttingDown`,
-  `activeInspector`, `suspendedInspector`,
+- **Scheduling / launch queue** (`scheduler.ts`): `launching` and
+  `inFlightDrains` sets for one scheduler instance. The factory closure still
+  owns `shuttingDown` plus `activeInspector`, `suspendedInspector`,
   `pendingWorkerUiPrompts`, `uiPromptLock`, widget timer/state variables
   (`widgetTui`, `widgetTimer`, `widgetTimerIntervalMs`, `spinnerTick`,
   `statusUi`, `widgetInstalled`), and management-exposure memo variables
-  (`appliedManagementExposure`, `managementToolsRegistered`).
+  (`appliedManagementExposure`, `managementToolsRegistered`). Plan execution
+  (`planning-execution.ts`) owns no mutable collections: it reads the
+  runtime-owned plans/runs and coordinates through injected ports.
 - **Plans** (planning domain `plan.ts`): `PlanRecord` objects and their
   `steps`, `runIds`, derived usage and status transitions; the runtime's
   `plans` map is the coordination handle in `index.ts`, while waiter and
@@ -209,7 +224,9 @@ collections not yet handed to a named owner below:
   `tui-format.ts`, `cards.ts`, `widget.ts`, `listview.ts`, `usage.ts`,
   `recovery.ts`, `report.ts`, `handoff.ts`, `worker-brief.ts`, `shell.ts`,
   `turn-budget.ts`, `worker-options.ts`, `configuration.ts`,
-  `presentation/run-view.ts`): no module-level mutable state. `plan.ts` mutates
+  `presentation/run-view.ts`, `domain/worker-transport.ts`,
+  `planning-execution.ts`, `rpc/worker-transport.ts`): no module-level mutable
+  state. `scheduler.ts` keeps only caller-supplied per-instance state. `plan.ts` mutates
   only caller-supplied plan/step records; `usage.ts` accumulators are created
   per use by their caller; `status.ts` returns new state objects and does not
   retain run state; `presentation/run-view.ts` and `cards.ts`/`widget.ts`

@@ -1,20 +1,5 @@
 {
   "schemaVersion": 1,
-  "description": "Shrinking SUB-02 migration baseline. Each entry is one current architecture violation; new violations are rejected even if the total count is unchanged, and stale entries must be removed as violations disappear. Must be empty at the end of the refactor.",
-  "entries": [
-    {
-      "rule": "direct-lifecycle-write",
-      "key": "direct-lifecycle-write|index.ts|planning|step.status = \"cancelled\"",
-      "file": "index.ts",
-      "location": "index.ts:3899",
-      "description": "direct planning write outside planning domain (plan.ts / planning/*): line 3899: step.status = \"cancelled\""
-    },
-    {
-      "rule": "direct-lifecycle-write",
-      "key": "direct-lifecycle-write|index.ts|planning|step.status = \"cancelled\"#2",
-      "file": "index.ts",
-      "location": "index.ts:3968",
-      "description": "direct planning write outside planning domain (plan.ts / planning/*): line 3968: step.status = \"cancelled\""
-    }
-  ]
+  "description": "Architecture migration baseline (empty after SUB-11). Every violation must be fixed at its owner; new violations are always rejected.",
+  "entries": []
 }

@@ -251,7 +251,6 @@ import { createWaiterOwner } from "./waiters.ts";
 import { createWorkerOwner, runDirOwnsLiveTranscript } from "./worker-owner.ts";
 import {
 	defaultSpawnRpc,
-	startRpcWorker,
 	type RpcStreamEvent,
 	type RpcSupervisorOptions,
 	type RpcWorkerHandle,
@@ -260,6 +259,9 @@ import {
 	type SubagentActivityPhase,
 	type SubagentActivityScope,
 } from "./rpc-supervisor.ts";
+import { createRpcWorkerTransport } from "./rpc/worker-transport.ts";
+import { createLaunchScheduler } from "./scheduler.ts";
+import { createPlanExecution } from "./planning-execution.ts";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -319,19 +321,9 @@ import { MAX_RECENT_SETTLED, renderRunList, type ListRow } from "./listview.ts";
 import {
 	buildPlan,
 	cancelPlan,
-	cancelPlanStep,
-	failPlanStep,
-	markStepLaunched,
-	queuedStopCandidates,
-	readyStepIds,
-	reconcilePlan,
-	rejectPendingPlanStep,
-	resolvePlan,
-	settlePlanStep,
 	syncPlanUsage,
 	type FailurePolicy,
 	type PlanRecord,
-	type PlanStepRun,
 	type PlanStepSpec,
 	type PlanStepState,
 } from "./plan.ts";
@@ -1814,12 +1806,6 @@ function registerParentExtension(
 		},
 	});
 	/**
-	 * Runs the queue has ADMITTED (status `running`) but whose child command has
-	 * not been submitted yet. A stop-policy abort uses this to tell "reserved a
-	 * slot" from "child already working": the former is still abandoned.
-	 */
-	const launching = new Set<string>();
-	/**
 	 * Dependency plans, persisted BESIDE the runs they reference.
 	 *
 	 * The plan is a sibling record (`plans.json` in the same per-session run
@@ -2575,7 +2561,7 @@ function registerParentExtension(
 		if (run.status !== "failed") return undefined;
 		const classification = applyFailureClassification(run, failure);
 		if (run.planId && run.stepId) {
-			await advancePlanForRun(run, classification);
+			await planExecution.advanceForRun(run, classification);
 			return classification;
 		}
 		const state = run.recovery;
@@ -2667,7 +2653,7 @@ function registerParentExtension(
 		if (run.status === "failed") {
 			await handleRunFailureRecovery(run, result.failure);
 		} else {
-			await advancePlanForRun(run);
+			await planExecution.advanceForRun(run);
 		}
 		void drainQueue();
 	};
@@ -3186,6 +3172,27 @@ const installWidget = (): void => {
 		await persist();
 	};
 
+	const workerTransport = createRpcWorkerTransport({
+		spawnRpc,
+		...(deps.processHost !== undefined ? { processHost: deps.processHost } : {}),
+		...(deps.detachedProcessGroup !== undefined
+			? { detachedProcessGroup: deps.detachedProcessGroup }
+			: {}),
+		authorizeWorker: (info, ctx) => {
+			const injected = deps.authorizeWorker;
+			if (injected) return injected(info, ctx);
+			return requestWorkerAuthorization(pi, info, ctx);
+		},
+		syncWorkerPolicy: (info, ctx) => {
+			const injected = deps.syncWorkerPolicy;
+			if (injected) return injected(info, ctx);
+			return requestWorkerPolicySync(pi, info, ctx);
+		},
+		getCtx: () => sessionContext,
+		isShuttingDown: () => shuttingDown,
+		uiHooks: coordinatedUiHooks,
+	});
+
 	const launchRun = async (run: RunRecord): Promise<void> => {
 			try {
 				if (run.status === "cancelled") return;
@@ -3274,7 +3281,7 @@ const installWidget = (): void => {
 					delete childEnv[MAX_TURNS_ENV];
 				}
 
-				const handle = startRpcWorker({
+				const handle = workerTransport.start({
 					runId: run.id,
 					runDir: run.runDir,
 					command: piArgs[0]!,
@@ -3284,11 +3291,8 @@ const installWidget = (): void => {
 					...(run.role ? { role: run.role } : {}),
 					initialPrompt,
 					...(run.maxTurns !== undefined ? { maxTurns: run.maxTurns } : {}),
-					spawnRpc,
-					...(deps.processHost !== undefined ? { processHost: deps.processHost } : {}),
-					...(deps.detachedProcessGroup !== undefined
-						? { detachedProcessGroup: deps.detachedProcessGroup }
-						: {}),
+					launchRecord,
+					handlers: {
 					onCleanupIncomplete: (info) => {
 						const signal = info.signal ? ` ${info.signal}` : "";
 						const pids = info.pids.length > 0 ? ` (pids: ${info.pids.join(", ")})` : "";
@@ -3314,20 +3318,6 @@ const installWidget = (): void => {
 							`Subagent ${info.runId} cleanup incomplete during ${info.phase}${signal}${pids}: ${info.reason}`,
 						);
 					},
-					launchRecord,
-					authorizeWorker: (info, ctx) => {
-						const injected = deps.authorizeWorker;
-						if (injected) return injected(info, ctx);
-						return requestWorkerAuthorization(pi, info, ctx);
-					},
-					syncWorkerPolicy: (info, ctx) => {
-						const injected = deps.syncWorkerPolicy;
-						if (injected) return injected(info, ctx);
-						return requestWorkerPolicySync(pi, info, ctx);
-					},
-					getCtx: () => sessionContext,
-					isShuttingDown: () => shuttingDown,
-					uiHooks: coordinatedUiHooks,
 					onState: async (state) => {
 						if (state.sessionFile && !run.sessionFile) {
 							run.sessionFile = state.sessionFile;
@@ -3442,6 +3432,7 @@ const installWidget = (): void => {
 						);
 						void drainQueue();
 					},
+					},
 				});
 
 				if (!lifecycle.isWaitComplete(run)) {
@@ -3476,42 +3467,20 @@ const installWidget = (): void => {
 			}
 	};
 
-	const inFlightDrains = new Set<Promise<void>>();
-
-	const drainQueue = (): Promise<void> => {
-		const drain = (async () => {
-			while (!shuttingDown && activeCount() < maxConcurrent) {
-				const admitted: RunRecord[] = [];
-				while (!shuttingDown && activeCount() < maxConcurrent) {
-					const next = [...runs.values()].find((run) => run.status === "queued");
-					if (!next) break;
-					lifecycle.start(next);
-					next.startedAt = Date.now();
-					launching.add(next.id);
-					admitted.push(next);
-				}
-				if (admitted.length === 0) return;
-				await persist();
-				await Promise.allSettled(
-					admitted.map(async (run) => {
-						try {
-							if (shuttingDown) {
-								await cancelBeforeLaunch(run);
-								return;
-							}
-							await launchRun(run);
-						} finally {
-							launching.delete(run.id);
-						}
-					}),
-				);
-			}
-		})().finally(() => {
-			inFlightDrains.delete(drain);
-		});
-		inFlightDrains.add(drain);
-		return drain;
-	};
+	const scheduler = createLaunchScheduler({
+		maxConcurrent,
+		transport: { launch: (run) => launchRun(run) },
+		isShuttingDown: () => shuttingDown,
+		listRuns: () => runs.values(),
+		activeSlotCount: () => activeCount(),
+		admit: (run) => {
+			lifecycle.start(run);
+			run.startedAt = Date.now();
+		},
+		persist: () => persist(),
+		cancelBeforeLaunch: (run) => cancelBeforeLaunch(run),
+	});
+	const drainQueue = (): Promise<void> => scheduler.drainQueue();
 
 	const startRun = async (run: RunRecord): Promise<void> => {
 		if (shuttingDown) {
@@ -3844,237 +3813,79 @@ const installWidget = (): void => {
 		return payload.result;
 	};
 
-	const launchPlanStep = async (plan: PlanRecord, step: PlanStepState): Promise<void> => {
-		if (plan.status !== "running" || step.status !== "pending") return;
-		if (step.role) {
-			const roleCheck = checkRoleEnabled(step.role, step.cwd);
-			if (roleCheck) {
-				if (!roleCheck.allowed) {
-					const reason = roleCheck.reason ?? `Subagent role "${step.role}" is disabled.`;
-					await applyPlanAdvance(plan, rejectPendingPlanStep(plan, step.id, reason));
-					return;
+	const planExecution = createPlanExecution({
+		isShuttingDown: () => shuttingDown,
+		getPlan: (planId) => plans.get(planId),
+		listPlans: () => plans.values(),
+		runs: {
+			get: (runId) => runs.get(runId),
+			values: () => runs.values(),
+			build: (plan, step) => buildPlanRun(plan, step),
+			prepare: async (run, _plan, _step) => {
+				await mkdir(run.runDir, { recursive: true, mode: 0o700 });
+				await mkdir(path.join(run.runDir, "session"), { recursive: true, mode: 0o700 });
+				if (!sessionContext) throw new Error("No parent session context is available for a worker brief.");
+				const activeTools = getActiveToolsForWorkerBrief();
+				if (usesSessionFile(run.mode ?? "standalone")) {
+					await requireInheritanceJustification(run, sessionContext);
+					run.workerBrief = buildRunWorkerBrief(
+						run,
+						sessionContext,
+						activeTools,
+						deps.capabilityRegistry,
+						preparedWorkerLaunchDecisions,
+					);
+					// `sessionContext` is the CURRENT session's ctx, refreshed by every
+					// `ensureSessionPaths` call. A plan resumed after a reload must hand off
+					// from the branch the loading session is on, never from whatever context
+					// created the plan — that context is stale, and forking it would seed the
+					// child with a conversation the user has already left.
+					await prepareHandoffSession(run, sessionContext);
 				}
-				if (roleCheck.reason) {
-					sessionContext?.ui?.notify?.(roleCheck.reason, "warning");
-				}
-			}
-		}
-		const run = buildPlanRun(plan, step);
-		if (waiters.hasPlanWaiter(plan.id)) notifications.claimRunForWait(run);
-		if (!markStepLaunched(plan, step.id, run.id)) return;
-		try {
-			await mkdir(run.runDir, { recursive: true, mode: 0o700 });
-			await mkdir(path.join(run.runDir, "session"), { recursive: true, mode: 0o700 });
-			if (!sessionContext) throw new Error("No parent session context is available for a worker brief.");
-			const activeTools = getActiveToolsForWorkerBrief();
-			if (usesSessionFile(run.mode ?? "standalone")) {
-				await requireInheritanceJustification(run, sessionContext);
-				run.workerBrief = buildRunWorkerBrief(
+				await writeRunWorkerBrief(
 					run,
 					sessionContext,
 					activeTools,
 					deps.capabilityRegistry,
 					preparedWorkerLaunchDecisions,
 				);
-				// `sessionContext` is the CURRENT session's ctx, refreshed by every
-				// `ensureSessionPaths` call. A plan resumed after a reload must hand off
-				// from the branch the loading session is on, never from whatever context
-				// created the plan — that context is stale, and forking it would seed the
-				// child with a conversation the user has already left.
-				await prepareHandoffSession(run, sessionContext);
-			}
-			await writeRunWorkerBrief(
-				run,
-				sessionContext,
-				activeTools,
-				deps.capabilityRegistry,
-				preparedWorkerLaunchDecisions,
-			);
-			// A sibling failure under `failurePolicy: "stop"`, `subagent_cancel`, or
-			// `session_shutdown` may have ended the plan or step while async setup
-			// (`mkdir` / `writeFile` / `prepareHandoffSession`) was in flight. Re-check
-			// before `startRun(run)` so we never spawn an orphan tmux session.
-			if (shuttingDown || plan.status !== "running" || step.status !== "running") {
-				if (step.status === "running") {
-					step.status = "cancelled";
-					step.finishedAt = Date.now();
-					step.error ??=
-						plan.status === "failed"
-							? "Abandoned: the plan stopped after another step failed."
-							: shuttingDown
-								? "Cancelled: session shut down before the step launched."
-								: "Cancelled: the plan was cancelled before the step launched.";
-				}
+			},
+			start: (run) => startRun(run),
+			isLaunching: (runId) => scheduler.isLaunching(runId),
+			cancelQueued: (run, reason) => {
 				lifecycle.cancel(run);
 				run.finishedAt = Date.now();
-				run.error = run.error ?? step.error ?? plan.reason ?? "Cancelled before launch.";
+				run.error = run.error ?? reason;
+				// A queued run is live to a parked parent too: abandoning it is terminal.
+				notifications.publishRunSettled(run);
+				waiters.notifyRunWaiters(run);
+			},
+			cancelPrepared: (run, fallbackReason) => {
+				lifecycle.cancel(run);
+				run.finishedAt = Date.now();
+				run.error = run.error ?? fallbackReason;
 				registry.register(run);
 				notifications.publishRunSettled(run);
 				waiters.notifyRunWaiters(run);
-				if (!shuttingDown && plan.status === "running") {
-					await applyPlanAdvance(plan, resolvePlan(plan));
-				} else {
-					notifications.publishPlanSettled(plan);
-					waiters.notifyPlanWaiters(plan);
-					await persist();
-					refreshStatusWidget();
-				}
-				return;
-			}
-			await startRun(run);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			const nonRetryable = Boolean(
-				error && typeof error === "object" && (error as { workerNonRetryable?: unknown }).workerNonRetryable === true,
-			);
-			const launchUnavailable =
-				Boolean(error && typeof error === "object" && (error as { workerLaunchUnavailable?: unknown }).workerLaunchUnavailable === true);
-			const failureMessage = nonRetryable ? message : `Failed to launch step ${step.id}: ${message}`;
-			const classification = classifyWorkerFailure({
-				status: "failed",
-				error: failureMessage,
-				failure: nonRetryable
-					? { phase: "settled", authorizationDenied: true }
-					: {
-							phase: "launch",
-							...(launchUnavailable ? { launchError: true, spawnError: true } : {}),
-						},
-			});
-			await persist();
-			await applyPlanAdvance(
-				plan,
-				failPlanStep(
-					plan,
-					step.id,
-					failureMessage,
-					Date.now(),
-					classification,
-				),
-			);
-		}
-	};
-
-	/** Abandon a step's run while it is still only queued: it never started. */
-	const abandonQueuedStep = async (step: PlanStepState, reason: string): Promise<void> => {
-		const runId = step.runIds.at(-1);
-		const run = runId ? runs.get(runId) : undefined;
-		// A step whose child is already alive is left to record its own outcome: the
-		// failure policy only prevents further STARTS, and cancelling a live child is
-		// `subagent_cancel`'s job (which also settles the plan step).
-		// `launching` covers the admitted-but-not-submitted window: the queue flipped
-		// the run to `running` before its child command went out, and `launchRun`
-		// re-checks this cancellation before submitting.
-		if (!run || (run.status !== "queued" && !launching.has(run.id))) return;
-		step.status = "cancelled";
-		step.finishedAt = Date.now();
-		lifecycle.cancel(run);
-		run.finishedAt = Date.now();
-		run.error = run.error ?? reason;
-		// A queued run is live to a parked parent too: abandoning it is terminal.
-		notifications.publishRunSettled(run);
-		waiters.notifyRunWaiters(run);
-	};
-
-	/**
-	 * Apply a plan reduction: abandon what the policy cancelled, then start what
-	 * is ready. Idempotent because the reduction itself is (see plan.ts).
-	 */
-	const applyPlanAdvance = async (
-		plan: PlanRecord,
-		advance: ReturnType<typeof settlePlanStep>,
-	): Promise<void> => {
-		// Whatever this reduction did, a plan that is no longer running releases the
-		// callers waiting on `subagent_wait({ plan })`. Done before the early return
-		// so a reduction that only recorded a late step outcome still releases them.
-		waiters.notifyPlanWaiters(plan);
-		if (!advance.changed) return;
-
-		if (advance.stop) {
-			// `stop` means no further step STARTS. Queued runs belong to steps that
-			// were admitted but never got a child, so they are abandoned here; live
-			// children keep running and record their own outcome — cancelling a live
-			// child is `subagent_cancel`'s job, not a failure policy's.
-			for (const stepId of queuedStopCandidates(plan)) {
-				const step = plan.steps.find((candidate) => candidate.id === stepId);
-				if (step) await abandonQueuedStep(step, "Abandoned: the plan stopped after another step failed.");
-			}
-		}
-		for (const stepId of advance.cancelled) {
-			const step = plan.steps.find((candidate) => candidate.id === stepId);
-			if (!step) continue;
-			if (step.runIds.length > 0) await abandonQueuedStep(step, "Abandoned: a dependency failed.");
-		}
-
-		await persist();
-		notifications.publishPlanSettled(plan);
-
-		for (const stepId of advance.launch) {
-			if (plan.status !== "running") break;
-			const step = plan.steps.find((candidate) => candidate.id === stepId);
-			// Re-checked here, synchronously with `launchPlanStep`'s own guard: a
-			// second advance (a settlement landing right after `session_start`, or a
-			// reconciliation) may have launched this step already, and `pending` is
-			// the only truthful state to launch from.
-			if (!step || step.status !== "pending") continue;
-			if (step.attempts > 0) {
-				notifications.notifyOperationalWarning(
-					`Plan step "${step.id}" retry ${step.attempts + 1}/${step.retries + 1} scheduled after a retryable failure; original scope preserved.`,
-				);
-			}
-			await launchPlanStep(plan, step);
-		}
-		for (const candidate of advance.takeover ?? []) {
-			const step = plan.steps.find((candidateStep) => candidateStep.id === candidate.stepId);
-			if (!step) continue;
-			const runId = candidate.runId ?? step.runIds.at(-1);
-			const run = runId ? runs.get(runId) : undefined;
-			if (!run) continue;
-			await offerParentTakeover({
-				run,
-				plan,
-				step,
-				classification: candidate.classification,
-				operationId: runOperationId(run),
-				attempts: step.attempts,
-				maxAttempts: step.retries + 1,
-			});
-		}
-		waiters.notifyPlanWaiters(plan);
-		refreshStatusWidget();
-	};
-
-	/**
-	 * The settle path's plan hook: called once per settled run, right where the
-	 * run's own finalisation has already been persisted and announced.
-	 *
-	 * Two outcomes reach the plan from here. `completed` / `failed` go through
-	 * `settlePlanStep`. `cancelled` goes through `cancelPlanStep`, because a cancel
-	 * produces no result file and never reaches the finaliser: without this the
-	 * step would stay `running` with nothing left able to settle it.
-	 */
-	const advancePlanForRun = async (
-		run: RunRecord,
-		failure?: WorkerFailureClassification,
-	): Promise<ReturnType<typeof settlePlanStep> | undefined> => {
-		if (!run.planId || !run.stepId) return undefined;
-		const plan = plans.get(run.planId);
-		if (!plan) return undefined;
-		const advance =
-			run.status === "cancelled"
-				? cancelPlanStep(plan, run.stepId, `Cancelled: step "${run.stepId}" was cancelled.`)
-				: run.status === "completed" || run.status === "failed"
-					? settlePlanStep(plan, {
-							stepId: run.stepId,
-							runId: run.id,
-							outcome: run.status,
-							error: run.error,
-							...(failure ? { failure } : {}),
-						})
-					: undefined;
-		if (!advance) return undefined;
-		await applyPlanAdvance(plan, advance);
-		return advance;
-	};
+			},
+		},
+		notifications: {
+			hasPlanWaiter: (planId) => waiters.hasPlanWaiter(planId),
+			claimRunForWait: (run) => notifications.claimRunForWait(run),
+			publishRunSettled: (run) => notifications.publishRunSettled(run),
+			notifyRunWaiters: (run) => waiters.notifyRunWaiters(run),
+			publishPlanSettled: (plan) => notifications.publishPlanSettled(plan),
+			notifyPlanWaiters: (plan) => waiters.notifyPlanWaiters(plan),
+			notifyOperationalWarning: (message) => notifications.notifyOperationalWarning(message),
+			notifyWarning: (message) => {
+				sessionContext?.ui?.notify?.(message, "warning");
+			},
+			persist: () => persist(),
+			refreshStatusWidget: () => refreshStatusWidget(),
+		},
+		checkRoleEnabled: (role, cwd) => checkRoleEnabled(role, cwd),
+		offerParentTakeover: (target) => offerParentTakeover(target),
+	});
 
 	/**
 	 * Take a run out of service: kill its child, mark it cancelled and read the
@@ -4106,46 +3917,6 @@ const installWidget = (): void => {
 		return true;
 	};
 
-	/**
-	 * One-shot, load-time reconciliation of every persisted plan (R23).
-	 *
-	 * The rules live in `plan.ts` (`reconcilePlan`) because they are pure. What
-	 * matters here is WHERE the run view comes from: `runs` as loaded, which is
-	 * the whole truth about what a child is doing — and the reason the plan index
-	 * can be behind it. A test that seeded a plan index by hand (or a crash
-	 * between the two renames) lands here.
-	 *
-	 * Runs are matched by `planId` + `stepId` rather than by the step's recorded
-	 * `runIds`, so a run the plan index never wrote is still found. An `interrupted`
-	 * run is matched too and counts as live: its child still exists.
-	 *
-	 * Idempotent against the settle path. Every reduction goes through the same
-	 * guarded plan functions, and a step is launched only while it is `pending`, so
-	 * a settlement landing right after `session_start` cannot double-launch one.
-	 * The persistence coordinator sequences this once per loaded session; the
-	 * settle path stays the advance source and no timer is created here.
-	 */
-	const reconcileLoadedPlans = async (): Promise<void> => {
-		for (const plan of [...plans.values()]) {
-			const runsByStep: Record<string, PlanStepRun[]> = {};
-			for (const run of runs.values()) {
-				if (run.planId !== plan.id || !run.stepId) continue;
-				(runsByStep[run.stepId] ??= []).push({
-					runId: run.id,
-					status: run.status,
-					error: run.error,
-					createdAt: run.createdAt,
-					...(run.recovery?.classification ? { failure: run.recovery.classification } : {}),
-				});
-			}
-			const { advance, recovered } = reconcilePlan(plan, runsByStep);
-			if (recovered.length > 0) {
-				console.error(`[subagent] plan ${plan.id} reconciled after reload: ${recovered.join("; ")}`);
-			}
-			await applyPlanAdvance(plan, advance);
-		}
-	};
-
 	const ensureSessionPaths = async (ctx: ExtensionContext): Promise<void> => {
 		sessionContext = ctx;
 		if (persistence.hasSession) return;
@@ -4174,7 +3945,7 @@ const installWidget = (): void => {
 				registry.register(run);
 				return mutated;
 			},
-			reconcile: reconcileLoadedPlans,
+			reconcile: () => planExecution.reconcileLoadedPlans(),
 		});
 		// Only now may queued runs be admitted: a queued plan step whose failure is
 		// still only in `runs.json` must be abandoned by the policy first.
@@ -4338,13 +4109,11 @@ const installWidget = (): void => {
 		workerOwner.clearTranscriptClaims();
 		statusUi = undefined;
 		// Wait for any in-flight queue drain / launchRun to observe `shuttingDown`
-		// and release its `launching` entries before we cancel remaining queued runs
+		// and release its launching entries before we cancel remaining queued runs
 		// and persist final state.
-		while (inFlightDrains.size > 0) {
-			await Promise.allSettled([...inFlightDrains]);
-		}
+		await scheduler.waitForDrains();
 		for (const run of runs.values()) {
-			if (run.status === "queued" || launching.has(run.id)) {
+			if (run.status === "queued" || scheduler.isLaunching(run.id)) {
 				await cancelBeforeLaunch(run);
 			} else if (killOnShutdown && workerOwner.holdsWorker(run)) {
 				lifecycle.cancel(run);
@@ -4508,11 +4277,7 @@ const installWidget = (): void => {
 				plans.set(plan.id, plan);
 				await persist();
 
-				for (const stepId of readyStepIds(plan)) {
-					if (shuttingDown || plan.status !== "running") break;
-					const step = plan.steps.find((candidate) => candidate.id === stepId);
-					if (step) await launchPlanStep(plan, step);
-				}
+				await planExecution.launchReadySteps(plan);
 				await persist();
 
 				const lines = [
@@ -4994,7 +4759,7 @@ const installWidget = (): void => {
 				// The cancel path is the second place that knows a step ended: settle it,
 				// or a plan whose only step was cancelled waits forever for a result that
 				// will never exist.
-				const advance = await advancePlanForRun(run);
+				const advance = await planExecution.advanceForRun(run);
 				refreshStatusWidget();
 				void drainQueue();
 				const lines = [`Subagent ${id} cancelled.`];

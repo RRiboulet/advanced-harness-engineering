@@ -6,8 +6,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+	abandonQueuedPlanStep,
 	buildPlan,
 	cancelPlan,
+	cancelPreparedPlanStep,
 	cancelPlanStep,
 	failPlanStep,
 	markStepLaunched,
@@ -430,4 +432,31 @@ test("a plan whose last settlement landed only in the run index becomes terminal
 	reconcilePlan(plan, { a: [run("run-a", "failed", 1, "boom")] }, 2_000);
 	assert.equal(plan.status, "failed");
 	assert.match(plan.reason ?? "", /Step "a" failed: boom/);
+});
+
+test("cancelPreparedPlanStep cancels only a running step and preserves an earlier error", () => {
+	const plan = build([spec("a"), spec("b")]);
+	launch(plan, "a", "run-a");
+	assert.equal(cancelPreparedPlanStep(plan, "a", "Cancelled before launch."), true);
+	assert.equal(step(plan, "a").status, "cancelled");
+	assert.equal(step(plan, "a").error, "Cancelled before launch.");
+	assert.ok(step(plan, "a").finishedAt);
+	assert.equal(plan.status, "running", "the caller owns plan resolution after an abandoned launch");
+
+	plan.steps[0]!.error = "Existing error";
+	launch(plan, "b", "run-b");
+	assert.equal(cancelPreparedPlanStep(plan, "b", "Ignored fallback."), true);
+	assert.equal(step(plan, "b").error, "Ignored fallback.");
+	assert.equal(cancelPreparedPlanStep(plan, "b", "Second cancel."), false, "already cancelled is a no-op");
+});
+
+test("abandonQueuedPlanStep marks an admitted step cancelled without changing plan policy state", () => {
+	const plan = build([spec("a"), spec("b")], { policy: "stop" });
+	launch(plan, "a", "run-a");
+	plan.status = "failed";
+	assert.equal(abandonQueuedPlanStep(plan, "a", 2_000), true);
+	assert.equal(step(plan, "a").status, "cancelled");
+	assert.equal(step(plan, "a").finishedAt, 2_000);
+	assert.equal(plan.reason, undefined, "abandonment does not write the plan-level stop reason");
+	assert.equal(abandonQueuedPlanStep(plan, "missing"), false);
 });

@@ -462,6 +462,44 @@ export function markStepLaunched(plan: PlanRecord, stepId: string, runId: string
 }
 
 /**
+ * Cancel a running step whose launch setup was abandoned before startRun.
+ *
+ * Only a running step is affected and an earlier error is preserved. Unlike
+ * `cancelPlanStep`, this does not apply the failure/cancel policy: the caller
+ * already observed that the plan or step changed underneath the async launch
+ * setup and owns any follow-up resolution.
+ */
+export function cancelPreparedPlanStep(
+	plan: PlanRecord,
+	stepId: string,
+	reason: string,
+	now = Date.now(),
+): boolean {
+	const step = plan.steps.find((candidate) => candidate.id === stepId);
+	if (!step || step.status !== "running") return false;
+	step.status = "cancelled";
+	step.finishedAt = now;
+	step.error ??= sanitizePlanText(reason);
+	return true;
+}
+
+/**
+ * Mark an admitted step cancelled because its queued/launching run was
+ * abandoned by a stop or dependent-cancellation policy.
+ *
+ * This records only the step outcome; the caller cancels the abandoned run and
+ * the plan-level status/reason are already owned by the reduction that named
+ * the step.
+ */
+export function abandonQueuedPlanStep(plan: PlanRecord, stepId: string, now = Date.now()): boolean {
+	const step = plan.steps.find((candidate) => candidate.id === stepId);
+	if (!step) return false;
+	step.status = "cancelled";
+	step.finishedAt = now;
+	return true;
+}
+
+/**
  * Reduce one settled run into the plan.
  *
  * The guard is the idempotency rule: only the step's LATEST running attempt can
