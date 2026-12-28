@@ -1077,6 +1077,209 @@ test("wave2-06 runtime: PI_HARNESS_ADAPTIVE=1 delivers model-judged guidance in 
 	);
 });
 
+test("wave21-01 runtime: full rendered adaptive prompts across six modes, roles, bypass and late appended sections stay stable and advisory", async () => {
+	const modePrompts: Record<string, string> = {
+		qa: "How does the delegation runtime work?",
+		debug: "Debug why the checkout test fails with a stack trace",
+		review: "Review the PR diff on this branch",
+		implement: "Implement role-based routing in the orchestrator",
+		"quick-fix": "Quick fix: fix typo in the header comment",
+		security: "Audit auth flow for XSS and SQL injection vulnerabilities",
+	};
+	const lateAppended = [
+		"## Late appended section\nlate runtime marker: appended after the delegation section",
+		'<context-delta delta-id="late-runtime" sequence="4" base-structure-version="1" kind="progress">\n{"source":"late","text":"late runtime delta marker"}\n</context-delta>',
+	];
+	const stalePhrasePattern =
+		/Delegate by default|always delegate|Override: route edit\/build|direct parent editing unlocks|\bunlock(?:s|ed|ing)?\b/i;
+
+	const runMatrix = async (cwd: string, roleState: "enabled" | "disabled"): Promise<void> => {
+		const host = await startRuntimeHost(cwd);
+		const staticSections = new Set<string>();
+		const fullPrompts = new Set<string>();
+		for (const [mode, basePrompt] of Object.entries(modePrompts)) {
+			for (const bypass of [false, true]) {
+				const sections: Record<string, string> = {};
+				await startPrompt(host, bypass ? `!direct ${basePrompt}` : basePrompt, sections);
+				assert.deepEqual(sections, {}, "adaptive delegation remains a late delta, not a static prefix rewrite");
+				const delivery = lastModeDelivery(host);
+				const payload = delivery.payload;
+				const fullPrompt = ["base system prompt", payload.section ?? "", payload.directive ?? "", ...lateAppended].join("\n\n");
+				staticSections.add(payload.section ?? "");
+				fullPrompts.add(fullPrompt);
+
+				assert.match(fullPrompt, /Direct-first preference \(advisory\):\*\* Prefer working directly when capable; delegate only for concrete benefit/);
+				assert.doesNotMatch(fullPrompt, /may go direct/i);
+				assert.match(fullPrompt, /Model-judged guidance \(advisory only; you decide strategy\)/);
+				assert.match(fullPrompt, /Simple, known-file, typo, or QA work can be direct with proportional verification/i);
+				assert.match(fullPrompt, /Complex, multi-file, ambiguous, or high-risk work: consider planning, delegation, and independent review\/security/i);
+				assert.doesNotMatch(fullPrompt, stalePhrasePattern, `stale guidance phrase in ${roleState}/${mode}/${bypass}`);
+				assert.match(fullPrompt, /\/skill:<name>/);
+				assert.match(fullPrompt, /read-only roles[^\n]*no shell test\/build\/mutation/i);
+				assert.match(fullPrompt, /late runtime marker/);
+				assert.match(fullPrompt, /late runtime delta marker/);
+				assert.match(fullPrompt, /Verify \(`prove-it-works`\)/);
+				assert.match(fullPrompt, /security-reviewer/);
+				const budget = (delivery.payload as { discovery?: { budget?: number } }).discovery?.budget;
+				assert.match(
+					payload.directive ?? "",
+					new RegExp(`^Mode: ${mode} \\(direct discovery budget: ${budget}; advisory only — model judgment decides\\)\\.`),
+				);
+				if (bypass) assert.match(payload.directive ?? "", /!direct active for this turn\./);
+				else assert.doesNotMatch(payload.directive ?? "", /!direct active for this turn\./);
+				if (roleState === "disabled") {
+					assert.match(payload.section ?? "", /Disabled roles: coder, explore, oracle, research, reviewer, security-reviewer/);
+					assert.match(payload.section ?? "", /tests\/lint\/build directly via `bash`/);
+					assert.doesNotMatch(payload.section ?? "", /tests\/lint\/build need `coder`/);
+					if (mode === "security") assert.match(payload.directive ?? "", /role "security-reviewer" is disabled/);
+					if (mode === "review") assert.match(payload.directive ?? "", /role "reviewer" is disabled/);
+					if (mode === "debug" || mode === "implement" || mode === "quick-fix") {
+						assert.match(payload.directive ?? "", /role "coder" is disabled/);
+					}
+				} else {
+					assert.doesNotMatch(payload.section ?? "", /Disabled roles:/);
+				}
+			}
+		}
+		assert.equal(staticSections.size, 1, `${roleState} adaptive section must be byte-identical across modes and bypass`);
+		assert.equal(fullPrompts.size, 12, `${roleState} must render 6 modes x 2 bypass full prompts`);
+	};
+
+	await withIsolatedRuntimeEnv(
+		async (cwd) => {
+			await withEnv({ PI_HARNESS_ADAPTIVE: "1" }, async () => {
+				const enabledCwd = path.join(cwd, "enabled");
+				const disabledCwd = path.join(cwd, "disabled");
+				await mkdir(enabledCwd, { recursive: true });
+				await mkdir(path.join(disabledCwd, ".pi"), { recursive: true });
+				await writeFile(
+					path.join(disabledCwd, ".pi", "orchestrator.json"),
+					JSON.stringify({
+						version: 1,
+						delegation: {
+							roles: {
+								explore: { enabled: false },
+								research: { enabled: false },
+								oracle: { enabled: false },
+								coder: { enabled: false },
+								reviewer: { enabled: false },
+								"security-reviewer": { enabled: false },
+							},
+						},
+					}),
+				);
+				await runMatrix(enabledCwd, "enabled");
+				await runMatrix(disabledCwd, "disabled");
+			});
+		},
+		{ delegationEnv: "warn" },
+	);
+});
+
+test("wave21-01 runtime enforce: full rendered adaptive enforce prompts keep enforcement authority across six modes, roles, bypass and late sections", async () => {
+	const modePrompts: Record<string, string> = {
+		qa: "How does the delegation runtime work?",
+		debug: "Debug why the checkout test fails with a stack trace",
+		review: "Review the PR diff on this branch",
+		implement: "Implement role-based routing in the orchestrator",
+		"quick-fix": "Quick fix: fix typo in the header comment",
+		security: "Audit auth flow for XSS and SQL injection vulnerabilities",
+	};
+	const lateAppended = [
+		"## Late appended enforce runtime section\nlate runtime enforce marker: appended after the delegation section",
+		'<context-delta delta-id="late-runtime-enforce" sequence="6" base-structure-version="1" kind="progress">\n{"source":"late","text":"late runtime enforce delta marker"}\n</context-delta>',
+	];
+	const stalePhrasePattern =
+		/Delegate by default|always delegate|Override: route edit\/build|direct parent editing unlocks|\bunlock(?:s|ed|ing)?\b/i;
+	const advisoryPattern =
+		/advisory only; you decide strategy|Not a router or authority|advisory only — model judgment decides|model judgment decides/i;
+
+	const runMatrix = async (cwd: string, roleState: "enabled" | "disabled"): Promise<void> => {
+		const host = await startRuntimeHost(cwd);
+		const staticSections = new Set<string>();
+		const fullPrompts = new Set<string>();
+		for (const [mode, basePrompt] of Object.entries(modePrompts)) {
+			for (const bypass of [false, true]) {
+				const sections: Record<string, string> = {};
+				await startPrompt(host, bypass ? `!direct ${basePrompt}` : basePrompt, sections);
+				assert.deepEqual(sections, {}, "adaptive enforce delegation remains a late delta, not a static prefix rewrite");
+				const delivery = lastModeDelivery(host);
+				const payload = delivery.payload;
+				const fullPrompt = ["base system prompt", payload.section ?? "", payload.directive ?? "", ...lateAppended].join("\n\n");
+				staticSections.add(payload.section ?? "");
+				fullPrompts.add(fullPrompt);
+
+				assert.match(fullPrompt, /Enforcement active/);
+				assert.match(fullPrompt, /Enforced guidance \(not optional strategy\)/);
+				assert.match(fullPrompt, /caps, discovery budgets, disabled roles, and review\/security gates stay enforced/i);
+				assert.doesNotMatch(fullPrompt, advisoryPattern, `advisory language remained in enforce runtime render ${roleState}/${mode}/${bypass}`);
+				assert.doesNotMatch(fullPrompt, /Direct-first preference|Prefer working directly|Escape: `!direct`|`\/delegation direct`/);
+				assert.doesNotMatch(fullPrompt, stalePhrasePattern, `stale guidance phrase in ${roleState}/${mode}/${bypass}`);
+				assert.doesNotMatch(fullPrompt, /may go direct/i);
+				assert.match(fullPrompt, /\/skill:<name>/);
+				assert.match(fullPrompt, /read-only roles[^\n]*no shell test\/build\/mutation/i);
+				assert.match(fullPrompt, /late runtime enforce marker/);
+				assert.match(fullPrompt, /late runtime enforce delta marker/);
+				assert.match(fullPrompt, /Verify \(`prove-it-works`\)/);
+				assert.match(fullPrompt, /orchestrator_record_review/);
+				assert.match(fullPrompt, /security-reviewer/);
+				const budget = (delivery.payload as { discovery?: { budget?: number } }).discovery?.budget;
+				assert.match(
+					payload.directive ?? "",
+					new RegExp(`^Mode: ${mode} \\(direct discovery budget: ${budget}; adaptive enforce — caps, gates, and role rules apply\\)\\.`),
+				);
+				if (bypass) assert.match(payload.directive ?? "", /!direct active for this turn\./);
+				else assert.doesNotMatch(payload.directive ?? "", /!direct active for this turn\./);
+				if (roleState === "disabled") {
+					assert.match(payload.section ?? "", /Disabled roles: coder, explore, oracle, research, reviewer, security-reviewer/);
+					assert.match(payload.section ?? "", /Disabled gate-critical roles in enforce mode \(coder, reviewer, security-reviewer\)/);
+					assert.match(payload.section ?? "", /tests\/lint\/build directly via `bash`/);
+					if (mode === "security") assert.match(payload.directive ?? "", /role "security-reviewer" is disabled/);
+					if (mode === "review") assert.match(payload.directive ?? "", /role "reviewer" is disabled/);
+					if (mode === "debug" || mode === "implement" || mode === "quick-fix") {
+						assert.match(payload.directive ?? "", /role "coder" is disabled/);
+					}
+				} else {
+					assert.doesNotMatch(payload.section ?? "", /Disabled roles:/);
+					assert.doesNotMatch(payload.section ?? "", /Disabled gate-critical roles/);
+				}
+			}
+		}
+		assert.equal(staticSections.size, 1, `${roleState} enforce adaptive section must be byte-identical across modes and bypass`);
+		assert.equal(fullPrompts.size, 12, `${roleState} must render 6 modes x 2 bypass enforce full prompts`);
+	};
+
+	await withIsolatedRuntimeEnv(
+		async (cwd) => {
+			await withEnv({ PI_HARNESS_ADAPTIVE: "1" }, async () => {
+				const enabledCwd = path.join(cwd, "enabled");
+				const disabledCwd = path.join(cwd, "disabled");
+				await mkdir(enabledCwd, { recursive: true });
+				await mkdir(path.join(disabledCwd, ".pi"), { recursive: true });
+				await writeFile(
+					path.join(disabledCwd, ".pi", "orchestrator.json"),
+					JSON.stringify({
+						version: 1,
+						delegation: {
+							roles: {
+								explore: { enabled: false },
+								research: { enabled: false },
+								oracle: { enabled: false },
+								coder: { enabled: false },
+								reviewer: { enabled: false },
+								"security-reviewer": { enabled: false },
+							},
+						},
+					}),
+				);
+				await runMatrix(enabledCwd, "enabled");
+				await runMatrix(disabledCwd, "disabled");
+			});
+		},
+		{ delegationEnv: "enforce" },
+	);
+});
+
 test("wave2-08 runtime: candidate compacts skills in the static prompt sections opt-in only, keeps locked skills hidden, and stays byte-identical per config", async () => {
 	await withIsolatedRuntimeEnv(
 		async (cwd) => {

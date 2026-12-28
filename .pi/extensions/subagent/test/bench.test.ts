@@ -9,6 +9,11 @@ import {
 	applySubagentUsage,
 	extractSessionIdFromDir,
 	extractRecordIdsFromDir,
+	collectSubagentAccounting,
+	mergeSubagentAccounting,
+	buildCellAccounting,
+	evaluateModelVerification,
+	totalUsageSignal,
 } from "../../../../tools/bench/lib/events.mjs";
 import { loadTasks, selectTasks, renderPrompt } from "../../../../tools/bench/lib/tasks.mjs";
 import {
@@ -1541,6 +1546,567 @@ test("aggregateSubagentUsage deduplicates copied fork-mode turns across parent, 
 		assert.ok(Math.abs(metrics.parentCost - 0.15) < 1e-9);
 		assert.ok(Math.abs(metrics.subagentCost - 0.0325) < 1e-9);
 		assert.ok(Math.abs(metrics.cost - 0.1825) < 1e-9);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+
+// --- wave21-03: captured actual model/accounting metadata ---
+
+test("wave21-03: collects actual parent/worker provider/model, tokens, tools, errors from session paths", () => {
+	const root = makeTempDir("accounting-actual");
+	try {
+		const agentDir = path.join(root, "agent");
+		const sessionDir = path.join(root, "sessions", "typo");
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const parentId = "parent-acc-1";
+		const parentRecords = [
+			{ type: "session", id: parentId },
+			{ type: "model_change", id: "mc-parent", provider: "parent-provider", modelId: "parent-model" },
+			{
+				type: "message",
+				id: "p-assistant",
+				message: {
+					role: "assistant",
+					provider: "parent-provider",
+					model: "parent-model",
+					content: [{ type: "toolCall", name: "subagent", arguments: { role: "coder", task: "edit" } }],
+					usage: { input: 40, output: 10, cacheRead: 50, cacheWrite: 0, totalTokens: 100, cost: { total: 0.01 } },
+				},
+			},
+			{
+				type: "usage",
+				id: "u-worker",
+				kind: "subagent",
+				provider: "worker-provider",
+				model: "worker-model",
+				usage: { input: 10, output: 5, cacheRead: 15, cacheWrite: 0, totalTokens: 30, cost: { total: 0.003 } },
+				note: "coder (worker-1)",
+			},
+		];
+		fs.writeFileSync(
+			path.join(sessionDir, `2026-01-01T00-00-00-000Z_${parentId}.jsonl`),
+			`${parentRecords.map((record) => JSON.stringify(record)).join("\n")}\n`,
+		);
+
+		const runDir = path.join(agentDir, "subagents", parentId, "run-1");
+		const workerDir = path.join(runDir, "session");
+		fs.mkdirSync(workerDir, { recursive: true });
+		fs.writeFileSync(path.join(runDir, "brief.json"), JSON.stringify({ roleId: "coder" }));
+		const workerRecords = [
+			{ type: "session", id: "worker-1" },
+			{ type: "model_change", id: "mc-worker", provider: "worker-provider", modelId: "worker-model" },
+			{
+				type: "message",
+				id: "w-assistant",
+				message: {
+					role: "assistant",
+					provider: "worker-provider",
+					model: "worker-model",
+					content: [{ type: "toolCall", name: "bash", arguments: { command: "node --test" } }],
+					usage: { input: 10, output: 5, cacheRead: 15, cacheWrite: 0, totalTokens: 30, cost: { total: 0.003 } },
+				},
+			},
+			{ type: "message", id: "w-result-1", message: { role: "toolResult", toolName: "bash", durationMs: 2, isError: false, content: [] } },
+			{ type: "message", id: "w-result-2", message: { role: "toolResult", toolName: "read", durationMs: 1, isError: true, content: [] } },
+		];
+		fs.writeFileSync(
+			path.join(workerDir, `2026-01-01T00-00-01-000Z_worker-1.jsonl`),
+			`${workerRecords.map((record) => JSON.stringify(record)).join("\n")}\n`,
+		);
+
+		const subagentAccounting: any = collectSubagentAccounting({
+			parentSessionId: parentId,
+			agentDir,
+			parentSessionDir: sessionDir,
+		});
+		assert.equal(subagentAccounting.workers.length, 1);
+		const worker = subagentAccounting.workers[0];
+		assert.equal(worker.id, "worker-1");
+		assert.equal(worker.role, "coder");
+		assert.equal(worker.provider, "worker-provider");
+		assert.equal(worker.model, "worker-model");
+		assert.equal(worker.identity, "worker-provider/worker-model");
+		assert.equal(worker.tokens.totalTokens, 30);
+		assert.equal(worker.tokens.freshTokens, 10);
+		assert.equal(worker.tokens.cachedTokens, 15);
+		assert.equal(worker.tokens.outputTokens, 5);
+		assert.equal(worker.toolCalls, 1);
+		assert.equal(worker.errors, 1);
+		assert.equal(worker.tokensKnown, true);
+		assert.equal(worker.missingSession, false);
+
+		const summary: any = summarizeEvents(parentRecords.filter((record) => record.type === "message"));
+		assert.equal(summary.observedModels.identity, "parent-provider/parent-model");
+		const accounting: any = buildCellAccounting({
+			protocolModel: "parent-provider/parent-model",
+			summary,
+			subagentAccounting,
+			captureComplete: true,
+		});
+		assert.equal(accounting.parent.identity, "parent-provider/parent-model");
+		assert.equal(accounting.workers[0].identity, "worker-provider/worker-model");
+		assert.equal(accounting.models.verified, false, "different worker model must not verify as same-model");
+		assert.equal(accounting.models.status, "mixed");
+		assert.ok(accounting.models.mismatchFlags.includes("worker-vs-parent-mismatch"));
+		assert.equal(accounting.captureComplete, true);
+		assert.equal(accounting.tokens.known, true);
+		assert.equal(accounting.tokens.parent, 100);
+		assert.equal(accounting.tokens.workers, 30);
+		assert.equal(accounting.tokens.total, 130);
+		assert.equal(accounting.tokens.observedParentTokens, 100);
+		assert.equal(accounting.tokens.observedWorkerTokens, 30);
+		assert.equal(subagentAccounting.captureComplete, true);
+		assert.equal(accounting.errors.parent, 0);
+		assert.equal(accounting.errors.workers, 1);
+		assert.equal(accounting.toolCalls.parent, 1);
+		assert.equal(accounting.toolCalls.workers, 1);
+		assert.deepEqual(totalUsageSignal({ accounting }), { known: true, totalTokens: 130, unknownReasons: [] });
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("wave21-03: matching parent/worker models verify while missing, malformed, unknown, and legacy accounting stay excluded", () => {
+	const root = makeTempDir("accounting-cases");
+	try {
+		const agentDir = path.join(root, "agent");
+		const sessionDir = path.join(root, "sessions", "task");
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const parentId = "parent-cases";
+		fs.writeFileSync(
+			path.join(sessionDir, `2026-01-01T00-00-00-000Z_${parentId}.jsonl`),
+			`${JSON.stringify({ type: "session", id: parentId })}\n`,
+		);
+		const parentSummary: any = summarizeEvents([
+			{
+				type: "message_end",
+				message: {
+					role: "assistant",
+					provider: "same-provider",
+					model: "same-model",
+					content: [{ type: "toolCall", name: "subagent", arguments: { role: "coder", task: "edit" } }],
+					usage: { input: 30, output: 12, cacheRead: 0, cacheWrite: 0, totalTokens: 42, cost: { total: 0.01 } },
+				},
+			},
+		]);
+		const emptySub: any = { workers: [], parentSessionModels: null };
+		const missing: any = buildCellAccounting({
+			protocolModel: "same-provider/same-model",
+			summary: parentSummary,
+			subagentAccounting: emptySub,
+			captureComplete: true,
+		});
+		assert.equal(missing.models.verified, false);
+		assert.equal(missing.models.status, "missing");
+		assert.equal(missing.workers.length, 1);
+		assert.equal(missing.workers[0].missingSession, true);
+		assert.equal(missing.workers[0].provider, null);
+		assert.equal(missing.workers[0].model, null, "protocol model must never stand in for a missing worker");
+		assert.equal(missing.tokens.known, false);
+		assert.equal(missing.tokens.total, null);
+		assert.equal(missing.tokens.observedParentTokens, 42);
+		assert.equal(missing.tokens.observedWorkerTokens, null, "unknown worker tokens must be null, never zero");
+		assert.equal(missing.workers[0].tokens.observedTotalTokens, null);
+		assert.deepEqual(totalUsageSignal({ accounting: missing }), {
+			known: false,
+			totalTokens: null,
+			unknownReasons: missing.tokens.unknownReasons,
+		});
+		assert.ok(missing.tokens.unknownReasons.length > 0);
+
+		// Matching direct worker verifies, and a direct no-worker capture verifies only with a captured parent.
+		const runDir = path.join(agentDir, "subagents", parentId, "run-1");
+		const workerDir = path.join(runDir, "session");
+		fs.mkdirSync(workerDir, { recursive: true });
+		fs.writeFileSync(path.join(runDir, "brief.json"), JSON.stringify({ roleId: "coder" }));
+		fs.writeFileSync(
+			path.join(workerDir, "2026-01-01T00-00-01-000Z_worker-match.jsonl"),
+			[
+				{ type: "session", id: "worker-match" },
+				{
+					type: "message",
+					id: "w1",
+					message: {
+						role: "assistant",
+						provider: "same-provider",
+						model: "same-model",
+						content: [{ type: "toolCall", name: "read", arguments: { path: "x" } }],
+						usage: { input: 20, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 25, cost: { total: 0.004 } },
+					},
+				},
+			]
+				.map((record) => JSON.stringify(record))
+				.join("\n") + "\n",
+		);
+		const matchedSub: any = collectSubagentAccounting({
+			parentSessionId: parentId,
+			agentDir,
+			parentSessionDir: sessionDir,
+		});
+		const matched: any = buildCellAccounting({
+			protocolModel: "same-provider/same-model",
+			summary: parentSummary,
+			subagentAccounting: matchedSub,
+			captureComplete: true,
+		});
+		assert.equal(matched.models.verified, true);
+		assert.equal(matched.models.status, "verified-match");
+		assert.deepEqual(matched.models.identities, ["same-provider/same-model"]);
+		assert.equal(matched.tokens.total, 67);
+		assert.equal(matched.tokens.known, true);
+
+		const directSummary: any = summarizeEvents([
+			{
+				type: "message_end",
+				message: {
+					role: "assistant",
+					provider: "same-provider",
+					model: "same-model",
+					content: [{ type: "text", text: "done" }],
+					usage: { totalTokens: 10, input: 5, output: 5, cacheRead: 0, cacheWrite: 0, cost: { total: 0.001 } },
+				},
+			},
+		]);
+		const direct: any = buildCellAccounting({
+			protocolModel: "same-provider/same-model",
+			summary: directSummary,
+			subagentAccounting: emptySub,
+			captureComplete: true,
+		});
+		assert.equal(direct.models.verified, true);
+		assert.equal(direct.workers.length, 0);
+		assert.equal(direct.tokens.known, true);
+		assert.equal(direct.tokens.observedWorkerTokens, 0, "a proven zero-worker direct run has observed worker tokens 0");
+		assert.deepEqual(totalUsageSignal({ accounting: direct }), { known: true, totalTokens: 10, unknownReasons: [] });
+
+		// Malformed / truncated worker transcript is unknown accounting, not a zero or verified result.
+		const malformedDir = path.join(agentDir, "subagents", parentId, "run-2", "session");
+		fs.mkdirSync(malformedDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(malformedDir, "2026-01-01T00-00-02-000Z_worker-bad.jsonl"),
+			JSON.stringify({ type: "session", id: "worker-bad" }) +
+				"\n" +
+				JSON.stringify({
+					type: "message",
+					id: "bad-assistant",
+					message: {
+						role: "assistant",
+						provider: "same-provider",
+						model: "same-model",
+						content: [{ type: "toolCall", name: "bash", arguments: { command: "echo hi" } }],
+						usage: { totalTokens: 9, input: 4, output: 5, cacheRead: 0, cacheWrite: 0, cost: { total: 0.001 } },
+					},
+				}) +
+				'\n{"type":"message","id":"cut-off"',
+		);
+		const badSub: any = collectSubagentAccounting({
+			parentSessionId: parentId,
+			agentDir,
+			parentSessionDir: sessionDir,
+		});
+		const badWorker = badSub.workers.find((entry: any) => entry.id === "worker-bad");
+		assert.ok(badWorker.malformed || badWorker.truncated);
+		assert.equal(badWorker.tokensKnown, false);
+		assert.equal(badWorker.tokens.observedTotalTokens, 9, "partial observed worker tokens stay a number");
+		assert.equal(badWorker.toolCalls, null);
+		assert.equal(badWorker.errors, null);
+		assert.equal(badSub.captureComplete, false);
+		const bad: any = buildCellAccounting({
+			protocolModel: "same-provider/same-model",
+			summary: parentSummary,
+			subagentAccounting: { workers: [badWorker] },
+			captureComplete: true,
+		});
+		assert.equal(bad.models.verified, false);
+		assert.equal(bad.models.status, "unknown");
+		assert.ok(bad.models.mismatchFlags.includes("worker-malformed"));
+		assert.equal(bad.captureComplete, false);
+		assert.equal(bad.tokens.known, false);
+		assert.equal(bad.tokens.total, null);
+		assert.equal(bad.tokens.observedWorkerTokens, 9);
+		assert.deepEqual(totalUsageSignal({ accounting: bad }), {
+			known: false,
+			totalTokens: null,
+			unknownReasons: bad.tokens.unknownReasons,
+		});
+
+		// Unknown parent model (no captured model on either side) cannot verify.
+		const noModelSummary: any = summarizeEvents([
+			{
+				type: "message_end",
+				message: { role: "assistant", content: [{ type: "text", text: "ok" }], usage: { totalTokens: 3 } },
+			},
+		]);
+		const unknown: any = buildCellAccounting({
+			protocolModel: "same-provider/same-model",
+			summary: noModelSummary,
+			subagentAccounting: { workers: [] },
+			captureComplete: true,
+		});
+		assert.equal(unknown.models.verified, false);
+		assert.equal(unknown.models.status, "unknown");
+		assert.equal(unknown.parent.identity, null);
+		assert.ok(unknown.models.mismatchFlags.includes("parent-model-missing"));
+
+		// Legacy v1 cells without accounting metadata are readable and explicitly excluded.
+		const legacy: any = evaluateModelVerification(undefined, "same-provider/same-model");
+		assert.equal(legacy.verified, false);
+		assert.equal(legacy.status, "legacy-missing");
+		assert.ok(legacy.reasons.includes("legacy-missing-accounting"));
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("wave21-03: fails closed on unavailable, unreadable, and partial worker traces; distinguishes proven zero-worker direct runs", () => {
+	const root = makeTempDir("accounting-capture-proof");
+	try {
+		const writeParent = (name: string, parentId: string, records: any[]) => {
+			const sessionDir = path.join(root, name, "sessions");
+			fs.mkdirSync(sessionDir, { recursive: true });
+			fs.writeFileSync(
+				path.join(sessionDir, `2026-01-01T00-00-00-000Z_${parentId}.jsonl`),
+				`${records.map((record) => JSON.stringify(record)).join("\n")}\n`,
+			);
+			return sessionDir;
+		};
+		const parentRecords = (parentId: string, extraRecords: any[] = []) => [
+			{ type: "session", id: parentId },
+			{ type: "model_change", id: "mc-parent", provider: "same-provider", modelId: "same-model" },
+			{
+				type: "message",
+				id: "p-assistant",
+				message: {
+					role: "assistant",
+					provider: "same-provider",
+					model: "same-model",
+					content: [{ type: "text", text: "done" }],
+					usage: { input: 6, output: 4, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { total: 0.001 } },
+				},
+			},
+			...extraRecords,
+		];
+		const directSummary: any = summarizeEvents([
+			{
+				type: "message_end",
+				message: {
+					role: "assistant",
+					provider: "same-provider",
+					model: "same-model",
+					content: [{ type: "text", text: "done" }],
+					usage: { input: 6, output: 4, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { total: 0.001 } },
+				},
+			},
+		]);
+
+		// Proven zero-worker direct run: complete parent trace and readable agent dir with no child runs.
+		const zeroSessionDir = writeParent("zero", "parent-zero", parentRecords("parent-zero"));
+		const zeroAgentDir = path.join(root, "zero", "agent");
+		fs.mkdirSync(zeroAgentDir, { recursive: true });
+		const zeroSub: any = collectSubagentAccounting({
+			parentSessionId: "parent-zero",
+			agentDir: zeroAgentDir,
+			parentSessionDir: zeroSessionDir,
+		});
+		assert.equal(zeroSub.captureComplete, true);
+		assert.deepEqual(zeroSub.captureIssues, []);
+		assert.equal(zeroSub.parentTraceAvailable, true);
+		assert.equal(zeroSub.workers.length, 0);
+		const zeroAccounting: any = buildCellAccounting({
+			protocolModel: "same-provider/same-model",
+			summary: directSummary,
+			subagentAccounting: zeroSub,
+			captureComplete: true,
+		});
+		assert.equal(zeroAccounting.captureComplete, true);
+		assert.equal(zeroAccounting.models.verified, true);
+		assert.equal(zeroAccounting.tokens.known, true);
+		assert.equal(zeroAccounting.tokens.total, 10);
+		assert.equal(zeroAccounting.tokens.observedParentTokens, 10);
+		assert.equal(zeroAccounting.tokens.observedWorkerTokens, 0);
+		assert.deepEqual(totalUsageSignal({ accounting: zeroAccounting }), { known: true, totalTokens: 10, unknownReasons: [] });
+
+		// Unavailable parent trace (missing directory) must not be mistaken for a proven zero-worker run.
+		const unavailableSessionDir = path.join(root, "does-not-exist");
+		const unavailableSub: any = collectSubagentAccounting({
+			parentSessionId: "parent-unavailable",
+			agentDir: zeroAgentDir,
+			parentSessionDir: unavailableSessionDir,
+		});
+		assert.equal(unavailableSub.captureComplete, false);
+		assert.ok(unavailableSub.captureIssues.includes("parent-session-unavailable"));
+		const unavailable: any = buildCellAccounting({
+			protocolModel: "same-provider/same-model",
+			summary: directSummary,
+			subagentAccounting: unavailableSub,
+			captureComplete: true,
+		});
+		assert.equal(unavailable.captureComplete, false);
+		assert.equal(unavailable.models.verified, false);
+		assert.equal(unavailable.models.status, "unknown");
+		assert.ok(unavailable.models.mismatchFlags.includes("capture-incomplete"));
+		assert.ok(unavailable.models.mismatchFlags.includes("usage-unknown"));
+		assert.equal(unavailable.tokens.known, false);
+		assert.equal(unavailable.tokens.total, null);
+		assert.equal(unavailable.tokens.observedParentTokens, 10);
+		assert.equal(unavailable.tokens.observedWorkerTokens, null, "unavailable worker capture must not store zero");
+		assert.deepEqual(totalUsageSignal({ accounting: unavailable }), {
+			known: false,
+			totalTokens: null,
+			unknownReasons: unavailable.tokens.unknownReasons,
+		});
+
+		// Unresolved/absent parent session id or agent dir also fails closed.
+		const missingIdSub: any = collectSubagentAccounting({
+			parentSessionId: null,
+			agentDir: zeroAgentDir,
+			parentSessionDir: zeroSessionDir,
+		});
+		assert.equal(missingIdSub.captureComplete, false);
+		assert.ok(missingIdSub.captureIssues.includes("parent-session-id-missing"));
+		const missingAgentSub: any = collectSubagentAccounting({
+			parentSessionId: "parent-zero",
+			agentDir: path.join(root, "missing-agent"),
+			parentSessionDir: zeroSessionDir,
+		});
+		assert.equal(missingAgentSub.captureComplete, false);
+		assert.ok(missingAgentSub.captureIssues.includes("agent-dir-unavailable"));
+		const mergedIncomplete: any = mergeSubagentAccounting([zeroSub, missingAgentSub]);
+		assert.equal(mergedIncomplete.captureComplete, false);
+		assert.ok(mergedIncomplete.captureIssues.includes("agent-dir-unavailable"));
+
+		// Parent session directory read error (path is a file) fails closed.
+		const badParentPath = path.join(root, "parent-is-file");
+		fs.writeFileSync(badParentPath, "not a directory\n");
+		const badParentSub: any = collectSubagentAccounting({
+			parentSessionId: "parent-zero",
+			agentDir: zeroAgentDir,
+			parentSessionDir: badParentPath,
+		});
+		assert.equal(badParentSub.captureComplete, false);
+		assert.ok(badParentSub.captureIssues.includes("parent-session-unreadable"));
+		const badParent: any = buildCellAccounting({
+			protocolModel: "same-provider/same-model",
+			summary: directSummary,
+			subagentAccounting: badParentSub,
+			captureComplete: true,
+		});
+		assert.equal(badParent.tokens.known, false);
+		assert.equal(badParent.tokens.total, null);
+		assert.equal(badParent.tokens.observedWorkerTokens, null);
+
+		// Run directory partial/missing session and session-dir read errors become explicit missing placeholders.
+		const partialAgentDir = path.join(root, "partial", "agent");
+		fs.mkdirSync(path.join(partialAgentDir, "subagents", "parent-zero", "run-no-session"), { recursive: true });
+		fs.writeFileSync(
+			path.join(partialAgentDir, "subagents", "parent-zero", "run-no-session", "brief.json"),
+			JSON.stringify({ roleId: "coder" }),
+		);
+		const badRunDir = path.join(partialAgentDir, "subagents", "parent-zero", "run-session-file");
+		fs.mkdirSync(badRunDir, { recursive: true });
+		fs.writeFileSync(path.join(badRunDir, "session"), "not a directory\n");
+		const partialSub: any = collectSubagentAccounting({
+			parentSessionId: "parent-zero",
+			agentDir: partialAgentDir,
+			parentSessionDir: zeroSessionDir,
+		});
+		assert.equal(partialSub.captureComplete, false);
+		assert.ok(partialSub.captureIssues.includes("worker-session-unavailable"));
+		assert.ok(partialSub.captureIssues.includes("worker-session-unreadable"));
+		assert.equal(partialSub.workers.length, 2);
+		for (const worker of partialSub.workers) {
+			assert.equal(worker.missingSession, true);
+			assert.equal(worker.source, "missing");
+			assert.equal(worker.tokens.known, false);
+			assert.equal(worker.tokens.observedTotalTokens, null);
+			assert.equal(worker.provider, null);
+			assert.equal(worker.model, null);
+		}
+		const partial: any = buildCellAccounting({
+			protocolModel: "same-provider/same-model",
+			summary: { ...directSummary, orchestration: { ...directSummary.orchestration, subagentSpawns: 2 } },
+			subagentAccounting: partialSub,
+			captureComplete: true,
+		});
+		assert.equal(partial.captureComplete, false);
+		assert.equal(partial.models.verified, false);
+		assert.equal(partial.models.status, "missing");
+		assert.equal(partial.tokens.known, false);
+		assert.equal(partial.tokens.total, null);
+		assert.equal(partial.tokens.observedWorkerTokens, null);
+		assert.deepEqual(totalUsageSignal({ accounting: partial }), {
+			known: false,
+			totalTokens: null,
+			unknownReasons: partial.tokens.unknownReasons,
+		});
+
+		// Child JSONL read errors produce a missing placeholder and unknown usage, not a zero-token worker.
+		const unreadableAgentDir = path.join(root, "unreadable", "agent");
+		const unreadableSessionDir = path.join(unreadableAgentDir, "subagents", "parent-zero", "run-1", "session");
+		fs.mkdirSync(unreadableSessionDir, { recursive: true });
+		const unreadableFile = path.join(unreadableSessionDir, "2026-01-01T00-00-01-000Z_worker-unreadable.jsonl");
+		fs.writeFileSync(unreadableFile, JSON.stringify({ type: "session", id: "worker-unreadable" }) + "\n");
+		fs.chmodSync(unreadableFile, 0o000);
+		try {
+			const unreadableSub: any = collectSubagentAccounting({
+				parentSessionId: "parent-zero",
+				agentDir: unreadableAgentDir,
+				parentSessionDir: zeroSessionDir,
+			});
+			assert.equal(unreadableSub.captureComplete, false);
+			assert.ok(unreadableSub.captureIssues.includes("worker-session-unreadable"));
+			assert.equal(unreadableSub.workers.length, 1);
+			assert.equal(unreadableSub.workers[0].id, "worker-unreadable");
+			assert.equal(unreadableSub.workers[0].missingSession, true);
+			assert.equal(unreadableSub.workers[0].tokens.known, false);
+			assert.equal(unreadableSub.workers[0].tokens.observedTotalTokens, null);
+			const unreadable: any = buildCellAccounting({
+				protocolModel: "same-provider/same-model",
+				summary: { ...directSummary, orchestration: { ...directSummary.orchestration, subagentSpawns: 1 } },
+				subagentAccounting: unreadableSub,
+				captureComplete: true,
+			});
+			assert.equal(unreadable.captureComplete, false);
+			assert.equal(unreadable.models.verified, false);
+			assert.equal(unreadable.tokens.known, false);
+			assert.equal(unreadable.tokens.total, null);
+			assert.equal(unreadable.tokens.observedWorkerTokens, null);
+		} finally {
+			fs.chmodSync(unreadableFile, 0o644);
+		}
+
+		// Unknown parent total usage keeps observed parent tokens nullable rather than zero.
+		const missingParentUsageSummary: any = summarizeEvents([
+			{
+				type: "message_end",
+				message: {
+					role: "assistant",
+					provider: "same-provider",
+					model: "same-model",
+					content: [{ type: "text", text: "done" }],
+					usage: { input: 6, output: 4 },
+				},
+			},
+		]);
+		assert.equal(missingParentUsageSummary.usageAccounting.known, false);
+		assert.equal(missingParentUsageSummary.usageAccounting.observedTokens, null);
+		const missingParentUsage: any = buildCellAccounting({
+			protocolModel: "same-provider/same-model",
+			summary: missingParentUsageSummary,
+			subagentAccounting: zeroSub,
+			captureComplete: true,
+		});
+		assert.equal(missingParentUsage.tokens.known, false);
+		assert.equal(missingParentUsage.tokens.parent, null);
+		assert.equal(missingParentUsage.tokens.observedParentTokens, null);
+		assert.equal(missingParentUsage.tokens.observedWorkerTokens, 0);
+		assert.deepEqual(totalUsageSignal({ accounting: missingParentUsage }), {
+			known: false,
+			totalTokens: null,
+			unknownReasons: ["parent-usage-unknown"],
+		});
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 	}

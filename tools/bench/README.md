@@ -206,6 +206,153 @@ breakdown, wall time, cost, worker launches, tool calls, and explicit
 `humanInterventions`/`rework` fields (0 for unattended automated cells unless
 supplied by a result producer).
 
+### Actual model and parent/worker accounting metadata (wave21-03/wave21-04)
+
+New cells add an optional, additive top-level `accounting` block (`version: 1`).
+It is derived only from captured traces, never from `protocol.model` standing in
+for a worker:
+
+- `parent`: captured actual `provider`/`model`/`identity`, token breakdown
+  (`totalTokens`, `freshTokens`, `cachedTokens`, `outputTokens`,
+  `cacheWriteTokens`, `cost`, `known`) plus observed total when unknown,
+  `toolCalls`, and `errors` (`null` when unavailable/incomplete).
+- `workers[]`: one entry per captured child session path or parent-session
+  `type: "usage", kind: "subagent"` fallback, with `id`, `role`, `provider`,
+  `model`, `identity`, token breakdown, `toolCalls`, `errors`, `malformed`,
+  `truncated`, `missingSession`, and `source` (`child-session`, `parent-usage`,
+  or `missing`). Missing worker sessions become explicit missing placeholders;
+  they never inherit the protocol model.
+- `tokens`: `{ known, parent, workers, total, parentKnown, workersKnown,
+  observedParentTokens, observedWorkerTokens, unknownReasons }`. Unknown is
+  never `0`: `total` is `null` when any required participant usage is unknown.
+  `totalUsageSignal(cellOrAccounting)` in `tools/bench/lib/events.mjs` is the
+  reusable `{ known, totalTokens, unknownReasons }` signal for budget/reservation
+  accounting (wave21-06); it reports `known: false` for legacy cells without
+  accounting rather than guessing from aggregate metrics.
+- `toolCalls` and `errors`: parent, workers, total, and `known` counts (unknown
+  when a participant is missing/malformed), plus subagent spawn errors where
+  available.
+- `models`: `{ status, verified, sameModelVerified, parentIdentity,
+  workerIdentities, identities, protocolModel, protocolMatch, expectedWorkers,
+  capturedWorkers, missingWorkers, unknownWorkers, mismatchFlags, reasons }`.
+  `mismatchFlags` includes `worker-vs-parent-mismatch`,
+  `protocol-vs-parent-mismatch`, `protocol-vs-worker-mismatch`,
+  `worker-session-missing`, `worker-model-missing`, `worker-model-mixed`,
+  `worker-malformed`, `capture-incomplete`, `usage-unknown`, and
+  `worker-count-mismatch` as applicable.
+
+Every string stored in a cell record is sanitized before writing, not only the
+`accounting` block: known `--env` secret values are replaced and secret-like
+tokens (`sk-…`, `ghp_…`, bearer tokens, `key=value` patterns) are redacted from
+`answer`, `prompt`, `stderrTail`, check/oracle/quality output, and metadata.
+Historical cells and v1 results without `accounting` still load and summarize;
+they are marked `legacy-missing`.
+
+`summarize.mjs --state` shows the model verification status and parent/worker
+token split per cell. `summarize.mjs --compare` reports acceptance first, then
+captured model verification, then protocol mismatches and efficiency. Efficiency
+deltas and aggregates include only accepted cells whose captured parent/worker
+identities are verified matching and identical across the compared cells;
+mixed, missing, unknown, legacy-missing, or cross-cell identity-mismatched cells
+are marked and excluded from same-model claims (a verified worker/parent
+identity mismatch across compared cells also fails the paired comparison as a
+`capturedModel` protocol mismatch). Acceptance, failed/timeout/blocked cells,
+and missing-cell reporting are always retained. Offline, token-free fixtures for
+verified match, mixed worker, missing worker, legacy v1, and cross-cell mismatch
+live under `tools/bench/fixtures/accounting/results/`.
+
+### Recorded authorization preflight and truthful budget stops (wave21-05/wave21-06)
+
+A real model run (anything that would spawn a cell, including `--force`) now
+requires an explicit structured live-spend authorization in the existing
+[wave1-09 ticket](../../docs/specs/tickets/2026-12-28-wave-1-foundations-09-record-authorized-vanilla-bench.md)
+Evidence. Prose and older unstructured evidence are **not** treated as
+approval: `--list`, `--dry-run`, `--validate-oracles`, and `--recheck` remain
+token-free and authorization-free, while absent/malformed/incomplete/expired/
+wrong-scope/exhausted records fail closed before any runner is spawned.
+`--recheck` is strictly offline for every cell: it requires an existing stored
+result file, rejects `--force`, and fails closed before any spawn when a result
+is missing. There is no CLI flag or environment variable to claim a
+stub/offline bypass.
+
+The ticket Evidence must contain exactly one fenced block whose info string
+includes `bench-authorization`, for example:
+
+````markdown
+```json bench-authorization
+{
+  "version": 1,
+  "id": "wave1-09-pilot-2026-12-28",
+  "status": "active",
+  "scope": {
+    "runner": "pi",
+    "tasksDir": "tools/bench/tasks",
+    "resultsRoot": "tools/bench/results"
+  },
+  "recordedAt": "2026-12-28T19:44:57.000Z",
+  "expiresAt": "2026-12-29T19:44:57.000Z",
+  "arms": ["vanilla", "current-warn", "candidate"],
+  "models": ["openai-codex/gpt-6.3-astra"],
+  "tasks": ["typo", "single-file-bug", "cross-file-change"],
+  "maxCells": 9,
+  "conditions": {
+    "acceptanceFirst": true,
+    "allArmsPerTaskBeforeNext": true,
+    "noDefaultPromotion": true,
+    "noRetries": true,
+    "noSubstitutions": true,
+    "oneRunPerCell": true,
+    "stopOnUnknownUsage": true,
+    "stopOnWrongModel": true
+  },
+  "budget": {
+    "unit": "tokens",
+    "softTargetTokens": 150000,
+    "perCellReservationTokens": 1000
+  }
+}
+```
+````
+
+The example shows the schema only; no new live authorization is recorded by
+this repository change, and the existing wave1-09 Evidence remains
+unstructured/historical so paid runs fail closed. All fields are required
+exactly: `scope.runner`, `tasksDir`, and `resultsRoot` must match the
+invocation (canonical paths), arms/models/tasks must contain each selected cell
+exactly, all eight `conditions` must be exactly `true`, and `expiresAt` must be
+in the future. `maxCells` caps total cells for the authorization;
+`oneRunPerCell`, `noRetries`, and `noSubstitutions` are enforced by rejecting
+replayed logical cells and exact model/task/arm/scope mismatches.
+
+Cumulative accounting lives in the shared main checkout's
+`tools/bench/results/.authorization/<authorization-id>.json` (resolved through
+the Git common dir so every linked worktree shares the same ledger and
+exclusive lock beside it, independent of `--out`, `--state`, and `--force`).
+Each paid cell writes a pending reservation before starting and commits its
+captured `accounting.tokens` via `totalUsageSignal()` after the result is
+written. A known cumulative total plus the next reservation that cannot fit
+under `softTargetTokens`, unknown committed/legacy usage (`unknown` is never
+zero), an unresolved pending reservation, a missing result/ledger mismatch, a
+held lock, or a replay/overwrite attempt refuses the whole start and records
+the reason and unrun cells in stderr, the ledger `lastStop`, and
+`<out>/<state>/budget-stop.json`. Scanning covers both `--out` and the main
+checkout's results tree; every in-scope unattributed historical cell is
+included regardless of `recordedAt` (a freshly typed timestamp is not a reset
+boundary) and treated as unknown when legacy accounting is absent, so the
+exhausted 150,000 pilot cannot be reset from a fresh checkout or worktree.
+Missing ledger/result evidence that cannot be seen fails closed instead of
+being treated as zero usage.
+
+Soft targets remain soft stops, not invented hard caps: a cell already in
+flight when the target is crossed finishes and records its own result with
+`budget.overrun = { flag: true, value: <tokens over>, reason:
+"in-flight-soft-target-overrun", ... }` (or `flag: null, value: null` when
+usage is unknown). No additional cell starts after a stop. Each new result also
+records `budget` metadata (`authorizationId`, reservation, usage known/unknown,
+cumulative before/after, and overrun). Tests use temporary checkout clones with
+offline fixture authorization records and stub runners; they make no live
+provider calls or credentials.
+
 For mutating tasks, a task may set `"isolatedWorktree": true` (with optional `"baseRef"`, defaulting to `HEAD`) to run in a temporary detached Git worktree, symlink `.venv` if present, capture `<task>.diff`, and clean up unconditionally. Tasks with `isolatedWorktree: true` may also declare `oracleCheck` (`targetRef`, `overlayPaths`, `command`, optional `expectExit`, `expectContains`, `qualityCommand`) for two-stage grading; `run.mjs --validate-oracles` verifies without LLM calls that every oracle fails on `baseRef` and passes on `targetRef`.
 
 ### Isolation

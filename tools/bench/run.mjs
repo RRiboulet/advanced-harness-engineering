@@ -45,7 +45,24 @@ import {
   applySubagentUsage,
   extractSessionIdFromDir,
   extractRecordIdsFromDir,
+  collectSubagentAccounting,
+  mergeSubagentAccounting,
+  buildCellAccounting,
+  totalUsageSignal,
 } from "./lib/events.mjs";
+import {
+  WAVE1_09_RELATIVE_PATH,
+  parseAuthorizationRecord,
+  validateAuthorizationPlan,
+  authorizationLedgerPaths,
+  acquireAuthorizationLock,
+  readAuthorizationLedger,
+  writeAuthorizationLedger,
+  authorizationCellKey,
+  canonicalPath,
+  resolveAuthorizationSharedState,
+  scanAuthorizationResultCells,
+} from "./lib/authorization.mjs";
 import { VALID_RUNNERS, getRunner } from "./lib/runners.mjs";
 import { loadTasks, selectTasks, renderPrompt, resolveTaskRepos, REPO_ROOT } from "./lib/tasks.mjs";
 import {
@@ -255,6 +272,43 @@ function redactSecretValues(text, envOverrides) {
     out = out.split(secret).join("[REDACTED]");
   }
   return out;
+}
+
+const SECRET_LIKE_PATTERNS = [
+  /\bsk-[A-Za-z0-9_-]{8,}\b/g,
+  /\bgh[pousr]_[A-Za-z0-9]{8,}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g,
+  /\b(Bearer\s+)[A-Za-z0-9._~+\/-]{8,}=*/gi,
+  /\b((?:api[_-]?key|access[_-]?token|secret|password|credential|authorization)\s*[=:]\s*)([^\s"',;]+)/gi,
+];
+
+function redactSecretLike(text) {
+  let out = text;
+  for (const pattern of SECRET_LIKE_PATTERNS) {
+    out = out.replace(pattern, (...args) => {
+      const groups = args.slice(1, -2);
+      const prefix = typeof groups[0] === "string" && groups.length > 0 ? groups[0] : "";
+      return `${prefix}[REDACTED]`;
+    });
+  }
+  return out;
+}
+
+function sanitizeRecordStrings(value, redact) {
+  const redactText = (text) => redact(redactSecretLike(text));
+  const visit = (entry) => {
+    if (typeof entry === "string") return redactText(entry);
+    if (Array.isArray(entry)) return entry.map(visit);
+    if (entry && typeof entry === "object") {
+      const out = {};
+      for (const [key, nested] of Object.entries(entry)) {
+        out[redactText(key)] = visit(nested);
+      }
+      return out;
+    }
+    return entry;
+  };
+  return visit(value);
 }
 
 function parseArgs(argv) {
@@ -629,6 +683,20 @@ function aggregateSubagentUsageAcrossDirs(parentSessionId, agentDirs, parentSess
   return total;
 }
 
+function collectAccountingAcrossDirs(parentSessionId, agentDirs, parentSessionDir) {
+  const parentEntryIds = parentSessionDir ? extractRecordIdsFromDir(parentSessionDir) : undefined;
+  const dirs = Array.isArray(agentDirs) && agentDirs.length > 0 ? agentDirs : [null];
+  const parts = dirs.map((agentDir, index) =>
+    collectSubagentAccounting({
+      parentSessionId,
+      agentDir,
+      parentEntryIds,
+      parentSessionDir: index === 0 ? parentSessionDir : undefined,
+    }),
+  );
+  return parts.length === 1 ? parts[0] : mergeSubagentAccounting(parts);
+}
+
 function runProcess(command, argv, { cwd, timeoutMs, env }) {
   return new Promise((resolve) => {
     const started = process.hrtime.bigint();
@@ -779,11 +847,22 @@ async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, ru
   };
 }
 
-async function runCell({ task, model, state, arm = "harness", runnerArm = "harness", guidance = "warn", candidate = false, runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv }) {
+async function runCell({ task, model, state, arm = "harness", runnerArm = "harness", guidance = "warn", candidate = false, runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv, budgetContext = null }) {
   const runnerObj = getRunner(runner);
-  const redact = (text) => redactSecretValues(text, envOverrides);
+  const redact = (text) => redactSecretValues(redactSecretLike(text), envOverrides);
   const stateDir = safeModelStateDir(outRoot, state, model);
   const outFile = path.join(stateDir, `${task.id}.json`);
+  if (recheck) {
+    // --recheck is strictly offline: it never reaches the model runner. Reject
+    // ambiguous/missing inputs here as well as in main so there is no fallthrough
+    // path that can spawn a paid binary.
+    if (force) {
+      throw new Error(`${task.id}: --recheck is offline-only and cannot be combined with --force`);
+    }
+    if (!fs.existsSync(outFile)) {
+      throw new Error(`${task.id}: --recheck requires an existing result file (missing: ${outFile}); offline recheck cannot run a model cell`);
+    }
+  }
   if (fs.existsSync(outFile) && !force) {
     if (!recheck) return { skipped: true, outFile };
     if (task.isolatedWorktree) {
@@ -817,10 +896,11 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
         applySubagentUsage(existing.metrics, subagentUsage);
       }
     }
+    const storedExisting = sanitizeRecordStrings(existing, redact);
     const tmp = `${outFile}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, `${JSON.stringify(existing, null, 2)}\n`);
+    fs.writeFileSync(tmp, `${JSON.stringify(storedExisting, null, 2)}\n`);
     fs.renameSync(tmp, outFile);
-    return { rechecked: true, outFile, record: existing };
+    return { rechecked: true, outFile, record: storedExisting };
   }
 
   const repo = repoState(task.repo);
@@ -975,20 +1055,71 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       skillLoads,
       orchestration: summary.orchestration,
     };
+    let subagentAccounting = {};
     if (runner === "pi") {
       const parentSessionId = extractSessionIdFromDir(sessionDir);
+      const agentDirs = candidateAgentDirs(agentDir, envOverrides);
       const subagentUsage = aggregateSubagentUsageAcrossDirs(
         parentSessionId,
-        candidateAgentDirs(agentDir, envOverrides),
+        agentDirs,
         sessionDir,
       );
       applySubagentUsage(metrics, subagentUsage);
+      subagentAccounting = collectAccountingAcrossDirs(parentSessionId, agentDirs, sessionDir);
     } else {
       metrics.parentTokens = summary.tokens;
       metrics.subagentTokens = 0;
       metrics.parentCost = summary.cost;
       metrics.subagentCost = 0;
       metrics.subagentSessionCount = 0;
+      subagentAccounting = { workers: [], parentSessionModels: null };
+    }
+    const accounting = sanitizeRecordStrings(
+      buildCellAccounting({
+        protocolModel: model,
+        summary,
+        subagentAccounting,
+        captureComplete: !parseError && !parseTruncated,
+      }),
+      redact,
+    );
+    let budget = null;
+    if (budgetContext) {
+      const usageSignal = totalUsageSignal(accounting);
+      const softTargetTokens = budgetContext.softTargetTokens;
+      const cumulativeBefore = Number.isFinite(budgetContext.cumulativeBeforeTokens)
+        ? budgetContext.cumulativeBeforeTokens
+        : null;
+      const knownTokens = usageSignal.known ? usageSignal.totalTokens : null;
+      const cumulativeAfter = usageSignal.known && cumulativeBefore !== null ? cumulativeBefore + knownTokens : null;
+      const overrun =
+        cumulativeAfter !== null
+          ? {
+              flag: cumulativeAfter > softTargetTokens,
+              value: cumulativeAfter > softTargetTokens ? cumulativeAfter - softTargetTokens : 0,
+              cumulativeTokens: cumulativeAfter,
+              softTargetTokens,
+              reason: cumulativeAfter > softTargetTokens ? "in-flight-soft-target-overrun" : null,
+            }
+          : {
+              flag: null,
+              value: null,
+              cumulativeTokens: null,
+              softTargetTokens,
+              reason: "usage-unknown",
+              unknownReasons: usageSignal.unknownReasons,
+            };
+      budget = {
+        authorizationId: budgetContext.authorizationId,
+        reservationTokens: budgetContext.reservationTokens,
+        softTargetTokens,
+        usageKnown: usageSignal.known,
+        tokens: knownTokens,
+        unknownReasons: usageSignal.unknownReasons ?? [],
+        cumulativeBeforeTokens: cumulativeBefore,
+        cumulativeAfterTokens: cumulativeAfter,
+        overrun,
+      };
     }
     const record = {
       schemaVersion: 1,
@@ -1033,6 +1164,8 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       envOverrides: maskEnvOverrides(envOverrides),
       prompt,
       metrics,
+      accounting,
+      ...(budget ? { budget } : {}),
       answer: redact(summary.finalAnswer),
       check,
       oracleCheck,
@@ -1044,11 +1177,14 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       stderrTail: redact(run.stderr).slice(-2000),
     };
 
+    // Every string stored in the cell record gets both exact --env secret
+    // replacement and secret-like pattern redaction, not only `accounting`.
+    const storedRecord = sanitizeRecordStrings(record, redact);
     fs.mkdirSync(stateDir, { recursive: true });
     const tmpFile = `${outFile}.tmp-${process.pid}`;
-    fs.writeFileSync(tmpFile, `${JSON.stringify(record, null, 2)}\n`);
+    fs.writeFileSync(tmpFile, `${JSON.stringify(storedRecord, null, 2)}\n`);
     fs.renameSync(tmpFile, outFile);
-    return { skipped: false, outFile, record };
+    return { skipped: false, outFile, record: storedRecord };
   } finally {
     worktree?.cleanup();
   }
@@ -1177,6 +1313,405 @@ async function validateOracles(tasks, { timeoutOverride }) {
   }
 }
 
+function formatUnrunCells(cells, state, arm) {
+  return cells
+    .map(({ task, model }) => `${state}/${model}/${task.id}(arm=${arm})`)
+    .join(", ");
+}
+
+function authorizationFailure(reason, details, unrunCells, state, arm) {
+  const detailBits = [];
+  if (details && typeof details === "object") {
+    if (details.field) detailBits.push(`field=${details.field}`);
+    if (details.authorized !== undefined) detailBits.push(`authorized=${JSON.stringify(details.authorized)}`);
+    if (details.requested !== undefined) detailBits.push(`requested=${JSON.stringify(details.requested)}`);
+    if (details.missing !== undefined && Array.isArray(details.missing) && details.missing.length > 0) {
+      detailBits.push(`missing=${details.missing.join(",")}`);
+    }
+    if (details.unknown !== undefined && Array.isArray(details.unknown) && details.unknown.length > 0) {
+      detailBits.push(`unknown=${details.unknown.join(",")}`);
+    }
+    if (details.expiresAt) detailBits.push(`expiresAt=${details.expiresAt}`);
+  }
+  const err = new Error(
+    `authorization preflight rejected: ${reason}${detailBits.length > 0 ? ` (${detailBits.join("; ")})` : ""}; unrun cells: ${formatUnrunCells(unrunCells, state, arm)}`,
+  );
+  err.reason = reason;
+  err.details = details;
+  err.unrunCells = unrunCells;
+  return err;
+}
+
+function resolveCommittedResult(entry, resultRoots) {
+  if (!entry || typeof entry !== "object" || typeof entry.resultPath !== "string") {
+    return { invalid: true };
+  }
+  let validRoot = false;
+  for (const root of resultRoots) {
+    const absRoot = path.resolve(root);
+    const absResult = path.resolve(absRoot, entry.resultPath);
+    const rel = path.relative(absRoot, absResult);
+    if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    validRoot = true;
+    if (fs.existsSync(absResult)) return { absPath: canonicalPath(absResult) };
+  }
+  return validRoot ? { missing: true } : { invalid: true };
+}
+
+function openAuthorizationSession({ args, runtime, paidCells }) {
+  const unrunCells = paidCells;
+  const now = Date.now();
+  const recordPath = path.join(REPO_ROOT, WAVE1_09_RELATIVE_PATH);
+  if (!fs.existsSync(recordPath) || !fs.statSync(recordPath).isFile()) {
+    throw authorizationFailure("authorization-record-missing", { recordPath }, unrunCells, args.state, runtime.recordArm);
+  }
+  const markdown = fs.readFileSync(recordPath, "utf8");
+  const parsed = parseAuthorizationRecord(markdown, { now });
+  if (!parsed.ok) {
+    throw authorizationFailure(parsed.reason, parsed.details, unrunCells, args.state, runtime.recordArm);
+  }
+  const authorization = parsed.authorization;
+  const planCells = paidCells.map(({ task, model }) => ({ task: task.id, model }));
+  const planResult = validateAuthorizationPlan(
+    authorization,
+    {
+      repoRoot: REPO_ROOT,
+      runner: args.runner,
+      tasksDir: args.tasksDir,
+      outRoot: args.out,
+      arm: runtime.recordArm,
+      cells: planCells,
+    },
+    { now },
+  );
+  if (!planResult.ok) {
+    throw authorizationFailure(planResult.reason, planResult.details, unrunCells, args.state, runtime.recordArm);
+  }
+
+  const sharedState = resolveAuthorizationSharedState(REPO_ROOT);
+  if (!sharedState) {
+    throw authorizationFailure(
+      "authorization-shared-state-unavailable",
+      { repoRoot: REPO_ROOT },
+      unrunCells,
+      args.state,
+      runtime.recordArm,
+    );
+  }
+  const paths = authorizationLedgerPaths(REPO_ROOT, authorization.id);
+  const resultRoots = [...new Set([canonicalPath(args.out), canonicalPath(sharedState.resultsRoot)])];
+  let release;
+  try {
+    release = acquireAuthorizationLock(paths);
+  } catch (err) {
+    if (err && err.reason) {
+      throw authorizationFailure(err.reason, err.details, unrunCells, args.state, runtime.recordArm);
+    }
+    throw err;
+  }
+
+  try {
+    const ledgerRead = readAuthorizationLedger(paths);
+    if (ledgerRead.error) {
+      throw authorizationFailure(ledgerRead.error, ledgerRead.details, unrunCells, args.state, runtime.recordArm);
+    }
+    const scan = scanAuthorizationResultCells({
+      resultsRoot: args.out,
+      resultsRoots: [sharedState.resultsRoot],
+      authorization,
+    });
+    if (Array.isArray(scan.errors) && scan.errors.length > 0) {
+      const first = scan.errors[0];
+      throw authorizationFailure(
+        "authorization-evidence-unreadable",
+        { field: first?.filePath ?? null, error: first?.error ?? null },
+        unrunCells,
+        args.state,
+        runtime.recordArm,
+      );
+    }
+    let ledger;
+    if (!ledgerRead.exists) {
+      if (scan.attributed.length > 0) {
+        throw authorizationFailure(
+          "ledger-missing-with-results",
+          { attributedResults: scan.attributed.length },
+          unrunCells,
+          args.state,
+          runtime.recordArm,
+        );
+      }
+      ledger = {
+        version: 1,
+        authorizationId: authorization.id,
+        recordHash: parsed.recordHash,
+        pending: null,
+        committed: [],
+        usedCells: [],
+        lastStop: null,
+      };
+    } else {
+      ledger = ledgerRead.ledger;
+      if (ledger.authorizationId !== authorization.id || ledger.recordHash !== parsed.recordHash) {
+        throw authorizationFailure(
+          "authorization-record-changed",
+          { authorizationId: authorization.id },
+          unrunCells,
+          args.state,
+          runtime.recordArm,
+        );
+      }
+      const committedPaths = new Set();
+      for (const entry of ledger.committed) {
+        const resolved = resolveCommittedResult(entry, resultRoots);
+        if (resolved.invalid) {
+          throw authorizationFailure(
+            "authorization-ledger-invalid",
+            { resultPath: entry && typeof entry === "object" ? entry.resultPath : null },
+            unrunCells,
+            args.state,
+            runtime.recordArm,
+          );
+        }
+        if (resolved.missing) {
+          throw authorizationFailure(
+            "lost-result",
+            { resultPath: entry.resultPath, cellKey: entry.cellKey ?? null },
+            unrunCells,
+            args.state,
+            runtime.recordArm,
+          );
+        }
+        committedPaths.add(resolved.absPath);
+      }
+      for (const cellEntry of scan.attributed) {
+        const absFile = canonicalPath(cellEntry.filePath);
+        if (!committedPaths.has(absFile)) {
+          throw authorizationFailure(
+            "result-not-in-ledger",
+            { resultPath: path.relative(path.resolve(args.out), absFile) },
+            unrunCells,
+            args.state,
+            runtime.recordArm,
+          );
+        }
+      }
+    }
+
+    const usedSet = new Set(Array.isArray(ledger.usedCells) ? ledger.usedCells : []);
+    for (const entry of ledger.committed) {
+      if (entry && typeof entry.cellKey === "string") usedSet.add(entry.cellKey);
+    }
+    for (const legacy of scan.unattributed) {
+      usedSet.add(
+        authorizationCellKey({
+          runner: legacy.record.protocol.runner,
+          arm: legacy.record.protocol.arm,
+          model: legacy.record.protocol.model,
+          task: legacy.record.cell.task,
+        }),
+      );
+    }
+    for (const { task, model } of paidCells) {
+      const cellKey = authorizationCellKey({
+        runner: args.runner,
+        arm: runtime.recordArm,
+        model,
+        task: task.id,
+      });
+      if (usedSet.has(cellKey)) {
+        throw authorizationFailure(
+          "authorization-replay-not-authorized",
+          { task: task.id, model, arm: runtime.recordArm },
+          unrunCells,
+          args.state,
+          runtime.recordArm,
+        );
+      }
+      const outFile = path.join(args.out, args.state, modelSlug(model), `${task.id}.json`);
+      if (fs.existsSync(outFile)) {
+        throw authorizationFailure(
+          "authorization-result-overwrite-not-authorized",
+          { task: task.id, model, state: args.state },
+          unrunCells,
+          args.state,
+          runtime.recordArm,
+        );
+      }
+    }
+    if (usedSet.size + paidCells.length > authorization.maxCells) {
+      throw authorizationFailure(
+        "authorization-cell-limit-exceeded",
+        {
+          usedCells: usedSet.size,
+          requestedCells: paidCells.length,
+          maxCells: authorization.maxCells,
+        },
+        unrunCells,
+        args.state,
+        runtime.recordArm,
+      );
+    }
+    return {
+      authorization,
+      recordHash: parsed.recordHash,
+      paths,
+      ledger,
+      release,
+      legacyCells: scan.unattributed,
+      resultRoots,
+    };
+  } catch (err) {
+    release();
+    throw err;
+  }
+}
+
+function checkAuthorizationBudget(session, { state, runtime, task, model, now = Date.now() }) {
+  const { authorization, ledger, resultRoots, legacyCells } = session;
+  const expiresAtMs = Date.parse(authorization.expiresAt);
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= now) {
+    return { ok: false, reason: "authorization-expired", details: { expiresAt: authorization.expiresAt } };
+  }
+  for (const entry of ledger.committed) {
+    const resolved = resolveCommittedResult(entry, resultRoots);
+    if (resolved.invalid) {
+      return { ok: false, reason: "authorization-ledger-invalid", details: {} };
+    }
+    if (resolved.missing) {
+      return { ok: false, reason: "lost-result", details: { resultPath: entry.resultPath } };
+    }
+  }
+  let knownTokens = 0;
+  const unknownReasons = [];
+  for (const entry of ledger.committed) {
+    const usage = entry.usage && typeof entry.usage === "object" ? entry.usage : null;
+    if (!usage || usage.known !== true || typeof usage.totalTokens !== "number" || !Number.isFinite(usage.totalTokens) || usage.totalTokens < 0) {
+      const reasons = Array.isArray(usage?.unknownReasons) && usage.unknownReasons.length > 0 ? usage.unknownReasons : ["usage-unknown"];
+      for (const reason of reasons) unknownReasons.push(String(reason));
+    } else {
+      knownTokens += usage.totalTokens;
+    }
+  }
+  let observedLegacyTokens = 0;
+  for (const legacy of legacyCells) {
+    const signal = totalUsageSignal(legacy.record);
+    const observed = legacy.record?.metrics?.tokens;
+    if (typeof observed === "number" && Number.isFinite(observed) && observed >= 0) {
+      observedLegacyTokens += observed;
+    }
+    if (!signal.known) {
+      const reasons = Array.isArray(signal.unknownReasons) && signal.unknownReasons.length > 0 ? signal.unknownReasons : ["usage-unknown"];
+      for (const reason of reasons) unknownReasons.push(String(reason));
+    } else {
+      knownTokens += signal.totalTokens;
+    }
+  }
+  const reservationTokens = authorization.budget.perCellReservationTokens;
+  const softTargetTokens = authorization.budget.softTargetTokens;
+  const uniqueUnknown = [...new Set(unknownReasons)];
+  const pendingTokens = ledger.pending
+    ? typeof ledger.pending.reservationTokens === "number" && Number.isFinite(ledger.pending.reservationTokens)
+      ? ledger.pending.reservationTokens
+      : null
+    : 0;
+  if (ledger.pending) {
+    return {
+      ok: false,
+      reason: "pending-reservation-unresolved",
+      details: {
+        knownTokens,
+        observedLegacyTokens,
+        unknownReasons: uniqueUnknown,
+        pendingReservationTokens: pendingTokens,
+        pendingCell: ledger.pending.cellKey ?? null,
+        reservationTokens,
+        softTargetTokens,
+      },
+    };
+  }
+  if (uniqueUnknown.length > 0) {
+    return {
+      ok: false,
+      reason: "usage-unknown",
+      details: {
+        knownTokens,
+        observedLegacyTokens,
+        unknownReasons: uniqueUnknown,
+        pendingReservationTokens: pendingTokens,
+        reservationTokens,
+        softTargetTokens,
+      },
+    };
+  }
+  if (knownTokens >= softTargetTokens) {
+    return {
+      ok: false,
+      reason: "budget-exhausted",
+      details: {
+        knownTokens,
+        pendingReservationTokens: 0,
+        reservationTokens,
+        softTargetTokens,
+        remainingTokens: softTargetTokens - knownTokens,
+      },
+    };
+  }
+  if (knownTokens + reservationTokens > softTargetTokens) {
+    return {
+      ok: false,
+      reason: "reservation-exceeds-soft-target",
+      details: {
+        knownTokens,
+        pendingReservationTokens: 0,
+        reservationTokens,
+        softTargetTokens,
+        remainingTokens: softTargetTokens - knownTokens,
+      },
+    };
+  }
+  const cellKey = authorizationCellKey({
+    runner: authorization.scope.runner,
+    arm: runtime.recordArm,
+    model,
+    task: task.id,
+  });
+  return {
+    ok: true,
+    cellKey,
+    reservationTokens,
+    cumulativeBeforeTokens: knownTokens,
+    knownTokens,
+  };
+}
+
+function recordBudgetStop(session, { outRoot, state, reason, details, unrunCells, runtime }) {
+  const auth = session.authorization;
+  const runner = auth.scope.runner;
+  const cells = unrunCells.map(({ task, model }) => ({
+    state,
+    model,
+    task: task.id,
+    arm: runtime.recordArm,
+    cellKey: authorizationCellKey({ runner, arm: runtime.recordArm, model, task: task.id }),
+  }));
+  const stop = {
+    schemaVersion: 1,
+    kind: "budget-stop",
+    authorizationId: auth.id,
+    state,
+    stoppedAt: new Date().toISOString(),
+    reason,
+    details: details ?? {},
+    unrunCells: cells,
+  };
+  session.ledger.lastStop = stop;
+  writeAuthorizationLedger(session.paths, session.ledger);
+  const stateDir = path.join(outRoot, state);
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, "budget-stop.json"), `${JSON.stringify(stop, null, 2)}\n`);
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
@@ -1208,6 +1743,9 @@ async function main() {
   if (!args.state) throw new Error("--state <label> is required (e.g. baseline, changed, smoke, ablation-off)");
   if (!STATE_LABEL_RE.test(args.state)) {
     throw new Error(`--state must match ${STATE_LABEL_RE} (e.g. baseline, changed, smoke, ablation-off), got "${args.state}"`);
+  }
+  if (args.recheck && args.force) {
+    throw new Error("--recheck is offline-only and cannot be combined with --force (no model run)");
   }
 
   if (args.timeout !== undefined && (!Number.isFinite(args.timeout) || args.timeout < 0)) {
@@ -1253,48 +1791,148 @@ async function main() {
     return;
   }
 
-  const rows = [];
-  for (const { task, model } of cells) {
-    process.stdout.write(`${args.state} ${modelSlug(model)} ${task.id} ... `);
-    try {
-      const result = await runCell({
-        task,
-        model,
-        state: args.state,
-        arm: runtime.recordArm,
-        runnerArm: runtime.runnerArm,
-        guidance: runtime.guidance,
-        candidate: runtime.candidate,
-        runner: args.runner,
-        outRoot: args.out,
-        force: Boolean(args.force),
-        allowDirty: Boolean(args.allowDirty),
-        timeoutOverride: args.timeout,
-        recheck: Boolean(args.recheck),
-        envOverrides: runtime.envOverrides,
-        symlinkVenv: Boolean(args.symlinkVenv),
-      });
-      if (result.rechecked) {
-        console.log(`recheck (${result.record.check.passed ? "pass" : "FAIL"}${result.record.suite ? `, suite ${result.record.suite.passed}/${result.record.suite.failed}` : ""})`);
-        rows.push({ task: task.id, model, ...result.record });
-        continue;
-      }
-      if (result.skipped) {
-        console.log(`skip (exists; --force to rerun)`);
-        continue;
-      }
-      const { record } = result;
-      rows.push({ task: task.id, model, ...record });
-      console.log(
-        `${(record.wallMs / 1000).toFixed(1)} s, ${record.metrics.toolCallCount} calls, ${record.metrics.tokens} tok, ${record.overallPassed ? "pass" : "CHECK FAILED"}`,
+  if (args.recheck) {
+    const missingResults = [];
+    for (const { task, model } of cells) {
+      const outFile = path.join(safeModelStateDir(args.out, args.state, model), `${task.id}.json`);
+      if (!fs.existsSync(outFile)) missingResults.push({ task: task.id, model, outFile });
+    }
+    if (missingResults.length > 0) {
+      const rendered = missingResults
+        .map(({ task, model, outFile }) => `${args.state}/${model}/${task} (${outFile})`)
+        .join(", ");
+      throw new Error(
+        `--recheck is offline-only and requires an existing result file for every cell; missing: ${rendered}`,
       );
-    } catch (err) {
-      console.log("ERROR");
-      throw err;
     }
   }
-  console.log("");
-  printTable(rows);
+  const isPaidCell = ({ task, model }) => !args.recheck && cellWillRun(task, model, scope);
+  const paidCells = cells.filter(isPaidCell);
+  const authSession = paidCells.length > 0 ? openAuthorizationSession({ args, runtime, paidCells }) : null;
+  let stopped = false;
+  const rows = [];
+  try {
+    for (let index = 0; index < cells.length; index++) {
+      const { task, model } = cells[index];
+      const willRun = cellWillRun(task, model, scope);
+      const paid = !args.recheck && willRun;
+      let budgetContext = null;
+      if (paid && authSession) {
+        const remaining = cells.slice(index).filter(isPaidCell);
+        const check = checkAuthorizationBudget(authSession, { state: args.state, runtime, task, model });
+        if (!check.ok) {
+          recordBudgetStop(authSession, {
+            outRoot: args.out,
+            state: args.state,
+            reason: check.reason,
+            details: check.details,
+            unrunCells: remaining,
+            runtime,
+          });
+          console.error(
+            `bench: budget stop: ${check.reason}; unrun cells: ${formatUnrunCells(remaining, args.state, runtime.recordArm)}`,
+          );
+          process.exitCode = 1;
+          stopped = true;
+          break;
+        }
+        authSession.ledger.pending = {
+          cellKey: check.cellKey,
+          state: args.state,
+          model,
+          task: task.id,
+          arm: runtime.recordArm,
+          reservationTokens: check.reservationTokens,
+          startedAt: new Date().toISOString(),
+          pid: process.pid,
+        };
+        writeAuthorizationLedger(authSession.paths, authSession.ledger);
+        budgetContext = {
+          authorizationId: authSession.authorization.id,
+          reservationTokens: check.reservationTokens,
+          cumulativeBeforeTokens: check.cumulativeBeforeTokens,
+          softTargetTokens: authSession.authorization.budget.softTargetTokens,
+        };
+      }
+      process.stdout.write(`${args.state} ${modelSlug(model)} ${task.id} ... `);
+      try {
+        const result = await runCell({
+          task,
+          model,
+          state: args.state,
+          arm: runtime.recordArm,
+          runnerArm: runtime.runnerArm,
+          guidance: runtime.guidance,
+          candidate: runtime.candidate,
+          runner: args.runner,
+          outRoot: args.out,
+          force: Boolean(args.force),
+          allowDirty: Boolean(args.allowDirty),
+          timeoutOverride: args.timeout,
+          recheck: Boolean(args.recheck),
+          envOverrides: runtime.envOverrides,
+          symlinkVenv: Boolean(args.symlinkVenv),
+          budgetContext,
+        });
+        if (paid && authSession) {
+          if (result.skipped) {
+            authSession.ledger.pending = null;
+            writeAuthorizationLedger(authSession.paths, authSession.ledger);
+          } else if (!result.rechecked) {
+            const { record } = result;
+            const usage = totalUsageSignal(record);
+            const cellKey = authorizationCellKey({
+              runner: record.runner,
+              arm: record.arm,
+              model: record.cell.model,
+              task: record.cell.task,
+            });
+            authSession.ledger.pending = null;
+            authSession.ledger.committed.push({
+              cellKey,
+              state: record.cell.state,
+              model: record.cell.model,
+              task: record.cell.task,
+              arm: record.arm,
+              runner: record.runner,
+              resultPath: path.relative(args.out, result.outFile),
+              usage,
+              overrun: record.budget?.overrun ?? null,
+              startedAt: record.startedAt,
+              completedAt: new Date().toISOString(),
+            });
+            if (!authSession.ledger.usedCells.includes(cellKey)) {
+              authSession.ledger.usedCells.push(cellKey);
+            }
+            writeAuthorizationLedger(authSession.paths, authSession.ledger);
+          }
+        }
+        if (result.rechecked) {
+          console.log(`recheck (${result.record.check.passed ? "pass" : "FAIL"}${result.record.suite ? `, suite ${result.record.suite.passed}/${result.record.suite.failed}` : ""})`);
+          rows.push({ task: task.id, model, ...result.record });
+          continue;
+        }
+        if (result.skipped) {
+          console.log(`skip (exists; --force to rerun)`);
+          continue;
+        }
+        const { record } = result;
+        rows.push({ task: task.id, model, ...record });
+        console.log(
+          `${(record.wallMs / 1000).toFixed(1)} s, ${record.metrics.toolCallCount} calls, ${record.metrics.tokens} tok, ${record.overallPassed ? "pass" : "CHECK FAILED"}`,
+        );
+      } catch (err) {
+        console.log("ERROR");
+        throw err;
+      }
+    }
+    if (!stopped) {
+      console.log("");
+      printTable(rows);
+    }
+  } finally {
+    if (authSession && typeof authSession.release === "function") authSession.release();
+  }
 }
 
 main().catch((err) => {

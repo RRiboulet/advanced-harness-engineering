@@ -11,7 +11,7 @@
 
 ## User-only skill workflow activation
 
-User-invoked skills keep their existing `/<name>` and `/skill:<name>` entry points. Explicit interactive or RPC user invocation activates only the named skill for one current workflow; agent/extension-sourced invocation is handled and denied. Ordinary turns and compaction retain that workflow, while another explicit skill invocation changes the current workflow scope without granting the previous skill access to the new one.
+User-invoked skills keep their existing `/<name>` and `/skill:<name>` entry points. Explicit interactive or RPC user invocation activates only the named skill for one current workflow; agent/extension-sourced invocation is handled and denied. Agents must not read locked user-only skill files; guidance points to the user's explicit `/skill:<name>` fallback instead. Ordinary turns and compaction retain that workflow, while another explicit skill invocation changes the current workflow scope without granting the previous skill access to the new one.
 
 The activation message names the exact `workflow:` ID. Use `/skill-workflow status` to inspect current and historical state, `/skill-workflow resume <skill> <workflow:ID>` for explicit resumption, and `/skill-workflow complete <skill> <workflow:ID>` or `/skill-workflow abandon <skill> <workflow:ID>` for terminal transitions. Completion and abandonment relock the skill. A later explicit `/skill:<name>` starts a fresh workflow; terminal workflow IDs cannot be resumed.
 

@@ -11,6 +11,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { evaluateModelVerification, totalUsageSignal } from "./lib/events.mjs";
 
 const BENCH_DIR = import.meta.dirname;
 
@@ -83,21 +84,30 @@ function loadStateCells(resultsDir, state) {
 function summarizeSingleState(state, resultsDir, outArg) {
   const { root, cells } = loadStateCells(resultsDir, state);
 
-  const rows = cells.map((cell) => ({
-    task: cell.cell.task,
-    model: cell.cell.model,
-    wallS: Number((cell.wallMs / 1000).toFixed(1)),
-    calls: cell.metrics.toolCallCount,
-    longestMs: Math.round(cell.metrics.longestToolMs),
-    tokens: cell.metrics.tokens,
-    errors: cell.metrics.errors,
-    passed: effectivePassed(cell),
-    checkPassed: typeof cell.check?.passed === "boolean" ? cell.check.passed : null,
-    oraclePassed: cell.oracleCheck ? (typeof cell.oracleCheck.passed === "boolean" ? cell.oracleCheck.passed : null) : null,
-    suite: cell.suite ?? null,
-    timedOut: cell.timedOut,
-    head: cell.repoState?.head?.slice(0, 7) ?? "",
-  }));
+  const rows = cells.map((cell) => {
+    const verification = cellModelVerification(cell);
+    const usageSignal = cellUsageSignal(cell);
+    return {
+      task: cell.cell.task,
+      model: cell.cell.model,
+      wallS: Number((cell.wallMs / 1000).toFixed(1)),
+      calls: cell.metrics.toolCallCount,
+      longestMs: Math.round(cell.metrics.longestToolMs),
+      tokens: cell.metrics.tokens,
+      parentTokens: finiteNumber(cell.metrics?.parentTokens) ?? finiteNumber(cell.metrics?.tokens),
+      workerTokens: finiteNumber(cell.metrics?.subagentTokens),
+      errors: cell.metrics.errors,
+      passed: effectivePassed(cell),
+      checkPassed: typeof cell.check?.passed === "boolean" ? cell.check.passed : null,
+      oraclePassed: cell.oracleCheck ? (typeof cell.oracleCheck.passed === "boolean" ? cell.oracleCheck.passed : null) : null,
+      suite: cell.suite ?? null,
+      timedOut: cell.timedOut,
+      head: cell.repoState?.head?.slice(0, 7) ?? "",
+      modelVerification: verification,
+      usageKnown: usageSignal.known,
+      usageUnknownReasons: usageSignal.unknownReasons,
+    };
+  });
 
   const byTask = new Map();
   for (const row of rows) {
@@ -113,12 +123,13 @@ function summarizeSingleState(state, resultsDir, outArg) {
   const starts = cells.map((cell) => cell.startedAt).filter(Boolean).sort();
   lines.push(`Recorded: ${starts[0] ?? "?"} .. ${starts[starts.length - 1] ?? "?"}; harness head: ${heads.join(", ")}.`);
   lines.push("");
-  lines.push("| task | model | wall s | calls | longest ms | tokens | errors | check | suite |");
-  lines.push("|---|---|---|---|---|---|---|---|---|");
+  lines.push("| task | model | wall s | calls | longest ms | tokens | parent/worker tok | errors | check | suite | model verification |");
+  lines.push("|---|---|---|---|---|---|---|---|---|---|---|");
   for (const row of rows) {
     const suite = row.suite ? `${row.suite.passed}/${row.suite.failed}${row.suite.green ? "" : " red"}` : "-";
+    const breakdown = `${row.parentTokens ?? "?"}/${row.workerTokens ?? "?"}${row.usageKnown ? "" : " (unknown)"}`;
     lines.push(
-      `| ${row.task} | ${row.model} | ${row.wallS} | ${row.calls} | ${row.longestMs} | ${row.tokens} | ${row.errors} | ${row.passed ? "pass" : `FAIL${row.timedOut ? " (timeout)" : ""}`} | ${suite} |`,
+      `| ${row.task} | ${row.model} | ${row.wallS} | ${row.calls} | ${row.longestMs} | ${row.tokens} | ${breakdown} | ${row.errors} | ${row.passed ? "pass" : `FAIL${row.timedOut ? " (timeout)" : ""}`} | ${suite} | ${row.modelVerification.status}${row.modelVerification.mismatchFlags.length ? ` (${row.modelVerification.mismatchFlags.join(", ")})` : ""} |`,
     );
   }
   lines.push("");
@@ -154,6 +165,15 @@ function effectivePassed(cell) {
   if (typeof cell.overallPassed === "boolean") return cell.overallPassed;
   if (typeof cell.check?.passed === "boolean") return cell.check.passed;
   return null;
+}
+
+function cellModelVerification(cell) {
+  const protocolModel = cell?.protocol?.model ?? cell?.cell?.model ?? cell?.accounting?.protocolModel ?? null;
+  return evaluateModelVerification(cell?.accounting, typeof protocolModel === "string" ? protocolModel : null);
+}
+
+function cellUsageSignal(cell) {
+  return totalUsageSignal(cell);
 }
 
 function sha256(value) {
@@ -433,13 +453,19 @@ const EFFICIENCY_METRICS = [
 ];
 
 function summarizeAcceptedEfficiency(cells) {
-  const accepted = cells.filter((cell) => effectivePassed(cell) === true);
+  const acceptedAll = cells.filter((cell) => effectivePassed(cell) === true);
+  const accepted = acceptedAll.filter((cell) => cellModelVerification(cell).verified);
   const metrics = accepted.map((cell) => extractCellMetrics(cell));
   const summary = {};
   for (const metric of EFFICIENCY_METRICS) {
     summary[metric] = numericStats(metrics.map((entry) => entry[metric]));
   }
-  return { acceptedCells: accepted.length, totalCells: cells.length, metrics: summary };
+  return {
+    acceptedCells: accepted.length,
+    acceptedUnverifiedModelCells: acceptedAll.length - accepted.length,
+    totalCells: cells.length,
+    metrics: summary,
+  };
 }
 
 function acceptanceSummary(cells) {
@@ -539,7 +565,48 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
 
     const baseMetrics = baseRaw ? extractCellMetrics(baseRaw) : null;
     const chgMetrics = chgRaw ? extractCellMetrics(chgRaw) : null;
+    const baseVerification = baseRaw ? cellModelVerification(baseRaw) : null;
+    const chgVerification = chgRaw ? cellModelVerification(chgRaw) : null;
     const protocol = baseRaw && chgRaw ? protocolFieldMismatches(baseRaw, chgRaw, expectedArms) : { base: null, chg: null, fields: [] };
+    const modelReasons = [];
+    let sameModelVerified = false;
+    if (presence === "both") {
+      if (!baseVerification?.verified) modelReasons.push(`baseline:${baseVerification?.status ?? "unknown"}`);
+      if (!chgVerification?.verified) modelReasons.push(`changed:${chgVerification?.status ?? "unknown"}`);
+      if (baseVerification?.verified && chgVerification?.verified) {
+        const baseIds = baseVerification.identities;
+        const chgIds = chgVerification.identities;
+        const identical = baseIds.length === 1 && chgIds.length === 1 && baseIds[0] === chgIds[0];
+        if (identical) {
+          sameModelVerified = true;
+        } else {
+          modelReasons.push("captured-identity-mismatch");
+          protocol.fields.push({
+            field: "capturedModel",
+            kind: "mismatch",
+            baseline: baseIds,
+            changed: chgIds,
+          });
+        }
+      }
+    }
+    const statuses = [baseVerification?.status, chgVerification?.status].filter(Boolean);
+    let modelStatus;
+    if (sameModelVerified) modelStatus = "verified-match";
+    else if (presence !== "both") modelStatus = "not-paired";
+    else if (modelReasons.includes("captured-identity-mismatch")) modelStatus = "mismatch";
+    else if (statuses.includes("mixed")) modelStatus = "mixed";
+    else if (statuses.includes("missing")) modelStatus = "missing";
+    else if (statuses.includes("legacy-missing")) modelStatus = "legacy-missing";
+    else if (statuses.includes("mismatch")) modelStatus = "mismatch";
+    else modelStatus = "unknown";
+    const modelComparison = {
+      status: modelStatus,
+      sameModelVerified,
+      baseline: baseVerification,
+      changed: chgVerification,
+      reasons: modelReasons,
+    };
     if (protocol.fields.length > 0) {
       protocolMismatches.push({ task, model, fields: protocol.fields });
     }
@@ -591,7 +658,11 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
     }
 
     const efficiencyComparable = Boolean(
-      baseRaw && chgRaw && baseMetrics?.passed === true && chgMetrics?.passed === true,
+      baseRaw &&
+        chgRaw &&
+        baseMetrics?.passed === true &&
+        chgMetrics?.passed === true &&
+        sameModelVerified,
     );
     const delta = efficiencyComparable ? computeDelta(baseMetrics, chgMetrics) : null;
 
@@ -609,6 +680,8 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
         changedStatus: chgMetrics?.status ?? null,
       },
       efficiencyComparable,
+      sameModelVerified,
+      modelComparison,
       protocolMismatches: protocol.fields,
       baseline: baseMetrics,
       changed: chgMetrics,
@@ -660,6 +733,38 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
       missingCells: missingCells.length,
       protocolMismatches: protocolMismatches.length,
       improvements,
+      sameModelVerifiedCells: rows.filter((row) => row.presence === "both" && row.sameModelVerified).length,
+      modelExcludedCells: rows.filter(
+        (row) =>
+          (row.modelComparison.baseline && !row.modelComparison.baseline.verified) ||
+          (row.modelComparison.changed && !row.modelComparison.changed.verified) ||
+          (row.presence === "both" && !row.sameModelVerified),
+      ).length,
+    },
+    modelVerification: {
+      scope: "captured actual parent/worker provider/model values verified equal and identical across compared cells",
+      baseline: {
+        verifiedCells: baseLoaded.cells.filter((cell) => cellModelVerification(cell).verified).length,
+        totalCells: baseLoaded.cells.length,
+      },
+      changed: {
+        verifiedCells: chgLoaded.cells.filter((cell) => cellModelVerification(cell).verified).length,
+        totalCells: chgLoaded.cells.length,
+      },
+      excluded: rows
+        .filter(
+          (row) =>
+            (row.modelComparison.baseline && !row.modelComparison.baseline.verified) ||
+            (row.modelComparison.changed && !row.modelComparison.changed.verified) ||
+            (row.presence === "both" && !row.sameModelVerified),
+        )
+        .map((row) => ({
+          task: row.task,
+          model: row.model,
+          presence: row.presence,
+          status: row.modelComparison.status,
+          reasons: row.modelComparison.reasons,
+        })),
     },
     protocolMismatches,
     regressions,
@@ -672,10 +777,22 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
     },
     efficiency: {
       scope: "accepted cells only",
+      modelScope: "verified captured actual parent/worker identities only",
       baseline: baseEfficiency,
       changed: chgEfficiency,
       matchedAcceptedCells: matchedAcceptedRows.length,
-      excludedNotAcceptedCells: rows.filter((row) => row.presence === "both" && !row.efficiencyComparable).length,
+      excludedNotAcceptedCells: rows.filter(
+        (row) =>
+          row.presence === "both" &&
+          !(row.baseline?.passed === true && row.changed?.passed === true),
+      ).length,
+      excludedUnverifiedModelCells: rows.filter(
+        (row) =>
+          row.presence === "both" &&
+          row.baseline?.passed === true &&
+          row.changed?.passed === true &&
+          !row.sameModelVerified,
+      ).length,
       matchedAcceptedDeltas: matchedAcceptedDelta,
     },
     cells: rows,
@@ -704,8 +821,8 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
     `Acceptance pass rate: baseline ${baseAcceptance.acceptedCells}/${baseAcceptance.totalCells} (${baseAcceptance.passRate === null ? "-" : `${(baseAcceptance.passRate * 100).toFixed(1)}%`}); changed ${chgAcceptance.acceptedCells}/${chgAcceptance.totalCells} (${chgAcceptance.passRate === null ? "-" : `${(chgAcceptance.passRate * 100).toFixed(1)}%`}).`,
   );
   lines.push("");
-  lines.push("| task | model | category | presence | acceptance (base -> chg) | status (base -> chg) | host load base | host load chg |");
-  lines.push("|---|---|---|---|---|---|---|---|");
+  lines.push("| task | model | category | presence | acceptance (base -> chg) | status (base -> chg) | model verification (base -> chg) | host load base | host load chg |");
+  lines.push("|---|---|---|---|---|---|---|---|---|");
   for (const row of rows) {
     const b = row.baseline;
     const c = row.changed;
@@ -722,12 +839,30 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
     else if (row.improvement) passText = `${fmtStagePass(b)} -> ${fmtStagePass(c)} (improved)`;
     else passText = `${fmtStagePass(b)} -> ${fmtStagePass(c)}`;
     const statusText = `${b?.status ?? "-"} -> ${c?.status ?? "-"}`;
+    const modelText = `${row.modelComparison.baseline?.status ?? "-"} -> ${row.modelComparison.changed?.status ?? "-"} (${row.modelComparison.status}${row.sameModelVerified ? "" : ", excluded"})`;
     lines.push(
-      `| ${row.task} | ${row.model} | ${row.category} | ${row.presence} | ${passText} | ${statusText} | ${fmtHostLoad(b?.hostLoad)} | ${fmtHostLoad(c?.hostLoad)} |`,
+      `| ${row.task} | ${row.model} | ${row.category} | ${row.presence} | ${passText} | ${statusText} | ${modelText} | ${fmtHostLoad(b?.hostLoad)} | ${fmtHostLoad(c?.hostLoad)} |`,
     );
   }
   lines.push("");
 
+  lines.push("## Model verification (captured actual parent/worker)");
+  lines.push("");
+  const modelExcludedRows = rows.filter(
+    (row) =>
+      (row.modelComparison.baseline && !row.modelComparison.baseline.verified) ||
+      (row.modelComparison.changed && !row.modelComparison.changed.verified) ||
+      (row.presence === "both" && !row.sameModelVerified),
+  );
+  if (modelExcludedRows.length === 0) {
+    lines.push("All compared cells have verified matching captured parent/worker identities.");
+  } else {
+    for (const row of modelExcludedRows) {
+      const reasons = row.modelComparison.reasons.length > 0 ? row.modelComparison.reasons.join(", ") : row.modelComparison.status;
+      lines.push(`- \`${row.task}\` (${row.model}): ${row.modelComparison.status} — excluded (${reasons})`);
+    }
+  }
+  lines.push("");
   lines.push("## Protocol mismatches");
   lines.push("");
   if (protocolMismatches.length === 0) {
@@ -743,7 +878,7 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
   lines.push("## Efficiency (accepted cells only)");
   lines.push("");
   lines.push(
-    `Baseline accepted ${baseEfficiency.acceptedCells}/${baseEfficiency.totalCells}; changed accepted ${chgEfficiency.acceptedCells}/${chgEfficiency.totalCells}; matched accepted pairs ${matchedAcceptedRows.length}; excluded non-accepted pairs ${rows.filter((row) => row.presence === "both" && !row.efficiencyComparable).length}.`,
+    `Baseline accepted (verified model) ${baseEfficiency.acceptedCells}/${baseEfficiency.totalCells}; changed accepted (verified model) ${chgEfficiency.acceptedCells}/${chgEfficiency.totalCells}; matched accepted verified pairs ${matchedAcceptedRows.length}; excluded non-accepted pairs ${report.efficiency.excludedNotAcceptedCells}; excluded accepted unverified-model pairs ${report.efficiency.excludedUnverifiedModelCells}.`,
   );
   lines.push("");
   lines.push("### Median and p95 over accepted cells");
@@ -775,8 +910,11 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
       }
       return fmtPair(b?.[metric] ?? null, c?.[metric] ?? null, d?.[metric] ?? null, digits);
     };
+    const comparableText = row.efficiencyComparable
+      ? "yes"
+      : `no (${row.modelComparison.status}${row.presence === "both" && !row.sameModelVerified ? ", model excluded" : ""})`;
     lines.push(
-      `| ${row.task} | ${row.model} | ${row.efficiencyComparable ? "yes" : "no"} | ${value("wallS", 3)} | ${value("freshTokens", 0)} | ${value("cachedTokens", 0)} | ${value("outputTokens", 0)} | ${value("tokens", 0)} | ${value("cost", 6)} | ${value("workerLaunches", 0)} | ${value("toolCalls", 0)} | ${value("humanInterventions", 0)} | ${value("rework", 0)} | ${fmtHostLoad(c?.hostLoad ?? b?.hostLoad)} |`,
+      `| ${row.task} | ${row.model} | ${comparableText} | ${value("wallS", 3)} | ${value("freshTokens", 0)} | ${value("cachedTokens", 0)} | ${value("outputTokens", 0)} | ${value("tokens", 0)} | ${value("cost", 6)} | ${value("workerLaunches", 0)} | ${value("toolCalls", 0)} | ${value("humanInterventions", 0)} | ${value("rework", 0)} | ${fmtHostLoad(c?.hostLoad ?? b?.hostLoad)} |`,
     );
   }
   lines.push("");

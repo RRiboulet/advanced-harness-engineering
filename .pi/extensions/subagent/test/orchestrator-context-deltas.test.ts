@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -15,6 +16,7 @@ import {
 	type ContextDeltaRuntime,
 } from "../../orchestrator/context-delta.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
+import { ADAPTIVE_GUIDANCE_ENV, DELEGATION_ENV } from "../../orchestrator/delegation.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
 import { withEnv } from "./helpers.ts";
 
@@ -535,4 +537,115 @@ test("PR8 R14 a non-compaction catalog rebuild rebases pending updates instead o
 	assert.equal(deliveredDeltas[0]!.deltaId, "pr8-r14-skill");
 	assert.equal(deliveredDeltas[0]!.baseStructureVersion, 2);
 	assert.equal(runtime.getState().pending.length, 0);
+});
+
+test("wave21-02: adaptive late delegation deltas keep the rendered static prefix byte-identical across turns and temporary state within bounded context-delta output", async () => {
+	await withTempDir(async (cwd) => {
+		await withEnv({ [ADAPTIVE_GUIDANCE_ENV]: "1", [DELEGATION_ENV]: "warn" }, async () => {
+			const host = createFakeHost({ sessionId: "wave21-02-adaptive", cwd });
+			orchestratorExtension(host.pi, { contextDeltaOptions: { idSeed: "fixed", now: () => FIXED_NOW } });
+			await host.fire("session_start", { reason: "startup" });
+			const skills = [
+				{
+					name: "tdd",
+					description: "Test-first changes. Use when changing behavior.",
+					filePath: path.join(cwd, "skills", "tdd", "SKILL.md"),
+					disableModelInvocation: false,
+				},
+				{
+					name: "implement",
+					description: "User-invoked implementation workflow.",
+					filePath: path.join(cwd, "skills", "implement", "SKILL.md"),
+					disableModelInvocation: true,
+				},
+			];
+			const prompts = [
+				"Implement feature",
+				"!direct Implement tiny typo fix",
+				"Debug why the checkout test fails",
+				"Review the PR diff on this branch",
+				"Audit auth flow for XSS vulnerabilities",
+				"How does the delegation runtime work?",
+			];
+			const prefixHashes = new Set<string>();
+			const renderedSections = new Set<string>();
+			const hash = (prefix: string, sections: Record<string, unknown>): string =>
+				createHash("sha256")
+					.update(`${prefix}\n\n${JSON.stringify(sections)}`, "utf8")
+					.digest("hex");
+
+			for (const prompt of prompts) {
+				const event = {
+					messageType: "user",
+					prompt,
+					systemPrompt: "ADAPTIVE STABLE PREFIX",
+					systemPromptOptions: {
+						sections: { base: "stable base section" } as Record<string, string>,
+						skills,
+					},
+				};
+				await host.fire("before_agent_start", event);
+				assert.equal(event.systemPrompt, "ADAPTIVE STABLE PREFIX", "temporary state never rewrites the static prefix");
+				assert.equal(event.systemPromptOptions.sections.delegation, undefined, "delegation stays a late delta");
+				assert.match(event.systemPromptOptions.sections.skills ?? "", /\/skill:<name>/);
+				assert.match(event.systemPromptOptions.sections.skills ?? "", /read only the listed model-invoked/i);
+				assert.doesNotMatch(event.systemPromptOptions.sections.skills ?? "", /locked|skills\/implement/);
+				prefixHashes.add(hash(event.systemPrompt, event.systemPromptOptions.sections));
+				renderedSections.add(JSON.stringify(event.systemPromptOptions.sections));
+				// Temporary discovery state between turns must not rewrite the prefix.
+				await host.fire("tool_call", { toolName: "read", input: { path: "src/app.ts" } });
+			}
+
+			// A user-owned explicit execution-mode change appends another late delta
+			// through the existing context-delta surface without touching the prefix.
+			await host.fire("input", { text: "/mode review", source: "interactive" });
+			const changed = {
+				messageType: "user",
+				prompt: "Quick fix: fix typo in the header comment",
+				systemPrompt: "ADAPTIVE STABLE PREFIX",
+				systemPromptOptions: {
+					sections: { base: "stable base section" } as Record<string, string>,
+					skills,
+				},
+			};
+			await host.fire("before_agent_start", changed);
+			assert.equal(changed.systemPrompt, "ADAPTIVE STABLE PREFIX");
+			prefixHashes.add(hash(changed.systemPrompt, changed.systemPromptOptions.sections));
+			renderedSections.add(JSON.stringify(changed.systemPromptOptions.sections));
+
+			assert.equal(prefixHashes.size, 1, "rendered prefix hash must be byte-identical across turns and temporary state");
+			assert.equal(renderedSections.size, 1, "static sections must be byte-identical per config");
+			assert.equal(records(host, "rebuild").length, 0, "temporary state is not a structural rebuild");
+			assert.equal(
+				records(host, "suppressed").some((record) => record.reason === "avoidable-rebuild"),
+				false,
+				"temporary state never triggers an avoidable prefix rewrite",
+			);
+
+			const deltas = delivered(host);
+			const modeDeltas = deltas.filter((delta) => delta.kind === "mode");
+			assert.ok(modeDeltas.length >= prompts.length + 1, "each changed turn plus the mode change is a late delta");
+			assert.ok(modeDeltas.some((delta) => (delta.payload as { scope?: string }).scope === "execution"));
+			let sawDelegation = false;
+			for (const delta of deltas) {
+				const serialized = serializeContextDelta(delta);
+				assert.ok(
+					Buffer.byteLength(serialized, "utf8") <= MAX_CONTEXT_DELTA_MESSAGE_BYTES,
+					"each late appended delta stays bounded",
+				);
+				const payload = delta.payload as { section?: string; directive?: string };
+				if (!payload.section) continue;
+				sawDelegation = true;
+				assert.match(payload.section, /Model-judged guidance \(advisory only; you decide strategy\)/);
+				assert.match(payload.section, /\/skill:<name>/);
+				assert.match(payload.section, /read-only roles[^\n]*no shell test\/build\/mutation/i);
+				assert.doesNotMatch(
+					payload.section,
+					/Delegate by default|always delegate|Override: route edit\/build|direct parent editing unlocks|\bunlock(?:s|ed|ing)?\b/i,
+				);
+				assert.match(payload.directive ?? "", /advisory only — model judgment decides/);
+			}
+			assert.ok(sawDelegation, "late delegation section was delivered through context-delta");
+		});
+	});
 });

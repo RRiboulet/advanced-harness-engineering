@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -40,9 +41,14 @@ import {
 	explainWorkerReadOnlyBashBlock,
 	extractEditInfo,
 	extractLeadingCdTarget,
+	formatAdaptiveDelegationSection,
+	formatCompactSkillsForPrompt,
 	formatDelegationSection,
+	formatDelegationStatus,
 	formatReviewEvidenceBundle,
 	formatTurnDirective,
+	MAX_ADAPTIVE_DELEGATION_SECTION_CHARS,
+	MAX_DELEGATION_STATUS_CHARS,
 	REVIEW_EVIDENCE_HEADER,
 	isCommitOrPrCommand,
 	isDocOnlyFile,
@@ -3060,21 +3066,32 @@ test("wave2-06: candidate adaptive guidance is opt-in via PI_HARNESS_ADAPTIVE=1,
 
 	assert.match(defaultSection, /Delegate by default/i);
 	assert.doesNotMatch(adaptiveSection, /Delegate by default|always delegate/i);
-	assert.match(adaptiveSection, /Model-judged guidance \(advisory only; you decide strategy\)/);
-	assert.match(adaptiveSection, /simple, known-file, typo, or QA/i);
-	assert.match(adaptiveSection, /proportional verification/i);
-	assert.match(adaptiveSection, /complex, multi-file, ambiguous, or high-risk/i);
-	assert.match(adaptiveSection, /planning, delegation, and independent review\/security/i);
-	assert.match(adaptiveSection, /not a router or authority/i);
+	assert.match(adaptiveSection, /Enforced guidance \(not optional strategy\)/);
+	assert.match(adaptiveSection, /caps, discovery budgets, disabled roles, and review\/security gates stay enforced/i);
+	assert.match(adaptiveSection, /direct work stays within caps with proportional verification/i);
+	assert.match(adaptiveSection, /complex, multi-file, ambiguous, or high-risk work delegates/i);
+	assert.match(adaptiveSection, /satisfies required review\/security/i);
+	assert.doesNotMatch(adaptiveSection, /advisory only; you decide strategy|not a router or authority|model judgment decides/i);
 	for (const role of ["explore", "research", "oracle", "coder", "reviewer", "security-reviewer"]) {
 		assert.match(adaptiveSection, new RegExp(role));
 	}
 	assert.match(adaptiveSection, /Pass `role` on `subagent`/);
 	assert.match(adaptiveSection, /Verify \(`prove-it-works`\)/);
 	assert.match(adaptiveSection, /subagent\(\{ role: "coder" \}\)/);
-	assert.match(adaptiveSection, /Escape: `!direct`/);
+	assert.match(adaptiveSection, /Enforcement active/);
+	assert.doesNotMatch(adaptiveSection, /Direct-first preference|Escape: `!direct`|`\/delegation direct`/);
+	const adaptiveWarnSection = formatDelegationSection({ ...adaptiveCfg, mode: "warn" });
+	assert.match(adaptiveWarnSection, /Model-judged guidance \(advisory only; you decide strategy\)/);
+	assert.match(adaptiveWarnSection, /not a router or authority/i);
+	assert.match(adaptiveWarnSection, /simple, known-file, typo, or QA/i);
+	assert.match(adaptiveWarnSection, /proportional verification/i);
+	assert.match(adaptiveWarnSection, /complex, multi-file, ambiguous, or high-risk/i);
+	assert.match(adaptiveWarnSection, /planning, delegation, and independent review\/security/i);
+	assert.match(adaptiveWarnSection, /Direct-first preference \(advisory\):\*\* Prefer working directly when capable; delegate only for concrete benefit/);
+	assert.match(adaptiveWarnSection, /Escape: `!direct`/);
+	assert.notEqual(adaptiveWarnSection, adaptiveSection);
 	assert.notEqual(adaptiveSection, defaultSection);
-	assert.match(formatDelegationSection({ ...adaptiveCfg, mode: "warn" }), /^## Pragmatic Orchestrator Delegation \(warn\)/m);
+	assert.match(adaptiveWarnSection, /^## Pragmatic Orchestrator Delegation \(warn\)/m);
 	assert.match(formatDelegationSection({ ...adaptiveCfg, mode: "off" }), /^## Pragmatic Orchestrator Delegation \(off\)/m);
 
 	const modePrompts: Record<TurnMode, string> = {
@@ -3096,9 +3113,16 @@ test("wave2-06: candidate adaptive guidance is opt-in via PI_HARNESS_ADAPTIVE=1,
 		const directive = formatTurnDirective(state, adaptiveCfg);
 		assert.ok(
 			directive.startsWith(
+				`Mode: ${expectedMode} (direct discovery budget: ${expectedBudget}; adaptive enforce — caps, gates, and role rules apply).`,
+			),
+			`expected adaptive enforce directive prefix for mode "${expectedMode}", got ${directive}`,
+		);
+		const warnState = createDelegationState();
+		resetTurnState(warnState, classifyTurn(prompt, { ...adaptiveCfg, mode: "warn" }));
+		assert.ok(
+			formatTurnDirective(warnState, { ...adaptiveCfg, mode: "warn" }).startsWith(
 				`Mode: ${expectedMode} (direct discovery budget: ${expectedBudget}; advisory only — model judgment decides).`,
 			),
-			`expected adaptive directive prefix for mode "${expectedMode}", got ${directive}`,
 		);
 		modeDirectives.add(directive);
 	}
@@ -3124,6 +3148,490 @@ test("wave2-06: candidate adaptive guidance is opt-in via PI_HARNESS_ADAPTIVE=1,
 	const reviewState = createDelegationState();
 	resetTurnState(reviewState, classifyTurn("Review the PR diff on this branch", reviewerDisabledCfg));
 	assert.match(formatTurnDirective(reviewState, reviewerDisabledCfg), /role "reviewer" is disabled/);
+});
+
+function fullPromptHash(text: string): string {
+	return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+test("wave21-01: adaptive warn renders direct-first advisory guidance without forced coder override or unlock text across all modes, roles, bypass, and late appended sections", () => {
+	const enabledCfg: DelegationConfig = {
+		...DEFAULT_DELEGATION_CONFIG,
+		mode: "warn",
+		adaptiveGuidance: true,
+	};
+	const disabledCfg: DelegationConfig = {
+		...enabledCfg,
+		roles: Object.fromEntries(
+			Object.entries(enabledCfg.roles).map(([name, spec]) => [
+				name,
+				{ ...spec, enabled: false },
+			]),
+		),
+	};
+	const modePrompts: Record<TurnMode, string> = {
+		qa: "How does the delegation runtime work?",
+		debug: "Debug why the checkout test fails with a stack trace",
+		review: "Review the PR diff on this branch",
+		implement: "Implement role-based routing in the orchestrator",
+		"quick-fix": "Quick fix: fix typo in the header comment",
+		security: "Audit auth flow for XSS and SQL injection vulnerabilities",
+	};
+	const lateAppended = [
+		"## Late appended section\nlate appended section marker: progress remains visible",
+		'<context-delta delta-id="late-progress" sequence="9" base-structure-version="1" kind="progress">\n{"source":"late","text":"late context-delta marker"}\n</context-delta>',
+	];
+	const staticSkills = formatCompactSkillsForPrompt([
+		{
+			name: "tdd",
+			description: "Test-first changes. Use when changing behavior.",
+			filePath: "/tmp/example/skills/tdd/SKILL.md",
+			disableModelInvocation: false,
+		},
+		{
+			name: "implement",
+			description: "User-invoked implementation workflow.",
+			filePath: "/tmp/example/skills/implement/SKILL.md",
+			disableModelInvocation: true,
+		},
+	]);
+	const stalePhrasePattern =
+		/Delegate by default|always delegate|Override: route edit\/build|direct parent editing unlocks|\bunlock(?:s|ed|ing)?\b/i;
+
+	const configs = { enabled: enabledCfg, disabled: disabledCfg } as const;
+	const rendered = new Set<string>();
+	const staticSectionsByConfig = new Map<string, Set<string>>();
+	const prefixHashesByConfig = new Map<string, Set<string>>();
+	const staticPromptByKey = new Map<string, string>();
+
+	for (const [roleState, config] of Object.entries(configs)) {
+		const sections = new Set<string>();
+		const prefixes = new Set<string>();
+		for (const [mode, basePrompt] of Object.entries(modePrompts) as [TurnMode, string][]) {
+			for (const bypass of [false, true]) {
+				const input = bypass ? `!direct ${basePrompt}` : basePrompt;
+				const state = createDelegationState();
+				resetTurnState(state, classifyTurn(input, config));
+				assert.equal(state.turnMode, mode);
+				assert.equal(state.directBypass, bypass);
+
+				const section = formatDelegationSection(config);
+				const directive = formatTurnDirective(state, config);
+				const basePromptText = `BASE SYSTEM PROMPT\n\n## Static skills\n${staticSkills}`;
+				const fullPrompt = [basePromptText, section, directive, ...lateAppended].join("\n\n");
+				const key = `${roleState}:${mode}:${bypass ? "direct" : "normal"}`;
+				const prior = staticPromptByKey.get(key);
+				if (prior !== undefined) assert.equal(fullPrompt, prior, `full rendered prompt must be stable for ${key}`);
+				staticPromptByKey.set(key, fullPrompt);
+				sections.add(section);
+				prefixes.add(fullPromptHash(`${basePromptText}\n\n${section}`));
+				rendered.add(fullPrompt);
+
+				assert.match(fullPrompt, /Direct-first preference \(advisory\):\*\* Prefer working directly when capable; delegate only for concrete benefit/);
+				assert.doesNotMatch(fullPrompt, /may go direct/i);
+				assert.match(fullPrompt, /Model-judged guidance \(advisory only; you decide strategy\)/);
+				assert.match(fullPrompt, /Simple, known-file, typo, or QA work can be direct with proportional verification/i);
+				assert.match(fullPrompt, /Complex, multi-file, ambiguous, or high-risk work: consider planning, delegation, and independent review\/security/i);
+				assert.doesNotMatch(fullPrompt, stalePhrasePattern, `stale guidance phrase remained for ${key}`);
+				assert.doesNotMatch(fullPrompt, /route edit\/build via/i);
+				assert.match(fullPrompt, /Verify \(`prove-it-works`\)/);
+				assert.match(fullPrompt, /orchestrator_record_review/);
+				assert.match(fullPrompt, /security-reviewer/);
+				assert.match(fullPrompt, /late appended section marker/);
+				assert.match(fullPrompt, /late context-delta marker/);
+				assert.ok(
+					fullPrompt.startsWith(`Mode: ${mode} `) === false,
+					"directive remains a late line, not the static prefix",
+				);
+				assert.match(
+					directive,
+					new RegExp(`^Mode: ${mode} \\(direct discovery budget: ${config.discoveryBudgets[mode]}; advisory only — model judgment decides\\)\\.`),
+				);
+				if (bypass) {
+					assert.match(fullPrompt, /!direct active for this turn\./);
+				} else {
+					assert.doesNotMatch(fullPrompt, /!direct active for this turn\./);
+				}
+				if (roleState === "enabled") {
+					assert.match(section, /^\*\*Configured roles:\*\* explore, research, oracle, coder, reviewer, security-reviewer/m);
+					assert.doesNotMatch(section, /Disabled roles:/);
+				} else {
+					assert.match(section, /Disabled roles: coder, explore, oracle, research, reviewer, security-reviewer/);
+					assert.match(section, /tests\/lint\/build directly via `bash`/);
+					assert.doesNotMatch(section, /tests\/lint\/build need `coder`|tests\/lint\/build require `coder`/);
+					if (mode === "security") assert.match(fullPrompt, /role "security-reviewer" is disabled/);
+					if (mode === "review") assert.match(fullPrompt, /role "reviewer" is disabled/);
+					if (mode === "debug" || mode === "implement" || mode === "quick-fix") {
+						assert.match(fullPrompt, /role "coder" is disabled/);
+					}
+				}
+			}
+		}
+		assert.equal(sections.size, 1, `adaptive section must be byte-identical across ${roleState} config turns`);
+		assert.equal(prefixes.size, 1, `static rendered prefix hash must be byte-identical across ${roleState} config turns`);
+		staticSectionsByConfig.set(roleState, sections);
+		prefixHashesByConfig.set(roleState, prefixes);
+	}
+	assert.equal(rendered.size, 24, "all six modes x two role states x bypass states must render distinctly");
+	for (const config of Object.values(configs)) {
+		assert.equal(formatDelegationSection(config), formatAdaptiveDelegationSection(config));
+	}
+	assert.equal(staticSectionsByConfig.get("enabled")?.size, 1);
+	assert.equal(prefixHashesByConfig.get("enabled")?.size, 1);
+
+	// Explicit default/enforce/off/direct semantics remain intact.
+	const defaultCfg: DelegationConfig = { ...DEFAULT_DELEGATION_CONFIG, mode: "warn", adaptiveGuidance: false };
+	const defaultSection = formatDelegationSection(defaultCfg);
+	assert.match(defaultSection, /Delegate by default/);
+	assert.match(defaultSection, /Override: route edit\/build via `subagent\(\{ role: "coder" \}\)`/);
+	assert.match(defaultSection, /direct parent editing unlocks/);
+	assert.doesNotMatch(defaultSection, /Model-judged guidance/);
+	const adaptiveEnforceDisabled = formatDelegationSection({ ...disabledCfg, mode: "enforce" });
+	assert.match(adaptiveEnforceDisabled, /^## Pragmatic Orchestrator Delegation \(enforce\)/m);
+	assert.match(adaptiveEnforceDisabled, /Enforcement active/);
+	assert.match(adaptiveEnforceDisabled, /Enforced guidance \(not optional strategy\)/);
+	assert.doesNotMatch(
+		adaptiveEnforceDisabled,
+		/advisory only; you decide strategy|not a router or authority|model judgment decides/i,
+	);
+	assert.doesNotMatch(adaptiveEnforceDisabled, /Direct-first preference|Prefer working directly|Escape: `!direct`|`\/delegation direct`/);
+	assert.match(adaptiveEnforceDisabled, /Disabled gate-critical roles in enforce mode \(coder, reviewer, security-reviewer\)/);
+	const adaptiveOff = formatDelegationSection({ ...enabledCfg, mode: "off" });
+	assert.match(adaptiveOff, /^## Pragmatic Orchestrator Delegation \(off\)/m);
+	assert.match(adaptiveOff, /Escape: `!direct`/);
+});
+
+test("wave21-02: adaptive skills and delegation guidance are capability-aware, bounded, and keep required checks reachable", () => {
+	const adaptiveCfg: DelegationConfig = {
+		...DEFAULT_DELEGATION_CONFIG,
+		mode: "warn",
+		adaptiveGuidance: true,
+	};
+	const section = formatDelegationSection(adaptiveCfg);
+
+	assert.match(section, /\/skill:<name>/);
+	assert.match(section, /never read (?:their|locked|user-only)/i);
+	assert.match(section, /read-only roles[^\n]*no shell test\/build\/mutation/i);
+	assert.match(section, /tests\/lint\/build proportional to risk/);
+	assert.match(section, /reproduction, test, review, or security verification/i);
+	assert.match(section, /avoid duplicate discovery\/report/i);
+	assert.match(section, /orchestrator_record_review/);
+	assert.match(section, /security-reviewer/);
+	assert.match(section, /Details: \/delegation/);
+	assert.ok(
+		section.length <= MAX_ADAPTIVE_DELEGATION_SECTION_CHARS,
+		`adaptive section must stay bounded, got ${section.length}`,
+	);
+
+	const skills = [
+		{
+			name: "tdd",
+			description: "Test-first changes. Use when changing behavior.",
+			filePath: "/tmp/example/skills/tdd/SKILL.md",
+			disableModelInvocation: false,
+		},
+		{
+			name: "implement",
+			description: "User-invoked implementation workflow.",
+			filePath: "/tmp/example/skills/implement/SKILL.md",
+			disableModelInvocation: true,
+		},
+	];
+	const compactSkills = formatCompactSkillsForPrompt(skills);
+	assert.match(compactSkills, /read only the listed model-invoked skill file/i);
+	assert.match(compactSkills, /\/skill:<name>/);
+	assert.match(compactSkills, /never read their files/i);
+	assert.doesNotMatch(compactSkills, /locked/);
+	assert.doesNotMatch(compactSkills, /skills\/implement/);
+	assert.ok(compactSkills.length < 700, `compact skills guidance must stay bounded, got ${compactSkills.length}`);
+
+	const defaultStatus = formatDelegationStatus(createDelegationState(), adaptiveCfg);
+	assert.match(defaultStatus, /- coder:.*thinking=high/);
+	assert.match(defaultStatus, /- explore:.*tools=read,grep,find,ls,bash/);
+	assert.ok(defaultStatus.length <= MAX_DELEGATION_STATUS_CHARS);
+
+	const hugeCfg: DelegationConfig = {
+		...DEFAULT_DELEGATION_CONFIG,
+		roles: {
+			...DEFAULT_DELEGATION_CONFIG.roles,
+			"huge-role": {
+				provider: "example-provider",
+				model: "example-model",
+				thinking: "medium",
+				tools: Array.from({ length: 50 }, (_, index) => `tool-${index}`),
+				description: `Huge description ${"x".repeat(20_000)}`,
+				enabled: true,
+				configuredByUser: true,
+			},
+		},
+	};
+	const hugeStatus = formatDelegationStatus(createDelegationState(), hugeCfg);
+	assert.ok(
+		hugeStatus.length <= MAX_DELEGATION_STATUS_CHARS,
+		`on-demand delegation detail must be bounded, got ${hugeStatus.length}`,
+	);
+	assert.match(hugeStatus, /truncated/i);
+	assert.match(hugeStatus, /- huge-role:/);
+
+	const hugeAdaptiveSection = formatDelegationSection({ ...hugeCfg, adaptiveGuidance: true });
+	assert.ok(
+		hugeAdaptiveSection.length <= MAX_ADAPTIVE_DELEGATION_SECTION_CHARS,
+		`adaptive section must stay bounded for large custom configs, got ${hugeAdaptiveSection.length}`,
+	);
+
+	const prefixHash = fullPromptHash(section);
+	const modes: TurnMode[] = ["qa", "debug", "review", "implement", "quick-fix", "security"];
+	for (const mode of modes) {
+		for (const directBypass of [false, true]) {
+			const state = createDelegationState();
+			const prompt = modePromptsForWave21[mode];
+			resetTurnState(
+				state,
+				classifyTurn(directBypass ? `!direct ${prompt}` : prompt, adaptiveCfg),
+			);
+			assert.equal(state.turnMode, mode);
+			state.discoveryCount += 3;
+			state.directBypass = directBypass;
+			formatTurnDirective(state, adaptiveCfg);
+			assert.equal(fullPromptHash(formatDelegationSection(adaptiveCfg)), prefixHash);
+		}
+	}
+});
+
+test("wave21 follow-up: full renders keep direct preference, disabled-role truthfulness, enforce distinction, and mandatory checks under huge config", () => {
+	const warnCfg: DelegationConfig = { ...DEFAULT_DELEGATION_CONFIG, mode: "warn", adaptiveGuidance: true };
+	const disabledCoderCfg: DelegationConfig = {
+		...warnCfg,
+		roles: {
+			...warnCfg.roles,
+			coder: { ...warnCfg.roles.coder!, enabled: false },
+		},
+	};
+	const customCfg: DelegationConfig = {
+		...warnCfg,
+		roles: {
+			...warnCfg.roles,
+			coder: { ...warnCfg.roles.coder!, thinking: "low", tools: ["read"], description: "Custom coder description" },
+			reviewer: { ...warnCfg.roles.reviewer!, thinking: "low", enabled: false },
+		},
+	};
+	const hugeRole = `huge-role-${"z".repeat(500)}`;
+	const hugeCfg: DelegationConfig = {
+		...warnCfg,
+		directPrefix: `!direct-${"x".repeat(500)}`,
+		exemptExtensions: Array.from({ length: 200 }, (_, index) => `.ext${index}`),
+		maxEditLines: 9_999_999_999_999_999,
+		maxEditedFilesPerTurn: 9_999_999_999_999_999,
+		reviewThresholdFiles: 9_999_999_999_999_999,
+		reviewThresholdLines: 9_999_999_999_999_999,
+		steerUnlockThreshold: 9_999_999_999_999_999,
+		roles: {
+			...Object.fromEntries(
+				Object.entries(warnCfg.roles).map(([name, spec]) => [
+					name,
+					{
+						...spec,
+						thinking: `custom-thinking-${"t".repeat(200)}`,
+						tools: Array.from({ length: 100 }, (_, index) => `tool-${index}`),
+						description: "d".repeat(20_000),
+					},
+				]),
+			),
+			[hugeRole]: {
+				...warnCfg.roles.explore!,
+				enabled: true,
+				configuredByUser: true,
+				description: "huge custom role",
+			},
+		},
+	};
+	const hugeDisabledCfg: DelegationConfig = {
+		...hugeCfg,
+		roles: Object.fromEntries(
+			Object.entries(hugeCfg.roles).map(([name, spec]) => [name, { ...spec, enabled: false }]),
+		),
+	};
+	const enforceDisabledCfg: DelegationConfig = { ...hugeDisabledCfg, mode: "enforce" };
+	const configs = { warnCfg, disabledCoderCfg, customCfg, hugeCfg, hugeDisabledCfg, enforceDisabledCfg };
+	const lateAppended = [
+		"## Late appended section\nlate follow-up marker",
+		'<context-delta delta-id="late-followup" sequence="7" base-structure-version="1" kind="progress">\n{"source":"late","text":"late follow-up delta marker"}\n</context-delta>',
+	];
+	const staticSkills = formatCompactSkillsForPrompt([
+		{
+			name: "tdd",
+			description: "Test-first changes.",
+			filePath: "/tmp/followup/skills/tdd/SKILL.md",
+			disableModelInvocation: false,
+		},
+	]);
+	const requiredPhrases = [
+		"Verify (`prove-it-works`)",
+		"keep necessary reproduction, test, review, or security verification",
+		"orchestrator_record_review",
+		"security-reviewer",
+		"/skill:<name>",
+		"Details: /delegation",
+	];
+	for (const [name, config] of Object.entries(configs)) {
+		for (const mode of Object.keys(modePromptsForWave21) as TurnMode[]) {
+			const state = createDelegationState();
+			resetTurnState(state, classifyTurn(modePromptsForWave21[mode], config));
+			assert.equal(state.turnMode, mode);
+			const section = formatDelegationSection(config);
+			const directive = formatTurnDirective(state, config);
+			const fullPrompt = [`BASE PROMPT\n${staticSkills}`, section, directive, ...lateAppended].join("\n\n");
+			assert.equal(fullPrompt, [`BASE PROMPT\n${staticSkills}`, formatDelegationSection(config), formatTurnDirective(state, config), ...lateAppended].join("\n\n"), `full render stable for ${name}/${mode}`);
+			assert.ok(section.length <= MAX_ADAPTIVE_DELEGATION_SECTION_CHARS, `${name} section bounded: ${section.length}`);
+			assert.match(fullPrompt, /late follow-up marker/);
+			assert.match(fullPrompt, /late follow-up delta marker/);
+			assert.doesNotMatch(fullPrompt, /may go direct/i);
+			for (const phrase of requiredPhrases) assert.ok(section.includes(phrase), `${name}/${mode} missing mandatory phrase: ${phrase}`);
+			assert.doesNotMatch(section, /thinking=(?:low|medium|high)|tools=\[|coder`:\s*tdd|reviewer`:\s*review-change|security-reviewer`:\s*interrogate/);
+			if (name === "enforceDisabledCfg") {
+				assert.match(section, /Enforcement active/);
+				assert.match(section, /Enforced guidance \(not optional strategy\)/);
+				assert.match(section, /caps, discovery budgets, disabled roles, and review\/security gates stay enforced/i);
+				assert.doesNotMatch(
+					fullPrompt,
+					/advisory only; you decide strategy|not a router or authority|advisory only — model judgment decides|model judgment decides/i,
+				);
+				assert.doesNotMatch(section, /Direct-first preference|Prefer working directly|Escape: `!direct`|`\/delegation direct`/);
+				assert.doesNotMatch(fullPrompt, /Escape: `!direct`|`\/delegation direct`/);
+				assert.match(directive, /adaptive enforce — caps, gates, and role rules apply/);
+				assert.doesNotMatch(directive, /advisory only — model judgment decides/);
+				assert.match(section, /Disabled gate-critical roles in enforce mode \(coder, reviewer, security-reviewer\)/);
+			} else {
+				assert.match(section, /Direct-first preference \(advisory\):\*\* Prefer working directly when capable; delegate only for concrete benefit/);
+				assert.match(directive, /advisory only — model judgment decides/);
+				assert.doesNotMatch(section, /tests\/lint\/build need `coder`|tests\/lint\/build require `coder`/);
+			}
+		}
+	}
+	assert.match(formatDelegationSection(disabledCoderCfg), /tests\/lint\/build directly via `bash`/);
+	assert.match(formatDelegationSection(customCfg), /Details: \/delegation/);
+	assert.ok(formatDelegationSection(hugeCfg).length < MAX_ADAPTIVE_DELEGATION_SECTION_CHARS, "huge config must not hit the global clamp");
+	assert.ok(formatDelegationSection(hugeDisabledCfg).length < MAX_ADAPTIVE_DELEGATION_SECTION_CHARS);
+	assert.doesNotMatch(formatDelegationSection(hugeCfg), /adaptive delegation guidance truncated/);
+	// Disabled-role notes and bypass suffixes stay bounded with a huge custom directPrefix.
+	const hugePrefixState = createDelegationState();
+	resetTurnState(hugePrefixState, classifyTurn("Implement large custom prefix", hugeDisabledCfg));
+	const hugePrefixDirective = formatTurnDirective(hugePrefixState, hugeDisabledCfg);
+	assert.ok(hugePrefixDirective.length < 600, `huge directPrefix leaked into directive (${hugePrefixDirective.length} chars)`);
+	assert.doesNotMatch(hugePrefixDirective, /x{100}/);
+	resetTurnState(hugePrefixState, classifyTurn("Implement large custom prefix", hugeDisabledCfg));
+	hugePrefixState.directBypass = true;
+	const hugePrefixBypassDirective = formatTurnDirective(hugePrefixState, hugeDisabledCfg);
+	assert.ok(hugePrefixBypassDirective.length < 700, `huge directPrefix leaked into bypass directive (${hugePrefixBypassDirective.length} chars)`);
+	assert.doesNotMatch(hugePrefixBypassDirective, /x{100}/);
+	assert.match(hugePrefixBypassDirective, /!direct-.* active for this turn\./);
+});
+
+const modePromptsForWave21: Record<TurnMode, string> = {
+	qa: "How does the delegation runtime work?",
+	debug: "Debug why the checkout test fails with a stack trace",
+	review: "Review the PR diff on this branch",
+	implement: "Implement role-based routing in the orchestrator",
+	"quick-fix": "Quick fix: fix typo in the header comment",
+	security: "Audit auth flow for XSS and SQL injection vulnerabilities",
+};
+
+test("wave21-01 enforce: full rendered adaptive enforce prompts keep enforcement authority across six modes, roles, bypass and late sections", () => {
+	const enabledCfg: DelegationConfig = { ...DEFAULT_DELEGATION_CONFIG, mode: "enforce", adaptiveGuidance: true };
+	const disabledCfg: DelegationConfig = {
+		...enabledCfg,
+		roles: Object.fromEntries(
+			Object.entries(enabledCfg.roles).map(([name, spec]) => [name, { ...spec, enabled: false }]),
+		),
+	};
+	const lateAppended = [
+		"## Late appended enforce section\nlate appended enforce marker",
+		'<context-delta delta-id="late-enforce" sequence="5" base-structure-version="1" kind="progress">\n{"source":"late","text":"late context-delta enforce marker"}\n</context-delta>',
+	];
+	const staticSkills = formatCompactSkillsForPrompt([
+		{
+			name: "tdd",
+			description: "Test-first changes. Use when changing behavior.",
+			filePath: "/tmp/enforce/skills/tdd/SKILL.md",
+			disableModelInvocation: false,
+		},
+		{
+			name: "implement",
+			description: "User-invoked implementation workflow.",
+			filePath: "/tmp/enforce/skills/implement/SKILL.md",
+			disableModelInvocation: true,
+		},
+	]);
+	const stalePhrasePattern =
+		/Delegate by default|always delegate|Override: route edit\/build|direct parent editing unlocks|\bunlock(?:s|ed|ing)?\b/i;
+	const advisoryPattern =
+		/advisory only; you decide strategy|Not a router or authority|advisory only — model judgment decides|model judgment decides/i;
+	const basePromptText = `BASE SYSTEM PROMPT\n\n## Static skills\n${staticSkills}`;
+	const rendered = new Set<string>();
+	const configs = { enabled: enabledCfg, disabled: disabledCfg } as const;
+
+	for (const [roleState, config] of Object.entries(configs)) {
+		const sections = new Set<string>();
+		const prefixes = new Set<string>();
+		for (const [mode, basePrompt] of Object.entries(modePromptsForWave21) as [TurnMode, string][]) {
+			for (const bypass of [false, true]) {
+				const state = createDelegationState();
+				resetTurnState(state, classifyTurn(bypass ? `!direct ${basePrompt}` : basePrompt, config));
+				assert.equal(state.turnMode, mode);
+				assert.equal(state.directBypass, bypass);
+
+				const section = formatDelegationSection(config);
+				const directive = formatTurnDirective(state, config);
+				const fullPrompt = [basePromptText, section, directive, ...lateAppended].join("\n\n");
+				const key = `${roleState}:${mode}:${bypass ? "direct" : "normal"}`;
+				assert.equal(section, formatDelegationSection(config), `enforce section must be stable for ${key}`);
+				assert.equal(directive, formatTurnDirective(state, config), `enforce directive must be stable for ${key}`);
+				sections.add(section);
+				prefixes.add(fullPromptHash(`${basePromptText}\n\n${section}`));
+				rendered.add(fullPrompt);
+
+				assert.match(fullPrompt, /Enforcement active/);
+				assert.match(fullPrompt, /Enforced guidance \(not optional strategy\)/);
+				assert.match(fullPrompt, /caps, discovery budgets, disabled roles, and review\/security gates stay enforced/i);
+				assert.doesNotMatch(fullPrompt, advisoryPattern, `advisory language remained in enforce full render ${key}`);
+				assert.doesNotMatch(fullPrompt, /Direct-first preference|Prefer working directly|Escape: `!direct`|`\/delegation direct`/);
+				assert.doesNotMatch(fullPrompt, stalePhrasePattern, `stale guidance phrase remained for ${key}`);
+				assert.doesNotMatch(fullPrompt, /may go direct/i);
+				assert.match(fullPrompt, /Verify \(`prove-it-works`\)/);
+				assert.match(fullPrompt, /orchestrator_record_review/);
+				assert.match(fullPrompt, /security-reviewer/);
+				assert.match(fullPrompt, /\/skill:<name>/);
+				assert.match(fullPrompt, /late appended enforce marker/);
+				assert.match(fullPrompt, /late context-delta enforce marker/);
+				assert.match(
+					directive,
+					new RegExp(
+						`^Mode: ${mode} \\(direct discovery budget: ${config.discoveryBudgets[mode]}; adaptive enforce — caps, gates, and role rules apply\\)\\.`,
+					),
+				);
+				if (bypass) assert.match(fullPrompt, /!direct active for this turn\./);
+				else assert.doesNotMatch(fullPrompt, /!direct active for this turn\./);
+				if (roleState === "enabled") {
+					assert.doesNotMatch(section, /Disabled roles:/);
+					assert.doesNotMatch(section, /Disabled gate-critical roles/);
+				} else {
+					assert.match(section, /Disabled roles: coder, explore, oracle, research, reviewer, security-reviewer/);
+					assert.match(
+						section,
+						/Disabled gate-critical roles in enforce mode \(coder, reviewer, security-reviewer\)/,
+					);
+					if (mode === "security") assert.match(fullPrompt, /role "security-reviewer" is disabled/);
+					if (mode === "review") assert.match(fullPrompt, /role "reviewer" is disabled/);
+					if (mode === "debug" || mode === "implement" || mode === "quick-fix") {
+						assert.match(fullPrompt, /role "coder" is disabled/);
+					}
+				}
+			}
+		}
+		assert.equal(sections.size, 1, `enforce section must be byte-identical across ${roleState} config turns`);
+		assert.equal(prefixes.size, 1, `enforce rendered prefix hash must be byte-identical across ${roleState} config turns`);
+	}
+	assert.equal(rendered.size, 24, "all six modes x two role states x bypass states must render distinctly under enforce");
 });
 
 // --- Ticket #07: main-model recordMainModelReview & unconditional post-review dirty reset ---
