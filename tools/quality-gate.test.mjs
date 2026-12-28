@@ -2566,3 +2566,352 @@ test("receipt-07: symlink lock to dead-pid file is removed without deleting targ
 		"symlink lock to dead-pid file must be recovered and receipt recorded",
 	);
 });
+
+// ---------------------------------------------------------------------------
+// CONS-04: opt-in require_executed_tests contract
+// ---------------------------------------------------------------------------
+
+test("cons-04: require_executed_tests fails closed on missing or partial counts with diagnostics", () => {
+	const repo = initRepo("cons04-missing-counts");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: no-count
+      require_executed_tests: true
+      command: "true"
+    - name: partial-counts
+      require_executed_tests: true
+      command: "printf '# tests 2\\n# pass 2\\n'"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add contract checks");
+
+	const noCount = runCli(["--check", "no-count", "--json", "--no-cache", "--cwd", repo]);
+	assert.equal(noCount.status, 1, noCount.stderr);
+	const noCountJson = JSON.parse(noCount.stdout);
+	assert.equal(noCountJson.ok, false);
+	const noCountResult = noCountJson.results[0];
+	assert.equal(noCountResult.name, "no-count");
+	assert.equal(noCountResult.status, "failed");
+	assert.equal(noCountResult.outcome, "fail");
+	assert.equal(noCountResult.exitCode, 0);
+	assert.equal(noCountResult.countsStatus, "unknown");
+	assert.equal(noCountResult.counts, null);
+	assert.equal(noCountResult.requireExecutedTests, true);
+	assert.match(noCountResult.failedCondition, /countsStatus=unknown/);
+	assert.ok(!getReceiptStatusAsCli(repo).passedChecks.includes("no-count"));
+
+	const partial = runCli(["--check", "partial-counts", "--json", "--no-cache", "--cwd", repo]);
+	assert.equal(partial.status, 1, partial.stderr);
+	const partialJson = JSON.parse(partial.stdout);
+	const partialResult = partialJson.results[0];
+	assert.equal(partialResult.status, "failed");
+	assert.equal(partialResult.exitCode, 0);
+	assert.equal(partialResult.countsStatus, "partial");
+	assert.equal(partialResult.counts.tests, 2);
+	assert.equal(partialResult.counts.fail, null, "missing counts must not default to zero");
+	assert.equal(partialResult.counts.cancelled, null);
+	assert.equal(partialResult.counts.skipped, null);
+	assert.match(partialResult.failedCondition, /countsStatus=partial/);
+	assert.ok(!getReceiptStatusAsCli(repo).passedChecks.includes("partial-counts"));
+
+	const nonJson = runCli(["--check", "no-count", "--no-cache", "--cwd", repo]);
+	assert.equal(nonJson.status, 1);
+	assert.match(nonJson.stderr, /\[require_executed_tests\] no-count/);
+	assert.match(nonJson.stderr, /countsStatus=unknown/);
+	assert.match(nonJson.stderr, /failed condition:.*countsStatus=unknown/);
+});
+
+test("cons-04: all-skipped complete summary fails because no tests executed", () => {
+	const repo = initRepo("cons04-all-skipped");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: all-skipped
+      require_executed_tests: true
+      command: "printf '# tests 2\\n# suites 0\\n# pass 0\\n# fail 0\\n# cancelled 0\\n# skipped 2\\n# todo 0\\n'"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add all-skipped check");
+
+	const res = runCli(["--check", "all-skipped", "--json", "--no-cache", "--cwd", repo]);
+	assert.equal(res.status, 1, res.stderr);
+	const parsed = JSON.parse(res.stdout);
+	assert.equal(parsed.ok, false);
+	const result = parsed.results[0];
+	assert.equal(result.status, "failed");
+	assert.equal(result.exitCode, 0);
+	assert.equal(result.countsStatus, "complete");
+	assert.deepEqual(result.counts, {
+		tests: 2,
+		pass: 0,
+		fail: 0,
+		cancelled: 0,
+		skipped: 2,
+		todo: 0,
+		suites: 0,
+	});
+	assert.match(result.failedCondition, /executed=0/);
+});
+
+test("cons-04: mixed executed/skipped/todo passes; exit failure and positive fail/cancelled counts fail", () => {
+	const repo = initRepo("cons04-mixed");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, "fixture.test.mjs"),
+		`import test from "node:test";
+import assert from "node:assert";
+
+test("passes", () => assert.ok(true));
+test.skip("skipped", () => {});
+test.todo("todo");
+`,
+	);
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: mixed-shell
+      require_executed_tests: true
+      command: "printf '# tests 4\\n# suites 0\\n# pass 2\\n# fail 0\\n# cancelled 0\\n# skipped 1\\n# todo 1\\n'"
+    - name: mixed-node
+      require_executed_tests: true
+      command: "node --test fixture.test.mjs"
+    - name: failing-exit
+      require_executed_tests: true
+      command: "printf '# tests 2\\n# suites 0\\n# pass 1\\n# fail 1\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n'; exit 1"
+    - name: positive-fail-exit0
+      require_executed_tests: true
+      command: "printf '# tests 2\\n# suites 0\\n# pass 1\\n# fail 1\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n'"
+    - name: positive-cancelled-exit0
+      require_executed_tests: true
+      command: "printf '# tests 2\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 1\\n# skipped 0\\n# todo 0\\n'"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add mixed contract checks");
+
+	for (const name of ["mixed-shell", "mixed-node"]) {
+		const res = runCli(["--check", name, "--json", "--no-cache", "--cwd", repo]);
+		assert.equal(res.status, 0, `${name}: ${res.stderr}`);
+		const parsed = JSON.parse(res.stdout);
+		assert.equal(parsed.ok, true);
+		assert.equal(parsed.results[0].status, "passed");
+		assert.equal(parsed.results[0].countsStatus, "complete");
+		assert.ok(parsed.results[0].counts.pass > 0);
+		assert.ok(parsed.results[0].counts.tests > parsed.results[0].counts.skipped + parsed.results[0].counts.todo);
+	}
+
+	const failingExit = runCli(["--check", "failing-exit", "--json", "--no-cache", "--cwd", repo]);
+	assert.equal(failingExit.status, 1);
+	const failingExitJson = JSON.parse(failingExit.stdout);
+	assert.equal(failingExitJson.results[0].status, "failed");
+	assert.equal(failingExitJson.results[0].exitCode, 1);
+
+	const positiveFail = runCli(["--check", "positive-fail-exit0", "--json", "--no-cache", "--cwd", repo]);
+	assert.equal(positiveFail.status, 1);
+	const positiveFailResult = JSON.parse(positiveFail.stdout).results[0];
+	assert.equal(positiveFailResult.status, "failed");
+	assert.equal(positiveFailResult.exitCode, 0);
+	assert.equal(positiveFailResult.countsStatus, "complete");
+	assert.match(positiveFailResult.failedCondition, /fail=1/);
+
+	const positiveCancelled = runCli(["--check", "positive-cancelled-exit0", "--json", "--no-cache", "--cwd", repo]);
+	assert.equal(positiveCancelled.status, 1);
+	const positiveCancelledResult = JSON.parse(positiveCancelled.stdout).results[0];
+	assert.equal(positiveCancelledResult.status, "failed");
+	assert.equal(positiveCancelledResult.exitCode, 0);
+	assert.equal(positiveCancelledResult.countsStatus, "complete");
+	assert.match(positiveCancelledResult.failedCondition, /cancelled=1/);
+});
+
+test("cons-04: cache hit revalidates compliant receipts, rejects legacy/incomplete ones, and --no-cache re-enforces", () => {
+	const repo = initRepo("cons04-cache");
+	const config = `schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: contract-check
+      require_executed_tests: true
+      command: "echo ran >> .ran; if [ -f .bad ]; then true; else printf 'all 2 tests passed\\n'; fi"
+`;
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(path.join(repo, ".agent", "quality.yaml"), config);
+	fs.writeFileSync(path.join(repo, ".gitignore"), ".ran\n.bad\n");
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add cache contract check");
+
+	const ranCount = () => fs.readFileSync(path.join(repo, ".ran"), "utf8").trim().split("\n").length;
+	const gitDir = path.resolve(repo, git(repo, "rev-parse", "--git-dir"));
+	const receiptsPath = path.join(gitDir, RECEIPTS_FILENAME);
+
+	// Fresh compliant run writes a receipt; a compliant cached hit still passes.
+	const first = runCli(["--check", "contract-check", "--json", "--cwd", repo]);
+	assert.equal(first.status, 0, first.stderr);
+	assert.equal(JSON.parse(first.stdout).results[0].status, "passed");
+	assert.equal(ranCount(), 1);
+
+	const cached = runCli(["--check", "contract-check", "--json", "--cwd", repo]);
+	assert.equal(cached.status, 0, cached.stderr);
+	const cachedResult = JSON.parse(cached.stdout).results[0];
+	assert.equal(cachedResult.status, "hit");
+	assert.equal(cachedResult.execution, "cached");
+	assert.equal(cachedResult.outcome, "pass");
+	assert.equal(ranCount(), 1, "compliant cached hit must not run the command");
+
+	// --no-cache re-runs and re-enforces even when a compliant cached receipt exists.
+	fs.writeFileSync(path.join(repo, ".bad"), "bad\n");
+	const noCache = runCli(["--check", "contract-check", "--json", "--no-cache", "--cwd", repo]);
+	assert.equal(noCache.status, 1);
+	const noCacheResult = JSON.parse(noCache.stdout).results[0];
+	assert.equal(noCacheResult.status, "failed");
+	assert.equal(noCacheResult.execution, "executed");
+	assert.equal(noCacheResult.exitCode, 0);
+	assert.equal(noCacheResult.countsStatus, "unknown");
+	assert.equal(ranCount(), 2);
+
+	fs.rmSync(path.join(repo, ".bad"));
+	const restored = runCli(["--check", "contract-check", "--json", "--no-cache", "--cwd", repo]);
+	assert.equal(restored.status, 0, restored.stderr);
+	assert.equal(JSON.parse(restored.stdout).results[0].status, "passed");
+	assert.equal(ranCount(), 3);
+
+	// Tamper the stored receipt into a legacy incomplete shape: it must not bypass the contract.
+	const stored = JSON.parse(fs.readFileSync(receiptsPath, "utf8"));
+	const target = stored.receipts.find((r) => r.checkName === "contract-check");
+	assert.ok(target);
+	delete target.countsStatus;
+	target.counts = { tests: 2, pass: 2 };
+	fs.writeFileSync(receiptsPath, `${JSON.stringify(stored, null, 2)}\n`);
+	const statusAfterTamper = runCli(["--status", "--json", "--cwd", repo]);
+	assert.equal(statusAfterTamper.status, 0, statusAfterTamper.stderr);
+	assert.ok(!JSON.parse(statusAfterTamper.stdout).passedChecks.includes("contract-check"));
+
+	fs.writeFileSync(path.join(repo, ".bad"), "bad\n");
+	const legacy = runCli(["--check", "contract-check", "--json", "--cwd", repo]);
+	assert.equal(legacy.status, 1);
+	const legacyResult = JSON.parse(legacy.stdout).results[0];
+	assert.equal(legacyResult.status, "failed");
+	assert.equal(legacyResult.execution, "executed", "legacy receipt must be a miss and re-run");
+	assert.equal(legacyResult.exitCode, 0);
+	assert.equal(ranCount(), 4);
+});
+
+test("cons-04: require_executed_tests is in the command hash and changing it invalidates receipts", () => {
+	const repo = initRepo("cons04-hash");
+	fs.writeFileSync(path.join(repo, ".gitignore"), ".ranhash\n");
+	git(repo, "add", ".gitignore");
+	git(repo, "commit", "-q", "-m", "ignore marker");
+	const configPath = path.join(scratchDir("cons04-config"), "quality.yaml");
+	const writeConfig = (requireLine) => {
+		fs.writeFileSync(
+			configPath,
+			`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: hash-check
+      ${requireLine}
+      command: "echo ran >> .ranhash; printf 'all 2 tests passed\\n'"
+`,
+		);
+	};
+	const ranCount = () => fs.readFileSync(path.join(repo, ".ranhash"), "utf8").trim().split("\n").length;
+
+	writeConfig("required: true");
+	const off1 = runCli(["--check", "hash-check", "--config", configPath, "--json", "--cwd", repo]);
+	assert.equal(off1.status, 0, off1.stderr);
+	assert.equal(JSON.parse(off1.stdout).results[0].status, "passed");
+	assert.equal(ranCount(), 1);
+
+	const off2 = runCli(["--check", "hash-check", "--config", configPath, "--json", "--cwd", repo]);
+	assert.equal(off2.status, 0, off2.stderr);
+	assert.equal(JSON.parse(off2.stdout).results[0].status, "hit");
+	assert.equal(ranCount(), 1);
+
+	writeConfig("require_executed_tests: true");
+	const on1 = runCli(["--check", "hash-check", "--config", configPath, "--json", "--cwd", repo]);
+	assert.equal(on1.status, 0, on1.stderr);
+	const on1Result = JSON.parse(on1.stdout).results[0];
+	assert.equal(on1Result.status, "passed", "enabling the flag must miss the old receipt");
+	assert.equal(on1Result.execution, "executed");
+	assert.equal(ranCount(), 2);
+
+	const on2 = runCli(["--check", "hash-check", "--config", configPath, "--json", "--cwd", repo]);
+	assert.equal(on2.status, 0, on2.stderr);
+	assert.equal(JSON.parse(on2.stdout).results[0].status, "hit");
+	assert.equal(ranCount(), 2);
+});
+
+test("cons-04: commands without the flag and count-less commands keep existing behavior", () => {
+	const repo = initRepo("cons04-backcompat");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: plain
+      command: "true"
+    - name: partial-no-flag
+      command: "printf '# tests 2\\n# pass 2\\n'"
+    - name: positive-fail-no-flag
+      command: "printf '# tests 2\\n# suites 0\\n# pass 1\\n# fail 1\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n'"
+`,
+	);
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "add unflagged checks");
+
+	const res = runCli(["--stage", "lint", "--json", "--no-cache", "--cwd", repo]);
+	assert.equal(res.status, 0, res.stderr);
+	const parsed = JSON.parse(res.stdout);
+	assert.equal(parsed.ok, true);
+	assert.deepEqual(parsed.results.map((r) => r.status), ["passed", "passed", "passed"]);
+	assert.equal(parsed.results[0].countsStatus, "unknown");
+	assert.equal(parsed.results[1].countsStatus, "partial");
+	assert.equal(parsed.results[2].countsStatus, "complete");
+	assert.equal(parsed.results[2].counts.fail, 1);
+
+	assert.throws(
+		() =>
+			resolveSteps(
+				parseQualityYaml(`schema: "reusable-coding-quality"
+version: 1
+commands:
+  lint:
+    - name: bad-flag
+      require_executed_tests: "yes"
+      command: "true"
+`),
+				{ stage: "lint" },
+			),
+		/Invalid require_executed_tests.*expected boolean/,
+	);
+});
+
+test("cons-04: repo quality.yaml opts in only verified Node test checks", () => {
+	const config = loadQualityConfig(REPO_ROOT);
+	const fullTest = resolveSteps(config, { stage: "full_test" });
+	const byName = Object.fromEntries(fullTest.map((step) => [step.name, step]));
+	for (const name of ["pi-subagent-tests", "worker-startup-smoke", "rule-table-tests", "tools-tests"]) {
+		assert.equal(byName[name].requireExecutedTests, true, `${name} must require executed tests`);
+	}
+	assert.equal(byName["self-test"].requireExecutedTests, false, "self-test shell check is not opted in");
+	const lint = resolveSteps(config, { stage: "lint" });
+	for (const step of lint) {
+		assert.equal(step.requireExecutedTests, false, `lint check ${step.name} must remain opt-out`);
+	}
+});
