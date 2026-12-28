@@ -4180,6 +4180,7 @@ const pendingReviewCwdsByState = new WeakMap<DelegationState, Map<string, Set<st
 const pendingReviewChangeKeysByState = new WeakMap<DelegationState, Map<string, Map<string, string>>>();
 const liveReviewCwdsByState = new WeakMap<DelegationState, Map<string, string>>();
 const liveReviewChangeKeysByState = new WeakMap<DelegationState, Map<string, string>>();
+const settledReviewRunsByState = new WeakMap<DelegationState, Set<string>>();
 
 export function recordPendingReviewDispatch(
 	state: DelegationState,
@@ -4285,6 +4286,37 @@ export function restoreLiveReviewCwds(state: DelegationState, cwds: ReadonlyMap<
 			liveCwds.set(runId, cwdKey);
 		}
 	}
+}
+
+export function hasSettledReviewRun(state: DelegationState, runId: string): boolean {
+	const id = runId.trim();
+	return Boolean(id && settledReviewRunsByState.get(state)?.has(id));
+}
+
+export function snapshotSettledReviewRuns(state: DelegationState): Set<string> {
+	const runs = settledReviewRunsByState.get(state);
+	return runs ? new Set(runs) : new Set();
+}
+
+export function restoreSettledReviewRuns(state: DelegationState, runs: ReadonlySet<string>): void {
+	if (runs.size === 0) return;
+	let settled = settledReviewRunsByState.get(state);
+	if (!settled) {
+		settled = new Set<string>();
+		settledReviewRunsByState.set(state, settled);
+	}
+	for (const runId of runs) {
+		if (runId) settled.add(runId);
+	}
+}
+
+function markSettledReviewRun(state: DelegationState, runId: string): void {
+	let settled = settledReviewRunsByState.get(state);
+	if (!settled) {
+		settled = new Set<string>();
+		settledReviewRunsByState.set(state, settled);
+	}
+	settled.add(runId);
 }
 
 function hasInFlightReviewConflict(
@@ -4933,6 +4965,9 @@ const STEER_TOOLS = new Set(["subagent_interrupt", "subagent_resume"]);
 export function recordRunStarted(state: DelegationState, payload: RunStartedPayload): void {
 	const runId = hasNonEmptyString(payload.runId) ? payload.runId.trim() : "";
 	if (!runId) return;
+	// A fresh start for a run id opens a new lifecycle; a later settlement for
+	// the same id is not a replayed duplicate of the previous completed run.
+	settledReviewRunsByState.get(state)?.delete(runId);
 	const resumeOf = hasNonEmptyString(payload.resumeOf) ? payload.resumeOf.trim() : "";
 	const rootId = resumeOf ? (state.runLineage.get(resumeOf) ?? resumeOf) : runId;
 	state.runLineage.set(runId, rootId);
@@ -6230,8 +6265,14 @@ export function recordChildSettled(
 	payload: RunSettledPayload,
 	projectVerifyCmd?: string | null,
 	fallbackCwd?: string,
-	options?: { gitCheckIgnoreRunner?: GitCheckIgnoreRunner },
+	options?: { gitCheckIgnoreRunner?: GitCheckIgnoreRunner; branchEntries?: readonly unknown[] },
 ): void {
+	const settledRunId = hasNonEmptyString(payload.runId) ? payload.runId.trim() : "";
+	const settledRole = typeof payload.role === "string" ? normalizeRoleName(payload.role) : "";
+	// Reject duplicate delivery of an already-completed review settlement before
+	// consuming bindings or mutating review state, including after branch switches.
+	if (settledRunId && hasSettledReviewRun(state, settledRunId)) return;
+	let reviewVerifiedSuccessfully = false;
 	let settledTurnMode: TurnMode | undefined;
 	let removedLiveReview = false;
 	let settledReviewChangeKey: string | undefined;
@@ -6288,7 +6329,6 @@ export function recordChildSettled(
 		}
 	}
 
-	const settledRole = typeof payload.role === "string" ? normalizeRoleName(payload.role) : "";
 	if (!removedLiveReview && REVIEW_ROLES.has(settledRole)) {
 		const settledCwdKey = hasNonEmptyString(payload.cwd) ? normalizeWorktreeCwd(payload.cwd) : undefined;
 		const pendingCwds = pendingReviewCwdsByState.get(state);
@@ -6432,6 +6472,7 @@ export function recordChildSettled(
 					state.hasCompletedReview = true;
 				} else if (startedAt >= state.lastReviewEditAt) {
 					state.reviewVerified = true;
+					reviewVerifiedSuccessfully = true;
 					state.reviewFindingsBlocking = false;
 					state.lastReviewFindingsSummary = undefined;
 					lastBlockingReviewSettledAtByState.delete(state);
@@ -6485,10 +6526,33 @@ export function recordChildSettled(
 	if (payload.status === "completed" && REVIEW_ROLES.has(settledRole)) {
 		const reviewCwd = typeof payload.cwd === "string" && payload.cwd.trim() ? payload.cwd : fallbackCwd;
 		// Refresh the active change identity at the boundary so a branch switch
-		// moves the gate to the current change instead of old findings.
+		// moves the gate to the current change instead of old findings, and
+		// restore that destination change's persisted ledger before settlement.
 		const fallbackKey = fallbackCwd ? reviewChangeKeyFor(fallbackCwd) : "";
-		if (fallbackKey && fallbackKey !== state.reviewChangeKey) {
-			state.reviewChangeKey = fallbackKey;
+		const activeKeyChanged = Boolean(fallbackKey && fallbackKey !== state.reviewChangeKey);
+		if (activeKeyChanged) state.reviewChangeKey = fallbackKey;
+		if (!state.reviewChangeKey && fallbackKey) state.reviewChangeKey = fallbackKey;
+		if (options?.branchEntries && state.reviewChangeKey) {
+			try {
+				const key = state.reviewChangeKey;
+				const restored = restoreReviewFindings(options.branchEntries, key);
+				const merged = new Map<string, ReviewFindingRecord>();
+				for (const finding of state.reviewFindings) {
+					if (finding.changeKey === key) merged.set(finding.id, finding);
+				}
+				for (const finding of restored) {
+					const existing = merged.get(finding.id);
+					if (!existing || finding.updatedAt >= existing.updatedAt) merged.set(finding.id, finding);
+				}
+				state.reviewFindings = [
+					...state.reviewFindings.filter((finding) => finding.changeKey !== key),
+					...merged.values(),
+				];
+			} catch {
+				// Keep the in-memory ledger when branch entries cannot be read.
+			}
+		}
+		if (activeKeyChanged || (options?.branchEntries && state.reviewChangeKey)) {
 			const nextSummary = summarizeOpenFindings(state.reviewFindings, state.reviewChangeKey);
 			if (nextSummary) {
 				state.reviewFindingsBlocking = true;
@@ -6499,7 +6563,6 @@ export function recordChildSettled(
 				state.lastReviewFindingsSummary = undefined;
 			}
 		}
-		if (!state.reviewChangeKey && fallbackKey) state.reviewChangeKey = fallbackKey;
 		// Pin each review to the change identity captured at dispatch/start.
 		const reviewKey = settledReviewChangeKey || reviewChangeKeyFor(reviewCwd);
 		if (!state.reviewChangeKey && reviewKey) state.reviewChangeKey = reviewKey;
@@ -6509,6 +6572,9 @@ export function recordChildSettled(
 			reviewRevision(reviewCwd) ||
 			payload.runId ||
 			"unknown";
+		const hadOpenBlockingBeforeMerge = Boolean(
+			summarizeOpenFindings(state.reviewFindings, mergeKey),
+		);
 		// Record every completed review for its change, even when this session
 		// authored none of the diff and holds no session-tracked dirty state.
 		state.reviewFindings = mergeReviewFindings(state.reviewFindings, payload.report, {
@@ -6536,8 +6602,28 @@ export function recordChildSettled(
 				// summary here.
 				state.reviewFindingsBlocking = false;
 				state.lastReviewFindingsSummary = undefined;
+				const hasRemediationEvidence = activeFindings.some(
+					(finding) =>
+						(finding.disposition === "fixed" || finding.disposition === "disproved") &&
+						Boolean(finding.supportingEvidence?.trim()),
+				);
+				// Restoring the persisted ledger above can temporarily re-arm the
+				// gate from the previous open finding; after an evidenced successful
+				// remediation of this active change with no blockers left, restore the
+				// verification granted by the normal review path.
+				if (
+					reviewVerifiedSuccessfully &&
+					mergeKey === state.reviewChangeKey &&
+					hadOpenBlockingBeforeMerge &&
+					hasRemediationEvidence
+				) {
+					state.reviewVerified = true;
+				}
 			}
 		}
+	}
+	if (settledRunId && payload.status === "completed" && REVIEW_ROLES.has(settledRole)) {
+		markSettledReviewRun(state, settledRunId);
 	}
 }
 

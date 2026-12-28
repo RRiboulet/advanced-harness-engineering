@@ -8,7 +8,20 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createEventBus, createExtensionRuntime } from "@earendil-works/pi-coding-agent";
 
 import orchestratorExtension from "../../../orchestrator/index.ts";
-import { createPolicySession, resolveRepoPolicyContext, sessionPolicyFile, WORKER_POLICY_SYNC_PREFIX } from "../../../orchestrator/events.ts";
+import {
+	authorizationContextMatchesLaunch,
+	bindRequestToLaunch,
+	buildWorkerAuthorizationRequest,
+	createPolicySession,
+	defaultWorkerLaunchModeSource,
+	resolveRepoPolicyContext,
+	resolveWorkerLaunchModeSource,
+	sessionPolicyFile,
+	validateWorkerAuthorizationRequest,
+	WORKER_POLICY_SYNC_PREFIX,
+	type AuthorizationContext,
+	type WorkerAuthorizationRequest,
+} from "../../../orchestrator/events.ts";
 import { createSubagentExtension, WORKER_AUTHORIZATION_PREFIX, WORKER_LAUNCH_ENV, type WorkerLaunchRecord } from "../../index.ts";
 import { startRpcWorker } from "../../rpc-supervisor.ts";
 import { createFakeHost, type FakeHost } from "../fake-pi.ts";
@@ -142,7 +155,13 @@ async function emitWorkerRequest(
 	child: FakeRpcChild,
 	launch: WorkerLaunchRecord,
 	id: string,
-	overrides: { operation?: string; capabilities?: string[]; integrationId?: string; toolId?: string } = {},
+	overrides: {
+		operation?: string;
+		capabilities?: string[];
+		integrationId?: string;
+		toolId?: string;
+		modeSource?: WorkerLaunchRecord["modeSource"];
+	} = {},
 ) {
 	const response = new Promise<Record<string, unknown>>((resolve) => {
 		const listener = (record: Record<string, unknown>) => {
@@ -177,7 +196,7 @@ async function emitWorkerRequest(
 					actor: "worker",
 					role: launch.role,
 					mode: launch.mode,
-					modeSource: launch.modeSource ?? "none",
+					modeSource: overrides.modeSource ?? resolveWorkerLaunchModeSource(launch),
 					toolId: overrides.toolId ?? "bash",
 					integrationId: overrides.integrationId ?? "git",
 					policyVersion: launch.policyVersion ?? 1,
@@ -808,6 +827,349 @@ test("UCE-04 isolated Jiti extension copies share worker authorization through t
 			);
 			spawnedCall.child.emitRecord({ type: "agent_settled", aborted: false });
 			await host.fire("session_shutdown", {});
+		});
+	} finally {
+		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
+});
+
+
+function makeModeCeilingLaunch(cwd: string, overrides: Partial<WorkerLaunchRecord> = {}): WorkerLaunchRecord {
+	const repoId = resolveRepoPolicyContext(cwd).id;
+	return {
+		parentSessionId: "parent",
+		workerId: "worker:mode-ceiling",
+		runId: "run:mode-ceiling",
+		taskId: "task:mode-ceiling",
+		repoId,
+		role: "coder",
+		mode: "implement",
+		modeSource: "none",
+		tools: [
+			"read",
+			"write",
+			"edit",
+			"apply_patch",
+			"notebook_edit",
+			"delete",
+			"move",
+			"rename",
+			"bash",
+			"powershell",
+			"shell",
+		],
+		integrations: ["local"],
+		capabilityCeiling: [],
+		policyVersion: 1,
+		...overrides,
+	};
+}
+
+function modeCeilingRequest(
+	launch: WorkerLaunchRecord,
+	toolId: string,
+	overrides: {
+		modeSource?: WorkerAuthorizationRequest["context"]["modeSource"];
+		operation?: string;
+		capabilities?: string[];
+	} = {},
+): WorkerAuthorizationRequest {
+	const normalizedTool = toolId.trim().toLowerCase();
+	const operation =
+		overrides.operation ??
+		(["bash", "powershell", "shell"].includes(normalizedTool) ? "shell:ordinary" : `tool:${toolId}`);
+	return {
+		operation,
+		toolId,
+		integrationId: "local",
+		approvalScopeKey: `approval:mode-ceiling:${toolId}`,
+		grantScopeKey: `grant:mode-ceiling:${toolId}`,
+		invocationScopeKey: `invocation:mode-ceiling:${toolId}`,
+		policyFingerprint: launch.policyFingerprint ?? `policy:${launch.policyVersion ?? 1}`,
+		policyVersion: launch.policyVersion ?? 1,
+		context: {
+			sessionId: launch.runId,
+			parentSessionId: launch.parentSessionId,
+			workerId: launch.workerId,
+			runId: launch.runId,
+			taskId: launch.taskId,
+			repoId: launch.repoId,
+			actor: "worker",
+			role: launch.role,
+			mode: launch.mode,
+			modeSource: overrides.modeSource ?? resolveWorkerLaunchModeSource(launch),
+			toolId,
+			integrationId: "local",
+			policyVersion: launch.policyVersion ?? 1,
+			catalogVersion: 1,
+		},
+		capabilities: overrides.capabilities ?? [],
+	};
+}
+
+async function switchParentMode(
+	parent: ReturnType<typeof createPolicySession>,
+	mode: "review" | "plan",
+): Promise<void> {
+	const switched = await parent.handleModeInput(
+		{ text: `/mode ${mode}`, source: "interactive" },
+		{ hasUI: true, ui: { notify: () => undefined, setStatus: () => undefined } } as never,
+		{ appendEntry: () => undefined, sendMessage: () => undefined } as never,
+	);
+	assert.deepEqual(switched, { action: "handled" });
+}
+
+test("P2 explicit review coder cannot downgrade launch modeSource through worker request", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "p2-mode-source-downgrade-"));
+	const cwd = path.join(root, "repo");
+	const agentDir = path.join(root, "agent");
+	try {
+		await mkdir(cwd, { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			const parent = await createParentHost(cwd, agentDir, async () => "Allow once");
+			await parent.host.fire("input", { text: "/mode review", source: "interactive" });
+			const { launch, child } = await launchProductionWorker(parent, { role: "coder" });
+			assert.equal(launch.role, "coder");
+			assert.equal(launch.mode, "review");
+			assert.equal(launch.modeSource, "explicit");
+			const forged = await emitWorkerRequest(child, launch, "auth:mode-downgrade", {
+				operation: "shell:ordinary",
+				capabilities: [],
+				integrationId: "local",
+				toolId: "bash",
+				modeSource: "none",
+			});
+			assert.equal(forged.allowed, false, "downgraded mode provenance must be rejected");
+			assert.match(forged.reason ?? "", /mode source mismatch/i);
+			assert.equal(parent.selectTitles.length, 0, "downgrade is rejected before any user prompt");
+			child.emitRecord({ type: "agent_settled", aborted: false });
+			await parent.host.fire("session_shutdown", {});
+		});
+	} finally {
+		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
+});
+
+test("P2 parent authorization derives trusted launch modeSource and preserves inferred review", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "p2-mode-source-policy-"));
+	const cwd = path.join(root, "repo");
+	const agentDir = path.join(root, "agent");
+	try {
+		await mkdir(cwd, { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			assert.equal(defaultWorkerLaunchModeSource("explore", "review"), "inferred");
+			assert.equal(defaultWorkerLaunchModeSource("coder", "review"), "explicit");
+			assert.equal(defaultWorkerLaunchModeSource("coder", "plan"), "explicit");
+			assert.equal(defaultWorkerLaunchModeSource("coder", "implement"), "none");
+			assert.equal(resolveWorkerLaunchModeSource({ role: "explore", mode: "review" }), "inferred");
+
+			const parent = createPolicySession({ actor: "parent" });
+			parent.reconstruct({ cwd, sessionManager: { getSessionId: () => "parent" } });
+			let prompts = 0;
+			const ctx = {
+				hasUI: true,
+				ui: {
+					select: async () => {
+						prompts += 1;
+						return "Allow once";
+					},
+				},
+			} as never;
+
+			const explicitLaunch = makeModeCeilingLaunch(cwd, {
+				role: "coder",
+				mode: "review",
+				modeSource: "explicit",
+			});
+			const downgraded = modeCeilingRequest(explicitLaunch, "bash", { modeSource: "none" });
+			assert.equal(
+				validateWorkerAuthorizationRequest(downgraded, explicitLaunch).ok,
+				false,
+				"validation rejects downgraded worker-supplied modeSource",
+			);
+			const bound = bindRequestToLaunch(
+				{ ...downgraded, context: { ...downgraded.context, modeSource: undefined } },
+				explicitLaunch,
+			);
+			assert.equal(bound.context.modeSource, "explicit", "binding uses trusted launch provenance");
+
+			const forgedDecision = {
+				approvalScopeKey: "approval:mode-source",
+				grantScopeKey: "grant:mode-source",
+				invocationScopeKey: "invocation:mode-source",
+				context: { ...downgraded.context, modeSource: "none" } as AuthorizationContext,
+				classifications: [{ operation: "shell:ordinary", source: "central-registry", capabilities: [] }],
+			};
+			const built = buildWorkerAuthorizationRequest(forgedDecision as never, explicitLaunch);
+			assert.equal(built.context.modeSource, "explicit", "request building uses trusted launch provenance");
+			assert.equal(
+				authorizationContextMatchesLaunch(forgedDecision.context, explicitLaunch),
+				false,
+				"decision context with forged modeSource no longer matches launch",
+			);
+			assert.equal(
+				authorizationContextMatchesLaunch(built.context, explicitLaunch),
+				true,
+				"rebuilt request context matches trusted launch",
+			);
+
+			const explicitDenied = await parent.authorizeWorkerGrant(
+				{ launch: explicitLaunch, request: modeCeilingRequest(explicitLaunch, "bash") } as never,
+				ctx,
+			);
+			assert.equal(explicitDenied.allowed, false);
+			assert.match(explicitDenied.reason ?? "", /mode-denied/);
+			assert.equal(prompts, 0, "explicit review ceiling denies before prompting");
+
+			const legacyLaunch = makeModeCeilingLaunch(cwd, {
+				role: "coder",
+				mode: "review",
+				modeSource: undefined,
+			});
+			const legacyDenied = await parent.authorizeWorkerGrant(
+				{
+					launch: legacyLaunch,
+					request: modeCeilingRequest(legacyLaunch, "bash", { modeSource: undefined }),
+				} as never,
+				ctx,
+			);
+			assert.equal(legacyDenied.allowed, false);
+			assert.match(legacyDenied.reason ?? "", /mode-denied/);
+			assert.equal(prompts, 0, "legacy coder review launch derives explicit provenance");
+
+			const inferredLaunch = makeModeCeilingLaunch(cwd, {
+				role: "coder",
+				mode: "review",
+				modeSource: "inferred",
+			});
+			const inferredAllowed = await parent.authorizeWorkerGrant(
+				{ launch: inferredLaunch, request: modeCeilingRequest(inferredLaunch, "bash") } as never,
+				ctx,
+			);
+			assert.equal(inferredAllowed.allowed, true, "inferred review does not impose an explicit-mode denial");
+			assert.equal(prompts, 1, "inferred ordinary shell still requires explicit scoped approval");
+		});
+	} finally {
+		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
+});
+
+test("P2 explicit plan and review ceilings deny shell aliases and file mutations on worker grants", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "p2-mode-tool-ceilings-"));
+	const cwd = path.join(root, "repo");
+	const agentDir = path.join(root, "agent");
+	try {
+		await mkdir(cwd, { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			const parent = createPolicySession({ actor: "parent" });
+			parent.reconstruct({ cwd, sessionManager: { getSessionId: () => "parent" } });
+			const launch = makeModeCeilingLaunch(cwd);
+			const tools = [
+				"write",
+				"edit",
+				"apply_patch",
+				"notebook_edit",
+				"delete",
+				"move",
+				"rename",
+				"bash",
+				"powershell",
+				"shell",
+			];
+			for (const mode of ["review", "plan"] as const) {
+				await switchParentMode(parent, mode);
+				let prompts = 0;
+				const ctx = {
+					hasUI: true,
+					ui: {
+						select: async () => {
+							prompts += 1;
+							return "Allow for session";
+						},
+					},
+				} as never;
+				for (const toolId of tools) {
+					const denied = await parent.authorizeWorkerGrant(
+						{ launch, request: modeCeilingRequest(launch, toolId) } as never,
+						ctx,
+					);
+					assert.equal(denied.allowed, false, `${mode} must deny ${toolId}`);
+					assert.match(denied.reason ?? "", /mode-denied/, `${mode} ${toolId}`);
+				}
+				assert.equal(prompts, 0, `${mode} ceilings deny restricted tools before prompting`);
+			}
+		});
+	} finally {
+		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
+});
+
+test("P2 pending parent review-mode switch denies ordinary shell worker grant", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "p2-pending-shell-mode-"));
+	const cwd = path.join(root, "repo");
+	const agentDir = path.join(root, "agent");
+	try {
+		await mkdir(cwd, { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			const parent = createPolicySession({ actor: "parent" });
+			parent.reconstruct({ cwd, sessionManager: { getSessionId: () => "parent" } });
+			const launch = makeModeCeilingLaunch(cwd);
+			let prompts = 0;
+			const ctx = {
+				hasUI: true,
+				ui: {
+					select: async () => {
+						prompts += 1;
+						await switchParentMode(parent, "review");
+						return "Allow once";
+					},
+				},
+			} as never;
+			const denied = await parent.authorizeWorkerGrant(
+				{ launch, request: modeCeilingRequest(launch, "bash") } as never,
+				ctx,
+			);
+			assert.equal(denied.allowed, false, "pending ordinary shell approval must not survive a review-mode switch");
+			assert.match(denied.reason ?? "", /mode-denied/);
+			assert.equal(prompts, 1);
+		});
+	} finally {
+		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
+});
+
+test("P2 pending parent review-mode switch installs no ordinary shell session grant", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "p2-pending-shell-session-mode-"));
+	const cwd = path.join(root, "repo");
+	const agentDir = path.join(root, "agent");
+	try {
+		await mkdir(cwd, { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			const parent = createPolicySession({ actor: "parent" });
+			parent.reconstruct({ cwd, sessionManager: { getSessionId: () => "parent" } });
+			const launch = makeModeCeilingLaunch(cwd);
+			const ctx = {
+				hasUI: true,
+				ui: {
+					select: async () => {
+						await switchParentMode(parent, "review");
+						return "Allow for session";
+					},
+				},
+			} as never;
+			const denied = await parent.authorizeWorkerGrant(
+				{ launch, request: modeCeilingRequest(launch, "bash") } as never,
+				ctx,
+			);
+			assert.equal(denied.allowed, false);
+			assert.match(denied.reason ?? "", /mode-denied/);
+			const listed = await parent.permissionsCommand("list", { hasUI: false } as never);
+			assert.equal(listed.includes(launch.workerId), false, "denied session grant must not install a worker rule");
 		});
 	} finally {
 		await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

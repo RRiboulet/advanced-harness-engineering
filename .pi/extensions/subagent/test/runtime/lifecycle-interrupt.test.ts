@@ -253,6 +253,7 @@ test("resuming an interrupted run restores live tracking only on success and wak
 
 			await h.call("subagent_interrupt", { id: run.id });
 			await waitFor(async () => (await h.readRuns())[0]?.status === "interrupted");
+			await waitFor(() => settledEvents.length > 0);
 			assert.deepEqual(settledEvents, [{ runId: run.id, status: "interrupted" }]);
 
 			// Failed prompt must leave run.status as "interrupted" in memory and on disk,
@@ -346,6 +347,7 @@ test("PR8 R11 usage capture failure does not block interrupt settlement", async 
 			failCapture = true;
 			await h.call("subagent_interrupt", { id: run.id });
 			await waitFor(async () => (await h.readRuns())[0]?.status === "interrupted");
+			await waitFor(() => settledEvents.length > 0);
 			assert.deepEqual(settledEvents, [{ runId: run.id, status: "interrupted" }]);
 			failCapture = false;
 			await h.call("subagent_resume", { id: run.id, mode: "steer", message: "resume after capture failure" });

@@ -93,6 +93,7 @@ import {
 	formatLiveRunsSettlementMessage,
 	formatReviewEvidenceBundle,
 	formatTurnDirective,
+	hasSettledReviewRun,
 	isIgnoredArtifactPath,
 	isReadOnlyBashAllowed,
 	isReviewInspectionBashCommand,
@@ -117,8 +118,10 @@ import {
 	resolveSteerRunId,
 	restoreLiveReviewChangeKeys,
 	restoreLiveReviewCwds,
+	restoreSettledReviewRuns,
 	snapshotLiveReviewChangeKeys,
 	snapshotLiveReviewCwds,
+	snapshotSettledReviewRuns,
 	type DelegationConfig,
 	type DelegationMode,
 	type FileMutationEntry,
@@ -787,6 +790,7 @@ let pendingInputSource: "user" | "extension" | undefined;
 		const prevLiveReviewRuns = state.liveReviewRuns;
 		const prevLiveReviewCwds = snapshotLiveReviewCwds(state);
 		const prevLiveReviewChangeKeys = snapshotLiveReviewChangeKeys(state);
+		const prevSettledReviewRuns = snapshotSettledReviewRuns(state);
 		state = createDelegationState();
 		state.reviewChangeKey = reviewChangeKey(ctx.cwd);
 		try {
@@ -811,6 +815,7 @@ let pendingInputSource: "user" | "extension" | undefined;
 		}
 		restoreLiveReviewCwds(state, prevLiveReviewCwds);
 		restoreLiveReviewChangeKeys(state, prevLiveReviewChangeKeys);
+		restoreSettledReviewRuns(state, prevSettledReviewRuns);
 		if (latestSnapshotRuns.length > 0 || latestSnapshotKnownRuns.length > 0) {
 			recordRunsSnapshot(state, {
 				runs: latestSnapshotRuns,
@@ -877,6 +882,7 @@ let pendingInputSource: "user" | "extension" | undefined;
 			_onUpdate?: unknown,
 			ctx?: ExtensionContext,
 		) {
+			if (ctx) lastSessionContext = ctx;
 			if (ctx?.cwd) refreshReviewChangeKey(ctx);
 			const result = recordMainModelReview(state, params, Date.now(), effectiveConfig(ctx));
 			if (!result.ok || !result.review) {
@@ -1753,15 +1759,29 @@ let pendingInputSource: "user" | "extension" | undefined;
 
 	subscribeOrchestrationEvent(pi, ORCHESTRATION_EVENTS.runSettled, (payload) => {
 		const runId = typeof payload.runId === "string" ? payload.runId.trim() : "";
+		// Ignore replayed settlements for a review run that already completed,
+		// before refreshing branch state or touching persisted findings.
+		if (runId && hasSettledReviewRun(state, runId)) return;
 		if (runId && liveMutatingRuns.has(runId)) {
 			markBashSnapshotsForWorktree(liveMutatingRuns.get(runId)!);
 			liveMutatingRuns.delete(runId);
 		}
-		// A reviewer settling after a branch switch must see the newly active
-		// change's persisted ledger before settlement decides its blocking state.
+		// A reviewer may settle after the user switched branches. Refresh the
+		// active change and restore its persisted ledger before recording the
+		// review, so the destination branch's earlier blockers cannot be skipped.
 		if (lastSessionContext) refreshReviewChangeKey(lastSessionContext);
+		const branchEntries = (() => {
+			try {
+				const branch = lastSessionContext?.sessionManager?.getBranch?.();
+				return Array.isArray(branch) ? branch : [];
+			} catch {
+				return [];
+			}
+		})();
 		const config = effectiveConfig();
-		recordChildSettled(state, config, payload, options.getProjectVerificationCommand?.() ?? null, lastCwd);
+		recordChildSettled(state, config, payload, options.getProjectVerificationCommand?.() ?? null, lastCwd, {
+			branchEntries,
+		});
 		persistReviewFindings(lastSessionContext);
 	});
 
