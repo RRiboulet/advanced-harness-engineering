@@ -43,11 +43,11 @@ fast. `P3` improves repository intelligence. Status values are `Planned`,
 
 | ID | Priority | Initiative | Status |
 |---|---|---|---|
-| CONS-01 | P0 | Consolidate outstanding worktrees | Planned |
-| CONS-02 | P0 | Complete Git checkpoint optimization | In progress |
-| CONS-03 | P0 | Complete shared HTTP deadlines | In progress |
-| CONS-04 | P0 | Investigate quality-gate runtime | In progress |
-| ONB-01 | P0 | Complete guided onboarding | In progress |
+| CONS-01 | P0 | Consolidate outstanding worktrees | Done ([wave1-01](docs/specs/tickets/2026-12-28-wave-1-foundations-01-inventory-preserve-worktrees.md), [wave1-02](docs/specs/tickets/2026-12-28-wave-1-foundations-02-reconcile-stale-worktree-metadata.md), [wave1-10](docs/specs/tickets/2026-12-28-wave-1-foundations-10-verify-same-head-integration.md)) |
+| CONS-02 | P0 | Complete Git checkpoint optimization | Done ([wave1-03](docs/specs/tickets/2026-12-28-wave-1-foundations-03-verify-checkpoint-exit-evidence.md), [wave1-10](docs/specs/tickets/2026-12-28-wave-1-foundations-10-verify-same-head-integration.md)) |
+| CONS-03 | P0 | Complete shared HTTP deadlines | Done ([wave1-04](docs/specs/tickets/2026-12-28-wave-1-foundations-04-verify-http-deadline-exit-evidence.md), [wave1-10](docs/specs/tickets/2026-12-28-wave-1-foundations-10-verify-same-head-integration.md)) |
+| CONS-04 | P0 | Investigate quality-gate runtime | Done ([wave1-05](docs/specs/tickets/2026-12-28-wave-1-foundations-05-reconcile-executed-test-contract.md), [wave1-06](docs/specs/tickets/2026-12-28-wave-1-foundations-06-measure-quality-gate-timeout.md), [wave1-10](docs/specs/tickets/2026-12-28-wave-1-foundations-10-verify-same-head-integration.md)) |
+| ONB-01 | P0 | Complete guided onboarding | Done ([wave1-07](docs/specs/tickets/2026-12-28-wave-1-foundations-07-integrate-onboarding.md), [wave1-10](docs/specs/tickets/2026-12-28-wave-1-foundations-10-verify-same-head-integration.md)) |
 | ONB-02 | P1 | Establish one canonical installation path | Planned |
 | ONB-03 | P1 | Introduce guided first coding task | Planned |
 | ONB-04 | P1 | Simplify README and documentation | Planned |
