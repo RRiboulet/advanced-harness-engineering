@@ -48,7 +48,9 @@ credentials, or writes to the active working tree):
 - `bash -n scripts/bootstrap.sh`, `bash scripts/bootstrap.sh --help` (includes
   the local-checkout variant wording), and isolated-HOME
   `env -i HOME=<tmp> PATH="$PATH" LANG=C.UTF-8 bash scripts/bootstrap.sh --check --json`
-  (exit 0, no writes, no stderr).
+  (exit 0, no writes, no stderr; in the linked worktree it reports the
+  documented linked-worktree harness conflict, and in a plain archive copy it
+  reports `harness: "not-installed"`).
 - `node --test .pi/extensions/subagent/test/onboarding-bootstrap.test.ts`
   (35 passed, 0 failed) on the patched tree.
 
