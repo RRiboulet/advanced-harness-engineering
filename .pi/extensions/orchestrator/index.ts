@@ -220,6 +220,7 @@ export default function orchestratorExtension(
 	 *  `agent_before_settle` boundary so the delegation settle handler honors the
 	 *  same override without sharing it with mid-run `tool_call` gates. */
 	let overrideConsumedInSettle = false;
+	let lastSettleOverrideReason: string | undefined;
 	let lastVerdict: GateVerdict | null = null;
 	let lastLoopVerdict: LoopVerdict | null = null;
 	/** The last consultation recorded on this branch, for `/gate`. */
@@ -419,9 +420,12 @@ export default function orchestratorExtension(
 		consumeOverride: consumePendingOverride,
 		consumeSettleOverride: () => {
 			if (overrideConsumedInSettle) return true;
+			if (!pendingOverride) return false;
+			lastSettleOverrideReason = pendingOverride.reason;
 			return consumePendingOverride();
 		},
 		hasSettleOverride: () => overrideConsumedInSettle || pendingOverride !== null,
+		getSettleOverrideReason: () => lastSettleOverrideReason ?? pendingOverride?.reason,
 		isPolicyBlocked: (event) => policy.wasBlocked(event),
 		emitDelta,
 	});
@@ -555,6 +559,7 @@ export default function orchestratorExtension(
 			: { cwd: ctx.cwd, read: { config: DEFAULT_GATE_CONFIG, source: "default" } };
 		pendingOverride = null;
 		overrideConsumedInSettle = false;
+		lastSettleOverrideReason = undefined;
 		parked = false;
 		finishedWhileParked.clear();
 		resetLoopState(loop);
@@ -1007,6 +1012,20 @@ ${conversationText}
 		}
 	});
 
+	// Pi queues a follow-up sent while the parent is streaming into the active
+	// run without a fresh `before_agent_start`. Bind the takeover scope when the
+	// approved takeover message actually enters context as a second seam, so a
+	// misdelivered message can never run unscoped; invalid details clear the
+	// scope fail-closed.
+	pi.on("message_start", (event) => {
+		if (worker) return;
+		const message = (event as {
+			message?: { role?: string; customType?: string; details?: { takeover?: ParentTakeoverScope } };
+		}).message;
+		if (message?.role !== "custom" || message.customType !== PARENT_TAKEOVER_MESSAGE_TYPE) return;
+		policy.beginParentTakeoverScope(message.details?.takeover);
+	});
+
 	// --- The settlement boundary -------------------------------------------
 
 	const settle = async (
@@ -1147,7 +1166,10 @@ ${conversationText}
 			liveRuns: liveRunIds,
 			waitForSubagents,
 		});
-		if (verdict.override) pendingOverride = null;
+		if (verdict.override) {
+			lastSettleOverrideReason = pendingOverride?.reason;
+			pendingOverride = null;
+		}
 		overrideConsumedInSettle = Boolean(verdict.override);
 		// A parked settlement earns one wake, sent when the live set empties. A
 		// worker never reaches here with `parked` true: `suppressed` empties its

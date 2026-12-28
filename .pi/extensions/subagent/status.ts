@@ -19,9 +19,9 @@
 //   - ORDER comes from the child's `sequence`, not from `updatedAt`. Both are
 //     written by the same child process on this host, so there is no clock skew
 //     to defend against, whereas `sequence` is a monotonic counter that survives
-//     a replayed file. This is the same rule the parent applies to `run.activity`
-//     (local patch 11); if the two ever disagreed, subagent_status and the widget
-//     would report different phases for the same snapshot in the same tick.
+//     a replayed file. This is the same rule the parent applies to `run.activity`;
+//     if the two ever disagreed, subagent_status and the widget would report
+//     different phases for the same snapshot in the same tick.
 //   - a snapshot that is VALID but STALE is the interesting one. A run whose
 //     child is wedged keeps reporting the last phase it ever reached, so silence
 //     is measured from `lastActivityAtMs`, not only from the absence of a file.
@@ -30,21 +30,13 @@
 // marked `interrupted` reports that, whatever the snapshot says. An explicit
 // state beats a guess.
 
-/** How long a run may go without a usable snapshot before it is called stalled. */
-export const DEFAULT_STALL_AFTER_MS = 180_000;
+export { holdsChild, isTerminal } from "./domain/run.ts";
+import {
+	DEFAULT_STALL_AFTER_MS,
+	DEFAULT_TOOL_STALL_AFTER_MS,
+} from "./domain/status-limits.ts";
 
-/**
- * The same threshold for a run sitting in a tool call.
- *
- * A tool has no heartbeat by construction: pi only fires `tool_execution_update`
- * when the tool produces OUTPUT (`core/tools/bash.js` skips an update when nothing
- * is dirty), so `npm ci`, `make`, `pytest -k` or a deliberate `sleep` are silent
- * for minutes while working perfectly well. Judging them by the ordinary stall
- * threshold calls a healthy child hung, which is the one mistake a status display
- * must not make. Fifteen minutes is long enough for real builds and short enough
- * that a genuinely wedged tool still shows up.
- */
-export const DEFAULT_TOOL_STALL_AFTER_MS = 900_000;
+export { DEFAULT_STALL_AFTER_MS, DEFAULT_TOOL_STALL_AFTER_MS };
 
 export type SubagentStatusKind =
 	| "queued"
@@ -54,7 +46,7 @@ export type SubagentStatusKind =
 	| "stalled"
 	| "interrupted"
 	/**
-	 * A child blocked on a question to its parent (local patch 23). Not a
+	 * A child blocked on a question to its parent. Not a
 	 * classifier output: `classifyStatus` never returns it, because the evidence
 	 * is the parent's own record of a pending request, not the child's snapshot.
 	 * It exists so the widget and the list can render a blocked run distinctly
@@ -409,4 +401,67 @@ export function observationFromActivity(activity: {
 		...(activity.activeSince === undefined ? {} : { activeSince: activity.activeSince }),
 		...(activity.waitingSince === undefined ? {} : { waitingSince: activity.waitingSince }),
 	};
+}
+
+/** The parse error behind an unusable snapshot, if it has one worth showing. */
+export function describeSnapshotError(snapshot: StatusSnapshot): string | null {
+	if (snapshot.snapshotState !== "invalid" || !snapshot.snapshotError) return null;
+	const detail = snapshot.snapshotError.replace(/^activity is not valid JSON: /, "").replace(/\s+/g, " ").trim();
+	if (!detail) return "invalid snapshot";
+	return detail.length <= 40 ? `invalid snapshot: ${detail}` : `invalid snapshot: ${detail.slice(0, 39)}…`;
+}
+
+/**
+ * The kind-specific qualifier on a widget row.
+ *
+ * Durations come first and the label second ("active 45s (bash)") because the
+ * duration describes the PHASE while a tool name describes what is happening
+ * inside it — they are not the same span, and pairing them the other way round
+ * implies the tool has been running for the whole phase.
+ */
+export function statusDetail(snapshot: StatusSnapshot): string {
+	switch (snapshot.kind) {
+		case "active": {
+			const duration = snapshot.activeDurationText ? ` ${snapshot.activeDurationText}` : "";
+			const label = snapshot.toolName ?? snapshot.activeScope;
+			return label ? `active${duration} (${label})` : `active${duration}`;
+		}
+		case "waiting": {
+			const duration = snapshot.waitingDurationText ? ` ${snapshot.waitingDurationText}` : "";
+			return `${snapshot.statusLabel ?? "waiting"}${duration}`;
+		}
+		case "stalled": {
+			// Whichever clock applies, it measures the SILENCE: an unreadable file
+			// has been a problem for snapshotProblemText, a valid-but-frozen one for
+			// quietDurationText. Falling back to the run's age would overstate the
+			// stall by everything the run did before it wedged.
+			const duration = snapshot.quietDurationText ?? snapshot.snapshotProblemText;
+			// The reason is worth showing, because the responses differ: "no
+			// activity" means a wedged child, "wrong activity id" means a mismatched
+			// snapshot, and an unreadable file is usually a corrupt or truncated one.
+			const reason = snapshot.statusLabel ?? describeSnapshotError(snapshot);
+			return `stalled${duration ? ` ${duration}` : ""}${reason ? ` (${reason})` : ""}`;
+		}
+		case "queued":
+			return "queued for a slot";
+		case "interrupted":
+			return "interrupted";
+		case "question":
+			return "waiting on a question";
+		default:
+			return "starting";
+	}
+}
+/**
+ * True when a run has a pane worth SHOWING: a child that is running, or one that
+ * was interrupted and is sitting at its prompt with its transcript intact.
+ *
+ * Narrower than `holdsChild`, which also counts `queued` — a queued run has no
+ * child and therefore no pane, and nothing to show beyond its queue position.
+ * The list view's detail budget goes to these runs; `queued`
+ * being the newest runs in a session is exactly why admitting it there would
+ * hand the budget to the runs with nothing to say.
+ */
+export function showsPane(status: RunStatus): boolean {
+	return status === "running" || status === "interrupted";
 }

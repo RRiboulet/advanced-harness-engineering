@@ -48,6 +48,7 @@ python3 scripts/validate.py                               # skill portability, l
 bash scripts/test.sh                                      # installer + validator self-tests
 bash .pi/extensions/subagent/test/setup-deps.sh              # once: link pi's packages
 node --test --test-concurrency=8 .pi/extensions/subagent/test/*.test.ts
+node --test --test-concurrency=1 .pi/extensions/subagent/test/worker-startup-smoke.ts  # isolated real Pi worker startup smoke
 node --test skills/prevent-recurrence/scripts/test/*.test.mjs  # rule-table checker
 node skills/prevent-recurrence/scripts/rule-table.mjs check AGENTS.md  # the rule table; must exit 0
 node tools/skills-index.mjs --check                     # the README's skill index; must exit 0
@@ -58,4 +59,4 @@ node --test tools/quality-gate.test.mjs                  # quality-gate runner t
 node tools/branch-base.mjs                               # the branch-base rule; must exit 0
 ```
 
-Run `setup-deps.sh` with `bash` (never `./setup-deps.sh`). Node executes `.ts` directly with no build or typecheck step (`tsconfig.json`/`tsc` intentionally absent). Keep `--test-concurrency=8` fixed; check `cat /proc/loadavg` and `ps` before timing anything, and re-run a failing file alone under host contention (`.pi/extensions/subagent/test/README.md`).
+Run `setup-deps.sh` with `bash` (never `./setup-deps.sh`). Node executes `.ts` directly with no build or typecheck step (`tsconfig.json`/`tsc` intentionally absent). Subagent-specific tests live under `.pi/extensions/subagent/test/<domain>/` with top-level in-process discovery entries so the Suite glob still finds them; layout and harness paths are in `.pi/extensions/subagent/test/README.md`. Keep `--test-concurrency=8` fixed; check `cat /proc/loadavg` and `ps` before timing anything, and re-run a failing file alone under host contention.

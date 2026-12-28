@@ -97,16 +97,22 @@ export async function captureShadowSnapshot(options: {
 		return { status: "not-git" };
 	}
 
-	const headRes = await runGit(cwd, ["rev-parse", "--verify", "HEAD"]);
-	if (headRes.code !== 0) {
+	// One rev-parse observes HEAD and its tree together. --revs-only exits 0
+	// with a short or empty output when a revision cannot resolve (unborn HEAD,
+	// missing tree object, non-tree HEAD), so validate the exact two-line result.
+	const headRes = await runGit(cwd, ["rev-parse", "--revs-only", "HEAD", "HEAD^{tree}"]);
+	const revisionLines =
+		headRes.code === 0 && headRes.stdout.trim() ? headRes.stdout.trim().split(/\r?\n/) : [];
+	const objectIdPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+	if (
+		headRes.code !== 0 ||
+		revisionLines.length !== 2 ||
+		!revisionLines.every((line) => objectIdPattern.test(line)) ||
+		revisionLines[0].length !== revisionLines[1].length
+	) {
 		return { status: "no-head" };
 	}
-	const headSha = headRes.stdout.trim();
-
-	const headTreeRes = await runGit(cwd, ["rev-parse", "HEAD^{tree}"]);
-	if (headTreeRes.code !== 0) {
-		return { status: "no-head" };
-	}
+	const headSha = revisionLines[0];
 
 	const gitIndexRes = await runGit(cwd, ["rev-parse", "--git-path", "index"]);
 	if (gitIndexRes.code !== 0) {

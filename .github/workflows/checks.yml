@@ -76,6 +76,9 @@ jobs:
       - name: Subagent and tool tests
         run: node --test --test-concurrency=8 .pi/extensions/subagent/test/*.test.ts
 
+      - name: Real Pi worker startup smoke
+        run: node --test --test-concurrency=1 .pi/extensions/subagent/test/worker-startup-smoke.ts
+
       - name: Rule-table checker tests
         run: node --test skills/prevent-recurrence/scripts/test/*.test.mjs
 
