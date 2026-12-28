@@ -1,0 +1,1287 @@
+{
+  "schema": "pi-bench-offline-paired/1",
+  "metadata": {
+    "tool": "tools/bench/offline-paired.mjs",
+    "startedAt": "2026-12-28T15:57:37.611Z",
+    "finishedAt": "2026-12-28T15:57:43.557Z",
+    "repoRoot": "/home/ubuntu/advanced-harness-engineering/.worktrees/w1-bench",
+    "ref": "05728ad",
+    "commit": "05728ad72975b93a2576d53381953f95e7aeab69",
+    "prompt": "Reply with only OK.",
+    "promptChars": 19,
+    "promptSha256": "97c0832775f8ea3aa1b557c6ae5aff5502772df664ff3ee1d73fc975d3b8c040",
+    "provider": "local-offline",
+    "model": "offline-model",
+    "versions": {
+      "pi": "1.12.0",
+      "node": "v24.22.2",
+      "git": "git version 2.43.0",
+      "os": "Linux 7.0.0-1016-oracle arm64"
+    },
+    "host": {
+      "before": {
+        "cpuCount": 2,
+        "loadavg1": 1.5,
+        "loadavg5": 1.32,
+        "loadavg15": 2.14,
+        "procLoadavg": "1.50 1.32 2.14 4/590 2284028"
+      },
+      "after": {
+        "cpuCount": 2,
+        "loadavg1": 1.7,
+        "loadavg5": 1.36,
+        "loadavg15": 2.15,
+        "procLoadavg": "1.70 1.36 2.15 4/586 2287920"
+      }
+    },
+    "workDir": "/tmp/pi-baseline-offline-05728ad",
+    "fixturePath": "/tmp/pi-baseline-offline-05728ad/fixture",
+    "invocation": [
+      "/home/ubuntu/advanced-harness-engineering/.worktrees/w1-bench/tools/bench/offline-paired.mjs",
+      "--ref",
+      "05728ad",
+      "--runs",
+      "2",
+      "--work-dir",
+      "/tmp/pi-baseline-offline-05728ad",
+      "--out",
+      "tools/bench/results/offline/paired-first-request.json"
+    ],
+    "isolation": {
+      "fixtureSource": "git archive 05728ad72975b93a2576d53381953f95e7aeab69 | tar -x -C /tmp/pi-baseline-offline-05728ad/fixture",
+      "bindAddress": "127.0.0.1",
+      "baseUrl": "http://127.0.0.1:35545/v1",
+      "providerApi": "openai-completions",
+      "apiKey": "literal dummy key \"offline-placeholder\" (not a real credential)",
+      "isolatedPerArmRun": true,
+      "agentDir": "<run-root>/agent with models.json and settings.json only",
+      "sessionDir": "<run-root>/sessions with --no-session",
+      "home": "<run-root>/home with isolated HOME/XDG directories",
+      "envKeys": [
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_TERMINAL_PROMPT",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "LOGNAME",
+        "NO_COLOR",
+        "PATH",
+        "PI_CODING_AGENT_DIR",
+        "PI_OFFLINE",
+        "PI_SKIP_VERSION_CHECK",
+        "TERM",
+        "TMPDIR",
+        "USER",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME"
+      ],
+      "piOffline": "1",
+      "opts": "--mode json --offline --approve --no-session --thinking off",
+      "prompt": "Reply with only OK.",
+      "vanillaExtraFlags": [
+        "--no-extensions",
+        "--no-skills",
+        "--no-mcp"
+      ],
+      "harnessExtraFlags": []
+    },
+    "fixtureExport": {
+      "durationMs": 177.8,
+      "archiveBytes": 9738240,
+      "archiveSha256": "ec0514731d5c885c4743c4eef77d739e96dca61ea1a967758023f8cc5722343a",
+      "fileCount": 727,
+      "treeSha256": "8e35d06d9b47272468910ec77296cdbcb3d7c9574932d2bd016db51e463d7196",
+      "cleanVerifiedTreeSha256": "8e35d06d9b47272468910ec77296cdbcb3d7c9574932d2bd016db51e463d7196",
+      "fixtureClean": true
+    }
+  },
+  "arms": {
+    "vanilla": {
+      "runs": [
+        {
+          "arm": "vanilla",
+          "run": 1,
+          "isolatedRelativeDir": "runs/vanilla-1",
+          "args": [
+            "--mode",
+            "json",
+            "--offline",
+            "--approve",
+            "--no-session",
+            "--agent-dir",
+            "<agent-dir>",
+            "--session-dir",
+            "<session-dir>",
+            "--provider",
+            "local-offline",
+            "--model",
+            "offline-model",
+            "--thinking",
+            "off",
+            "--no-extensions",
+            "--no-skills",
+            "--no-mcp",
+            "Reply with only OK."
+          ],
+          "setupMs": 0.7,
+          "launchToFirstRequestMs": 727.2,
+          "totalWallMs": 814.8,
+          "exitCode": 0,
+          "signal": null,
+          "timedOut": false,
+          "spawnError": null,
+          "stdoutBytes": 42698,
+          "stderr": "",
+          "requestCount": 1,
+          "loadBefore": {
+            "cpuCount": 2,
+            "loadavg1": 1.5,
+            "loadavg5": 1.32,
+            "loadavg15": 2.14,
+            "procLoadavg": "1.50 1.32 2.14 5/585 2284336"
+          },
+          "loadAfter": {
+            "cpuCount": 2,
+            "loadavg1": 1.5,
+            "loadavg5": 1.32,
+            "loadavg15": 2.14,
+            "procLoadavg": "1.50 1.32 2.14 2/586 2284861"
+          },
+          "analysis": {
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "contentType": "application/json",
+            "bodyBytes": 13073,
+            "bodyChars": 13065,
+            "respondedWithSse": true,
+            "parseError": null,
+            "parseable": true,
+            "requestBodyBytes": 13073,
+            "requestBodyChars": 13065,
+            "requestBodyJsonChars": 13065,
+            "requestBodySha256": "9f92a85cea3bcc20e63c5059187ea31bb82419284a9abeb0762455895436ac36",
+            "approxTokensCharsOver4": 3267,
+            "approxTokensBasis": "ceil(request body JSON chars / 4); heuristic, not a tokenizer count",
+            "messageCount": 2,
+            "messages": [
+              {
+                "role": "system",
+                "contentType": "string",
+                "textChars": 9830,
+                "textBytes": 9838,
+                "approxTokensCharsOver4": 2458,
+                "sha256": "04f878019e47d90d90b9049d470ab98c2100bf8c6c5b8b684064bc526df14927",
+                "preview": "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify"
+              },
+              {
+                "role": "user",
+                "contentType": "array",
+                "textChars": 19,
+                "textBytes": 19,
+                "approxTokensCharsOver4": 5,
+                "sha256": "97c0832775f8ea3aa1b557c6ae5aff5502772df664ff3ee1d73fc975d3b8c040",
+                "preview": "Reply with only OK."
+              }
+            ],
+            "systemPromptChars": 9830,
+            "systemPromptBytes": 9838,
+            "systemPromptApproxTokensCharsOver4": 2458,
+            "systemPromptSha256": "04f878019e47d90d90b9049d470ab98c2100bf8c6c5b8b684064bc526df14927",
+            "systemSections": {
+              "tools": {
+                "chars": 274,
+                "bytes": 274
+              },
+              "rules": {
+                "chars": 589,
+                "bytes": 589
+              },
+              "docs": {
+                "chars": 1212,
+                "bytes": 1212
+              },
+              "project_context": {
+                "chars": 7459,
+                "bytes": 7467
+              },
+              "model": {
+                "chars": 105,
+                "bytes": 105
+              },
+              "cwd": {
+                "chars": 53,
+                "bytes": 53
+              }
+            },
+            "userMessagesTextChars": 19,
+            "userMessagesTextBytes": 19,
+            "injectedContextDeltaMessages": 0,
+            "injectedContextDeltaChars": 0,
+            "injectedContextDeltaBytes": 0,
+            "promptMessagesCount": 1,
+            "promptMessagesChars": 19,
+            "promptMessagesSha256": "97c0832775f8ea3aa1b557c6ae5aff5502772df664ff3ee1d73fc975d3b8c040",
+            "injectedContextDeltaSha256": null,
+            "toolsCount": 4,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write"
+            ],
+            "toolsJsonChars": 2841,
+            "toolsJsonBytes": 2841,
+            "toolsApproxTokensCharsOver4": 711,
+            "toolsJsonSha256": "98d02b1aa0893b1bcf902471a8652b6064923217c40272cee3f3f41f6aa79482",
+            "toolDetails": [
+              {
+                "name": "read",
+                "jsonChars": 684,
+                "jsonBytes": 684,
+                "approxTokensCharsOver4": 171,
+                "descriptionChars": 303,
+                "parametersChars": 304
+              },
+              {
+                "name": "bash",
+                "jsonChars": 543,
+                "jsonBytes": 543,
+                "approxTokensCharsOver4": 136,
+                "descriptionChars": 248,
+                "parametersChars": 218
+              },
+              {
+                "name": "edit",
+                "jsonChars": 1179,
+                "jsonBytes": 1179,
+                "approxTokensCharsOver4": 295,
+                "descriptionChars": 326,
+                "parametersChars": 776
+              },
+              {
+                "name": "write",
+                "jsonChars": 430,
+                "jsonBytes": 430,
+                "approxTokensCharsOver4": 108,
+                "descriptionChars": 127,
+                "parametersChars": 225
+              }
+            ],
+            "agentMdBytes": 7278,
+            "agentMdIncludedVerbatimInSystemPrompt": true,
+            "model": "offline-model",
+            "stream": true,
+            "breakdownApproxTokensCharsOver4": 3174
+          },
+          "failures": [],
+          "fixtureClean": true
+        },
+        {
+          "arm": "vanilla",
+          "run": 2,
+          "isolatedRelativeDir": "runs/vanilla-2",
+          "args": [
+            "--mode",
+            "json",
+            "--offline",
+            "--approve",
+            "--no-session",
+            "--agent-dir",
+            "<agent-dir>",
+            "--session-dir",
+            "<session-dir>",
+            "--provider",
+            "local-offline",
+            "--model",
+            "offline-model",
+            "--thinking",
+            "off",
+            "--no-extensions",
+            "--no-skills",
+            "--no-mcp",
+            "Reply with only OK."
+          ],
+          "setupMs": 0.4,
+          "launchToFirstRequestMs": 689.4,
+          "totalWallMs": 760.6,
+          "exitCode": 0,
+          "signal": null,
+          "timedOut": false,
+          "spawnError": null,
+          "stdoutBytes": 42698,
+          "stderr": "",
+          "requestCount": 1,
+          "loadBefore": {
+            "cpuCount": 2,
+            "loadavg1": 1.5,
+            "loadavg5": 1.32,
+            "loadavg15": 2.14,
+            "procLoadavg": "1.50 1.32 2.14 3/585 2284961"
+          },
+          "loadAfter": {
+            "cpuCount": 2,
+            "loadavg1": 1.5,
+            "loadavg5": 1.32,
+            "loadavg15": 2.14,
+            "procLoadavg": "1.50 1.32 2.14 4/588 2285569"
+          },
+          "analysis": {
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "contentType": "application/json",
+            "bodyBytes": 13073,
+            "bodyChars": 13065,
+            "respondedWithSse": true,
+            "parseError": null,
+            "parseable": true,
+            "requestBodyBytes": 13073,
+            "requestBodyChars": 13065,
+            "requestBodyJsonChars": 13065,
+            "requestBodySha256": "9f92a85cea3bcc20e63c5059187ea31bb82419284a9abeb0762455895436ac36",
+            "approxTokensCharsOver4": 3267,
+            "approxTokensBasis": "ceil(request body JSON chars / 4); heuristic, not a tokenizer count",
+            "messageCount": 2,
+            "messages": [
+              {
+                "role": "system",
+                "contentType": "string",
+                "textChars": 9830,
+                "textBytes": 9838,
+                "approxTokensCharsOver4": 2458,
+                "sha256": "04f878019e47d90d90b9049d470ab98c2100bf8c6c5b8b684064bc526df14927",
+                "preview": "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify"
+              },
+              {
+                "role": "user",
+                "contentType": "array",
+                "textChars": 19,
+                "textBytes": 19,
+                "approxTokensCharsOver4": 5,
+                "sha256": "97c0832775f8ea3aa1b557c6ae5aff5502772df664ff3ee1d73fc975d3b8c040",
+                "preview": "Reply with only OK."
+              }
+            ],
+            "systemPromptChars": 9830,
+            "systemPromptBytes": 9838,
+            "systemPromptApproxTokensCharsOver4": 2458,
+            "systemPromptSha256": "04f878019e47d90d90b9049d470ab98c2100bf8c6c5b8b684064bc526df14927",
+            "systemSections": {
+              "tools": {
+                "chars": 274,
+                "bytes": 274
+              },
+              "rules": {
+                "chars": 589,
+                "bytes": 589
+              },
+              "docs": {
+                "chars": 1212,
+                "bytes": 1212
+              },
+              "project_context": {
+                "chars": 7459,
+                "bytes": 7467
+              },
+              "model": {
+                "chars": 105,
+                "bytes": 105
+              },
+              "cwd": {
+                "chars": 53,
+                "bytes": 53
+              }
+            },
+            "userMessagesTextChars": 19,
+            "userMessagesTextBytes": 19,
+            "injectedContextDeltaMessages": 0,
+            "injectedContextDeltaChars": 0,
+            "injectedContextDeltaBytes": 0,
+            "promptMessagesCount": 1,
+            "promptMessagesChars": 19,
+            "promptMessagesSha256": "97c0832775f8ea3aa1b557c6ae5aff5502772df664ff3ee1d73fc975d3b8c040",
+            "injectedContextDeltaSha256": null,
+            "toolsCount": 4,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write"
+            ],
+            "toolsJsonChars": 2841,
+            "toolsJsonBytes": 2841,
+            "toolsApproxTokensCharsOver4": 711,
+            "toolsJsonSha256": "98d02b1aa0893b1bcf902471a8652b6064923217c40272cee3f3f41f6aa79482",
+            "toolDetails": [
+              {
+                "name": "read",
+                "jsonChars": 684,
+                "jsonBytes": 684,
+                "approxTokensCharsOver4": 171,
+                "descriptionChars": 303,
+                "parametersChars": 304
+              },
+              {
+                "name": "bash",
+                "jsonChars": 543,
+                "jsonBytes": 543,
+                "approxTokensCharsOver4": 136,
+                "descriptionChars": 248,
+                "parametersChars": 218
+              },
+              {
+                "name": "edit",
+                "jsonChars": 1179,
+                "jsonBytes": 1179,
+                "approxTokensCharsOver4": 295,
+                "descriptionChars": 326,
+                "parametersChars": 776
+              },
+              {
+                "name": "write",
+                "jsonChars": 430,
+                "jsonBytes": 430,
+                "approxTokensCharsOver4": 108,
+                "descriptionChars": 127,
+                "parametersChars": 225
+              }
+            ],
+            "agentMdBytes": 7278,
+            "agentMdIncludedVerbatimInSystemPrompt": true,
+            "model": "offline-model",
+            "stream": true,
+            "breakdownApproxTokensCharsOver4": 3174
+          },
+          "failures": [],
+          "fixtureClean": true
+        }
+      ],
+      "stability": {
+        "arm": "vanilla",
+        "runs": 2,
+        "stable": true,
+        "checkedFields": [
+          "requestBodyBytes",
+          "requestBodyJsonChars",
+          "systemPromptChars",
+          "systemPromptBytes",
+          "systemPromptSha256",
+          "toolsCount",
+          "toolsJsonBytes",
+          "toolsJsonSha256",
+          "injectedContextDeltaChars",
+          "promptMessagesSha256"
+        ],
+        "informationalRequestBodySha256": [
+          "9f92a85cea3bcc20e63c5059187ea31bb82419284a9abeb0762455895436ac36",
+          "9f92a85cea3bcc20e63c5059187ea31bb82419284a9abeb0762455895436ac36"
+        ],
+        "mismatches": []
+      },
+      "summary": {
+        "runCount": 2,
+        "metrics": {
+          "requestBodyBytes": 13073,
+          "requestBodyJsonChars": 13065,
+          "requestBodySha256": "9f92a85cea3bcc20e63c5059187ea31bb82419284a9abeb0762455895436ac36",
+          "systemPromptChars": 9830,
+          "systemPromptBytes": 9838,
+          "systemPromptSha256": "04f878019e47d90d90b9049d470ab98c2100bf8c6c5b8b684064bc526df14927",
+          "toolsCount": 4,
+          "toolsJsonBytes": 2841,
+          "toolsJsonChars": 2841,
+          "toolsJsonSha256": "98d02b1aa0893b1bcf902471a8652b6064923217c40272cee3f3f41f6aa79482",
+          "userMessagesTextChars": 19,
+          "injectedContextDeltaMessages": 0,
+          "injectedContextDeltaChars": 0,
+          "approxTokensCharsOver4": 3267,
+          "breakdownApproxTokensCharsOver4": 3174
+        },
+        "toolNames": [
+          "read",
+          "bash",
+          "edit",
+          "write"
+        ],
+        "timing": {
+          "fixtureIndependentSetupMs": [
+            0.7,
+            0.4
+          ],
+          "launchToFirstRequestMs": [
+            727.2,
+            689.4
+          ],
+          "totalWallMs": [
+            814.8,
+            760.6
+          ]
+        }
+      }
+    },
+    "harness": {
+      "runs": [
+        {
+          "arm": "harness",
+          "run": 1,
+          "isolatedRelativeDir": "runs/harness-1",
+          "args": [
+            "--mode",
+            "json",
+            "--offline",
+            "--approve",
+            "--no-session",
+            "--agent-dir",
+            "<agent-dir>",
+            "--session-dir",
+            "<session-dir>",
+            "--provider",
+            "local-offline",
+            "--model",
+            "offline-model",
+            "--thinking",
+            "off",
+            "Reply with only OK."
+          ],
+          "setupMs": 0.4,
+          "launchToFirstRequestMs": 1433.2,
+          "totalWallMs": 1551.6,
+          "exitCode": 0,
+          "signal": null,
+          "timedOut": false,
+          "spawnError": null,
+          "stdoutBytes": 85409,
+          "stderr": "[rtk] rtk binary not found in PATH — extension disabled\n",
+          "requestCount": 1,
+          "loadBefore": {
+            "cpuCount": 2,
+            "loadavg1": 1.5,
+            "loadavg5": 1.32,
+            "loadavg15": 2.14,
+            "procLoadavg": "1.50 1.32 2.14 4/586 2285655"
+          },
+          "loadAfter": {
+            "cpuCount": 2,
+            "loadavg1": 1.7,
+            "loadavg5": 1.36,
+            "loadavg15": 2.15,
+            "procLoadavg": "1.70 1.36 2.15 7/588 2286849"
+          },
+          "analysis": {
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "contentType": "application/json",
+            "bodyBytes": 28816,
+            "bodyChars": 28798,
+            "respondedWithSse": true,
+            "parseError": null,
+            "parseable": true,
+            "requestBodyBytes": 28816,
+            "requestBodyChars": 28798,
+            "requestBodyJsonChars": 28798,
+            "requestBodySha256": "2e5b30567ee3161bb993615fc85eeb8b9f61a325916ae8310eb3f0bafdcde46a",
+            "approxTokensCharsOver4": 7200,
+            "approxTokensBasis": "ceil(request body JSON chars / 4); heuristic, not a tokenizer count",
+            "messageCount": 3,
+            "messages": [
+              {
+                "role": "system",
+                "contentType": "string",
+                "textChars": 16038,
+                "textBytes": 16046,
+                "approxTokensCharsOver4": 4010,
+                "sha256": "ba2b46fd38a85992ec26496bd28542f84324531345b5b8a68de8536c1afd3257",
+                "preview": "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify"
+              },
+              {
+                "role": "user",
+                "contentType": "array",
+                "textChars": 2949,
+                "textBytes": 2957,
+                "approxTokensCharsOver4": 738,
+                "sha256": "20003aa3f7cb6145e4d15bd30cc21246c31e6c8f272dedbc92d96632f787c601",
+                "preview": "<context-delta delta-id=\"ctxdl_7a9754fba65f048839406687\" sequence=\"1\" base-structure-version=\"1\" kind=\"mode\">\n{\"directBy"
+              },
+              {
+                "role": "user",
+                "contentType": "array",
+                "textChars": 19,
+                "textBytes": 19,
+                "approxTokensCharsOver4": 5,
+                "sha256": "97c0832775f8ea3aa1b557c6ae5aff5502772df664ff3ee1d73fc975d3b8c040",
+                "preview": "Reply with only OK."
+              }
+            ],
+            "systemPromptChars": 16038,
+            "systemPromptBytes": 16046,
+            "systemPromptApproxTokensCharsOver4": 4010,
+            "systemPromptSha256": "ba2b46fd38a85992ec26496bd28542f84324531345b5b8a68de8536c1afd3257",
+            "systemSections": {
+              "tools": {
+                "chars": 541,
+                "bytes": 541
+              },
+              "rules": {
+                "chars": 892,
+                "bytes": 892
+              },
+              "docs": {
+                "chars": 1212,
+                "bytes": 1212
+              },
+              "project_context": {
+                "chars": 7459,
+                "bytes": 7467
+              },
+              "skills": {
+                "chars": 5219,
+                "bytes": 5219
+              },
+              "model": {
+                "chars": 105,
+                "bytes": 105
+              },
+              "cwd": {
+                "chars": 53,
+                "bytes": 53
+              },
+              "codemode": {
+                "chars": 415,
+                "bytes": 415
+              }
+            },
+            "userMessagesTextChars": 2968,
+            "userMessagesTextBytes": 2976,
+            "injectedContextDeltaMessages": 1,
+            "injectedContextDeltaChars": 2949,
+            "injectedContextDeltaBytes": 2957,
+            "promptMessagesCount": 1,
+            "promptMessagesChars": 19,
+            "promptMessagesSha256": "97c0832775f8ea3aa1b557c6ae5aff5502772df664ff3ee1d73fc975d3b8c040",
+            "injectedContextDeltaSha256": "20003aa3f7cb6145e4d15bd30cc21246c31e6c8f272dedbc92d96632f787c601",
+            "toolsCount": 9,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write",
+              "codemode",
+              "subagent",
+              "todo",
+              "web_search",
+              "web_fetch"
+            ],
+            "toolsJsonChars": 9197,
+            "toolsJsonBytes": 9199,
+            "toolsApproxTokensCharsOver4": 2300,
+            "toolsJsonSha256": "e3dfbe8f3dca562fb5be61bb78cd88dce67e84d57f9b484173e03a88ca2bbb79",
+            "toolDetails": [
+              {
+                "name": "read",
+                "jsonChars": 807,
+                "jsonBytes": 807,
+                "approxTokensCharsOver4": 202,
+                "descriptionChars": 422,
+                "parametersChars": 304
+              },
+              {
+                "name": "bash",
+                "jsonChars": 681,
+                "jsonBytes": 681,
+                "approxTokensCharsOver4": 171,
+                "descriptionChars": 384,
+                "parametersChars": 218
+              },
+              {
+                "name": "edit",
+                "jsonChars": 1179,
+                "jsonBytes": 1179,
+                "approxTokensCharsOver4": 295,
+                "descriptionChars": 326,
+                "parametersChars": 776
+              },
+              {
+                "name": "write",
+                "jsonChars": 430,
+                "jsonBytes": 430,
+                "approxTokensCharsOver4": 108,
+                "descriptionChars": 127,
+                "parametersChars": 225
+              },
+              {
+                "name": "codemode",
+                "jsonChars": 1549,
+                "jsonBytes": 1551,
+                "approxTokensCharsOver4": 388,
+                "descriptionChars": 1341,
+                "parametersChars": 116
+              },
+              {
+                "name": "subagent",
+                "jsonChars": 2107,
+                "jsonBytes": 2107,
+                "approxTokensCharsOver4": 527,
+                "descriptionChars": 549,
+                "parametersChars": 1477
+              },
+              {
+                "name": "todo",
+                "jsonChars": 1211,
+                "jsonBytes": 1211,
+                "approxTokensCharsOver4": 303,
+                "descriptionChars": 503,
+                "parametersChars": 631
+              },
+              {
+                "name": "web_search",
+                "jsonChars": 466,
+                "jsonBytes": 466,
+                "approxTokensCharsOver4": 117,
+                "descriptionChars": 109,
+                "parametersChars": 274
+              },
+              {
+                "name": "web_fetch",
+                "jsonChars": 757,
+                "jsonBytes": 757,
+                "approxTokensCharsOver4": 190,
+                "descriptionChars": 500,
+                "parametersChars": 175
+              }
+            ],
+            "agentMdBytes": 7278,
+            "agentMdIncludedVerbatimInSystemPrompt": true,
+            "model": "offline-model",
+            "stream": true,
+            "breakdownApproxTokensCharsOver4": 7052
+          },
+          "failures": [],
+          "fixtureClean": true
+        },
+        {
+          "arm": "harness",
+          "run": 2,
+          "isolatedRelativeDir": "runs/harness-2",
+          "args": [
+            "--mode",
+            "json",
+            "--offline",
+            "--approve",
+            "--no-session",
+            "--agent-dir",
+            "<agent-dir>",
+            "--session-dir",
+            "<session-dir>",
+            "--provider",
+            "local-offline",
+            "--model",
+            "offline-model",
+            "--thinking",
+            "off",
+            "Reply with only OK."
+          ],
+          "setupMs": 0.3,
+          "launchToFirstRequestMs": 1410.6,
+          "totalWallMs": 1529.7,
+          "exitCode": 0,
+          "signal": null,
+          "timedOut": false,
+          "spawnError": null,
+          "stdoutBytes": 85409,
+          "stderr": "[rtk] rtk binary not found in PATH — extension disabled\n",
+          "requestCount": 1,
+          "loadBefore": {
+            "cpuCount": 2,
+            "loadavg1": 1.7,
+            "loadavg5": 1.36,
+            "loadavg15": 2.15,
+            "procLoadavg": "1.70 1.36 2.15 3/585 2286942"
+          },
+          "loadAfter": {
+            "cpuCount": 2,
+            "loadavg1": 1.7,
+            "loadavg5": 1.36,
+            "loadavg15": 2.15,
+            "procLoadavg": "1.70 1.36 2.15 6/585 2287866"
+          },
+          "analysis": {
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "contentType": "application/json",
+            "bodyBytes": 28816,
+            "bodyChars": 28798,
+            "respondedWithSse": true,
+            "parseError": null,
+            "parseable": true,
+            "requestBodyBytes": 28816,
+            "requestBodyChars": 28798,
+            "requestBodyJsonChars": 28798,
+            "requestBodySha256": "4a60962ea0225e475a0749108f6e1d863c04288144460ed64d7af3a54403cc18",
+            "approxTokensCharsOver4": 7200,
+            "approxTokensBasis": "ceil(request body JSON chars / 4); heuristic, not a tokenizer count",
+            "messageCount": 3,
+            "messages": [
+              {
+                "role": "system",
+                "contentType": "string",
+                "textChars": 16038,
+                "textBytes": 16046,
+                "approxTokensCharsOver4": 4010,
+                "sha256": "ba2b46fd38a85992ec26496bd28542f84324531345b5b8a68de8536c1afd3257",
+                "preview": "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify"
+              },
+              {
+                "role": "user",
+                "contentType": "array",
+                "textChars": 2949,
+                "textBytes": 2957,
+                "approxTokensCharsOver4": 738,
+                "sha256": "7f3b111a2b9713bb6a2377b51ce1c8edc44f7e52a80b52ba6b1466e65e41763f",
+                "preview": "<context-delta delta-id=\"ctxdl_13a0a493d19b13a67f4eb5c1\" sequence=\"1\" base-structure-version=\"1\" kind=\"mode\">\n{\"directBy"
+              },
+              {
+                "role": "user",
+                "contentType": "array",
+                "textChars": 19,
+                "textBytes": 19,
+                "approxTokensCharsOver4": 5,
+                "sha256": "97c0832775f8ea3aa1b557c6ae5aff5502772df664ff3ee1d73fc975d3b8c040",
+                "preview": "Reply with only OK."
+              }
+            ],
+            "systemPromptChars": 16038,
+            "systemPromptBytes": 16046,
+            "systemPromptApproxTokensCharsOver4": 4010,
+            "systemPromptSha256": "ba2b46fd38a85992ec26496bd28542f84324531345b5b8a68de8536c1afd3257",
+            "systemSections": {
+              "tools": {
+                "chars": 541,
+                "bytes": 541
+              },
+              "rules": {
+                "chars": 892,
+                "bytes": 892
+              },
+              "docs": {
+                "chars": 1212,
+                "bytes": 1212
+              },
+              "project_context": {
+                "chars": 7459,
+                "bytes": 7467
+              },
+              "skills": {
+                "chars": 5219,
+                "bytes": 5219
+              },
+              "model": {
+                "chars": 105,
+                "bytes": 105
+              },
+              "cwd": {
+                "chars": 53,
+                "bytes": 53
+              },
+              "codemode": {
+                "chars": 415,
+                "bytes": 415
+              }
+            },
+            "userMessagesTextChars": 2968,
+            "userMessagesTextBytes": 2976,
+            "injectedContextDeltaMessages": 1,
+            "injectedContextDeltaChars": 2949,
+            "injectedContextDeltaBytes": 2957,
+            "promptMessagesCount": 1,
+            "promptMessagesChars": 19,
+            "promptMessagesSha256": "97c0832775f8ea3aa1b557c6ae5aff5502772df664ff3ee1d73fc975d3b8c040",
+            "injectedContextDeltaSha256": "7f3b111a2b9713bb6a2377b51ce1c8edc44f7e52a80b52ba6b1466e65e41763f",
+            "toolsCount": 9,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write",
+              "codemode",
+              "subagent",
+              "todo",
+              "web_search",
+              "web_fetch"
+            ],
+            "toolsJsonChars": 9197,
+            "toolsJsonBytes": 9199,
+            "toolsApproxTokensCharsOver4": 2300,
+            "toolsJsonSha256": "e3dfbe8f3dca562fb5be61bb78cd88dce67e84d57f9b484173e03a88ca2bbb79",
+            "toolDetails": [
+              {
+                "name": "read",
+                "jsonChars": 807,
+                "jsonBytes": 807,
+                "approxTokensCharsOver4": 202,
+                "descriptionChars": 422,
+                "parametersChars": 304
+              },
+              {
+                "name": "bash",
+                "jsonChars": 681,
+                "jsonBytes": 681,
+                "approxTokensCharsOver4": 171,
+                "descriptionChars": 384,
+                "parametersChars": 218
+              },
+              {
+                "name": "edit",
+                "jsonChars": 1179,
+                "jsonBytes": 1179,
+                "approxTokensCharsOver4": 295,
+                "descriptionChars": 326,
+                "parametersChars": 776
+              },
+              {
+                "name": "write",
+                "jsonChars": 430,
+                "jsonBytes": 430,
+                "approxTokensCharsOver4": 108,
+                "descriptionChars": 127,
+                "parametersChars": 225
+              },
+              {
+                "name": "codemode",
+                "jsonChars": 1549,
+                "jsonBytes": 1551,
+                "approxTokensCharsOver4": 388,
+                "descriptionChars": 1341,
+                "parametersChars": 116
+              },
+              {
+                "name": "subagent",
+                "jsonChars": 2107,
+                "jsonBytes": 2107,
+                "approxTokensCharsOver4": 527,
+                "descriptionChars": 549,
+                "parametersChars": 1477
+              },
+              {
+                "name": "todo",
+                "jsonChars": 1211,
+                "jsonBytes": 1211,
+                "approxTokensCharsOver4": 303,
+                "descriptionChars": 503,
+                "parametersChars": 631
+              },
+              {
+                "name": "web_search",
+                "jsonChars": 466,
+                "jsonBytes": 466,
+                "approxTokensCharsOver4": 117,
+                "descriptionChars": 109,
+                "parametersChars": 274
+              },
+              {
+                "name": "web_fetch",
+                "jsonChars": 757,
+                "jsonBytes": 757,
+                "approxTokensCharsOver4": 190,
+                "descriptionChars": 500,
+                "parametersChars": 175
+              }
+            ],
+            "agentMdBytes": 7278,
+            "agentMdIncludedVerbatimInSystemPrompt": true,
+            "model": "offline-model",
+            "stream": true,
+            "breakdownApproxTokensCharsOver4": 7052
+          },
+          "failures": [],
+          "fixtureClean": true
+        }
+      ],
+      "stability": {
+        "arm": "harness",
+        "runs": 2,
+        "stable": true,
+        "checkedFields": [
+          "requestBodyBytes",
+          "requestBodyJsonChars",
+          "systemPromptChars",
+          "systemPromptBytes",
+          "systemPromptSha256",
+          "toolsCount",
+          "toolsJsonBytes",
+          "toolsJsonSha256",
+          "injectedContextDeltaChars",
+          "promptMessagesSha256"
+        ],
+        "informationalRequestBodySha256": [
+          "2e5b30567ee3161bb993615fc85eeb8b9f61a325916ae8310eb3f0bafdcde46a",
+          "4a60962ea0225e475a0749108f6e1d863c04288144460ed64d7af3a54403cc18"
+        ],
+        "mismatches": []
+      },
+      "summary": {
+        "runCount": 2,
+        "metrics": {
+          "requestBodyBytes": 28816,
+          "requestBodyJsonChars": 28798,
+          "requestBodySha256": "2e5b30567ee3161bb993615fc85eeb8b9f61a325916ae8310eb3f0bafdcde46a",
+          "systemPromptChars": 16038,
+          "systemPromptBytes": 16046,
+          "systemPromptSha256": "ba2b46fd38a85992ec26496bd28542f84324531345b5b8a68de8536c1afd3257",
+          "toolsCount": 9,
+          "toolsJsonBytes": 9199,
+          "toolsJsonChars": 9197,
+          "toolsJsonSha256": "e3dfbe8f3dca562fb5be61bb78cd88dce67e84d57f9b484173e03a88ca2bbb79",
+          "userMessagesTextChars": 2968,
+          "injectedContextDeltaMessages": 1,
+          "injectedContextDeltaChars": 2949,
+          "approxTokensCharsOver4": 7200,
+          "breakdownApproxTokensCharsOver4": 7052
+        },
+        "toolNames": [
+          "read",
+          "bash",
+          "edit",
+          "write",
+          "codemode",
+          "subagent",
+          "todo",
+          "web_search",
+          "web_fetch"
+        ],
+        "timing": {
+          "fixtureIndependentSetupMs": [
+            0.4,
+            0.3
+          ],
+          "launchToFirstRequestMs": [
+            1433.2,
+            1410.6
+          ],
+          "totalWallMs": [
+            1551.6,
+            1529.7
+          ]
+        }
+      }
+    }
+  },
+  "comparison": {
+    "vanilla": {
+      "runCount": 2,
+      "metrics": {
+        "requestBodyBytes": 13073,
+        "requestBodyJsonChars": 13065,
+        "requestBodySha256": "9f92a85cea3bcc20e63c5059187ea31bb82419284a9abeb0762455895436ac36",
+        "systemPromptChars": 9830,
+        "systemPromptBytes": 9838,
+        "systemPromptSha256": "04f878019e47d90d90b9049d470ab98c2100bf8c6c5b8b684064bc526df14927",
+        "toolsCount": 4,
+        "toolsJsonBytes": 2841,
+        "toolsJsonChars": 2841,
+        "toolsJsonSha256": "98d02b1aa0893b1bcf902471a8652b6064923217c40272cee3f3f41f6aa79482",
+        "userMessagesTextChars": 19,
+        "injectedContextDeltaMessages": 0,
+        "injectedContextDeltaChars": 0,
+        "approxTokensCharsOver4": 3267,
+        "breakdownApproxTokensCharsOver4": 3174
+      },
+      "toolNames": [
+        "read",
+        "bash",
+        "edit",
+        "write"
+      ],
+      "timing": {
+        "fixtureIndependentSetupMs": [
+          0.7,
+          0.4
+        ],
+        "launchToFirstRequestMs": [
+          727.2,
+          689.4
+        ],
+        "totalWallMs": [
+          814.8,
+          760.6
+        ]
+      }
+    },
+    "harness": {
+      "runCount": 2,
+      "metrics": {
+        "requestBodyBytes": 28816,
+        "requestBodyJsonChars": 28798,
+        "requestBodySha256": "2e5b30567ee3161bb993615fc85eeb8b9f61a325916ae8310eb3f0bafdcde46a",
+        "systemPromptChars": 16038,
+        "systemPromptBytes": 16046,
+        "systemPromptSha256": "ba2b46fd38a85992ec26496bd28542f84324531345b5b8a68de8536c1afd3257",
+        "toolsCount": 9,
+        "toolsJsonBytes": 9199,
+        "toolsJsonChars": 9197,
+        "toolsJsonSha256": "e3dfbe8f3dca562fb5be61bb78cd88dce67e84d57f9b484173e03a88ca2bbb79",
+        "userMessagesTextChars": 2968,
+        "injectedContextDeltaMessages": 1,
+        "injectedContextDeltaChars": 2949,
+        "approxTokensCharsOver4": 7200,
+        "breakdownApproxTokensCharsOver4": 7052
+      },
+      "toolNames": [
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "codemode",
+        "subagent",
+        "todo",
+        "web_search",
+        "web_fetch"
+      ],
+      "timing": {
+        "fixtureIndependentSetupMs": [
+          0.4,
+          0.3
+        ],
+        "launchToFirstRequestMs": [
+          1433.2,
+          1410.6
+        ],
+        "totalWallMs": [
+          1551.6,
+          1529.7
+        ]
+      }
+    },
+    "delta": {
+      "requestBodyBytes": {
+        "vanilla": 13073,
+        "harness": 28816,
+        "delta": 15743,
+        "ratio": 2.2
+      },
+      "requestBodyJsonChars": {
+        "vanilla": 13065,
+        "harness": 28798,
+        "delta": 15733,
+        "ratio": 2.2
+      },
+      "systemPromptChars": {
+        "vanilla": 9830,
+        "harness": 16038,
+        "delta": 6208,
+        "ratio": 1.63
+      },
+      "systemPromptBytes": {
+        "vanilla": 9838,
+        "harness": 16046,
+        "delta": 6208,
+        "ratio": 1.63
+      },
+      "toolsCount": {
+        "vanilla": 4,
+        "harness": 9,
+        "delta": 5,
+        "ratio": 2.25
+      },
+      "toolsJsonBytes": {
+        "vanilla": 2841,
+        "harness": 9199,
+        "delta": 6358,
+        "ratio": 3.24
+      },
+      "toolsJsonChars": {
+        "vanilla": 2841,
+        "harness": 9197,
+        "delta": 6356,
+        "ratio": 3.24
+      },
+      "userMessagesTextChars": {
+        "vanilla": 19,
+        "harness": 2968,
+        "delta": 2949,
+        "ratio": 156.21
+      },
+      "injectedContextDeltaMessages": {
+        "vanilla": 0,
+        "harness": 1,
+        "delta": 1,
+        "ratio": null
+      },
+      "injectedContextDeltaChars": {
+        "vanilla": 0,
+        "harness": 2949,
+        "delta": 2949,
+        "ratio": null
+      },
+      "approxTokensCharsOver4": {
+        "vanilla": 3267,
+        "harness": 7200,
+        "delta": 3933,
+        "ratio": 2.2
+      },
+      "breakdownApproxTokensCharsOver4": {
+        "vanilla": 3174,
+        "harness": 7052,
+        "delta": 3878,
+        "ratio": 2.22
+      }
+    }
+  },
+  "repeatStability": {
+    "vanilla": {
+      "arm": "vanilla",
+      "runs": 2,
+      "stable": true,
+      "checkedFields": [
+        "requestBodyBytes",
+        "requestBodyJsonChars",
+        "systemPromptChars",
+        "systemPromptBytes",
+        "systemPromptSha256",
+        "toolsCount",
+        "toolsJsonBytes",
+        "toolsJsonSha256",
+        "injectedContextDeltaChars",
+        "promptMessagesSha256"
+      ],
+      "informationalRequestBodySha256": [
+        "9f92a85cea3bcc20e63c5059187ea31bb82419284a9abeb0762455895436ac36",
+        "9f92a85cea3bcc20e63c5059187ea31bb82419284a9abeb0762455895436ac36"
+      ],
+      "mismatches": []
+    },
+    "harness": {
+      "arm": "harness",
+      "runs": 2,
+      "stable": true,
+      "checkedFields": [
+        "requestBodyBytes",
+        "requestBodyJsonChars",
+        "systemPromptChars",
+        "systemPromptBytes",
+        "systemPromptSha256",
+        "toolsCount",
+        "toolsJsonBytes",
+        "toolsJsonSha256",
+        "injectedContextDeltaChars",
+        "promptMessagesSha256"
+      ],
+      "informationalRequestBodySha256": [
+        "2e5b30567ee3161bb993615fc85eeb8b9f61a325916ae8310eb3f0bafdcde46a",
+        "4a60962ea0225e475a0749108f6e1d863c04288144460ed64d7af3a54403cc18"
+      ],
+      "mismatches": []
+    }
+  },
+  "failures": [],
+  "limitations": [
+    "Token estimates use ceil(chars / 4); they are heuristics, not tokenizer counts or real model usage.",
+    "The localhost openai-completions request shape may differ from real providers; model/provider strings, cwd and fixture path length are baked into request bytes.",
+    "Only the initial request is measured: no tool-result turns, task acceptance, wall time, or cost per change.",
+    "Setup timing fields are separated into fixture export, per-run directory/config setup (setupMs), Pi launch-to-first-request (launchToFirstRequestMs), and total wall time (totalWallMs). Timing is wall-clock under recorded concurrent host load and is not a fixed overhead guarantee; request sizes and hashes are the deterministic comparison.",
+    "The harness arm runs with isolated default config: no host packages/settings, no MCP/Jira credentials, no orchestration config, and rtk disabled unless present in PATH.",
+    "The harness injects a fresh <context-delta delta-id=...> per session, so requestBodySha256 varies between harness runs while request size, system prompt hash, tool JSON hash and prompt message hash stay identical; repeatStability checks the deterministic fields only.",
+    "This is a fixed-prompt baseline observation only; representative task acceptance and live model runs are pending wave1-09 explicit live spend authorization. No efficiency or acceptance claim is made from this artifact."
+  ]
+}
