@@ -52,6 +52,9 @@ export const DELEGATION_SECTION = "delegation";
 export const DELEGATION_CONFIG_BASENAME = "orchestrator-delegation.json";
 export const DELEGATION_ENV = "PI_ORCHESTRATOR_DELEGATION";
 export const DELEGATION_CONFIG_ENV = "PI_ORCHESTRATOR_DELEGATION_CONFIG";
+/** Wave 2-06 candidate opt-in for model-judged advisory guidance (exactly "1").
+ *  Advisory prompt text only: never a router, authority, or gate change. */
+export const ADAPTIVE_GUIDANCE_ENV = "PI_HARNESS_ADAPTIVE";
 export const RECORD_REVIEW_TOOL = "orchestrator_record_review";
 export const MAIN_REVIEW_VERDICTS = ["pass", "accepted_with_notes", "fail"] as const;
 export type MainReviewVerdict = (typeof MAIN_REVIEW_VERDICTS)[number];
@@ -91,6 +94,9 @@ export interface RoleSpec {
 
 export interface DelegationConfig {
 	mode: DelegationMode;
+	/** Opt-in wave2-06 model-judged advisory guidance; enabled only by
+	 *  PI_HARNESS_ADAPTIVE=1. It changes prompt wording, never routing or authority. */
+	adaptiveGuidance?: boolean;
 	directPrefix: string;
 	discoveryTools: string[];
 	discoveryBudgets: Record<TurnMode, number>;
@@ -277,6 +283,7 @@ export const DEFAULT_ROLES: Readonly<Record<string, RoleSpec>> = Object.assign(O
 
 export const DEFAULT_DELEGATION_CONFIG: DelegationConfig = {
 	mode: "warn",
+	adaptiveGuidance: false,
 	directPrefix: "!direct",
 	discoveryTools: ["read", "grep", "find", "ls"],
 	discoveryBudgets: {
@@ -818,6 +825,10 @@ export function readDelegationConfig(
 			warnings.push(`${DELEGATION_ENV}="${envMode}" is invalid; expected ${DELEGATION_MODES.join(" | ")}`);
 		}
 	}
+
+	// Wave 2-06 candidate is opt-in only: exactly "1" enables model-judged
+	// advisory prompt wording; every other/unset value keeps current guidance.
+	config.adaptiveGuidance = env[ADAPTIVE_GUIDANCE_ENV]?.trim() === "1";
 
 	return { config, warnings };
 }
@@ -6877,7 +6888,28 @@ export function formatLiveRunsSettlementMessage(
 
 // --- Formatting ------------------------------------------------------------
 
-export function formatModeDirective(turnMode: TurnMode, discoveryBudget: number): string {
+export function formatModeDirective(
+	turnMode: TurnMode,
+	discoveryBudget: number,
+	adaptive = false,
+): string {
+	if (adaptive) {
+		const prefix = `Mode: ${turnMode} (direct discovery budget: ${discoveryBudget}; advisory only — model judgment decides).`;
+		switch (turnMode) {
+			case "security":
+				return `${prefix} For high-risk work, plan, delegate implementation to \`coder\` or recon to \`explore\` when warranted, and run \`security-reviewer\` on the final diff.`;
+			case "review":
+				return `${prefix} Review small diffs directly within self-review limits; delegate broader diff review to \`reviewer\` or lookups to \`explore\` when warranted.`;
+			case "debug":
+				return `${prefix} Handle known-file diagnosis directly; delegate broad search to \`explore\` or test/repro/fix execution to \`coder\` when complexity warrants.`;
+			case "implement":
+				return `${prefix} Handle simple, known-file edits directly with proportional verification; plan and delegate multi-file, ambiguous, or high-risk work to \`explore\`/\`coder\` when warranted.`;
+			case "quick-fix":
+				return `${prefix} Keep tiny single-file edits direct with proportional verification; delegate to \`coder\` when scope grows.`;
+			case "qa":
+				return `${prefix} Answer small lookups directly; delegate broad or multi-area discovery to \`explore\` when warranted.`;
+		}
+	}
 	switch (turnMode) {
 		case "security":
 			return `Mode: security (direct discovery budget: ${discoveryBudget}). Delegate recon/discovery to \`explore\` and implementation to \`coder\`, then run \`security-reviewer\` once on the final diff; avoid broad manual reads or test runs on the parent.`;
@@ -6895,9 +6927,18 @@ export function formatModeDirective(turnMode: TurnMode, discoveryBudget: number)
 }
 
 export function formatTurnDirective(state: DelegationState, config: DelegationConfig): string {
-	let directive = formatModeDirective(state.turnMode, state.discoveryBudget);
+	const adaptive = config.adaptiveGuidance === true;
+	let directive = formatModeDirective(state.turnMode, state.discoveryBudget, adaptive);
 	const disabledNotes: string[] = [];
-	if (state.turnMode === "security" && !isRoleEnabled(config, "security-reviewer")) {
+	if (adaptive) {
+		if (state.turnMode === "security" && !isRoleEnabled(config, "security-reviewer")) {
+			disabledNotes.push('role "security-reviewer" is disabled (re-enable with /delegation enable security-reviewer or ask the user to run /gate override <reason>)');
+		} else if (state.turnMode === "review" && !isRoleEnabled(config, "reviewer")) {
+			disabledNotes.push('role "reviewer" is disabled (re-enable with /delegation enable reviewer or ask the user to run /gate override <reason>)');
+		} else if ((state.turnMode === "debug" || state.turnMode === "implement" || state.turnMode === "quick-fix") && !isRoleEnabled(config, "coder")) {
+			disabledNotes.push(`role "coder" is disabled (re-enable with /delegation enable coder, use ${config.directPrefix}, or ask the user to run /gate override <reason>)`);
+		}
+	} else if (state.turnMode === "security" && !isRoleEnabled(config, "security-reviewer")) {
 		directive = `Mode: security (direct discovery budget: ${state.discoveryBudget}). Delegate recon/discovery to \`explore\`; \`security-reviewer\` is disabled for final review; avoid broad manual reads or test runs on the parent.`;
 		disabledNotes.push('role "security-reviewer" is disabled (re-enable with /delegation enable security-reviewer or ask the user to run /gate override <reason>)');
 	} else if (state.turnMode === "review" && !isRoleEnabled(config, "reviewer")) {
@@ -6929,6 +6970,7 @@ const COMPACT_ROLE_DESCRIPTIONS: Readonly<Record<string, string>> = {
 };
 
 export function formatDelegationSection(config: DelegationConfig): string {
+	const adaptive = config.adaptiveGuidance === true;
 	const disabledRoles: string[] = [];
 	const roleLines: string[] = [];
 	for (const [name, spec] of Object.entries(config.roles)) {
@@ -6956,7 +6998,9 @@ export function formatDelegationSection(config: DelegationConfig): string {
 	const disabledGateCritical = disabledRoles.filter((role) => GATE_CRITICAL_ROLES.has(role));
 
 	const verifyTestsInstruction = coderEnabled
-		? "tests/lint/build in `coder`"
+		? adaptive
+			? "tests/lint/build proportional to risk (direct or `coder`)"
+			: "tests/lint/build in `coder`"
 		: "`coder` disabled (`/delegation enable coder` or /gate override <reason>)";
 	const verifyReviewInstruction = reviewerEnabled
 		? `≤1 final review (≥${config.reviewThresholdFiles} files/${config.reviewThresholdLines}L: \`reviewer\`/\`/review\` or \`${RECORD_REVIEW_TOOL}\`)`
@@ -6966,14 +7010,23 @@ export function formatDelegationSection(config: DelegationConfig): string {
 		: "high-risk diffs require `security-reviewer`, which is currently disabled (`/delegation enable security-reviewer` or /gate override <reason>)";
 	const delegationUsage = "/delegation [enforce|warn|off|direct|enable <role>|disable <role>|reset|--json]";
 	const skillOverrideLine = coderEnabled
-		? `Override: route edit/build via \`subagent({ role: "coder" })\`. Escape: \`${config.directPrefix}\` where supported (SDK/RPC) or \`/delegation direct\` next turn in Pi interactive (\`!\` runs bash first); \`${delegationUsage}\`.`
+		? adaptive
+			? `When delegating edit/build use \`subagent({ role: "coder" })\`; direct parent edits remain bounded by the configured caps in \`enforce\` mode. Escape: \`${config.directPrefix}\` where supported (SDK/RPC) or \`/delegation direct\` next turn in Pi interactive (\`!\` runs bash first); \`${delegationUsage}\`.`
+			: `Override: route edit/build via \`subagent({ role: "coder" })\`. Escape: \`${config.directPrefix}\` where supported (SDK/RPC) or \`/delegation direct\` next turn in Pi interactive (\`!\` runs bash first); \`${delegationUsage}\`.`
 		: `Override: \`coder\` disabled—\`/delegation enable coder\`, \`${config.directPrefix}\`, or \`/gate override <reason>\`. Escape: \`${config.directPrefix}\` where supported (SDK/RPC) or \`/delegation direct\` next turn in Pi interactive (\`!\` runs bash first); \`${delegationUsage}\`.`;
 
 	return [
 		`## Pragmatic Orchestrator Delegation (${config.mode})`,
 		"**Role split:**",
 		`- **Handle directly:** running \`bash\` directly (test/lint/build; commit/push/PR gated), \`${RECORD_REVIEW_TOOL}\`, small direct \`edit\`/\`write\`s (≤${config.maxEditLines}L, ≤${config.maxEditedFilesPerTurn} files; \`read\` first), doc-only \`edit\`/\`write\`s (${config.exemptExtensions.join("/")}).`,
-		`- **Delegate by default (\`subagent\`):** \`explore\`, \`research\`, \`oracle\`, \`coder\` (multi-file or over-budget \`edit\`/\`write\`s), \`reviewer\`, \`security-reviewer\`.`,
+		...(adaptive
+			? [
+					`- **Model-judged guidance (advisory only; you decide strategy):** Assess task complexity and risk yourself; this is not a router or authority and no classifier selects your workflow. Simple, known-file, typo, or QA work can be handled directly with proportional verification. Complex, multi-file, ambiguous, or high-risk work should consider planning, delegation, and independent review/security (\`subagent\`).`,
+					`- **Delegation options (\`subagent\`):** \`explore\`, \`research\`, \`oracle\`, \`coder\` (larger or multi-file edits when you delegate), \`reviewer\`, \`security-reviewer\`.`,
+				]
+			: [
+					`- **Delegate by default (\`subagent\`):** \`explore\`, \`research\`, \`oracle\`, \`coder\` (multi-file or over-budget \`edit\`/\`write\`s), \`reviewer\`, \`security-reviewer\`.`,
+				]),
 		"",
 		"**Configured roles:**",
 		...roleLines,

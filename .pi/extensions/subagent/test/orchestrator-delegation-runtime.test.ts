@@ -1039,6 +1039,44 @@ test("orchestrator_override is not double-consumed between openTodos settle gate
 	}
 });
 
+
+test("wave2-06 runtime: PI_HARNESS_ADAPTIVE=1 delivers model-judged guidance in the cache-stable section; default stays unchanged and off still suppresses", async () => {
+	await withIsolatedRuntimeEnv(
+		async (cwd) => {
+			await withEnv({ PI_HARNESS_ADAPTIVE: undefined }, async () => {
+				const host = await startRuntimeHost(cwd);
+				await startPrompt(host, "Implement feature");
+				const baseline = lastModeDelivery(host);
+				assert.match(baseline.payload.section ?? "", /Delegate by default/i);
+				assert.doesNotMatch(baseline.payload.section ?? "", /Model-judged guidance/i);
+			});
+			await withEnv({ PI_HARNESS_ADAPTIVE: "1" }, async () => {
+				const host = await startRuntimeHost(cwd);
+				await startPrompt(host, "Implement feature");
+				const candidate = lastModeDelivery(host);
+				assert.match(candidate.payload.section ?? "", /Model-judged guidance/);
+				assert.doesNotMatch(candidate.payload.section ?? "", /Delegate by default/i);
+				assert.match(candidate.payload.directive ?? "", /advisory only — model judgment decides/);
+				assert.match(candidate.payload.directive ?? "", /^Mode: implement \(direct discovery budget: 6;/);
+
+				await startPrompt(host, "Audit auth flow for XSS vulnerabilities");
+				const flipped = lastModeDelivery(host);
+				assert.equal(flipped.payload.section, candidate.payload.section, "section stays byte-identical per config");
+				assert.match(flipped.payload.directive ?? "", /advisory only — model judgment decides/);
+
+				await host.runCommand("delegation", "off");
+				await host.fire("before_agent_start", {
+					type: "before_agent_start",
+					messageType: "user",
+					prompt: "Implement feature",
+				});
+				assert.equal(lastModeDelivery(host).payload.section, null);
+			});
+		},
+		{ delegationEnv: "warn" },
+	);
+});
+
 // --- Ticket #06: Full persona, missing-sections warning, hide/restore write ---
 
 test("Ticket 06 (RB-4): before_agent_start appends the full persona and per-turn directive as mode deltas without rewriting prompt sections", async () => {

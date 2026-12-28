@@ -3018,6 +3018,114 @@ test("Ticket 06 (RB-4): formatDelegationSection is cache-stable per config and f
 	assert.doesNotMatch(formatTurnDirective(stateA, cfg), /!direct active/);
 });
 
+
+test("wave2-06: candidate adaptive guidance is opt-in via PI_HARNESS_ADAPTIVE=1, model-judged, cache-stable per config, and preserves roles/gates/caps", async () => {
+	await withTempDir(async (root) => {
+		const agentDir = path.join(root, "agent");
+		const projectDir = path.join(root, "project");
+		await mkdir(agentDir, { recursive: true });
+		await mkdir(path.join(projectDir, ".pi"), { recursive: true });
+
+		const baseline = readDelegationConfig(projectDir, { trusted: true, agentDir, env: {} });
+		assert.equal(baseline.config.adaptiveGuidance, false);
+		for (const value of ["", "0", "true", "yes"]) {
+			const off = readDelegationConfig(projectDir, {
+				trusted: true,
+				agentDir,
+				env: { PI_HARNESS_ADAPTIVE: value },
+			});
+			assert.equal(
+				off.config.adaptiveGuidance,
+				false,
+				`PI_HARNESS_ADAPTIVE=${JSON.stringify(value)} must not opt in`,
+			);
+		}
+		const candidateRead = readDelegationConfig(projectDir, {
+			trusted: true,
+			agentDir,
+			env: { PI_HARNESS_ADAPTIVE: "1" },
+		});
+		assert.equal(candidateRead.config.adaptiveGuidance, true);
+		assert.equal(candidateRead.config.mode, "warn", "candidate must not change delegation mode");
+		assert.equal(candidateRead.config.maxEditLines, 60);
+		assert.equal(candidateRead.config.maxEditedFilesPerTurn, 3);
+		assert.equal(candidateRead.config.reviewThresholdFiles, 3);
+		assert.equal(candidateRead.config.reviewThresholdLines, 80);
+	});
+
+	const defaultCfg = enforceConfig();
+	const adaptiveCfg = enforceConfig({ adaptiveGuidance: true });
+	const defaultSection = formatDelegationSection(defaultCfg);
+	const adaptiveSection = formatDelegationSection(adaptiveCfg);
+
+	assert.match(defaultSection, /Delegate by default/i);
+	assert.doesNotMatch(adaptiveSection, /Delegate by default|always delegate/i);
+	assert.match(adaptiveSection, /Model-judged guidance \(advisory only; you decide strategy\)/);
+	assert.match(adaptiveSection, /simple, known-file, typo, or QA/i);
+	assert.match(adaptiveSection, /proportional verification/i);
+	assert.match(adaptiveSection, /complex, multi-file, ambiguous, or high-risk/i);
+	assert.match(adaptiveSection, /planning, delegation, and independent review\/security/i);
+	assert.match(adaptiveSection, /not a router or authority/i);
+	for (const role of ["explore", "research", "oracle", "coder", "reviewer", "security-reviewer"]) {
+		assert.match(adaptiveSection, new RegExp(role));
+	}
+	assert.match(adaptiveSection, /Pass `role` on `subagent`/);
+	assert.match(adaptiveSection, /Verify \(`prove-it-works`\)/);
+	assert.match(adaptiveSection, /subagent\(\{ role: "coder" \}\)/);
+	assert.match(adaptiveSection, /Escape: `!direct`/);
+	assert.notEqual(adaptiveSection, defaultSection);
+	assert.match(formatDelegationSection({ ...adaptiveCfg, mode: "warn" }), /^## Pragmatic Orchestrator Delegation \(warn\)/m);
+	assert.match(formatDelegationSection({ ...adaptiveCfg, mode: "off" }), /^## Pragmatic Orchestrator Delegation \(off\)/m);
+
+	const modePrompts: Record<TurnMode, string> = {
+		security: "Audit auth flow for XSS and SQL injection vulnerabilities",
+		review: "Review the PR diff on this branch",
+		debug: "Debug why the checkout test fails with a stack trace",
+		implement: "Implement role-based routing in the orchestrator",
+		"quick-fix": "Quick fix: fix typo in the header comment",
+		qa: "How does the delegation runtime work?",
+	};
+	const renderedAdaptive = new Set<string>();
+	const modeDirectives = new Set<string>();
+	for (const [expectedMode, prompt] of Object.entries(modePrompts) as [TurnMode, string][]) {
+		const state = createDelegationState();
+		resetTurnState(state, classifyTurn(prompt, adaptiveCfg));
+		assert.equal(state.turnMode, expectedMode);
+		renderedAdaptive.add(formatDelegationSection(adaptiveCfg));
+		const expectedBudget = adaptiveCfg.discoveryBudgets[expectedMode];
+		const directive = formatTurnDirective(state, adaptiveCfg);
+		assert.ok(
+			directive.startsWith(
+				`Mode: ${expectedMode} (direct discovery budget: ${expectedBudget}; advisory only — model judgment decides).`,
+			),
+			`expected adaptive directive prefix for mode "${expectedMode}", got ${directive}`,
+		);
+		modeDirectives.add(directive);
+	}
+	assert.equal(renderedAdaptive.size, 1, "adaptive section must be byte-identical across all turn modes");
+	assert.equal(modeDirectives.size, 6, "all 6 adaptive mode directives must remain distinct");
+	assert.equal(formatDelegationSection(adaptiveCfg), adaptiveSection);
+
+	const directState = createDelegationState();
+	resetTurnState(directState, classifyTurn("!direct Implement a new helper", adaptiveCfg));
+	assert.equal(directState.directBypass, true);
+	assert.match(formatTurnDirective(directState, adaptiveCfg), /!direct active for this turn/);
+
+	const reviewerDisabledCfg = enforceConfig({
+		adaptiveGuidance: true,
+		roles: {
+			...adaptiveCfg.roles,
+			reviewer: { ...adaptiveCfg.roles.reviewer!, enabled: false },
+		},
+	});
+	const reviewerDisabledSection = formatDelegationSection(reviewerDisabledCfg);
+	assert.match(reviewerDisabledSection, /Disabled roles: reviewer/);
+	assert.doesNotMatch(reviewerDisabledSection, /Delegate by default/i);
+	const reviewState = createDelegationState();
+	resetTurnState(reviewState, classifyTurn("Review the PR diff on this branch", reviewerDisabledCfg));
+	assert.match(formatTurnDirective(reviewState, reviewerDisabledCfg), /role "reviewer" is disabled/);
+});
+
 // --- Ticket #07: main-model recordMainModelReview & unconditional post-review dirty reset ---
 
 test("Ticket 07 (RB-6): recordMainModelReview validates inputs, enforces inspection precondition, and applies verdict rules", () => {

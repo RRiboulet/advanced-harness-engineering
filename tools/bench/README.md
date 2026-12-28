@@ -126,6 +126,8 @@ task dropped from a run would silently drop out of the comparison.
 
 `--tasks-dir <dir>` loads task JSON files from an external directory instead of `tools/bench/tasks/`. Repeatable `--env KEY=VAL` injects environment variables into the spawned `pi` process and records them in cell results with secret-like keys masked.
 
+**Adaptive guidance candidate arm (wave2-06):** the model-judged guidance candidate is opt-in through `--env PI_HARNESS_ADAPTIVE=1` on the harness arm (the default `--arm harness`), for example `node tools/bench/run.mjs --state candidate --tasks <tasks> --models <model> --env PI_HARNESS_ADAPTIVE=1`. The flag changes only advisory injected guidance; it never changes routing, authority, modes, gates, caps, or safety behavior. When the variable is unset or has any value other than exactly `1`, current `warn` guidance is unchanged. The runner records the env override in each cell result for paired comparison.
+
 For mutating tasks, a task may set `"isolatedWorktree": true` (with optional `"baseRef"`, defaulting to `HEAD`) to run in a temporary detached Git worktree, symlink `.venv` if present, capture `<task>.diff`, and clean up unconditionally. Tasks with `isolatedWorktree: true` may also declare `oracleCheck` (`targetRef`, `overlayPaths`, `command`, optional `expectExit`, `expectContains`, `qualityCommand`) for two-stage grading; `run.mjs --validate-oracles` verifies without LLM calls that every oracle fails on `baseRef` and passes on `targetRef`.
 
 ### Isolation
