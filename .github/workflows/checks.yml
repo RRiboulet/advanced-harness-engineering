@@ -74,7 +74,7 @@ jobs:
         run: bash scripts/test.sh
 
       - name: Subagent and tool tests
-        run: node --test --test-concurrency=8 .pi/extensions/subagent/test/*.test.ts
+        run: node tools/run-subagent-tests.mjs .pi/extensions/subagent/test/*.test.ts
 
       - name: Real Pi worker startup smoke
         run: node --test --test-concurrency=1 .pi/extensions/subagent/test/worker-startup-smoke.ts
@@ -99,6 +99,9 @@ jobs:
 
       - name: Quality gate runner tests
         run: node --test tools/quality-gate.test.mjs
+
+      - name: Subagent test launcher safety tests
+        run: node --test tools/run-subagent-tests.test.mjs
 
       - name: Branch base
         if: github.base_ref == 'dev' || github.ref == 'refs/heads/dev'
