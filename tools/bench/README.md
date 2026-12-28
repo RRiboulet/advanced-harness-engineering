@@ -194,6 +194,56 @@ tested in `tools/bench/skills.test.mjs`), grouped by skill and by session. This 
 ticket 05's prune is decided by. Every model cell also records
 `metrics.skillLoads` for its own run.
 
+## Offline paired first-request baseline
+
+`offline-paired.mjs` preserves the localhost OpenAI-completions recording stub
+and protocol from the 2026-12-28 assessment so the fixed prompt/instruction
+overhead measurement no longer depends on an ephemeral `/tmp` script. It spends
+no live tokens and makes no external network connections:
+
+```bash
+node tools/bench/offline-paired.mjs \
+  --ref <commit> --runs 2 \
+  --work-dir /tmp/pi-baseline-offline-<commit> \
+  --out tools/bench/results/offline/paired-first-request.json
+```
+
+What it does:
+
+- exports a clean fixture with `git archive <ref> | tar -x -C <fixture>` and uses
+the same fixture path string for both arms;
+- gives every arm/run disposable `HOME`, `XDG_*`, `--agent-dir` and
+`--session-dir` directories under the work directory, writes only a local
+`models.json`/empty `settings.json`, uses the literal dummy key
+`offline-placeholder`, sets `PI_OFFLINE=1`, and passes
+`--mode json --offline --approve --no-session --thinking off` with prompt
+`Reply with only OK.`;
+- runs `vanilla` with `--no-extensions --no-skills --no-mcp` and `harness` with
+the repository's `.pi`, skills, extensions and `AGENTS.md`;
+- records the first request body, system prompt, tool definitions, injected
+`<context-delta>`, `chars/4` estimate and `chars/4` breakdown, plus fixture
+cleanliness before/after each run, exit status/timeout, and host load before and
+after every run;
+- separates timing into `fixtureExport.durationMs`, per-run directory/config
+`setupMs`, `launchToFirstRequestMs`, and `totalWallMs`. Timings are wall-clock
+under the recorded concurrent host load and are not deterministic overhead;
+request sizes and hashes are the deterministic comparison;
+- repeats each arm, checks deterministic sizes and system-prompt/tool/prompt
+hashes for stability, and writes the JSON artifact (`failures` non-empty exits
+1). `--work-dir` must not already exist and is removed afterward; reusing the
+same path and `--ref` reproduces the fixture path and hashes on the same Pi
+version. Without `--out` the result prints to stdout.
+
+Limitations: `chars/4` is a heuristic, not a tokenizer count or real model
+usage; the localhost `openai-completions` request shape may differ from real
+providers; only the initial request is measured (no tool-result turns, task
+acceptance, wall time, or cost); and the harness injects a fresh
+`<context-delta delta-id=...>` per session, so `requestBodySha256` can vary
+between harness runs while its size and the system-prompt hash stay identical.
+This is a fixed-prompt baseline observation only: representative task
+acceptance and live model runs require wave1-09's explicit live spend
+authorization and are not implied by this artifact.
+
 ## Tests
 
 ```bash

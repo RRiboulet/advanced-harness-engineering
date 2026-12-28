@@ -1,6 +1,6 @@
 ---
 id: "wave1-09"
-status: ready
+status: blocked
 blocked-by: ["wave1-08"]
 ---
 
@@ -9,7 +9,7 @@ blocked-by: ["wave1-08"]
 **Parent:** [Wave 1 foundations integration specification](../2026-12-28-wave-1-foundations.md)
 **Requirements:** R6
 **Blocked by:** wave1-08
-**Status:** ready
+**Status:** blocked
 
 **Priority:** P1 preparatory BENCH-01. **Execution gate:** explicitly blocked pending recorded live spend authorization; do not execute live model calls before that authorization. Never upstream of P0 or wave1-10.
 
@@ -47,3 +47,12 @@ node tools/bench/summarize.mjs --state vanilla
 ```
 
 Do not execute the live invocation in this ticket without authorization. Verify acceptance results precede any efficiency comparison, inspect committed result JSON under `tools/bench/results/` for schema/revision/host-load/failures/limitations, and record all commands, exits, and limitations in Evidence. If unauthorized, record the blocked status without running.
+
+## Evidence
+
+### Blocked — no live spend authorization recorded (P1, not a P0 gate)
+
+- Checked ticket Evidence before any live invocation: **no explicit live spend authorization is recorded** (no authorizing scope, models/tasks, or budget). Per the execution gate, stopped without running any live model call or `node tools/bench/run.mjs` model run.
+- No live tokens were spent, no network/model provider was called, no `tools/bench/results/<state>/...` result cell was written, and no prompts/models/tasks were changed. Wave1-08's token-free preserved protocol/artifact is at `tools/bench/offline-paired.mjs`, `tools/bench/README.md`, and `tools/bench/results/offline/paired-first-request.json`; it is only a fixed-prompt first-request offline observation, not representative task acceptance or an efficiency comparison.
+- Status is recorded as **blocked** pending explicit live spend authorization and subsequent authorized representative vanilla task runs plus `summarize.mjs` comparison. This ticket is P1 preparatory and must not gate P0, wave1-10, or any wave1-02..08 ticket; paired baseline/changed revisions remain allowed to differ per the R7 exemption.
+- Commands run: verification of existing ticket evidence/state only; no live `run.mjs` invocation was executed (the validation example is deliberately not run). Failures/limitations: blocked by absent authorization, so no acceptance results or efficiency metrics exist yet.
