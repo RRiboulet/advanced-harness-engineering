@@ -21,3 +21,15 @@ test("offline-paired: candidate env is isolated to the harness arm, never vanill
 	assert.equal(candidateVanilla.PI_HARNESS_ADAPTIVE, undefined);
 	assert.equal(Object.hasOwn(candidateHarness, "OPENAI_API_KEY"), false);
 });
+
+test("offline-paired: three arm configs stay distinct and candidate env is never inherited", () => {
+	const base = { homeDir: "/tmp/offline-home", agentDir: "/tmp/offline-agent" };
+	const vanilla = buildArmEnv({ ...base, arm: "vanilla", candidate: false });
+	const currentWarn = buildArmEnv({ ...base, arm: "harness", candidate: false });
+	const candidate = buildArmEnv({ ...base, arm: "candidate", candidate: true });
+	assert.equal(vanilla.PI_HARNESS_ADAPTIVE, undefined);
+	assert.equal(currentWarn.PI_HARNESS_ADAPTIVE, undefined);
+	assert.equal(candidate.PI_HARNESS_ADAPTIVE, "1");
+	assert.equal(Object.hasOwn(currentWarn, "OPENAI_API_KEY"), false);
+	assert.equal(Object.hasOwn(candidate, "PI_HARNESS_ADAPTIVE"), true);
+});

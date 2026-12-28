@@ -195,6 +195,36 @@ function extractHostLoad(cell) {
   return host;
 }
 
+function normalizedArmName(value) {
+  if (typeof value !== "string") return null;
+  const raw = value.trim().toLowerCase();
+  const tokens = raw.split(/[^a-z0-9]+/).filter(Boolean);
+  const candidates = [raw, ...tokens];
+  for (const token of candidates) {
+    if (token === "vanilla") return "vanilla";
+    if (token === "harness" || token === "current-warn" || token === "currentwarn" || token === "warn") {
+      return "current-warn";
+    }
+    if (token === "candidate" || token === "adaptive") return "candidate";
+  }
+  return null;
+}
+
+function expectedCrossArms(baseline, changed) {
+  const baseArm = normalizedArmName(baseline);
+  const chgArm = normalizedArmName(changed);
+  if (!baseArm || !chgArm || baseArm === chgArm) return null;
+  return { baseline: baseArm, changed: chgArm };
+}
+
+function permissionsForComparison(permissions, crossArm) {
+  if (!crossArm || !permissions || typeof permissions !== "object") return permissions;
+  const copy = { ...permissions };
+  delete copy.arm;
+  delete copy.envOverrideKeys;
+  return copy;
+}
+
 function extractProtocol(cell) {
   const protocol = cell?.protocol && typeof cell.protocol === "object" ? cell.protocol : {};
   const snapshot = protocol.snapshot && typeof protocol.snapshot === "object" ? protocol.snapshot : {};
@@ -222,12 +252,15 @@ function extractProtocol(cell) {
     model: cell?.cell?.model ?? null,
     category: protocol.category ?? cell?.category ?? null,
     arm: protocol.arm ?? cell?.arm ?? null,
+    guidance: protocol.guidance ?? null,
+    revision: protocol.revision ?? null,
     runner: protocol.runner ?? cell?.runner ?? null,
     snapshotTreeHash,
     snapshotClean,
     promptSha256,
     checkSha256,
     permissions,
+    config: protocol.config ?? cell?.envOverrides ?? null,
     hostLoad: extractHostLoad(cell),
   };
 }
@@ -242,7 +275,7 @@ function hostLoadCpuCount(hostLoad) {
   );
 }
 
-function protocolFieldMismatches(baseCell, chgCell) {
+function protocolFieldMismatches(baseCell, chgCell, expectedArms = null) {
   const base = extractProtocol(baseCell);
   const chg = extractProtocol(chgCell);
   const fields = [];
@@ -256,7 +289,21 @@ function protocolFieldMismatches(baseCell, chgCell) {
     }
   };
   compareRequired("model", base.model, chg.model);
-  compareRequired("arm", base.arm, chg.arm);
+  if (expectedArms) {
+    const baseArm = normalizedArmName(base.arm);
+    const chgArm = normalizedArmName(chg.arm);
+    if (baseArm !== expectedArms.baseline || chgArm !== expectedArms.changed) {
+      fields.push({
+        field: "arm",
+        kind: "mismatch",
+        baseline: base.arm,
+        changed: chg.arm,
+        expected: [expectedArms.baseline, expectedArms.changed],
+      });
+    }
+  } else {
+    compareRequired("arm", base.arm, chg.arm);
+  }
   compareRequired("runner", base.runner, chg.runner);
   compareRequired("snapshot.treeHash", base.snapshotTreeHash, chg.snapshotTreeHash);
   if (base.snapshotClean === false || chg.snapshotClean === false) {
@@ -266,7 +313,12 @@ function protocolFieldMismatches(baseCell, chgCell) {
   }
   compareRequired("promptSha256", base.promptSha256, chg.promptSha256);
   compareRequired("checkSha256", base.checkSha256, chg.checkSha256);
-  compareRequired("permissions", base.permissions, chg.permissions, stableStringify);
+  compareRequired(
+    "permissions",
+    base.permissions,
+    chg.permissions,
+    (permissions) => stableStringify(permissionsForComparison(permissions, Boolean(expectedArms))),
+  );
   if (!base.hostLoad || !chg.hostLoad) {
     fields.push({ field: "hostLoad", kind: "missing", baseline: base.hostLoad, changed: chg.hostLoad });
   } else {
@@ -453,6 +505,7 @@ function fmtHostLoad(hostLoad) {
 function compareStates({ baseline, changed }, resultsDir, outArg) {
   const baseLoaded = loadStateCells(resultsDir, baseline);
   const chgLoaded = loadStateCells(resultsDir, changed);
+  const expectedArms = expectedCrossArms(baseline, changed);
 
   const cellKey = (cell) => `${cell.cell.task}\0${cell.cell.model}`;
   const baseMap = new Map(baseLoaded.cells.map((c) => [cellKey(c), c]));
@@ -486,7 +539,7 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
 
     const baseMetrics = baseRaw ? extractCellMetrics(baseRaw) : null;
     const chgMetrics = chgRaw ? extractCellMetrics(chgRaw) : null;
-    const protocol = baseRaw && chgRaw ? protocolFieldMismatches(baseRaw, chgRaw) : { base: null, chg: null, fields: [] };
+    const protocol = baseRaw && chgRaw ? protocolFieldMismatches(baseRaw, chgRaw, expectedArms) : { base: null, chg: null, fields: [] };
     if (protocol.fields.length > 0) {
       protocolMismatches.push({ task, model, fields: protocol.fields });
     }
@@ -586,6 +639,16 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
     changed,
     generatedAt,
     zeroRegressionGate,
+    armComparison: {
+      crossArm: Boolean(expectedArms),
+      baselineLabel: baseline,
+      changedLabel: changed,
+      expectedBaselineArm: expectedArms?.baseline ?? null,
+      expectedChangedArm: expectedArms?.changed ?? null,
+      note: expectedArms
+        ? "Distinct benchmark arms are compared without flagging the expected arm/config difference; model, snapshot, prompt, check, permissions, and host load still must match."
+        : null,
+    },
     summary: {
       totalCells: rows.length,
       matchedCells,

@@ -65,6 +65,16 @@ const DEFAULT_OUT = path.join(BENCH_DIR, "results");
 const STDOUT_CAP = 40 * 1024 * 1024;
 const SECRET_KEY_RE = /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH/i;
 const STATE_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const CANDIDATE_ENV = "PI_HARNESS_ADAPTIVE";
+const BENCH_ARMS = ["vanilla", "current-warn", "candidate"];
+const ARM_DEFINITIONS = Object.freeze({
+  vanilla: Object.freeze({ recordArm: "vanilla", runnerArm: "vanilla", guidance: "none", candidate: false }),
+  harness: Object.freeze({ recordArm: "harness", runnerArm: "harness", guidance: "warn", candidate: false }),
+  "current-warn": Object.freeze({ recordArm: "current-warn", runnerArm: "harness", guidance: "warn", candidate: false }),
+  warn: Object.freeze({ recordArm: "current-warn", runnerArm: "harness", guidance: "warn", candidate: false }),
+  candidate: Object.freeze({ recordArm: "candidate", runnerArm: "harness", guidance: "adaptive", candidate: true }),
+});
+let cachedHarnessRevision = null;
 const ALLOWLISTED_ENV_KEYS = new Set([
   "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM",
   "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP", "TZ", "PWD",
@@ -84,6 +94,22 @@ function sha256(value) {
 function roundLoad(value, digits = 2) {
   const factor = 10 ** digits;
   return Math.round(value * factor) / factor;
+}
+
+function harnessRevision() {
+  if (cachedHarnessRevision) return cachedHarnessRevision;
+  const commitRes = spawnSync("git", ["-C", REPO_ROOT, "rev-parse", "HEAD"], { encoding: "utf8" });
+  const commit = commitRes.status === 0 ? commitRes.stdout.trim() : null;
+  let treeHash = null;
+  let dirty = null;
+  if (commit) {
+    const treeRes = spawnSync("git", ["-C", REPO_ROOT, "rev-parse", `${commit}^{tree}`], { encoding: "utf8" });
+    treeHash = treeRes.status === 0 ? treeRes.stdout.trim() : null;
+    const statusRes = spawnSync("git", ["-C", REPO_ROOT, "status", "--porcelain"], { encoding: "utf8" });
+    dirty = statusRes.status === 0 ? statusRes.stdout.split("\n").some((line) => line.trim().length > 0) : null;
+  }
+  cachedHarnessRevision = { commit, treeHash, dirty };
+  return cachedHarnessRevision;
 }
 
 function readHostLoad() {
@@ -128,11 +154,15 @@ function usage() {
                           (use provider/model to disambiguate)
   --state <label>         required; names the harness state (e.g. baseline, changed,
                           smoke, ablation-off; must match /^[A-Za-z0-9][A-Za-z0-9._-]*$/)
-  --arm <harness|vanilla> benchmark arm, default harness ("vanilla" applies runner-specific
-                          isolation flags: pi: --no-extensions --no-skills --no-mcp;
-                          claude: --disable-slash-commands --strict-mcp-config;
-                          copilot: --disable-builtin-mcps)
+  --arm <vanilla|harness|current-warn|candidate>
+                          benchmark arm, default harness (current warn). "vanilla" applies
+                          runner-specific isolation flags: pi: --no-extensions --no-skills
+                          --no-mcp; claude: --disable-slash-commands --strict-mcp-config;
+                          copilot: --disable-builtin-mcps. "candidate" is the opt-in
+                          adaptive harness arm (PI_HARNESS_ADAPTIVE=1, reversible config);
+                          harness/current-warn keep the default warn guidance.
   --vanilla               shorthand for --arm vanilla
+  --candidate             shorthand for --arm candidate (harness + PI_HARNESS_ADAPTIVE=1 only)
   --runner <pi|claude|copilot>
                           CLI runner to invoke, default pi
   --repo <path>           run every task in this workspace instead of each task's
@@ -194,6 +224,10 @@ function buildCellEnv(hostEnv, { agentDir, envOverrides, isolated, cellLabel }) 
   } else {
     Object.assign(base, hostEnv);
   }
+  // Candidate guidance is opt-in per cell: never inherit an ambient flag from
+  // the host environment into default/vanilla arms. Explicit --env overrides
+  // and the candidate arm below opt in deliberately.
+  delete base[CANDIDATE_ENV];
   if (agentDir) {
     base.PI_CODING_AGENT_DIR = agentDir;
   }
@@ -248,13 +282,20 @@ function parseArgs(argv) {
       case "--state": args.state = next(); break;
       case "--arm": {
         const value = next();
-        if (value !== "harness" && value !== "vanilla") {
-          throw new Error(`invalid --arm "${value}": expected "harness" or "vanilla"`);
+        if (!Object.hasOwn(ARM_DEFINITIONS, value)) {
+          throw new Error(`invalid --arm "${value}": expected "vanilla", "harness", "current-warn", or "candidate"`);
         }
         args.arm = value;
+        args.armExplicit = true;
         break;
       }
-      case "--vanilla": args.arm = "vanilla"; break;
+      case "--vanilla":
+        args.arm = "vanilla";
+        args.vanillaFlag = true;
+        break;
+      case "--candidate":
+        args.candidate = true;
+        break;
       case "--runner": {
         const value = next();
         if (!VALID_RUNNERS.includes(value)) {
@@ -297,7 +338,51 @@ function parseArgs(argv) {
       default: throw new Error(`unknown argument: ${arg}`);
     }
   }
+  if (args.candidate) {
+    if (args.armExplicit && args.arm !== "candidate") {
+      throw new Error(`--candidate conflicts with --arm ${args.arm}; the candidate arm is harness-only`);
+    }
+    if (args.vanillaFlag) {
+      throw new Error("--candidate conflicts with --vanilla; candidate never applies to the vanilla arm");
+    }
+    args.arm = "candidate";
+  } else if (args.vanillaFlag && args.armExplicit && args.arm !== "vanilla") {
+    throw new Error(`--vanilla conflicts with --arm ${args.arm}`);
+  }
+  if (args.arm === "candidate") {
+    const adaptive = args.env[CANDIDATE_ENV];
+    if (adaptive !== undefined && adaptive !== "1") {
+      throw new Error(
+        `--arm candidate requires ${CANDIDATE_ENV}=1 (got ${CANDIDATE_ENV}=${JSON.stringify(adaptive)}); unset it to use the reversible candidate default`,
+      );
+    }
+  }
   return args;
+}
+
+function resolveArmRuntime(args) {
+  const definition = ARM_DEFINITIONS[args.arm] ?? ARM_DEFINITIONS.harness;
+  const envOverrides = { ...args.env };
+  if (definition.candidate) {
+    if (envOverrides[CANDIDATE_ENV] !== undefined && envOverrides[CANDIDATE_ENV] !== "1") {
+      throw new Error(`--arm candidate requires ${CANDIDATE_ENV}=1`);
+    }
+    envOverrides[CANDIDATE_ENV] = "1";
+  }
+  const adaptive = definition.runnerArm !== "vanilla" && envOverrides[CANDIDATE_ENV] === "1";
+  return {
+    recordArm: definition.recordArm,
+    runnerArm: definition.runnerArm,
+    guidance: adaptive ? "adaptive" : definition.guidance,
+    candidate: definition.candidate,
+    envOverrides,
+    config: maskEnvOverrides(envOverrides),
+  };
+}
+
+function cliConfigSummary(maskedConfig) {
+  const entries = Object.entries(maskedConfig ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  return entries.length === 0 ? "none" : entries.map(([key, value]) => `${key}=${value}`).join(",");
 }
 
 function validateModelId(id) {
@@ -694,7 +779,7 @@ async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, ru
   };
 }
 
-async function runCell({ task, model, state, arm = "harness", runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv }) {
+async function runCell({ task, model, state, arm = "harness", runnerArm = "harness", guidance = "warn", candidate = false, runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv }) {
   const runnerObj = getRunner(runner);
   const redact = (text) => redactSecretValues(text, envOverrides);
   const stateDir = safeModelStateDir(outRoot, state, model);
@@ -785,7 +870,7 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
       model,
       prompt,
       worktree: Boolean(worktree),
-      arm,
+      arm: runnerArm,
       sessionDir,
     });
     const run = await runProcess(
@@ -832,7 +917,7 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
     const snapshotClean = worktree ? true : !repo.dirty;
     const permissions = {
       runner,
-      arm,
+      arm: runnerArm,
       isolatedWorktree: Boolean(task.isolatedWorktree),
       worktree: Boolean(worktree),
       approval: worktree
@@ -851,6 +936,9 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
       model,
       arm,
       runner,
+      guidance,
+      candidate: Boolean(candidate),
+      revision: harnessRevision(),
       snapshot: {
         fixture: task.fixture ?? null,
         commit: snapshotCommit,
@@ -1101,6 +1189,8 @@ async function main() {
     for (const task of resolveTaskRepos(loadTasks(args.tasksDir), { repoOverride: args.repo })) {
       console.log(`${task.id}\t${task.repo}\t${task.timeoutMs} ms\t${task.category ?? "-"}\t${task.snapshotTreeHash ?? "-"}`);
     }
+    console.log(`arms\t${BENCH_ARMS.join(", ")}`);
+    console.log(`candidate\t${CANDIDATE_ENV}=1 (opt-in, reversible; harness arm only)`);
     console.log(`models\t${normalizeModels(args.models, args.runner).join(", ")}`);
     return;
   }
@@ -1145,14 +1235,19 @@ async function main() {
     tasks.filter((task) => models.some((model) => cellWillRun(task, model, scope))),
     { allowDirty: Boolean(args.allowDirty), recheck: Boolean(args.recheck) },
   );
+  const runtime = resolveArmRuntime(args);
   const cells = tasks.flatMap((task) => models.map((model) => ({ task, model })));
 
   if (args.dryRun) {
     let skipped = 0;
+    const revision = harnessRevision();
+    const configLabel = cliConfigSummary(runtime.config);
     for (const { task, model } of cells) {
       const willRun = cellWillRun(task, model, scope);
       if (!willRun) skipped += 1;
-      console.log(`${args.state}\t${modelSlug(model)}\t${task.id}\t${task.repo}${willRun ? "" : "\tskip (exists; --force to rerun)"}`);
+      console.log(
+        `${args.state}\t${modelSlug(model)}\t${task.id}\t${task.repo}\tarm=${runtime.recordArm}\tconfig=${configLabel}\tsnapshot=${task.snapshotTreeHash ?? "-"}\trevision=${revision.commit ?? "-"}${willRun ? "" : "\tskip (exists; --force to rerun)"}`,
+      );
     }
     console.log(`${cells.length} cell(s)${skipped > 0 ? `, ${skipped} skipped (stored results; --force to rerun)` : ""}`);
     return;
@@ -1166,14 +1261,17 @@ async function main() {
         task,
         model,
         state: args.state,
-        arm: args.arm,
+        arm: runtime.recordArm,
+        runnerArm: runtime.runnerArm,
+        guidance: runtime.guidance,
+        candidate: runtime.candidate,
         runner: args.runner,
         outRoot: args.out,
         force: Boolean(args.force),
         allowDirty: Boolean(args.allowDirty),
         timeoutOverride: args.timeout,
         recheck: Boolean(args.recheck),
-        envOverrides: args.env,
+        envOverrides: runtime.envOverrides,
         symlinkVenv: Boolean(args.symlinkVenv),
       });
       if (result.rechecked) {

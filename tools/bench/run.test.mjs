@@ -2456,3 +2456,179 @@ test("summarize --compare fails on missing cells, regressions, and paired-protoc
 	assert.match(md, /Protocol mismatches/);
 	assert.match(md, /Missing cells \(all directions\)/);
 });
+
+// --- wave2-14: three-arm benchmark wiring (vanilla / current warn / candidate) ---
+
+function repairHead() {
+	return spawnSync("git", ["-C", REPO_ROOT, "rev-parse", "HEAD"], { encoding: "utf8", env: ENV }).stdout.trim();
+}
+
+test("wave2-14: candidate arm is opt-in, delivered only to candidate, and records arm/config/revision", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("three-arm-tasks");
+	writeExternalTask(tasksDir, "three-arm-probe", repo);
+
+	const plans = [
+		{ label: "vanilla", flags: ["--vanilla"], arm: "vanilla", guidance: "none", adaptive: undefined, runnerArm: "vanilla" },
+		{ label: "current", flags: ["--arm", "harness"], arm: "harness", guidance: "warn", adaptive: undefined, runnerArm: "harness" },
+		{ label: "current-warn", flags: ["--arm", "current-warn"], arm: "current-warn", guidance: "warn", adaptive: undefined, runnerArm: "harness" },
+		{ label: "candidate", flags: ["--arm", "candidate"], arm: "candidate", guidance: "adaptive", adaptive: "1", runnerArm: "harness" },
+		{ label: "candidate-flag", flags: ["--candidate"], arm: "candidate", guidance: "adaptive", adaptive: "1", runnerArm: "harness" },
+	];
+
+	for (const plan of plans) {
+		const out = scratchDir(`three-arm-out-${plan.label}`);
+		const capture = path.join(out, "env.json");
+		const argvFile = path.join(out, "argv.json");
+		const env = stubPiEnv(`
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ adaptive: process.env.PI_HARNESS_ADAPTIVE ?? null }));
+fs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));
+`);
+		env.PI_HARNESS_ADAPTIVE = "1";
+		const res = run(
+			[
+				...plan.flags,
+				"--tasks-dir", tasksDir,
+				"--state", plan.label,
+				"--tasks", "three-arm-probe",
+				"--models", "fast-model",
+				"--out", out,
+			],
+			env,
+		);
+		assert.equal(res.status, 0, `${plan.label} failed: ${res.stderr}`);
+
+		const captured = JSON.parse(readFileSync(capture, "utf8"));
+		assert.equal(captured.adaptive, plan.adaptive ?? null, `${plan.label}: spawned env PI_HARNESS_ADAPTIVE`);
+		const argv = JSON.parse(readFileSync(argvFile, "utf8"));
+		if (plan.runnerArm === "vanilla") {
+			assert.ok(argv.includes("--no-extensions") && argv.includes("--no-skills") && argv.includes("--no-mcp"));
+		} else {
+			assert.ok(!argv.includes("--no-extensions") && !argv.includes("--no-skills") && !argv.includes("--no-mcp"));
+		}
+
+		const record = JSON.parse(readFileSync(path.join(out, plan.label, MODEL_DIR, "three-arm-probe.json"), "utf8"));
+		assert.equal(record.arm, plan.arm, `${plan.label}: record.arm`);
+		assert.equal(record.protocol.arm, plan.arm, `${plan.label}: protocol.arm`);
+		assert.equal(record.protocol.guidance, plan.guidance, `${plan.label}: protocol.guidance`);
+		assert.equal(record.protocol.permissions.arm, plan.runnerArm, `${plan.label}: permissions.arm`);
+		assert.equal(record.protocol.config.PI_HARNESS_ADAPTIVE, plan.adaptive, `${plan.label}: protocol.config`);
+		assert.equal(record.protocol.candidate, plan.arm === "candidate", `${plan.label}: protocol.candidate`);
+		assert.equal(record.protocol.revision.commit, repairHead(), `${plan.label}: protocol.revision.commit`);
+		if (plan.adaptive) {
+			assert.equal(record.envOverrides.PI_HARNESS_ADAPTIVE, "1");
+		} else {
+			assert.equal(Object.hasOwn(record.envOverrides, "PI_HARNESS_ADAPTIVE"), false);
+		}
+	}
+});
+
+test("wave2-14: conflicting or contradictory candidate configuration fails cleanly", () => {
+	for (const badArgs of [
+		["--state", "candidate", "--arm", "candidate", "--env", "PI_HARNESS_ADAPTIVE=0", "--list"],
+		["--state", "candidate", "--arm", "candidate", "--env", "PI_HARNESS_ADAPTIVE=yes", "--list"],
+		["--state", "candidate", "--vanilla", "--candidate", "--list"],
+		["--state", "candidate", "--arm", "vanilla", "--candidate", "--list"],
+	]) {
+		const res = run(badArgs);
+		assert.equal(res.status, 1, `expected failure for ${JSON.stringify(badArgs)}`);
+		assert.match(res.stderr, /candidate|PI_HARNESS_ADAPTIVE/);
+	}
+});
+
+test("wave2-14: --list exposes all three arms and the reversible candidate config", () => {
+	const { status, stdout, stderr } = run(["--list"]);
+	assert.equal(status, 0, stderr);
+	assert.match(stdout, /^arms\t.*vanilla.*current-warn.*candidate/m);
+	assert.match(stdout, /^candidate\tPI_HARNESS_ADAPTIVE=1/m);
+});
+
+test("wave2-14: dry-run covers all 12 categories for all three arms with arm/config recorded", () => {
+	const repo = cleanRepo();
+	const taskIds = [...REQUIRED_CATEGORIES].join(",");
+	for (const plan of [
+		{ state: "vanilla", flags: ["--vanilla"], arm: "vanilla", adaptive: false },
+		{ state: "current-warn", flags: ["--arm", "harness"], arm: "harness", adaptive: false },
+		{ state: "candidate", flags: ["--arm", "candidate"], arm: "candidate", adaptive: true },
+	]) {
+		const out = scratchDir(`three-arm-dry-${plan.state}`);
+		const res = run([
+			...plan.flags,
+			"--state", plan.state,
+			"--tasks", taskIds,
+			"--models", "offline-model",
+			"--dry-run",
+			"--out", out,
+			"--repo", repo,
+		]);
+		assert.equal(res.status, 0, `${plan.state}: ${res.stderr}`);
+		assert.match(res.stdout, new RegExp(`${REQUIRED_CATEGORIES.length} cell\\(s\\)`), res.stdout);
+		for (const id of REQUIRED_CATEGORIES) {
+			assert.ok(res.stdout.includes(`\t${id}\t${repo}`), `${plan.state}: dry-run missing ${id}:\n${res.stdout}`);
+		}
+		assert.ok(res.stdout.includes(`arm=${plan.arm}`), `${plan.state}: dry-run missing arm metadata:\n${res.stdout}`);
+		if (plan.adaptive) {
+			assert.ok(res.stdout.includes("PI_HARNESS_ADAPTIVE=1"), `${plan.state}: missing candidate config:\n${res.stdout}`);
+		} else {
+			assert.ok(!res.stdout.includes("PI_HARNESS_ADAPTIVE=1"), `${plan.state}: candidate config leaked:\n${res.stdout}`);
+		}
+	}
+});
+
+test("wave2-14: summarize compares current-warn and candidate matched cells and still fails missing cells", () => {
+	const resultsDir = scratchDir("compare-three-arm");
+	const warnCell = (task, extra = {}) =>
+		compareCell({ state: "current-warn", task, category: "typo", ...extra });
+	const candidateCell = (task, extra = {}) =>
+		compareCell({
+			state: "candidate",
+			task,
+			category: "typo",
+			protocolOverrides: {
+				arm: "candidate",
+				config: { PI_HARNESS_ADAPTIVE: "1" },
+				permissions: {
+					runner: "pi",
+					arm: "harness",
+					isolatedWorktree: true,
+					worktree: true,
+					approval: "--approve",
+					allowDirty: false,
+					envOverrideKeys: ["PI_HARNESS_ADAPTIVE"],
+				},
+			},
+			...extra,
+		});
+
+	writeCompareCell(resultsDir, "current-warn", "task-ok", warnCell("task-ok"));
+	writeCompareCell(resultsDir, "candidate", "task-ok", candidateCell("task-ok"));
+	writeCompareCell(resultsDir, "current-warn", "task-fail", warnCell("task-fail", { passed: false }));
+	writeCompareCell(resultsDir, "candidate", "task-fail", candidateCell("task-fail", { passed: false }));
+
+	const ok = spawnSync(
+		process.execPath,
+		[path.join(REPO_ROOT, "tools", "bench", "summarize.mjs"), "--compare", "current-warn", "candidate", "--results-dir", resultsDir],
+		{ encoding: "utf8", env: ENV },
+	);
+	assert.equal(ok.status, 0, ok.stderr || ok.stdout);
+	const report = JSON.parse(readFileSync(path.join(resultsDir, "compare-current-warn-vs-candidate.json"), "utf8"));
+	assert.equal(report.zeroRegressionGate, true);
+	assert.equal(report.summary.matchedCells, 2);
+	assert.equal(report.summary.missingCells, 0);
+	assert.equal(report.protocolMismatches.length, 0);
+	assert.equal(report.acceptance.changed.totalCells, 2);
+	assert.equal(report.acceptance.changed.acceptedCells, 1);
+	assert.equal(report.cells.find((cell) => cell.task === "task-fail").changed.status, "failed");
+
+	rmSync(path.join(resultsDir, "candidate", MODEL_DIR, "task-ok.json"));
+	const missing = spawnSync(
+		process.execPath,
+		[path.join(REPO_ROOT, "tools", "bench", "summarize.mjs"), "--compare", "current-warn", "candidate", "--results-dir", resultsDir],
+		{ encoding: "utf8", env: ENV },
+	);
+	assert.equal(missing.status, 1, "a missing changed cell must fail the comparison");
+	const missingReport = JSON.parse(readFileSync(path.join(resultsDir, "compare-current-warn-vs-candidate.json"), "utf8"));
+	assert.equal(missingReport.zeroRegressionGate, false);
+	assert.ok(missingReport.summary.missingCells >= 1);
+});

@@ -142,6 +142,10 @@
       "current-warn",
       "candidate"
     ],
+    "candidateConfig": {
+      "PI_HARNESS_ADAPTIVE": "1",
+      "scope": "candidate arm only; reversible opt-in configuration on one harness revision"
+    },
     "pairedRequirements": [
       "model",
       "cleanSnapshot",

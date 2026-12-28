@@ -40,9 +40,15 @@ node tools/bench/run.mjs --tasks-dir /path/to/tasks --state changed --models fas
 node tools/bench/run.mjs --state vanilla --vanilla --tasks head-hash --models fast-model
 node tools/bench/run.mjs --state vanilla --arm vanilla --tasks head-hash --models fast-model
 
-# summarize one state or compare two states side-by-side
+# current warn arm (default harness) and opt-in adaptive candidate arm
+node tools/bench/run.mjs --state current-warn --tasks typo --models offline-model --dry-run
+node tools/bench/run.mjs --state candidate --arm candidate --tasks typo --models offline-model --dry-run
+node tools/bench/run.mjs --state candidate --candidate --tasks typo --models offline-model --dry-run
+
+# summarize one state or compare two states side-by-side (including two arm states)
 node tools/bench/summarize.mjs --state baseline
 node tools/bench/summarize.mjs --compare baseline changed [--results-dir <dir>] [--out <file.json>]
+node tools/bench/summarize.mjs --compare current-warn candidate [--results-dir <dir>]
 ```
 
 `summarize.mjs --compare` is acceptance-first. It reports acceptance pass rates
@@ -52,10 +58,14 @@ time, fresh/cached/output/total tokens, cost, worker launches, tool calls,
 human interventions, rework) and deltas are computed only from accepted
 outcomes. Missing cells in either direction, regressions, and paired-protocol
 mismatches (model, arm, runner, clean snapshot, prompt/check hashes,
-permissions, or missing/incomparable host load) fail the comparison. Proposed
-assessment thresholds are directional only and are not enforced as commitments.
-No live cells are created without the explicit live-spend authorization recorded
-as blocked in wave1-09.
+permissions, or missing/incomparable host load) fail the comparison. When the
+two compared state labels are distinct benchmark arms (`vanilla`,
+`current-warn`, `candidate`), the expected arm/config difference is recorded as
+`armComparison` instead of being flagged, while model, snapshot, prompt, check,
+non-arm permissions, and host load still must match. Proposed assessment
+thresholds are directional only and are not enforced as commitments. No live
+cells are created without the explicit live-spend authorization recorded as
+blocked in wave1-09.
 
 A cell is (task, model, state) and writes one JSON file to
 `tools/bench/results/<state>/<encoded-model>/<task>.json (`encodeURIComponent`, so a `:` and a `/` cannot collide)`. An existing cell is
@@ -66,13 +76,26 @@ skipped unless `--force`, so a long grid can be resumed.
 git ref: record the commit in the result file (`repoState.head`) and keep the
 two states on the same base when comparing.
 
-Pass `--arm <harness|vanilla>` (default `harness`) or `--vanilla` (shorthand
-for `--arm vanilla`) to compare the full harness against stock behavior. In
-`vanilla` mode, `run.mjs` keeps repository `AGENTS.md`/`CLAUDE.md` context
-files and disables extensions/skills/MCP using each runner's closest flags:
-- `pi`: `--no-extensions --no-skills --no-mcp`
-- `claude`: `--disable-slash-commands --strict-mcp-config` (without `--bare`, which breaks `apiKeyHelper` auth)
-- `copilot`: `--disable-builtin-mcps` (`copilot` has no `--no-extensions`/`--no-skills`/`--no-mcp` flags; `--no-custom-instructions` is intentionally omitted because it disables `AGENTS.md`)
+Pass `--arm <vanilla|harness|current-warn|candidate>` (default `harness`) or
+`--vanilla` / `--candidate` as shorthands:
+- `vanilla` disables extensions/skills/MCP with each runner's closest flags,
+  keeping repository `AGENTS.md`/`CLAUDE.md` context files:
+  `pi`: `--no-extensions --no-skills --no-mcp`;
+  `claude`: `--disable-slash-commands --strict-mcp-config` (without `--bare`,
+  which breaks `apiKeyHelper` auth);
+  `copilot`: `--disable-builtin-mcps` (`copilot` has no
+  `--no-extensions`/`--no-skills`/`--no-mcp` flags; `--no-custom-instructions`
+  is intentionally omitted because it disables `AGENTS.md`).
+- `harness` and `current-warn` are the current harness with default `warn`
+  guidance (recorded as `harness` when selected with the default/alias, or as
+  `current-warn` when selected by that name).
+- `candidate` is the opt-in adaptive harness arm: the same harness runner with
+  the reversible `PI_HARNESS_ADAPTIVE=1` configuration delivered only to that
+  arm. It never applies to `vanilla`, `harness`, or `current-warn`, and an
+  ambient host `PI_HARNESS_ADAPTIVE` is not inherited into a cell unless it is
+  the explicit candidate arm or an explicit `--env` override. Conflicting
+  `--candidate`/`--vanilla`/`--arm` combinations and a non-`1` candidate value
+  fail cleanly.
 
 Pass `--runner <pi|claude|copilot>` (default `pi`) to run cells against Pi,
 Claude Code CLI (`claude`), or GitHub Copilot CLI (`copilot`), recording
@@ -161,15 +184,27 @@ task dropped from a run would silently drop out of the comparison.
 
 `--tasks-dir <dir>` loads task JSON files from an external directory instead of `tools/bench/tasks/`. Repeatable `--env KEY=VAL` injects environment variables into the spawned `pi` process and records them in cell results with secret-like keys masked.
 
-**Adaptive guidance candidate arm (wave2-06):** the model-judged guidance candidate is opt-in through `--env PI_HARNESS_ADAPTIVE=1` on the harness arm (the default `--arm harness`), for example `node tools/bench/run.mjs --state candidate --tasks <tasks> --models <model> --env PI_HARNESS_ADAPTIVE=1`. The flag changes only advisory injected guidance; it never changes routing, authority, modes, gates, caps, or safety behavior. When the variable is unset or has any value other than exactly `1`, current `warn` guidance is unchanged. The runner records the env override in each cell result for paired comparison. For the offline first-request script below, pass `--candidate` to apply `PI_HARNESS_ADAPTIVE=1` to the harness arm only; the vanilla arm stays unmodified and no host env is inherited. Without `--candidate` the harness arm runs the default guidance.
+**Adaptive guidance candidate arm (wave2-06/wave2-14):** the three benchmark
+arms are `vanilla`, `current-warn` (default harness guidance), and `candidate`.
+The candidate is opt-in through `--arm candidate` (or `--candidate`), which
+delivers the reversible `PI_HARNESS_ADAPTIVE=1` configuration only to that arm;
+the older explicit form `--env PI_HARNESS_ADAPTIVE=1` on `--arm harness`
+remains accepted and recorded. The flag changes only advisory injected guidance
+and the opt-in candidate context compaction; it never changes routing,
+authority, modes, gates, caps, or safety behavior. When the variable is unset
+or has any value other than exactly `1`, current `warn` guidance is unchanged.
+`--list` prints the three arms and candidate config, and `--dry-run` prints
+`arm=`, `config=`, `snapshot=`, and `revision=` for each cell.
 
 Every cell result also records a `protocol` block for paired scoring: model,
-arm, runner, clean snapshot tree hash/commit/cleanliness, resolved prompt and
-acceptance-check SHA-256 hashes, permission flags, configuration, and host load
-before/after (`host` and `protocol.hostLoad`). Metrics include total tokens plus
-the `freshTokens`/`cachedTokens`/`outputTokens` breakdown, wall time, cost,
-worker launches, tool calls, and explicit `humanInterventions`/`rework` fields
-(0 for unattended automated cells unless supplied by a result producer).
+arm, guidance, runner, harness `revision` (commit/tree/dirty), clean snapshot
+tree hash/commit/cleanliness, resolved prompt and acceptance-check SHA-256
+hashes, permission flags, configuration (including the delivered candidate env
+when selected), and host load before/after (`host` and `protocol.hostLoad`).
+Metrics include total tokens plus the `freshTokens`/`cachedTokens`/`outputTokens`
+breakdown, wall time, cost, worker launches, tool calls, and explicit
+`humanInterventions`/`rework` fields (0 for unattended automated cells unless
+supplied by a result producer).
 
 For mutating tasks, a task may set `"isolatedWorktree": true` (with optional `"baseRef"`, defaulting to `HEAD`) to run in a temporary detached Git worktree, symlink `.venv` if present, capture `<task>.diff`, and clean up unconditionally. Tasks with `isolatedWorktree: true` may also declare `oracleCheck` (`targetRef`, `overlayPaths`, `command`, optional `expectExit`, `expectContains`, `qualityCommand`) for two-stage grading; `run.mjs --validate-oracles` verifies without LLM calls that every oracle fails on `baseRef` and passes on `targetRef`.
 
@@ -263,10 +298,11 @@ the same fixture path string for both arms;
 `offline-placeholder`, sets `PI_OFFLINE=1`, and passes
 `--mode json --offline --approve --no-session --thinking off` with prompt
 `Reply with only OK.`;
-- runs `vanilla` with `--no-extensions --no-skills --no-mcp` and `harness` with
-the repository's `.pi`, skills, extensions and `AGENTS.md`; pass `--candidate`
-for the opt-in adaptive harness arm (`PI_HARNESS_ADAPTIVE=1` only on harness;
-vanilla stays isolated);
+- runs `vanilla` with `--no-extensions --no-skills --no-mcp` and
+`current-warn` (aliased as `harness` in the output) with the repository's
+`.pi`, skills, extensions and `AGENTS.md`; pass `--candidate` to add the third
+arm, `candidate` (`PI_HARNESS_ADAPTIVE=1` delivered only to candidate; vanilla
+and current-warn stay isolated and unmodified, with no host env inherited);
 - records the first request body, system prompt, tool definitions, injected
 `<context-delta>`, `chars/4` estimate and `chars/4` breakdown, plus fixture
 cleanliness before/after each run, exit status/timeout, and host load before and
@@ -276,10 +312,13 @@ after every run;
 under the recorded concurrent host load and are not deterministic overhead;
 request sizes and hashes are the deterministic comparison;
 - repeats each arm, checks deterministic sizes and system-prompt/tool/prompt
-hashes for stability, and writes the JSON artifact (`failures` non-empty exits
-1). `--work-dir` must not already exist and is removed afterward; reusing the
-same path and `--ref` reproduces the fixture path and hashes on the same Pi
-version. Without `--out` the result prints to stdout.
+hashes for stability, records each arm's guidance/config/flags and paired deltas
+(`current-warn` vs `vanilla`, and with `--candidate` also `candidate` vs both),
+and writes the JSON artifact (`failures` non-empty exits 1). `--work-dir` must
+not already exist and is removed afterward; reusing the same path and `--ref`
+reproduces the fixture path and hashes on the same Pi version. Without `--out`
+the result prints to stdout. Every run is token-free: only the loopback
+`127.0.0.1` OpenAI-completions stub is contacted.
 
 Limitations: `chars/4` is a heuristic, not a tokenizer count or real model
 usage; the localhost `openai-completions` request shape may differ from real
