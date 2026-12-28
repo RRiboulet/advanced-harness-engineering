@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { loadSkills } from "@earendil-works/pi-coding-agent";
 
 import type { RunRecord } from "../../index.ts";
-import { withTempAgentDir } from "../helpers.ts";
+import { waitFor, withTempAgentDir } from "../helpers.ts";
 import { withHarness, type Harness } from "../support/lifecycle-harness.ts";
 
 function skillPaths(args: string[]): string[] {
@@ -27,7 +27,10 @@ function assertInstalledSdkLoads(run: RunRecord, args: string[], expected: strin
 	assert.deepEqual(run.workerBrief?.eligibleSkills, [...expected].sort());
 }
 
-function spawnedFor(harness: Harness, runId: string): string[] {
+async function spawnedFor(harness: Harness, runId: string): Promise<string[]> {
+	if (!harness.spawnedRpc.some((candidate) => candidate.runId === runId)) {
+		await waitFor(() => harness.spawnedRpc.some((candidate) => candidate.runId === runId));
+	}
 	const spawned = harness.spawnedRpc.find((candidate) => candidate.runId === runId);
 	assert.ok(spawned, `no production spawn recorded for ${runId}`);
 	return spawned.options.args;
@@ -40,7 +43,7 @@ test("UCE-11 finding 6: default-catalog bare names mount as exact files in the i
 			role: "reviewer",
 			skills: ["tdd"],
 		})).details as RunRecord;
-		const args = spawnedFor(harness, run.id);
+		const args = await spawnedFor(harness, run.id);
 		assert.equal(skillPaths(args).every((skillPath) => path.isAbsolute(skillPath)), true);
 		assertInstalledSdkLoads(run, args, ["review-change", "tdd"]);
 	});
@@ -52,7 +55,7 @@ test("UCE-11 finding 6: plan launches mount default-catalog bare names in the in
 			tasks: [{ id: "review", task: "planned review", role: "reviewer", skills: ["tdd"] }],
 		});
 		const run = (planned.details.runs as RunRecord[])[0]!;
-		assertInstalledSdkLoads(run, spawnedFor(harness, run.id), ["review-change", "tdd"]);
+		assertInstalledSdkLoads(run, await spawnedFor(harness, run.id), ["review-change", "tdd"]);
 	});
 });
 
@@ -108,6 +111,6 @@ test("UCE-11 finding 6: resume preserves SDK-loadable exact skill paths", async 
 			id: initial.id,
 			message: "continue the review",
 		})).details as RunRecord;
-		assertInstalledSdkLoads(resumed, spawnedFor(harness, resumed.id), ["review-change", "tdd"]);
+		assertInstalledSdkLoads(resumed, await spawnedFor(harness, resumed.id), ["review-change", "tdd"]);
 	});
 });
