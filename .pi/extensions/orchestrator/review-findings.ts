@@ -20,7 +20,10 @@ import { redactSecrets } from "./advisor.ts";
 import { sanitizeWorkerText } from "./worker-redaction.ts";
 
 export const REVIEW_FINDINGS_ENTRY_TYPE = "orchestrator-review-findings";
-export const REVIEW_FINDINGS_VERSION = 1;
+export const REVIEW_FINDINGS_VERSION = 2;
+/** Written only by trusted explicit-id user acceptance; older snapshots that
+ *  merely carry an `acceptedBy` label are ambiguous and must be renewed. */
+export const REVIEW_FINDINGS_ACCEPTANCE_PROVENANCE = "explicit-user-acceptance";
 
 /** Bounds for restored and published finding text fields. */
 export const MAX_REVIEW_FINDING_ID_CHARS = 256;
@@ -38,6 +41,7 @@ In your final \`subagent-report\` JSON include a \`findings\` array and a \`revi
 
 export type ReviewFindingDisposition = "open" | "fixed" | "disproved" | "deferred";
 export type ReviewFindingSeverity = "P0" | "P1" | "P2" | "P3";
+export type ReviewFindingAcceptanceProvenance = "explicit-user-acceptance";
 
 export interface ReviewFindingRecord {
 	id: string;
@@ -49,6 +53,7 @@ export interface ReviewFindingRecord {
 	disposition: ReviewFindingDisposition;
 	supportingEvidence?: string;
 	acceptedBy?: string;
+	acceptanceProvenance?: ReviewFindingAcceptanceProvenance;
 	legacy?: boolean;
 	/** Bounded identities of review reports that have already delivered this
 	 *  finding. They distinguish a fresh review run from duplicate delivery or
@@ -344,7 +349,9 @@ function normalizeInputFinding(
 		...(supportingEvidence && (disposition === "fixed" || disposition === "disproved" || disposition === "deferred")
 			? { supportingEvidence }
 			: {}),
-		...(acceptedBy ? { acceptedBy } : {}),
+		...(acceptedBy
+			? { acceptedBy, acceptanceProvenance: REVIEW_FINDINGS_ACCEPTANCE_PROVENANCE as const }
+			: {}),
 		firstSeenAt: now,
 		updatedAt: now,
 	};
@@ -359,6 +366,10 @@ function sanitizeFindingRecord(finding: ReviewFindingRecord): ReviewFindingRecor
 		finding.acceptedBy === undefined
 			? undefined
 			: sanitizeFindingText(finding.acceptedBy, MAX_REVIEW_FINDING_ID_CHARS);
+	const acceptanceProvenance =
+		finding.acceptanceProvenance === REVIEW_FINDINGS_ACCEPTANCE_PROVENANCE
+			? REVIEW_FINDINGS_ACCEPTANCE_PROVENANCE
+			: undefined;
 	const seenReportKeys = sanitizeReportKeys(finding.seenReportKeys);
 	return {
 		id: sanitizeFindingId(finding.id),
@@ -370,6 +381,9 @@ function sanitizeFindingRecord(finding: ReviewFindingRecord): ReviewFindingRecor
 		disposition: finding.disposition,
 		...(supportingEvidence !== undefined ? { supportingEvidence } : {}),
 		...(acceptedBy !== undefined ? { acceptedBy } : {}),
+		...(acceptanceProvenance && finding.disposition === "deferred" && acceptedBy
+			? { acceptanceProvenance }
+			: {}),
 		...(finding.legacy === true ? { legacy: true } : {}),
 		...(seenReportKeys.length > 0 ? { seenReportKeys } : {}),
 		firstSeenAt: finding.firstSeenAt,
@@ -506,8 +520,69 @@ export function mergeReviewFindings(
 		(item): item is ReviewFindingInput => isRecord(item) || typeof item === "string",
 	) as ReviewFindingInput[];
 
-	const upsert = (input: ReviewFindingInput | string): void => {
+	interface PreparedFinding {
+		normalized: ReviewFindingRecord;
+		explicitOpen: boolean;
+	}
+	const prepareFinding = (input: ReviewFindingInput | string): PreparedFinding => {
 		const normalized = normalizeInputFinding(input, changeKey, revision, now, trustedUserAcceptance);
+		const explicitOpen =
+			normalized.disposition === "open" &&
+			typeof input !== "string" &&
+			Boolean(asString(input.disposition) || asString(input.status));
+		return { normalized, explicitOpen };
+	};
+	// Reconcile duplicate ids inside one report before any replay marker is
+	// written: keep the strongest severity and never let conflicting entries
+	// optimistically clear a blocking finding.
+	const reconcileSameId = (group: PreparedFinding[]): PreparedFinding => {
+		if (group.length === 1) return group[0]!;
+		let strongest = group[0]!;
+		for (const item of group.slice(1)) {
+			if (SEVERITY_RANK[item.normalized.severity] < SEVERITY_RANK[strongest.normalized.severity]) {
+				strongest = item;
+			}
+		}
+		const dispositions = new Set(group.map((item) => item.normalized.disposition));
+		const conflicting = dispositions.size > 1;
+		const disposition: ReviewFindingDisposition =
+			conflicting ? "open" : group[0]!.normalized.disposition;
+		const normalized: ReviewFindingRecord = {
+			...strongest.normalized,
+			disposition,
+		};
+		if (disposition === "open") {
+			delete normalized.supportingEvidence;
+			delete normalized.acceptedBy;
+			delete normalized.acceptanceProvenance;
+		} else {
+			const sameDisposition = group.filter((item) => item.normalized.disposition === disposition);
+			const supportingEvidence = sameDisposition
+				.map((item) => item.normalized.supportingEvidence)
+				.find((value): value is string => Boolean(value));
+			if (supportingEvidence) normalized.supportingEvidence = supportingEvidence;
+			else delete normalized.supportingEvidence;
+			if (disposition === "deferred") {
+				const acceptedSource = sameDisposition.find((item) => item.normalized.acceptedBy);
+				if (acceptedSource?.normalized.acceptedBy) {
+					normalized.acceptedBy = acceptedSource.normalized.acceptedBy;
+					normalized.acceptanceProvenance = REVIEW_FINDINGS_ACCEPTANCE_PROVENANCE;
+				} else {
+					delete normalized.acceptedBy;
+					delete normalized.acceptanceProvenance;
+				}
+			} else {
+				delete normalized.acceptedBy;
+				delete normalized.acceptanceProvenance;
+			}
+		}
+		return {
+			normalized,
+			explicitOpen: group.some((item) => item.explicitOpen) || conflicting,
+		};
+	};
+	const upsertPrepared = (prepared: PreparedFinding): void => {
+		const { normalized, explicitOpen } = prepared;
 		const index = next.findIndex(
 			(finding) => finding.changeKey === changeKey && finding.id === normalized.id,
 		);
@@ -537,27 +612,35 @@ export function mergeReviewFindings(
 			severity: effectiveSeverity,
 			disposition: normalized.disposition === "open" ? previous.disposition : normalized.disposition,
 			...(normalized.supportingEvidence ? { supportingEvidence: normalized.supportingEvidence } : {}),
-			...(normalized.acceptedBy ? { acceptedBy: normalized.acceptedBy } : {}),
+			...(normalized.acceptedBy
+				? { acceptedBy: normalized.acceptedBy, acceptanceProvenance: REVIEW_FINDINGS_ACCEPTANCE_PROVENANCE as const }
+				: {}),
 			seenReportKeys: appendReportKey(seenReportKeys, reportKey),
 			updatedAt: now,
 		};
+		if (normalized.disposition === "fixed" || normalized.disposition === "disproved") {
+			delete updated.acceptedBy;
+			delete updated.acceptanceProvenance;
+		}
 		// Reopening is allowed when a genuinely fresh review explicitly returns
 		// an open finding, even if it preserved the finding's original revision
 		// as the continuity contract requires. Replays were eliminated above.
-		if (
-			normalized.disposition === "open" &&
-			isFreshReview &&
-			typeof input !== "string" &&
-			(asString(input.disposition) || asString(input.status))
-		) {
+		if (normalized.disposition === "open" && explicitOpen && isFreshReview) {
 			updated.disposition = "open";
 			delete updated.supportingEvidence;
 			delete updated.acceptedBy;
+			delete updated.acceptanceProvenance;
 		}
 		next[index] = updated;
 	};
-
-	for (const item of incoming) upsert(item);
+	const groupedIncoming = new Map<string, PreparedFinding[]>();
+	for (const item of incoming) {
+		const prepared = prepareFinding(item);
+		const group = groupedIncoming.get(prepared.normalized.id);
+		if (group) group.push(prepared);
+		else groupedIncoming.set(prepared.normalized.id, [prepared]);
+	}
+	for (const group of groupedIncoming.values()) upsertPrepared(reconcileSameId(group));
 
 	const status = typeof report?.status === "string" ? report.status : "";
 	const isBlockingReport = !report || status !== "ok";
@@ -580,10 +663,10 @@ export function mergeReviewFindings(
 						asString(entry.text);
 					return summary === item || asString(entry.evidence) === item;
 				});
-				if (!alreadyStructured) upsert(item);
+				if (!alreadyStructured) upsertPrepared(prepareFinding(item));
 			}
 		} else if (incoming.length === 0 && report?.summary?.trim()) {
-			upsert(report.summary.trim());
+			upsertPrepared(prepareFinding(report.summary.trim()));
 		}
 	}
 	return next;
@@ -628,6 +711,7 @@ export function acceptReviewFindingsByUser(
 			disposition: "deferred",
 			supportingEvidence: evidence,
 			acceptedBy: "user",
+			acceptanceProvenance: REVIEW_FINDINGS_ACCEPTANCE_PROVENANCE as const,
 			updatedAt: options.now,
 		};
 	});
@@ -673,6 +757,7 @@ function restartFindingsFromEntry(
 	const entryKey = asString(data.changeKey);
 	if (entryKey && changeKey && entryKey !== changeKey) return null;
 	if (!Array.isArray(data.findings)) return null;
+	const ledgerVersion = typeof data.version === "number" && Number.isFinite(data.version) ? data.version : 1;
 	const restored: ReviewFindingRecord[] = [];
 	for (const raw of data.findings) {
 		if (!isRecord(raw)) continue;
@@ -683,13 +768,22 @@ function restartFindingsFromEntry(
 		const disposition = normalizeDisposition(raw.disposition);
 		const supportingEvidence = sanitizeFindingText(raw.supportingEvidence, MAX_REVIEW_FINDING_SUPPORT_CHARS);
 		const acceptedBy = sanitizeFindingText(raw.acceptedBy, MAX_REVIEW_FINDING_ID_CHARS);
-		const seenReportKeys = sanitizeReportKeys(raw.seenReportKeys);
+		const acceptanceProvenance = asString(raw.acceptanceProvenance);
+		// Version 1 snapshots used prose matching that only wrote an `acceptedBy`
+		// label, so a deferred label without current explicit-id provenance is
+		// ambiguous and must be renewed by the user.
+		const trustedExplicitAcceptance =
+			ledgerVersion >= 2 &&
+			acceptanceProvenance === REVIEW_FINDINGS_ACCEPTANCE_PROVENANCE &&
+			isTrustedUserAcceptor(acceptedBy);
 		const effectiveDisposition: ReviewFindingDisposition =
 			(disposition === "fixed" || disposition === "disproved") && !supportingEvidence
 				? "open"
-				: disposition === "deferred" && !isTrustedUserAcceptor(acceptedBy)
+				: disposition === "deferred" && !trustedExplicitAcceptance
 					? "open"
 					: disposition;
+		const keepAcceptance = effectiveDisposition === "deferred" && trustedExplicitAcceptance;
+		const seenReportKeys = sanitizeReportKeys(raw.seenReportKeys);
 		restored.push({
 			id,
 			changeKey: entryKey || changeKey,
@@ -698,8 +792,9 @@ function restartFindingsFromEntry(
 			evidence,
 			revision: sanitizeFindingText(raw.revision, MAX_REVIEW_FINDING_REVISION_CHARS) || "unknown",
 			disposition: effectiveDisposition,
-			...(supportingEvidence ? { supportingEvidence } : {}),
-			...(acceptedBy ? { acceptedBy } : {}),
+			...(supportingEvidence && effectiveDisposition !== "open" ? { supportingEvidence } : {}),
+			...(keepAcceptance && acceptedBy ? { acceptedBy } : {}),
+			...(keepAcceptance ? { acceptanceProvenance: REVIEW_FINDINGS_ACCEPTANCE_PROVENANCE as const } : {}),
 			...(raw.legacy === true ? { legacy: true } : {}),
 			...(seenReportKeys.length > 0 ? { seenReportKeys } : {}),
 			firstSeenAt: typeof raw.firstSeenAt === "number" ? raw.firstSeenAt : 0,
@@ -824,8 +919,17 @@ function mergeRestoredFindings(
 			updated.disposition = record.disposition;
 			if (record.supportingEvidence) updated.supportingEvidence = record.supportingEvidence;
 			else delete updated.supportingEvidence;
-			if (record.acceptedBy) updated.acceptedBy = record.acceptedBy;
-			else delete updated.acceptedBy;
+			if (record.acceptedBy && record.disposition === "deferred") {
+				updated.acceptedBy = record.acceptedBy;
+				if (record.acceptanceProvenance) {
+					updated.acceptanceProvenance = record.acceptanceProvenance;
+				} else {
+					delete updated.acceptanceProvenance;
+				}
+			} else {
+				delete updated.acceptedBy;
+				delete updated.acceptanceProvenance;
+			}
 			if (record.legacy) updated.legacy = true;
 			updated.updatedAt = record.updatedAt;
 		}

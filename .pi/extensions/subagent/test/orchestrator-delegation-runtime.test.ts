@@ -32,7 +32,12 @@ import { GATE_ENTRY_TYPE, type GateVerdict } from "../../orchestrator/gate.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
 import { CONTEXT_DELTA_MESSAGE_TYPE, type ContextDelta } from "../../orchestrator/context-delta.ts";
 import reviewExtension from "../../review.ts";
-import { REVIEW_FINDINGS_ENTRY_TYPE, reviewChangeKey } from "../../orchestrator/review-findings.ts";
+import {
+	REVIEW_FINDINGS_ENTRY_TYPE,
+	mergeReviewFindings,
+	reviewChangeKey,
+	serializeReviewFindings,
+} from "../../orchestrator/review-findings.ts";
 import { createFakeHost, type FakeHost } from "./fake-pi.ts";
 import { waitFor, withEnv } from "./helpers.ts";
 import { withHarness } from "./lifecycle-harness.ts";
@@ -6906,3 +6911,168 @@ test("R9 runtime: runStarted reviewChangeKey pins settlement to the dispatch bra
 	});
 });
 
+
+
+test("R9 runtime: replayed reviewer settlement after a branch switch and reload cannot alter the destination branch", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "ignore" });
+		git("init");
+		git("config", "user.email", "test@example.com");
+		git("config", "user.name", "Test");
+		await writeFile(path.join(cwd, "app.ts"), "export const value = 1;\n");
+		git("add", "app.ts");
+		git("commit", "-m", "init");
+		git("checkout", "-b", "branch-a");
+		const keyA = reviewChangeKey(cwd);
+		git("checkout", "-b", "branch-b");
+		const keyB = reviewChangeKey(cwd);
+		assert.notEqual(keyA, keyB);
+		const persistedB = mergeReviewFindings([], {
+			status: "blocked",
+			findings: [{
+				id: "R2",
+				severity: "P1",
+				summary: "Destination B blocker",
+				evidence: "branch B evidence",
+				revision: "rev-b",
+				disposition: "open",
+			}],
+		}, { changeKey: keyB, revision: "rev-b", now: 1, runId: "run-b-open" });
+		const branch: Record<string, unknown>[] = [{
+			type: "custom",
+			id: "persisted-b",
+			customType: REVIEW_FINDINGS_ENTRY_TYPE,
+			data: serializeReviewFindings(keyB, persistedB),
+		}];
+		git("checkout", "branch-a");
+		const host = await startRuntimeHost(cwd, {
+			branch,
+			activeTools: ["read", "edit", "write", "bash", "subagent"],
+		});
+		await startPrompt(host, "Implement and review src/app.ts");
+
+		const now = Date.now();
+		const runId = "rev-fix-branch-a";
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runStarted, {
+			runId,
+			status: "running",
+			role: "reviewer",
+			cwd,
+			at: now,
+		});
+		// The worktree switches to the destination branch before the reviewer settles.
+		git("checkout", "branch-b");
+		const settlement = {
+			runId,
+			role: "reviewer",
+			status: "completed" as const,
+			cwd,
+			startedAt: now + 1,
+			finishedAt: now + 2,
+			report: {
+				status: "ok",
+				summary: "fixed branch A",
+				revision: "rev-a2",
+				findings: [{
+					id: "R2",
+					severity: "P1",
+					summary: "Source A blocker",
+					evidence: "branch A evidence",
+					supportingEvidence: "regression test passes",
+					revision: "rev-a2",
+					disposition: "fixed",
+				}],
+			},
+		};
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, settlement);
+		const blocked = await fireBoundary(host);
+		assert.equal(blocked.continue, true, "destination branch blocker must block after settlement");
+		assert.match(JSON.stringify(blocked.entries), /Destination B blocker/);
+		const persistedBCount = () =>
+			branch.filter(
+				(entry) =>
+					entry.customType === REVIEW_FINDINGS_ENTRY_TYPE &&
+					(entry.data as { changeKey?: string }).changeKey === keyB,
+			).length;
+		const afterFirst = persistedBCount();
+
+		// Re-delivery of the branch-A settlement must be ignored before branch
+		// refresh or persistence can apply its fix to branch B's same-id finding.
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, settlement);
+		assert.equal(persistedBCount(), afterFirst, "replayed settlement must not persist branch state");
+		const stillBlocked = await fireBoundary(host);
+		assert.equal(stillBlocked.continue, true, "replayed settlement must not clear destination blockers");
+		assert.match(JSON.stringify(stillBlocked.entries), /Destination B blocker/);
+
+		// Reloading the extension session keeps the settled-run marker so the
+		// same replay still cannot alter the destination branch.
+		await host.fire("session_start", {});
+		await startPrompt(host, "What changed?");
+		host.pi.events.emit(ORCHESTRATION_EVENTS.runSettled, settlement);
+		assert.equal(persistedBCount(), afterFirst, "replayed settlement after reload must not persist");
+		const afterReload = await fireBoundary(host);
+		assert.equal(afterReload.continue, true, "destination blockers must survive replay after reload");
+		assert.match(JSON.stringify(afterReload.entries), /Destination B blocker/);
+	});
+});
+
+
+test("R9 runtime: legacy deferred labels renew through explicit acceptance and survive restart", async () => {
+	await withIsolatedRuntimeEnv(async (cwd) => {
+		const changeKey = reviewChangeKey(cwd);
+		const branch: Record<string, unknown>[] = [{
+			type: "custom",
+			id: "legacy-deferred",
+			customType: REVIEW_FINDINGS_ENTRY_TYPE,
+			data: {
+				version: 1,
+				changeKey,
+				findings: [{
+					id: "R2",
+					changeKey,
+					severity: "P1",
+					summary: "Legacy prose acceptance",
+					evidence: "src/app.ts:10",
+					revision: "rev-1",
+					disposition: "deferred",
+					supportingEvidence: "user mentioned R2 in prose",
+					acceptedBy: "user",
+					firstSeenAt: 1,
+					updatedAt: 2,
+				}],
+			},
+		}];
+		const host = await startRuntimeHost(cwd, {
+			branch,
+			activeTools: ["read", "edit", "write", "bash", "subagent"],
+		});
+		await startPrompt(host, "What changed?");
+		const blocked = await fireBoundary(host);
+		assert.equal(blocked.continue, true, "ambiguous legacy deferred label must be renewed, not trusted");
+		assert.match(JSON.stringify(blocked.entries), /R2/);
+		await host.fire("input", {
+			text: "/gate override --accept-findings R2 -- renewed explicit acceptance",
+			source: "interactive",
+		});
+		assert.equal((await fireBoundary(host)).continue, false, "renewed explicit acceptance settles");
+		const renewed = branch.filter((entry) => entry.customType === REVIEW_FINDINGS_ENTRY_TYPE).at(-1);
+		const renewedData = renewed?.data as {
+			version?: number;
+			findings?: Array<Record<string, unknown>>;
+		};
+		assert.equal(renewedData.version, 2);
+		assert.equal(renewedData.findings?.[0]?.disposition, "deferred");
+		assert.equal(renewedData.findings?.[0]?.acceptanceProvenance, "explicit-user-acceptance");
+
+		const restarted = await startRuntimeHost(cwd, {
+			branch,
+			activeTools: ["read", "edit", "write", "bash", "subagent"],
+		});
+		await startPrompt(restarted, "What changed?");
+		assert.equal(
+			(await fireBoundary(restarted)).continue,
+			false,
+			"renewed deferred acceptance persists across restart",
+		);
+	});
+});

@@ -279,13 +279,27 @@ const READ_ONLY_REVIEW_ROLES = new Set([
 	"oracle",
 ]);
 
-/** Trusted mode provenance for a launch, deriving a legacy default when omitted. */
-export function workerLaunchModeSource(launch: WorkerLaunchRecord): AuthorizationContext["modeSource"] {
-	if (launch.modeSource !== undefined) return launch.modeSource;
-	if (launch.mode !== "review" && launch.mode !== "plan") return "none";
-	return launch.mode === "review" && READ_ONLY_REVIEW_ROLES.has(launch.role.trim().toLowerCase())
+/** Default provenance for a launch record that predates explicit modeSource capture. */
+export function defaultWorkerLaunchModeSource(
+	role: string,
+	mode: AuthorizationContext["mode"],
+): AuthorizationContext["modeSource"] {
+	if (mode !== "review" && mode !== "plan") return "none";
+	return mode === "review" && READ_ONLY_REVIEW_ROLES.has(role.trim().toLowerCase())
 		? "inferred"
 		: "explicit";
+}
+
+/** Trusted launch provenance; worker-supplied request metadata never overrides it. */
+export function resolveWorkerLaunchModeSource(
+	launch: Pick<WorkerLaunchRecord, "role" | "mode" | "modeSource">,
+): AuthorizationContext["modeSource"] {
+	return launch.modeSource ?? defaultWorkerLaunchModeSource(launch.role, launch.mode);
+}
+
+/** Trusted mode provenance for a launch, deriving a legacy default when omitted. */
+export function workerLaunchModeSource(launch: WorkerLaunchRecord): AuthorizationContext["modeSource"] {
+	return resolveWorkerLaunchModeSource(launch);
 }
 
 function boundedPath(value: unknown, field: string): string {
@@ -533,7 +547,7 @@ export function validateWorkerAuthorizationRequest(
 	}
 	const expectedModeSource = workerLaunchModeSource(launch);
 	if (context.modeSource !== undefined && context.modeSource !== expectedModeSource) {
-		return { ok: false, reason: "mode provenance mismatch" };
+		return { ok: false, reason: "mode source mismatch (provenance)" };
 	}
 	if (context.actor !== undefined && context.actor !== "worker") {
 		return { ok: false, reason: "actor must be worker" };
@@ -842,7 +856,7 @@ export function buildWorkerAuthorizationRequest(
 			actor: context.actor,
 			role: context.role,
 			mode: context.mode,
-			modeSource: context.modeSource,
+			modeSource: workerLaunchModeSource(launch),
 			executionId: context.executionId,
 			toolId: context.toolId,
 			integrationId: context.integrationId,

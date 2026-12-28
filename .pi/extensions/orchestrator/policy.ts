@@ -4617,6 +4617,20 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 		"security-reviewer",
 	]);
 	const READ_ONLY_OPERATION_TOOLS = new Set(["write", "edit"]);
+	// Mirrors the explicit execution-mode ceiling: review/plan prohibit shell
+	// commands and every mutating file tool, including ordinary shell operations.
+	const MODE_RESTRICTED_TOOLS = new Set([
+		"write",
+		"edit",
+		"apply_patch",
+		"notebook_edit",
+		"delete",
+		"move",
+		"rename",
+		"bash",
+		"powershell",
+		"shell",
+	]);
 
 	const sameExactIdList = (left: readonly string[], right: readonly string[]): boolean =>
 		left.length === right.length && left.every((value, index) => value === right[index]);
@@ -4766,25 +4780,37 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			}
 			return entries;
 		};
-		const modeNamesForCeiling = (): Set<string> => {
-			const names = new Set<string>([launch.mode]);
-			if (options.mode) names.add(options.mode);
+		const modeCeilingFor = (): { restrictedMode?: "plan" | "review"; explicit: boolean } => {
+			const modes = new Set<string>();
+			const explicitModes = new Set<string>();
+			const add = (mode: AuthorizationContext["mode"], source: AuthorizationContext["modeSource"]): void => {
+				if (mode !== "plan" && mode !== "review") return;
+				modes.add(mode);
+				if (source === "explicit") explicitModes.add(mode);
+			};
+			add(launch.mode, workerLaunchModeSource(launch));
+			if (options.mode) add(options.mode, options.modeSource ?? "none");
 			const parentModeInfo = executionModeInfo();
-			if (parentModeInfo.modeSource === "explicit") names.add(parentModeInfo.mode);
-			return names;
+			add(parentModeInfo.mode, parentModeInfo.modeSource);
+			return {
+				restrictedMode: modes.has("plan") ? "plan" : modes.has("review") ? "review" : undefined,
+				explicit: explicitModes.size > 0,
+			};
 		};
 		const ceilingReasons = (decision: AuthorizationDecision): string[] => {
 			const reasons: string[] = [];
 			const roleEntries = roleEntriesForCeiling();
-			const modeNames = modeNamesForCeiling();
+			const { restrictedMode, explicit: explicitRestrictedMode } = modeCeilingFor();
 			const readOnlyRole = roleEntries.some(({ roleName }) => READ_ONLY_WORKER_ROLES.has(roleName));
 			const ordinaryRole = roleEntries.find(
 				({ roleName, actor }) => roleProfileCeilingName(roleName, actor) === "ordinary",
 			)?.roleName;
 			const mutatingTool = READ_ONLY_OPERATION_TOOLS.has(request.toolId);
+			const normalizedToolId = request.toolId.trim().toLowerCase();
+			const restrictedTool = MODE_RESTRICTED_TOOLS.has(normalizedToolId);
 			const readOnlyShellRequest =
 				readOnlyRole &&
-				(request.toolId === "bash" || request.toolId === "powershell") &&
+				(normalizedToolId === "bash" || normalizedToolId === "powershell" || normalizedToolId === "shell") &&
 				request.operation === "shell:ordinary";
 			if (readOnlyRole && (decision.operationClass !== "ordinary" || mutatingTool || readOnlyShellRequest)) {
 				reasons.push(
@@ -4801,8 +4827,11 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 					`role-denied: ordinary role ${ordinaryRole} cannot approve sensitive operation ${request.operation} with tool ${request.toolId}`,
 				);
 			}
-			const restrictedMode = modeNames.has("plan") ? "plan" : modeNames.has("review") ? "review" : undefined;
-			if (restrictedMode && (decision.operationClass !== "ordinary" || mutatingTool || readOnlyShellRequest)) {
+			if (
+				restrictedMode &&
+				(decision.operationClass !== "ordinary" ||
+					((explicitRestrictedMode || readOnlyRole) && restrictedTool))
+			) {
 				reasons.push(
 					`mode-denied: explicit ${restrictedMode} mode ceiling cannot approve ${decision.operationClass} operation ${request.operation} with tool ${request.toolId}`,
 				);
@@ -4909,10 +4938,10 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			sessionRules.push(rule);
 			ruleId = rule.id;
 			const installed = authorizeCurrent();
-			if (!installed.allowed) {
+			const installedDenied = denialReasons(installed);
+			if (!installed.allowed || installedDenied.length > 0) {
 				const index = sessionRules.findIndex((candidate) => candidate.id === rule.id);
 				if (index >= 0) sessionRules.splice(index, 1);
-				const installedDenied = denialReasons(installed);
 				return deny(`Worker grant denied after installing exact session rule: ${installedDenied.join("; ") || installed.rejection?.code || "permission-denied"}.`);
 			}
 			current = installed;

@@ -15,6 +15,7 @@ import {
 } from "../../orchestrator/delegation.ts";
 import {
 	REVIEW_FINDINGS_ENTRY_TYPE,
+	REVIEW_FINDINGS_VERSION,
 	acceptReviewFindingsByUser,
 	formatReviewContinuityPrompt,
 	hasUnaccountedBlockingFindings,
@@ -987,4 +988,298 @@ test("R9: fresh review revision can reopen without a run id while preserving ori
 	assert.equal(ledger[0]?.disposition, "open");
 	assert.equal(ledger[0]?.revision, "rev-1");
 	assert.equal(ledger[0]?.evidence, "original evidence for R2");
+});
+
+
+test("R9: legacy deferred snapshots require renewed explicit acceptance provenance", () => {
+	const key = "change-legacy-deferred";
+	const deferredRecord = {
+		id: "R2",
+		changeKey: key,
+		severity: "P1",
+		summary: "R2 is broken",
+		evidence: "original evidence for R2",
+		revision: "rev-1",
+		disposition: "deferred",
+		supportingEvidence: "explicit user acceptance of R2",
+		acceptedBy: "user",
+		firstSeenAt: 1,
+		updatedAt: 2,
+	};
+	for (const data of [
+		{ version: 1, changeKey: key, findings: [deferredRecord] },
+		{ changeKey: key, findings: [deferredRecord] },
+	]) {
+		const restored = restoreReviewFindings([{
+			type: "custom",
+			customType: REVIEW_FINDINGS_ENTRY_TYPE,
+			data,
+		}], key);
+		assert.equal(restored[0]?.disposition, "open", "ambiguous legacy deferred label must renew");
+		assert.equal(restored[0]?.acceptedBy, undefined);
+		assert.equal(restored[0]?.supportingEvidence, undefined);
+		assert.equal(hasUnaccountedBlockingFindings(restored, key), true);
+	}
+	const legacyRestored = restoreReviewFindings([{
+		type: "custom",
+		customType: REVIEW_FINDINGS_ENTRY_TYPE,
+		data: { version: 1, changeKey: key, findings: [deferredRecord] },
+	}], key);
+	const renewed = acceptReviewFindingsByUser(legacyRestored, key, {
+		reason: "--accept-findings R2 -- renewed explicit acceptance",
+		now: 5,
+	});
+	assert.equal(renewed[0]?.disposition, "deferred");
+	assert.equal(renewed[0]?.acceptedBy, "user");
+	assert.equal(renewed[0]?.acceptanceProvenance, "explicit-user-acceptance");
+	const serialized = serializeReviewFindings(key, renewed);
+	assert.equal(serialized.version, REVIEW_FINDINGS_VERSION);
+	assert.equal(serialized.version, 2);
+	const roundTrip = restoreReviewFindings([{
+		type: "custom",
+		customType: REVIEW_FINDINGS_ENTRY_TYPE,
+		data: serialized,
+	}], key);
+	assert.equal(roundTrip[0]?.disposition, "deferred");
+	assert.equal(roundTrip[0]?.acceptedBy, "user");
+	assert.match(roundTrip[0]?.supportingEvidence ?? "", /renewed explicit acceptance/);
+	// A persisted deferred label without current explicit provenance is not trusted.
+	const forgedData = {
+		...serialized,
+		findings: serialized.findings.map((record) => {
+			const { acceptanceProvenance: _dropped, ...rest } = record;
+			return rest;
+		}),
+	};
+	const forged = restoreReviewFindings([{
+		type: "custom",
+		customType: REVIEW_FINDINGS_ENTRY_TYPE,
+		data: forgedData,
+	}], key);
+	assert.equal(forged[0]?.disposition, "open");
+	assert.equal(forged[0]?.acceptedBy, undefined);
+	assert.equal(hasUnaccountedBlockingFindings(forged, key), true);
+});
+
+test("R9: same-report duplicate finding ids preserve strongest severity and conflicting dispositions stay open", () => {
+	const key = "change-duplicate-ids";
+	const report = {
+		status: "blocked",
+		findings: [
+			finding("R2", { severity: "P3" }),
+			finding("R2", { severity: "P1" }),
+		],
+	};
+	const ledger = mergeReviewFindings([], report, {
+		changeKey: key,
+		revision: "rev-1",
+		now: 1,
+		runId: "run-duplicate-ids",
+	});
+	assert.equal(ledger.length, 1);
+	assert.equal(ledger[0]?.severity, "P1", "later blocking severity must not be dropped as replay");
+	assert.equal(ledger[0]?.disposition, "open");
+	assert.equal(hasUnaccountedBlockingFindings(ledger, key), true);
+	// Duplicate delivery of the same report remains idempotent.
+	const replayed = mergeReviewFindings(ledger, report, {
+		changeKey: key,
+		revision: "rev-1",
+		now: 2,
+		runId: "run-duplicate-ids",
+	});
+	assert.equal(replayed.length, 1);
+	assert.equal(replayed[0]?.severity, "P1");
+	assert.equal(replayed[0]?.evidence, "original evidence for R2");
+	// Conflicting dispositions within one report stay conservatively open.
+	const conflicting = mergeReviewFindings([], {
+		status: "ok",
+		findings: [
+			finding("R3", { disposition: "fixed", supportingEvidence: "tests pass", revision: "rev-2" }),
+			finding("R3", { disposition: "open", revision: "rev-2" }),
+		],
+	}, {
+		changeKey: key,
+		revision: "rev-2",
+		now: 3,
+		runId: "run-conflicting-ids",
+	});
+	assert.equal(conflicting.find((item) => item.id === "R3")?.disposition, "open");
+	assert.equal(hasUnaccountedBlockingFindings(conflicting, key), true);
+});
+
+test("R9: branch switch during reviewer settlement restores destination persisted blockers", async () => {
+	const repo = await mkdtemp(path.join(tmpdir(), "review-continuity-destination-"));
+	try {
+		const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+		git("init");
+		git("config", "user.email", "test@example.com");
+		git("config", "user.name", "Test");
+		await writeFile(path.join(repo, "a.ts"), "export const a = 1;\n");
+		git("add", "a.ts");
+		git("commit", "-m", "init");
+		git("checkout", "-b", "branch-a");
+		const keyA = reviewChangeKey(repo);
+		git("checkout", "-b", "branch-b");
+		const keyB = reviewChangeKey(repo);
+		assert.notEqual(keyA, keyB);
+		const persistedB = mergeReviewFindings([], {
+			status: "blocked",
+			findings: [finding("B1", { revision: "b-rev" })],
+		}, { changeKey: keyB, revision: "b-rev", now: 10, runId: "run-b" });
+		const destinationEntry = {
+			type: "custom",
+			customType: REVIEW_FINDINGS_ENTRY_TYPE,
+			data: serializeReviewFindings(keyB, persistedB),
+		};
+		git("checkout", "branch-a");
+		const config = { ...DEFAULT_DELEGATION_CONFIG, mode: "enforce" as const };
+		const state = createDelegationState();
+		state.reviewChangeKey = keyA;
+		recordRunStarted(state, {
+			runId: "rev-on-branch-a",
+			status: "running",
+			role: "reviewer",
+			cwd: repo,
+			at: 1,
+		});
+		git("checkout", "branch-b");
+		recordChildSettled(state, config, {
+			runId: "rev-on-branch-a",
+			status: "completed",
+			role: "reviewer",
+			cwd: repo,
+			startedAt: 2,
+			finishedAt: 3,
+			report: { status: "blocked", summary: "Branch A bug", findings: [finding("A1")] },
+		}, null, repo, { branchEntries: [destinationEntry] });
+		assert.equal(state.reviewChangeKey, keyB, "active change identity refreshes to destination");
+		assert.equal(
+			state.reviewFindings.some((item) => item.id === "B1" && item.changeKey === keyB),
+			true,
+			"destination branch persisted blockers must be restored on settlement",
+		);
+		assert.equal(hasUnaccountedBlockingFindings(state.reviewFindings, keyB), true);
+		assert.equal(hasUnaccountedBlockingFindings(state.reviewFindings, keyA), true);
+		assert.equal(state.reviewFindingsBlocking, true);
+		assert.ok(evaluateCompletionGate(state, config).pending.includes("code-review"));
+	} finally {
+		await rm(repo, { recursive: true, force: true });
+	}
+});
+
+test("R9: replayed reviewer settlement after a branch switch cannot alter the destination branch", async () => {
+	const repo = await mkdtemp(path.join(tmpdir(), "review-continuity-replay-"));
+	try {
+		const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+		git("init");
+		git("config", "user.email", "test@example.com");
+		git("config", "user.name", "Test");
+		await writeFile(path.join(repo, "a.ts"), "export const a = 1;\n");
+		git("add", "a.ts");
+		git("commit", "-m", "init");
+		git("checkout", "-b", "branch-a");
+		const keyA = reviewChangeKey(repo);
+		git("checkout", "-b", "branch-b");
+		const keyB = reviewChangeKey(repo);
+		assert.notEqual(keyA, keyB);
+		const config = { ...DEFAULT_DELEGATION_CONFIG, mode: "enforce" as const };
+		const state = createDelegationState();
+		state.reviewChangeKey = keyA;
+		const seededA = mergeReviewFindings([], {
+			status: "blocked",
+			findings: [finding("R2", { evidence: "branch A evidence" })],
+		}, { changeKey: keyA, revision: "rev-a1", now: 10, runId: "run-a-open" });
+		state.reviewFindings = mergeReviewFindings(seededA, {
+			status: "blocked",
+			findings: [finding("R2", { evidence: "branch B evidence" })],
+		}, { changeKey: keyB, revision: "rev-b1", now: 11, runId: "run-b-open" });
+
+		git("checkout", "branch-a");
+		recordRunStarted(state, {
+			runId: "rev-fix-a",
+			status: "running",
+			role: "reviewer",
+			cwd: repo,
+			at: 20,
+		});
+		const settlement = {
+			runId: "rev-fix-a",
+			status: "completed" as const,
+			role: "reviewer",
+			cwd: repo,
+			startedAt: 21,
+			finishedAt: 22,
+			report: {
+				status: "ok",
+				summary: "fixed branch A",
+				revision: "rev-a2",
+				findings: [finding("R2", {
+					disposition: "fixed",
+					supportingEvidence: "regression test passes",
+					revision: "rev-a2",
+				})],
+			},
+		};
+		git("checkout", "branch-b");
+		recordChildSettled(state, config, settlement, null, repo);
+		assert.equal(hasUnaccountedBlockingFindings(state.reviewFindings, keyA), false);
+		assert.equal(hasUnaccountedBlockingFindings(state.reviewFindings, keyB), true);
+
+		// Duplicate delivery of the branch-A settlement after the switch must be
+		// rejected before it can apply branch A's fix to branch B's same-id finding.
+		recordChildSettled(state, config, settlement, null, repo);
+		const branchB = state.reviewFindings.find(
+			(item) => item.changeKey === keyB && item.id === "R2",
+		);
+		assert.equal(branchB?.disposition, "open");
+		assert.equal(branchB?.evidence, "branch B evidence");
+		assert.equal(branchB?.updatedAt, 11);
+		assert.equal(hasUnaccountedBlockingFindings(state.reviewFindings, keyB), true);
+	} finally {
+		await rm(repo, { recursive: true, force: true });
+	}
+});
+
+test("R9: evidenced remediation restores review verification above threshold when no blockers remain", () => {
+	const config = { ...DEFAULT_DELEGATION_CONFIG, mode: "enforce" as const };
+	const cwd = "/tmp/review-remediate-threshold";
+	const key = reviewChangeKey(cwd);
+	const state = createDelegationState();
+	state.reviewChangeKey = key;
+	state.reviewRequired = true;
+	state.reviewVerified = false;
+	state.dirtyReviewFiles.add("src/app.ts");
+	state.lastReviewEditAt = 100;
+	state.reviewFindings = mergeReviewFindings([], {
+		status: "blocked",
+		findings: [finding("R2")],
+	}, { changeKey: key, revision: "rev-1", now: 1, runId: "run-blocked" });
+	state.reviewFindingsBlocking = true;
+	const priorSnapshot = {
+		type: "custom",
+		customType: REVIEW_FINDINGS_ENTRY_TYPE,
+		data: serializeReviewFindings(key, state.reviewFindings),
+	};
+	recordChildSettled(state, config, {
+		runId: "run-remediate",
+		status: "completed",
+		role: "reviewer",
+		cwd,
+		startedAt: 200,
+		finishedAt: 210,
+		report: {
+			status: "ok",
+			summary: "fixed",
+			revision: "rev-2",
+			findings: [finding("R2", {
+				disposition: "fixed",
+				supportingEvidence: "regression test passes",
+				revision: "rev-2",
+			})],
+		},
+	}, null, cwd, { branchEntries: [priorSnapshot] });
+	assert.equal(hasUnaccountedBlockingFindings(state.reviewFindings, key), false);
+	assert.equal(state.reviewFindingsBlocking, false);
+	assert.equal(state.reviewVerified, true, "successful evidenced remediation must restore verification");
+	assert.deepEqual(evaluateCompletionGate(state, config).pending, []);
 });
