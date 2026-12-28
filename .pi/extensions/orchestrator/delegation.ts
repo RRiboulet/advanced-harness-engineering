@@ -6897,15 +6897,15 @@ export function formatModeDirective(
 		const prefix = `Mode: ${turnMode} (direct discovery budget: ${discoveryBudget}; advisory only — model judgment decides).`;
 		switch (turnMode) {
 			case "security":
-				return `${prefix} For high-risk work, plan, delegate implementation to \`coder\` or recon to \`explore\` when warranted, and run \`security-reviewer\` on the final diff.`;
+				return `${prefix} For high-risk work, plan/delegate to \`coder\`/\`explore\` and run \`security-reviewer\` on the final diff.`;
 			case "review":
-				return `${prefix} Review small diffs directly within self-review limits; delegate broader diff review to \`reviewer\` or lookups to \`explore\` when warranted.`;
+				return `${prefix} Review small diffs directly; delegate broader review to \`reviewer\` or lookups to \`explore\` when warranted.`;
 			case "debug":
-				return `${prefix} Handle known-file diagnosis directly; delegate broad search to \`explore\` or test/repro/fix execution to \`coder\` when complexity warrants.`;
+				return `${prefix} Handle known-file diagnosis directly; delegate broad search to \`explore\` or test/fix execution to \`coder\` when warranted.`;
 			case "implement":
-				return `${prefix} Handle simple, known-file edits directly with proportional verification; plan and delegate multi-file, ambiguous, or high-risk work to \`explore\`/\`coder\` when warranted.`;
+				return `${prefix} Simple, known-file edits can be direct with proportional verification; consider \`explore\`/\`coder\` for multi-file, ambiguous, or high-risk work.`;
 			case "quick-fix":
-				return `${prefix} Keep tiny single-file edits direct with proportional verification; delegate to \`coder\` when scope grows.`;
+				return `${prefix} Tiny single-file edits can be direct with proportional verification; delegate to \`coder\` when scope grows.`;
 			case "qa":
 				return `${prefix} Answer small lookups directly; delegate broad or multi-area discovery to \`explore\` when warranted.`;
 		}
@@ -6960,6 +6960,56 @@ export function formatTurnDirective(state: DelegationState, config: DelegationCo
 	return state.directBypass ? `${directive} (${config.directPrefix} active for this turn.)` : directive;
 }
 
+export interface CompactSkillForPrompt {
+	name: string;
+	description: string;
+	filePath: string;
+	disableModelInvocation?: boolean;
+}
+
+/** Compact, cache-stable skills listing for the opt-in adaptive context candidate.
+ *  Preserves every model-invocable skill's name, full description, and resolvable
+ *  location while replacing the verbose XML envelope with a common-root line list.
+ *  User-only skills (disableModelInvocation) stay excluded exactly as Pi's built-in
+ *  prompt excludes them. */
+export function formatCompactSkillsForPrompt(skills: readonly CompactSkillForPrompt[]): string {
+	const visible = skills.filter(
+		(skill) =>
+			skill &&
+			!skill.disableModelInvocation &&
+			typeof skill.name === "string" &&
+			typeof skill.description === "string" &&
+			typeof skill.filePath === "string",
+	);
+	if (visible.length === 0) return "";
+	const dirs = visible.map((skill) => path.dirname(skill.filePath));
+	const commonSegments = dirs[0]!.split(path.sep);
+	let commonLength = commonSegments.length;
+	for (const dir of dirs.slice(1)) {
+		const segments = dir.split(path.sep);
+		commonLength = Math.min(commonLength, segments.length);
+		for (let index = 0; index < commonLength; index++) {
+			if (commonSegments[index] !== segments[index]) {
+				commonLength = index;
+				break;
+			}
+		}
+	}
+	const root = commonSegments.slice(0, commonLength).join(path.sep);
+	const useRoot = root.length > 0 && root !== path.sep;
+	const lines = [
+		"Task-matching skills (read the listed file when its description matches; resolve relative paths against its directory):",
+	];
+	if (useRoot) lines.push(`Root: ${root}`);
+	for (const skill of visible) {
+		const location = useRoot
+			? path.relative(root, skill.filePath).split(path.sep).join("/")
+			: skill.filePath;
+		lines.push(`- ${skill.name}: ${skill.description} [${location}]`);
+	}
+	return lines.join("\n");
+}
+
 const COMPACT_ROLE_DESCRIPTIONS: Readonly<Record<string, string>> = {
 	explore: "discovery/search",
 	research: "docs/web refs",
@@ -6969,8 +7019,60 @@ const COMPACT_ROLE_DESCRIPTIONS: Readonly<Record<string, string>> = {
 	"security-reviewer": "auth, security, concurrency, redaction, and data-migration (`interrogate`)",
 };
 
+function formatAdaptiveDelegationSection(config: DelegationConfig): string {
+	const disabledRoles: string[] = [];
+	const enabledRoles: string[] = [];
+	for (const [name, spec] of Object.entries(config.roles)) {
+		if (spec.enabled === false) {
+			disabledRoles.push(name);
+			continue;
+		}
+		enabledRoles.push(`${name}=${COMPACT_ROLE_DESCRIPTIONS[name] ?? spec.description}`);
+	}
+	disabledRoles.sort();
+	const coderEnabled = isRoleEnabled(config, "coder");
+	const reviewerEnabled = isRoleEnabled(config, "reviewer");
+	const securityReviewerEnabled = isRoleEnabled(config, "security-reviewer");
+	const disabledGateCritical = disabledRoles.filter((role) => GATE_CRITICAL_ROLES.has(role));
+
+	const verifyTestsInstruction = coderEnabled
+		? "tests/lint/build proportional to risk (direct/`coder`)"
+		: "`coder` disabled (`/delegation enable coder` or /gate override <reason>)";
+	const verifyReviewInstruction = reviewerEnabled
+		? `≤1 final review (≥${config.reviewThresholdFiles} files/${config.reviewThresholdLines}L: \`reviewer\`/\`/review\` or \`${RECORD_REVIEW_TOOL}\`)`
+		: `≤1 final review via \`${RECORD_REVIEW_TOOL}\` (\`reviewer\` disabled; re-enable with \`/delegation enable reviewer\` or \`/gate override <reason>\`)`;
+	const verifySecurityInstruction = securityReviewerEnabled
+		? "high-risk diffs→`security-reviewer`"
+		: "high-risk diffs require `security-reviewer`, which is disabled (`/delegation enable security-reviewer` or /gate override <reason>)";
+	const delegationUsage = "/delegation [enforce|warn|off|direct|enable <role>|disable <role>|reset|--json]";
+	const overrideLine = coderEnabled
+		? `Override: route edit/build via \`subagent({ role: "coder" })\`. Escape: \`${config.directPrefix}\` (SDK/RPC) or \`/delegation direct\` next turn in interactive; ${delegationUsage}.`
+		: `Override: \`coder\` disabled—\`/delegation enable coder\`, \`${config.directPrefix}\`, or \`/gate override <reason>\`. Escape: \`${config.directPrefix}\` (SDK/RPC) or \`/delegation direct\` next turn; ${delegationUsage}.`;
+
+	return [
+		`## Pragmatic Orchestrator Delegation (${config.mode})`,
+		"**Role split:**",
+		`- **Handle directly:** \`bash\` (tests/lint/build; commit/push/PR gated), \`${RECORD_REVIEW_TOOL}\`, \`edit\`/\`write\` ≤${config.maxEditLines}L/≤${config.maxEditedFilesPerTurn} files after \`read\`, doc-only (${config.exemptExtensions.join("/")}).`,
+		"- **Model-judged guidance (advisory only; you decide strategy):** Not a router or authority; no classifier selects workflow. Simple, known-file, typo, or QA work can be direct with proportional verification. Complex, multi-file, ambiguous, or high-risk work should consider planning, delegation, and independent review/security (`subagent`).",
+		"- **Delegation options (`subagent`):** explore, research, oracle, coder, reviewer, security-reviewer.",
+		`**Configured roles:** ${enabledRoles.join("; ")}. Read-only roles (all but coder): inherit model, tools=[read,grep,find,ls,bash], thinking medium for explore/security-reviewer, low for research, high for oracle/reviewer; coder: inherit model, thinking=high.`,
+		...(disabledRoles.length > 0 ? [`Disabled roles: ${disabledRoles.join(", ")}`] : []),
+		...(disabledGateCritical.length > 0 && config.mode === "enforce"
+			? [`Disabled gate-critical roles in enforce mode (${disabledGateCritical.join(", ")}): do not invoke disabled roles; re-enable with \`/delegation enable <role>\` or use \`/gate override <reason>\`.`]
+			: []),
+		"**Delegation rules:**",
+		"1. Pass `role` on `subagent`; omit `provider`/`model` unless named or `/delegation direct`/`!direct`.",
+		"2. Self-contained briefs (load `delegation-playbook`); role baselines mount `coder`: tdd/commit/prove-it-works, `reviewer`: review-change, `security-reviewer`: interrogate; pass `skills: [...]`.",
+		"3. Parallelize `tasks[]` or worktrees; `orchestrator_workspace`/`orchestrator_reserve` only across sessions.",
+		`4. Steer at most ${config.steerUnlockThreshold} times before \`oracle\`; then direct parent editing unlocks.`,
+		`5. Verify (\`prove-it-works\`): ${verifyTestsInstruction}; ${verifyReviewInstruction}; ${verifySecurityInstruction}; settle directly after a clean reviewer/security pass unless requested.`,
+		overrideLine,
+	].join("\n");
+}
+
 export function formatDelegationSection(config: DelegationConfig): string {
 	const adaptive = config.adaptiveGuidance === true;
+	if (adaptive) return formatAdaptiveDelegationSection(config);
 	const disabledRoles: string[] = [];
 	const roleLines: string[] = [];
 	for (const [name, spec] of Object.entries(config.roles)) {

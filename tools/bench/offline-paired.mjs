@@ -33,6 +33,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 const PROMPT = "Reply with only OK.";
@@ -51,13 +52,14 @@ function round(value, digits = 2) {
   return Math.round(value * factor) / factor;
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const args = {
     ref: "HEAD",
     runs: 2,
     workDir: null,
     out: null,
     timeoutMs: DEFAULT_TIMEOUT_MS,
+    candidate: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -90,10 +92,13 @@ function parseArgs(argv) {
           throw new Error("--timeout must be a positive number of milliseconds");
         }
         break;
+      case "--candidate":
+        args.candidate = true;
+        break;
       case "--help":
       case "-h":
         console.log(
-          "usage: node tools/bench/offline-paired.mjs [--ref <rev>] [--runs <n>] [--work-dir <nonexistent-dir>] [--out <file.json>] [--timeout <ms>]",
+          "usage: node tools/bench/offline-paired.mjs [--ref <rev>] [--runs <n>] [--work-dir <nonexistent-dir>] [--out <file.json>] [--timeout <ms>] [--candidate]",
         );
         process.exit(0);
       default:
@@ -419,8 +424,8 @@ function analyzeRequest(request, fixtureDir) {
   };
 }
 
-function buildArmEnv({ homeDir, agentDir }) {
-  return {
+export function buildArmEnv({ homeDir, agentDir, arm = "harness", candidate = false }) {
+  const env = {
     PATH: MINIMAL_PATH,
     HOME: homeDir,
     USER: "bench",
@@ -441,9 +446,12 @@ function buildArmEnv({ homeDir, agentDir }) {
     GIT_TERMINAL_PROMPT: "0",
     NO_COLOR: "1",
   };
+  // Candidate compaction is opt-in and harness-only: never leak it to vanilla.
+  if (candidate && arm !== "vanilla") env.PI_HARNESS_ADAPTIVE = "1";
+  return env;
 }
 
-function runArm({ arm, runIndex, fixtureDir, workRoot, port, requests, timeoutMs, piBinary }) {
+function runArm({ arm, runIndex, fixtureDir, workRoot, port, requests, timeoutMs, piBinary, candidate = false }) {
   const runRoot = path.join(workRoot, "runs", `${arm}-${runIndex + 1}`);
   const homeDir = path.join(runRoot, "home");
   const agentDir = path.join(runRoot, "agent");
@@ -494,7 +502,7 @@ function runArm({ arm, runIndex, fixtureDir, workRoot, port, requests, timeoutMs
     PROMPT,
   ];
 
-  const env = buildArmEnv({ homeDir, agentDir });
+  const env = buildArmEnv({ homeDir, agentDir, arm, candidate });
   const loadBefore = readHostLoad();
   const before = requests.length;
   const started = performance.now();
@@ -554,6 +562,8 @@ function runArm({ arm, runIndex, fixtureDir, workRoot, port, requests, timeoutMs
       resolve({
         arm,
         run: runIndex + 1,
+        candidate: Boolean(candidate && arm !== "vanilla"),
+        adaptiveCandidateEnv: candidate && arm !== "vanilla" ? { PI_HARNESS_ADAPTIVE: "1" } : {},
         isolatedRelativeDir: `runs/${arm}-${runIndex + 1}`,
         args: displayArgs,
         setupMs,
@@ -726,6 +736,7 @@ async function main() {
           requests: stub.requests,
           timeoutMs: args.timeoutMs,
           piBinary,
+          candidate: args.candidate,
         });
         const fixtureAfter = hashTree(fixtureDir);
         if (fixtureBefore.treeSha256 !== fixtureAfter.treeSha256) {
@@ -802,6 +813,11 @@ async function main() {
           prompt: PROMPT,
           vanillaExtraFlags: ["--no-extensions", "--no-skills", "--no-mcp"],
           harnessExtraFlags: [],
+          candidate: args.candidate,
+          candidateEnv: args.candidate ? { PI_HARNESS_ADAPTIVE: "1" } : {},
+          candidateScope: args.candidate
+            ? "harness arm only; vanilla remains unmodified (env is not inherited)"
+            : "none (default harness arm)",
         },
         fixtureExport: {
           ...fixtureExport,
@@ -854,7 +870,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.stack : String(err));
-  process.exitCode = 1;
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.stack : String(err));
+    process.exitCode = 1;
+  });
+}

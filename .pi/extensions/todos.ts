@@ -76,6 +76,7 @@
 import { DynamicBorder, copyToClipboard, getMarkdownTheme, keyHint, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
+import { hasAdaptiveToolDiscovery, isAdaptiveContextOptIn } from "./orchestrator/events.ts";
 import path from "node:path";
 import net from "node:net";
 import fs from "node:fs/promises";
@@ -2136,16 +2137,20 @@ export default function todosExtension(pi: ExtensionAPI) {
 	});
 
 	const todosDirLabel = getTodosDirLabel(process.cwd());
-
-	pi.registerTool({
+	const adaptiveContext = isAdaptiveContextOptIn();
+	const defaultTodoDescription =
+		`Manage file-based todos in ${todosDirLabel} (list, list-all, get, create, update, append, delete, claim, release). ` +
+		"Title is the short summary; body is long-form markdown notes (update replaces, append adds). " +
+		"Todo ids are shown as TODO-<hex>; id parameters accept TODO-<hex> or the raw hex filename. " +
+		"When a todo points at code, name the file or the symbol, not a `file:line` number: lines drift as the code moves and go stale. " +
+		"Claim tasks before working on them to avoid conflicts, and close them when complete.";
+	const compactTodoDescription =
+		"Manage .pi/todos (list, list-all, get, create, update, append, delete, claim, release); id accepts TODO-<hex> or raw hex. " +
+		"Name files/symbols, not file:line. Claim before work; close when complete.";
+	const todoTool = {
 		name: "todo",
 		label: "Todo",
-		description:
-			`Manage file-based todos in ${todosDirLabel} (list, list-all, get, create, update, append, delete, claim, release). ` +
-			"Title is the short summary; body is long-form markdown notes (update replaces, append adds). " +
-			"Todo ids are shown as TODO-<hex>; id parameters accept TODO-<hex> or the raw hex filename. " +
-			"When a todo points at code, name the file or the symbol, not a `file:line` number: lines drift as the code moves and go stale. " +
-			"Claim tasks before working on them to avoid conflicts, and close them when complete.", 
+		description: adaptiveContext ? compactTodoDescription : defaultTodoDescription,
 		parameters: TodoParams,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -2358,6 +2363,13 @@ export default function todosExtension(pi: ExtensionAPI) {
 			}
 			return new Text(text, 0, 0);
 		},
+	};
+	const todoExposure = hasAdaptiveToolDiscovery(pi) ? "codemode" as const : undefined;
+	pi.registerTool(todoExposure ? { ...todoTool, exposure: todoExposure } : todoTool);
+	pi.on("session_start", () => {
+		if (adaptiveContext && hasAdaptiveToolDiscovery(pi)) {
+			pi.registerTool({ ...todoTool, exposure: "codemode" });
+		}
 	});
 
 	pi.registerCommand("todos", {

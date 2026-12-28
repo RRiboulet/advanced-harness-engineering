@@ -1077,6 +1077,65 @@ test("wave2-06 runtime: PI_HARNESS_ADAPTIVE=1 delivers model-judged guidance in 
 	);
 });
 
+test("wave2-08 runtime: candidate compacts skills in the static prompt sections opt-in only, keeps locked skills hidden, and stays byte-identical per config", async () => {
+	await withIsolatedRuntimeEnv(
+		async (cwd) => {
+			const skills = [
+				{
+					name: "alpha",
+					description: "Alpha does A. Use when A.",
+					filePath: path.join(cwd, "skills", "alpha", "SKILL.md"),
+					disableModelInvocation: false,
+				},
+				{
+					name: "locked",
+					description: "Locked skill.",
+					filePath: path.join(cwd, "skills", "locked", "SKILL.md"),
+					disableModelInvocation: true,
+				},
+			];
+			await withEnv({ PI_HARNESS_ADAPTIVE: undefined }, async () => {
+				const host = await startRuntimeHost(cwd);
+				const sections: Record<string, string> = {};
+				await host.fire("before_agent_start", {
+					messageType: "user",
+					prompt: "Implement feature",
+					systemPrompt: "base system prompt",
+					systemPromptOptions: { sections, skills },
+				});
+				assert.deepEqual(sections, {}, "default guidance leaves static sections untouched");
+			});
+			await withEnv({ PI_HARNESS_ADAPTIVE: "1" }, async () => {
+				const host = await startRuntimeHost(cwd);
+				const sections: Record<string, string> = {};
+				const event = {
+					messageType: "user",
+					prompt: "Implement feature",
+					systemPrompt: "base system prompt",
+					systemPromptOptions: { sections, skills },
+				};
+				await host.fire("before_agent_start", event);
+				assert.equal(event.systemPrompt, "base system prompt", "the system prompt is never replaced");
+				assert.match(sections.skills ?? "", /alpha/);
+				assert.match(sections.skills ?? "", /Root: .*skills\/alpha/);
+				assert.match(sections.skills ?? "", /\[SKILL\.md\]/);
+				assert.match(sections.skills ?? "", /Alpha does A\. Use when A\./);
+				assert.doesNotMatch(sections.skills ?? "", /locked/);
+				const first = sections.skills;
+				const sections2: Record<string, string> = {};
+				await host.fire("before_agent_start", {
+					messageType: "user",
+					prompt: "Review the PR diff",
+					systemPrompt: "base system prompt",
+					systemPromptOptions: { sections: sections2, skills },
+				});
+				assert.equal(sections2.skills, first, "compact static section stays byte-identical per config");
+			});
+		},
+		{ delegationEnv: "warn" },
+	);
+});
+
 // --- Ticket #06: Full persona, missing-sections warning, hide/restore write ---
 
 test("Ticket 06 (RB-4): before_agent_start appends the full persona and per-turn directive as mode deltas without rewriting prompt sections", async () => {
