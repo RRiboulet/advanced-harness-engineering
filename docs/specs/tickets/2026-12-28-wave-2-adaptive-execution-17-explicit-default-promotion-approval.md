@@ -33,4 +33,10 @@ node tools/branch-base.mjs
 Manual: review wave2-16 authorized evidence, recorded approval, default config diffs, rollback notes/tests, roadmap/changelog accuracy, and `git status --short`; only on an approved promotion HEAD run `node tools/quality-gate.mjs --stage final_gate --no-cache` and record revision/host load/results. If blocked, do not run live tasks or change defaults.
 
 ## Evidence
-_Blocked — no explicit default-promotion approval or authorized R3 evidence is recorded; defaults remain candidate/opt-in and no default changes were made._
+
+### Blocked — no authorized R3 evidence or explicit approval (checked on `0fbbc2532be673c2ddc3665f3313ee8c8b68daca`)
+
+- **Checked revision:** `0fbbc2532be673c2ddc3665f3313ee8c8b68daca` on `feature/wave2-adaptive` (clean tree; `node tools/branch-base.mjs` correct, 41 commits). No default change, approval, promotion, or live spend was made.
+- **Blocked reason 1 — no authorized R3 evidence:** [wave2-16](2026-12-28-wave-2-adaptive-execution-16-authorized-live-three-arm-comparison.md) remains `blocked`; [wave1-09](2026-12-28-wave-1-foundations-09-record-authorized-vanilla-bench.md) records no live-spend authorization (no scope/models/tasks/budget), `BENCH-01` remains In progress, and `tools/bench/results` contains only `README.md` and `offline/paired-first-request.json` (no live/acceptance cells). Offline wiring/dry-run evidence is not acceptance or efficiency evidence.
+- **Blocked reason 2 — no explicit default-promotion approval:** no approver/date approval naming each promoted default is recorded. Candidates remain opt-in/disabled: delegation defaults `mode: warn`, `adaptiveGuidance: false`; context compaction, skill-discovery allowance, human progress, and NL preferences require exact `PI_HARNESS_ADAPTIVE=1`; `wave2-13` install-route patch is unapplied in the active tree; README/bootstrap/docs defaults are unchanged. `CONS-01..04`/`ONB-01` remain Done, `ONB-02`/`ONB-04` Planned.
+- **Rollback reference:** per-behavior rollback and opt-in/reversibility observations are recorded in [wave2-15](2026-12-28-wave-2-adaptive-execution-15-integrated-same-head-offline-proof-rollback.md). Because prerequisites are absent, no promotion-HEAD `final_gate` was run and no default was changed; status stays `blocked`.

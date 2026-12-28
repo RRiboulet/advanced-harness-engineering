@@ -33,4 +33,11 @@ node tools/bench/run.mjs --list
 Manual preflight: paste explicit authorization in Evidence first; verify wave1-09 state and clean fixtures (`git status --short`); record host load and authorized models/tasks. Only after authorization run the exact authorized invocation (for example `node tools/bench/run.mjs --state <arm> --arm <harness|vanilla> --tasks <authorized-tasks> --models <authorized-models>`) and `node tools/bench/summarize.mjs --compare <armA> <armB>`. Otherwise record blocked without running.
 
 ## Evidence
-_Blocked — no explicit live-spend authorization covering all required arms is recorded; no live calls or cells exist. Pending authorization and authorized run._
+
+### Blocked — authorization and prerequisite evidence absent (checked on `0fbbc2532be673c2ddc3665f3313ee8c8b68daca`)
+
+- **Tested/checked revision:** `0fbbc2532be673c2ddc3665f3313ee8c8b68daca` on `feature/wave2-adaptive` (clean tree; `node tools/branch-base.mjs` correct, 41 commits). No live run, provider/model call, network install, token spend, or live result cell was performed or written.
+- **Blocked reason 1 — no live-spend authorization:** [wave1-09](2026-12-28-wave-1-foundations-09-record-authorized-vanilla-bench.md) remains `status: blocked` with Evidence stating no explicit live-spend authorization (no scope, models/tasks, or budget) and `BENCH-01` remains In progress. No authorization covering all three arms (vanilla/current-warn/candidate) exists; no duplicate gate or approval was added.
+- **Blocked reason 2 — prerequisite wave2-15:** [wave2-15](2026-12-28-wave-2-adaptive-execution-15-integrated-same-head-offline-proof-rollback.md) is `status: blocked` pending a committed fix for the wave2-13 relative-link typo and a passing same-HEAD `final_gate` run; the single gate run on `0fbbc25` failed early at `validate-skills`.
+- **Offline state verified:** `find tools/bench/results -type f` shows only `README.md` and `offline/paired-first-request.json` (no live/acceptance cells); `node tools/bench/run.mjs --list` lists 26 tasks (all 12 categories), 3 arms, and candidate `PI_HARNESS_ADAPTIVE=1` opt-in; clean-fixture and all-arm dry-runs exited 0 without model spawn. Offline work is not blocked by this live gate.
+- **Remaining action:** record explicit authorization through wave1-09 covering scope/models/tasks/budget for all three arms, resolve wave2-15, then run the exact authorized invocation; absent those, status stays `blocked` and no live cells may be created.
