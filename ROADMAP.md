@@ -2,14 +2,37 @@
 
 This is the single source of truth for the strategic direction of
 `advanced-harness-engineering`. The agreed vision and design principles live in
-[`docs/strategy/vision.md`](docs/strategy/vision.md); the baseline investigation
-is preserved in the
-[`2026-12-27 harness assessment`](docs/strategy/assessments/2026-12-27-harness-assessment.md).
+[`docs/strategy/vision.md`](docs/strategy/vision.md), refined by the
+[`51 product decisions`](docs/strategy/product-principles.md). The baseline
+investigation is preserved in the
+[`2026-12-27 harness assessment`](docs/strategy/assessments/2026-12-27-harness-assessment.md);
+current measured evidence and the bounded next experiments are in the
+[`2026-12-28 everyday engineering assessment`](docs/strategy/assessments/2026-12-28-everyday-engineering.md).
 
-**Guiding outcome:** make everyday coding efficient and onboarding easy while
-preserving the reliability, verification, and safety guarantees that make the
-harness valuable for complex engineering work. Measure success by cost and
-elapsed time per accepted, verified change.
+**Guiding outcome:** make the harness reliable and effective for complex
+engineering work first: prioritize correctness, acceptance, regression
+prevention, and the ability to complete complex tasks before optimizing time,
+cost, and human interventions. Measure success by verified correctness and task
+acceptance first, then by cost and elapsed time per accepted, verified change.
+
+## Adaptive phases (effectiveness first)
+
+Work is organized around seven adaptive phases rather than a rigid waterfall:
+optimize effectiveness first, then efficiency and experience, escalating process
+with task complexity and risk. Phases may overlap, but later-phase capability
+work does not substitute for finishing or explicitly deferring `P0` commitments.
+Phases 4–6 are strategic destinations; preserve the door for them without
+pre-building their infrastructure.
+
+| Phase | Focus | Roadmap initiatives |
+|---|---|---|
+| **0 — Establish reality** | Finish and consolidate existing work; verify current state with measurements and evidence. | CONS-01, CONS-02, CONS-03, CONS-04, ONB-01, BENCH-01 |
+| **1 — Simplify** | One clear path; remove avoidable overhead, conflicting guidance and duplicated process. | ONB-02, ONB-04, PERF-02, PERF-04 |
+| **2 — Empower** | Adaptive, risk-aware execution that is measured per accepted, verified change. | BENCH-02, BENCH-03, PERF-01, PERF-03, PERF-05 |
+| **3 — Delight** | A trustworthy first experience that ends in useful, verified work. | ONB-03, ONB-05 |
+| **4 — Persist** | Persistent outcomes, resumable workspaces and safe continuity (destination). | No active IDs; see product decisions 30–36 |
+| **5 — Automate** | Authorized background continuation and end-to-end automation (destination). | No active IDs; see product decisions 8, 15, 34, 38 |
+| **6 — Improve** | Continuous, evidence-led improvement including repository intelligence. | INTEL-01, INTEL-02, INTEL-03 |
 
 ## Priorities and status
 
@@ -23,13 +46,13 @@ fast. `P3` improves repository intelligence. Status values are `Planned`,
 | CONS-01 | P0 | Consolidate outstanding worktrees | Planned |
 | CONS-02 | P0 | Complete Git checkpoint optimization | In progress |
 | CONS-03 | P0 | Complete shared HTTP deadlines | In progress |
-| CONS-04 | P0 | Investigate quality-gate runtime | Planned |
+| CONS-04 | P0 | Investigate quality-gate runtime | In progress |
 | ONB-01 | P0 | Complete guided onboarding | In progress |
 | ONB-02 | P1 | Establish one canonical installation path | Planned |
 | ONB-03 | P1 | Introduce guided first coding task | Planned |
 | ONB-04 | P1 | Simplify README and documentation | Planned |
 | ONB-05 | P1 | Validate fresh installation environments | Planned |
-| BENCH-01 | P1 | Establish vanilla Pi baseline | Planned |
+| BENCH-01 | P1 | Establish vanilla Pi baseline | In progress |
 | BENCH-02 | P1 | Establish representative coding benchmarks | Planned |
 | BENCH-03 | P1 | Measure cost per verified change | Planned |
 | PERF-01 | P2 | Adaptive task execution | Planned |
