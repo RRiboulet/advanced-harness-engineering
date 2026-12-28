@@ -16,7 +16,7 @@ commands:
   format_check: []
   lint:
     - name: "syntax"
-      command: "bash -n scripts/install.sh && bash -n scripts/test.sh && for f in skills/*/scripts/*.sh; do bash -n \"$f\" || exit 1; done && python3 -m py_compile scripts/validate.py && for f in tools/*.mjs; do node --check \"$f\" || exit 1; done"
+      command: "bash -n scripts/install.sh && bash -n scripts/bootstrap.sh && bash -n scripts/test.sh && for f in skills/*/scripts/*.sh; do bash -n \"$f\" || exit 1; done && python3 -m py_compile scripts/validate.py && for f in tools/*.mjs; do node --check \"$f\" || exit 1; done"
     - name: "validate-skills"
       command: "python3 scripts/validate.py"
     - name: "rule-table"

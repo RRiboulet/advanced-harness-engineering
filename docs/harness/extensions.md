@@ -4,7 +4,7 @@ Normative capability authorization, policy precedence, execution modes, WorkerGr
 
 ## Cross-extension event bus and settlement gate
 
-Cross-extension imports have one home per extension: `.pi/extensions/orchestrator/events.ts` owns the typed event bus (`orchestrator:run-started`, `orchestrator:runs-snapshot`, `orchestrator:run-settled`, `orchestrator:plan-settled`, `orchestrator:todo-changed`, `orchestrator:gate-decided`, `orchestrator:subagent-dispatch`) imported by `todos.ts`, `review.ts`, `session-cost/index.ts`, and `subagent/index.ts`, keeping the publisher independent of the bus and avoiding directories without entry points (which fail the manifest test for the 10 `.pi/extensions/` entry points).
+Cross-extension imports have one home per extension: `.pi/extensions/orchestrator/events.ts` owns the typed event bus (`orchestrator:run-started`, `orchestrator:runs-snapshot`, `orchestrator:run-settled`, `orchestrator:plan-settled`, `orchestrator:todo-changed`, `orchestrator:gate-decided`, `orchestrator:subagent-dispatch`) imported by `todos.ts`, `review.ts`, `session-cost/index.ts`, and `subagent/index.ts`, keeping the publisher independent of the bus and avoiding directories without entry points (which fail the manifest test for the 11 `.pi/extensions/` entry points).
 
 The settlement gate (`.pi/extensions/orchestrator/`) records a verdict as a session `custom` entry at `agent_before_settle`, publishes `orchestrator:gate-decided`, and acts only when a trusted project commits `.pi/orchestrator.json` (see `orchestrator.example.json` beside the extension). This repository intentionally commits none, so its gate is report-only.
 
@@ -73,6 +73,10 @@ Provides a run-scoped shared blackboard under `<git-common-dir>/pi-agents/worklo
 - `.pi/settings.json` (tracked in git) configures project defaults: `defaultTools: ["+codemode"]`, `codemode.mode: "on"`, and `notices.cacheMisses: true`.
 - `.devcontainer/pi/settings.json` carries the same `defaultTools` / `codemode` settings, with no `packages` entry or provider-specific model pins. It deliberately omits `defaultProvider` / `defaultModel`, leaving provider/model selection to the harness's current session.
 - Prefer `codemode` to batch independent/parallel tool calls and filter large output before it hits context; use direct tools (`read`, `edit`, `write`, `bash`) for single-step edits or commands.
+
+## Onboarding (`onboarding/`)
+
+`.pi/extensions/onboarding/` is a standalone extension that registers `/onboarding [status|doctor|models|delegation|integrations|preferences]` and a TUI-only startup reminder. It owns the themed keyboard custom dashboard (progress, revisit, back/quit, skip, resume, quick defaults vs advanced, review), native prompt commands, dynamic registry model grouping (no presets), delegation role editing for all six roles, supported preferences, guided integration checks with explicit consent before network/process actions, preview/confirm/backup/atomic writes, and safe non-secret progress in `<activeAgentDir>/onboarding.json`. Global agent-dir config is the default; project overrides are explicit and require project trust. See [`onboarding.md`](onboarding.md) for the full contract and `scripts/bootstrap.sh` fresh-install marker behavior.
 
 ## Jira configuration
 
