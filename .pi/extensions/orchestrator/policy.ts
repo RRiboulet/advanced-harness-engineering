@@ -395,6 +395,23 @@ function targetsSkillsRoot(rawPath: string): boolean {
 	return normalized === "skills" || normalized.endsWith("/skills");
 }
 
+function adaptiveSkillDiscoveryEnabled(): boolean {
+	return process.env.PI_HARNESS_ADAPTIVE === "1";
+}
+
+function isBroadWildcardSegment(segment: string): boolean {
+	return /^[*?]+$/u.test(segment);
+}
+
+function globTargetsSkillCatalog(lowerGlob: string): boolean {
+	if (lowerGlob.includes("skill.md")) return true;
+	if (/(?:^|\/|\*)skill\./.test(lowerGlob)) return true;
+	return lowerGlob.split("/").some((segment) => segment === "skill" || segment === "skills");
+}
+
+// Discovery/search readers may scan skills/* broadly without targeting a lock.
+const ADAPTIVE_BROAD_SCAN_COMMANDS = new Set(["find", "grep", "rg", "ag", "ack", "fd", "ls"]);
+
 function isSkillsAncestorPath(rawPath: string, cwd?: string): boolean {
 	const unixPath = rawPath.replace(/\\/g, "/");
 	const normalized = path.posix.normalize(unixPath).replace(/\/+$/, "");
@@ -585,6 +602,59 @@ function readerPathOperands(cmdName: string, tokens: readonly string[]): { paths
 	return { paths, omitted: paths.length === 0 };
 }
 
+function readerSearchPatternTokenIndices(cmdName: string, tokens: readonly string[]): Set<number> {
+	const indices = new Set<number>();
+	if (cmdName !== "grep" && cmdName !== "rg" && cmdName !== "ag" && cmdName !== "ack") return indices;
+	const args = tokens.slice(1);
+	const valueFlags = READER_VALUE_FLAGS[cmdName] ?? new Set<string>();
+	let afterDashDash = false;
+	let patternFromFlag = false;
+	const positionals: number[] = [];
+	for (let i = 0; i < args.length; i += 1) {
+		const tok = args[i]!;
+		const tokenIndex = i + 1;
+		if (!afterDashDash && tok === "--") {
+			afterDashDash = true;
+			continue;
+		}
+		if (!afterDashDash && tok.startsWith("-") && tok !== "-") {
+			const eq = tok.indexOf("=");
+			const flag = eq === -1 ? tok : tok.slice(0, eq);
+			if (!tok.startsWith("--") && /^-[A-Za-z]+$/u.test(tok) && tok.length > 2) {
+				for (const ch of tok.slice(1)) {
+					if (ch === "e") {
+						patternFromFlag = true;
+						if (tok[tok.length - 1] === "e" && i + 1 < args.length) indices.add(i + 2);
+					}
+					if (ch === "f") patternFromFlag = true;
+				}
+				if (valueFlags.has(`-${tok[tok.length - 1]}`)) i += 1;
+				continue;
+			}
+			if (flag === "-e" || flag === "--regexp") {
+				patternFromFlag = true;
+				if (eq !== -1) {
+					indices.add(tokenIndex);
+				} else if (i + 1 < args.length) {
+					indices.add(i + 2);
+					i += 1;
+				}
+				continue;
+			}
+			if (flag === "-f" || flag === "--file") {
+				patternFromFlag = true;
+				if (eq === -1) i += 1;
+				continue;
+			}
+			if (eq === -1 && valueFlags.has(flag)) i += 1;
+			continue;
+		}
+		positionals.push(tokenIndex);
+	}
+	if (!patternFromFlag && positionals.length > 0) indices.add(positionals[0]!);
+	return indices;
+}
+
 function readerPathTargetsSkillsRoot(
 	rawPath: string,
 	cwdHint: string | null,
@@ -618,6 +688,7 @@ export function detectLockedSkillAccess(
 	cwd?: string,
 ): string | null {
 	if (!isRecord(input)) return null;
+	const adaptive = adaptiveSkillDiscoveryEnabled();
 
 	if (toolName === "bash" || toolName === "powershell") {
 		const cmd = typeof input.command === "string" ? input.command : "";
@@ -636,7 +707,22 @@ export function detectLockedSkillAccess(
 				continue;
 			}
 
-			for (const tok of tokens) {
+			const patternOffset = adaptive
+				? (() => {
+						const offset = tokens.length - stripped.tokens.length;
+						if (offset < 0) return null;
+						for (let i = 0; i < stripped.tokens.length; i += 1) {
+							if (tokens[offset + i] !== stripped.tokens[i]) return null;
+						}
+						return offset;
+					})()
+				: null;
+			const patternIndices = adaptive && patternOffset !== null
+				? new Set([...readerSearchPatternTokenIndices(cmdName, stripped.tokens)].map((index) => index + patternOffset))
+				: new Set<number>();
+			for (let tokIndex = 0; tokIndex < tokens.length; tokIndex += 1) {
+				if (patternIndices.has(tokIndex)) continue;
+				const tok = tokens[tokIndex]!;
 				const subTokens = tok.split(/[<>]+/);
 				for (const subTok of subTokens) {
 					const cleanTok = stripShellTokenDelimiters(subTok);
@@ -660,7 +746,13 @@ export function detectLockedSkillAccess(
 							const globMatch = norm.match(/(?:^|\/)skills\/([^/]+)(?:\/|$)/i);
 							if (globMatch) {
 								const globHit = matchLockedSkillGlob(globMatch[1], userOnlySkills, unlockedSkills);
-								if (globHit) return globHit;
+								if (globHit) {
+									const broadAdaptiveScan =
+										adaptive &&
+										isBroadWildcardSegment(globMatch[1]) &&
+										ADAPTIVE_BROAD_SCAN_COMMANDS.has(cmdName);
+									if (!broadAdaptiveScan) return globHit;
+								}
 							}
 						}
 						if (truncated && (/skill/i.test(part) || (cwdHint !== null && /skill/i.test(cwdHint)))) {
@@ -721,6 +813,7 @@ export function detectLockedSkillAccess(
 			if (hit) return hit;
 		}
 		for (const filterKey of ["glob", "pattern"]) {
+			if (adaptive && toolName === "grep" && filterKey === "pattern") continue;
 			const rawVal = typeof input[filterKey] === "string" ? input[filterKey] : "";
 			if (!rawVal) continue;
 			const { values: expandedVals, truncated } = expandSimpleBraces(rawVal);
@@ -786,6 +879,7 @@ export function detectLockedSkillAccess(
 				const { values: expandedGlobs, truncated } = expandSimpleBraces(globVal);
 				let allSkillsSubSafe = !truncated;
 				let sawSkillsSub = false;
+				let hasBroadSkillsScan = false;
 				for (const expanded of expandedGlobs) {
 					const normalizedGlob = path.posix.normalize(expanded.replace(/\\/g, "/"));
 					const lowerGlob = normalizedGlob.toLowerCase();
@@ -798,6 +892,10 @@ export function detectLockedSkillAccess(
 							if (userOnlySkills.has(seg) && !unlockedSkills.has(seg)) {
 								return seg;
 							}
+							continue;
+						}
+						if (adaptive && isBroadWildcardSegment(seg)) {
+							hasBroadSkillsScan = true;
 							continue;
 						}
 						allSkillsSubSafe = false;
@@ -815,10 +913,11 @@ export function detectLockedSkillAccess(
 						}
 					}
 
-					const targetsSkillMd =
-						lowerGlob.includes("skill.md") ||
-						/(?:^|\/|\*)skill\./.test(lowerGlob) ||
-						/(?:^|\/|\*)skills?(?:\*|\/|$)/.test(lowerGlob);
+					const targetsSkillMd = adaptive
+						? globTargetsSkillCatalog(lowerGlob) && !hasBroadSkillsScan
+						: lowerGlob.includes("skill.md") ||
+							/(?:^|\/|\*)skill\./.test(lowerGlob) ||
+							/(?:^|\/|\*)skills?(?:\*|\/|$)/.test(lowerGlob);
 					if (targetsSkillMd) {
 						for (const skill of userOnlySkills) {
 							if (!unlockedSkills.has(skill) && lowerGlob.includes(skill)) {

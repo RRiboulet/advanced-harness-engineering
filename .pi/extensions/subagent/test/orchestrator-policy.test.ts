@@ -738,6 +738,147 @@ test("R6 adversarial: locked skill path normalization, grep/find globs, skills r
 	assert.equal(detectLockedSkillAccess("grep", { path: "../repo-dir", pattern: "foo", glob: "*implement*.ts" }, arenaLocked, unlocked, "/home/example/work/repo-dir"), null);
 });
 
+test("wave2-09: opt-in broad skill discovery avoids false positives while preserving locks and roots", async () => {
+	const locked = new Set<string>([...DEFAULT_USER_ONLY_SKILLS, "arena"]);
+	const unlocked = new Set<string>();
+
+	// Default behavior stays unchanged until the adaptive candidate is opted in.
+	assert.equal(detectLockedSkillAccess("glob", { path: ".", pattern: "skills/*" }, locked, unlocked), "arena");
+	assert.equal(detectLockedSkillAccess("find", { path: ".", pattern: "**/*skill*" }, locked, unlocked), "arena");
+
+	await withEnv({ PI_HARNESS_ADAPTIVE: "1" }, async () => {
+		// Broad read-only discovery/search may mention skill names or scan under skills/.
+		const allowed: Array<[string, Record<string, unknown>]> = [
+			["glob", { path: ".", pattern: "skills/*" }],
+			["find", { path: ".", pattern: "skills/*" }],
+			["grep", { path: ".", pattern: "to-spec", glob: "skills/*" }],
+			["glob", { path: ".", pattern: "skills/*/SKILL.md" }],
+			["glob", { path: ".", pattern: "**/*skill*" }],
+			["find", { path: ".", pattern: "**/*skill*" }],
+			["find", { path: ".", pattern: "**/*locked*" }],
+			["grep", { path: ".", pattern: "foo", glob: "**/*skill*" }],
+			["grep", { path: ".", pattern: "skills/arena/SKILL.md" }],
+			["bash", { command: "find . -path 'skills/*'" }],
+			["bash", { command: "grep -r secret skills/*" }],
+			["bash", { command: "grep -r 'skills/arena/SKILL.md' ." }],
+			["bash", { command: "ls skills/*" }],
+		];
+		for (const [tool, input] of allowed) {
+			assert.equal(
+				detectLockedSkillAccess(tool, input, locked, unlocked),
+				null,
+				`expected opt-in discovery allow for ${tool} ${JSON.stringify(input)}`,
+			);
+		}
+
+		// Explicit locked paths, skills-root targets, adversarial traversal, and non-discovery reads stay denied.
+		const denied: Array<[string, Record<string, unknown>, string]> = [
+			["read", { path: "skills/to-spec/SKILL.md" }, "to-spec"],
+			["read", { path: "skills/./to-spec/SKILL.md" }, "to-spec"],
+			["read", { path: "skills/commit/../to-spec/SKILL.md" }, "to-spec"],
+			["read", { path: "skills\\commit\\..\\to-spec\\SKILL.md" }, "to-spec"],
+			["grep", { path: "skills/arena", pattern: "secret" }, "arena"],
+			["grep", { path: ".", pattern: "secret", glob: "skills/arena/*" }, "arena"],
+			["find", { path: ".", pattern: "**/arena/*" }, "arena"],
+			["find", { path: ".", pattern: "skills/to-sp*c/**" }, "to-spec"],
+			["find", { path: ".", pattern: "**/to-spec/**" }, "to-spec"],
+			["find", { path: ".", pattern: "**/SKILL.md" }, "arena"],
+			["glob", { path: ".", pattern: "**/SKILL.*" }, "arena"],
+			["find", { path: "skills", pattern: "to-spec/**" }, "to-spec"],
+			["bash", { command: "cat skills/arena/SKILL.md" }, "arena"],
+			["bash", { command: "cat skills/to-sp*c/SKILL.md" }, "to-spec"],
+			["bash", { command: "cat skills/{commit,arena}/SKILL.md" }, "arena"],
+			["bash", { command: "cat skills/{,arena}/SKILL.md" }, "arena"],
+			["bash", { command: "cat skills/*/SKILL.md" }, "arena"],
+			["bash", { command: "cd skills && cat arena/SKILL.md" }, "arena"],
+			["bash", { command: "cat skills/commit/../to-spec/SKILL.md" }, "to-spec"],
+			["bash", { command: "cat <skills/arena/SKILL.md" }, "arena"],
+			["bash", { command: "git show HEAD:skills/arena/SKILL.md" }, "arena"],
+			["bash", { command: "grep -r secret skills/arena" }, "arena"],
+			["bash", { command: "grep -e 'skills/arena/SKILL.md' skills/arena" }, "arena"],
+		];
+		for (const [tool, input, expected] of denied) {
+			assert.equal(
+				detectLockedSkillAccess(tool, input, locked, unlocked),
+				expected,
+				`expected opt-in denial for ${tool} ${JSON.stringify(input)}`,
+			);
+		}
+		for (const [tool, input] of [
+			["grep", { path: "skills", pattern: "secret" }],
+			["ls", { path: "skills" }],
+			["find", { path: "skills", pattern: "*" }],
+			["bash", { command: "grep -r secret skills" }],
+			["bash", { command: "ls skills" }],
+		] as Array<[string, Record<string, unknown>]>) {
+			assert.ok(
+				detectLockedSkillAccess(tool, input, locked, unlocked),
+				`expected opt-in skills-root denial for ${tool} ${JSON.stringify(input)}`,
+			);
+		}
+	});
+});
+
+test("wave2-09: adaptive opt-in preserves workflow-only unlock, relock, and structured denial", async () => {
+	await withIsolatedPolicyEnv({ PI_HARNESS_ADAPTIVE: "1" }, async (cwd) => {
+		const branch: Record<string, unknown>[] = [];
+		const host = await startParentHost(cwd, { hasUI: true, branch });
+		host.ctx.ui.confirm = async () => true;
+
+		assert.equal(
+			await host.fire("tool_call", { toolName: "glob", input: { path: ".", pattern: "skills/*" } }),
+			undefined,
+			"opt-in broad skills/* discovery is allowed",
+		);
+		assert.equal(
+			await host.fire("tool_call", { toolName: "find", input: { path: ".", pattern: "**/*skill*" } }),
+			undefined,
+			"opt-in broad skill-name discovery is allowed",
+		);
+
+		const locked = (await host.fire("tool_call", {
+			toolName: "read",
+			input: { path: "skills/to-spec/SKILL.md" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(locked?.block, true);
+		assert.match(locked?.reason ?? "", /workflow-denied/);
+		assert.match(locked?.reason ?? "", /workflow:user-only-skill:to-spec:v1/);
+		const rootSearch = (await host.fire("tool_call", {
+			toolName: "grep",
+			input: { path: "skills", pattern: "secret" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(rootSearch?.block, true);
+
+		await host.fire("input", { text: "/skill:to-spec adaptive workflow", source: "interactive" });
+		const workflow = branch.find(
+			(entry) => entry.type === "custom" && entry.customType === POLICY_SKILL_WORKFLOW_ENTRY_TYPE,
+		)?.data as { workflowId?: string; skillId?: string; state?: string } | undefined;
+		assert.equal(workflow?.skillId, "to-spec");
+		assert.equal(workflow?.state, "active");
+		assert.match(workflow?.workflowId ?? "", /^workflow:/);
+		assert.equal(
+			await host.fire("tool_call", { toolName: "read", input: { path: "skills/to-spec/SKILL.md" } }),
+			undefined,
+		);
+		const stillLocked = (await host.fire("tool_call", {
+			toolName: "read",
+			input: { path: "skills/implement/SKILL.md" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(stillLocked?.block, true);
+
+		await host.fire("input", {
+			text: `/skill-workflow complete to-spec ${workflow?.workflowId}`,
+			source: "interactive",
+		});
+		const relocked = (await host.fire("tool_call", {
+			toolName: "read",
+			input: { path: "skills/to-spec/SKILL.md" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(relocked?.block, true);
+		assert.match(relocked?.reason ?? "", /workflow:user-only-skill:to-spec:v1/);
+	});
+});
+
 test("R4: bash reader commands targeting skills root or ancestors hit locked skills", async () => {
 	const locked = new Set<string>(DEFAULT_USER_ONLY_SKILLS);
 	const unlocked = new Set<string>();
