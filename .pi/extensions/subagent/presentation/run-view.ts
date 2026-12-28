@@ -14,13 +14,19 @@ import type { RunActivity, RunRecord } from "../domain/run.ts";
 import type { ListRow } from "../listview.ts";
 import { runHeadline } from "../listview.ts";
 import type { PlanRecord } from "../plan.ts";
-import { holdsChild, showsPane } from "../status.ts";
+import { holdsChild, isAdaptiveHumanProgressEnabled, showsPane } from "../status.ts";
 import { formatUsage } from "../usage.ts";
+import { humanProgressForRun } from "./human-progress.ts";
+import { redactDisplayText } from "./redaction.ts";
 
 const FALLBACK_TAIL_LINES = 12;
 const FALLBACK_TAIL_BYTES = 1_200;
 export const REPORT_SUMMARY_DIGEST_CHARS = 500;
 const DIGEST_LIST_MAX_ITEMS = 8;
+
+function safeText(text: string): string {
+	return isAdaptiveHumanProgressEnabled() ? redactDisplayText(text) : text;
+}
 
 export function formatDuration(startedAt: number | undefined, finishedAt = Date.now()): string | undefined {
 	if (startedAt === undefined) return undefined;
@@ -32,9 +38,9 @@ export function formatDuration(startedAt: number | undefined, finishedAt = Date.
 
 export function formatActivity(activity: RunActivity | undefined): string | undefined {
 	if (!activity) return undefined;
-	const parts = [activity.phase];
-	if (activity.scope) parts.push(activity.scope);
-	if (activity.toolName) parts.push(`(${activity.toolName})`);
+	const parts = [safeText(activity.phase)];
+	if (activity.scope) parts.push(safeText(activity.scope));
+	if (activity.toolName) parts.push(`(${safeText(activity.toolName)})`);
 	return parts.join(" ");
 }
 
@@ -69,7 +75,8 @@ function interruptedAttachNote(run: RunRecord): string | undefined {
 
 /** A message's first line, clipped to `max` characters, or nothing. */
 function oneLineNote(text: string | undefined, max = 60): string | undefined {
-	const detail = text?.split("\n", 1)[0]?.trim();
+	const source = text === undefined ? undefined : safeText(text);
+	const detail = source?.split("\n", 1)[0]?.trim();
 	if (!detail) return undefined;
 	return detail.length <= max ? detail : `${detail.slice(0, max - 1)}…`;
 }
@@ -109,7 +116,7 @@ function planProgress(plan: PlanRecord): string {
 export function planListRow(plan: PlanRecord, _runs?: ReadonlyMap<string, RunRecord>): ListRow {
 	const durationText = formatDuration(plan.createdAt, plan.finishedAt);
 	const usageText = formatUsage(plan.usage);
-	const note = plan.status === "running" ? planProgress(plan) : plan.reason ?? planProgress(plan);
+	const note = plan.status === "running" ? planProgress(plan) : safeText(plan.reason ?? planProgress(plan));
 	const firstLine = oneLineNote(note, 100);
 	return {
 		id: plan.id,
@@ -141,10 +148,10 @@ export function planSummary(plan: PlanRecord, runs?: ReadonlyMap<string, RunReco
 	const planUsage = formatUsage(plan.usage);
 	const lines = [
 		`plan ${plan.id}  ${plan.status}${duration ? ` · ${duration}` : ""}`,
-		`  policy: ${plan.policy} · ${planProgress(plan)}`,
+		`  policy: ${safeText(plan.policy)} · ${planProgress(plan)}`,
 		...(planUsage ? [`  plan usage: ${planUsage}`] : []),
 	];
-	if (plan.reason) lines.push(`  reason: ${plan.reason}`);
+	if (plan.reason) lines.push(`  reason: ${safeText(plan.reason)}`);
 	for (const [index, step] of plan.steps.entries()) {
 		const runId = step.runIds.at(-1);
 		const attempt = step.attempts > 1 ? ` · attempt ${step.attempts}/${step.retries + 1}` : "";
@@ -172,7 +179,7 @@ function formatDigestList(items: readonly string[] | undefined, maxItems = DIGES
 	if (!items || items.length === 0) return undefined;
 	const shown = items
 		.slice(0, maxItems)
-		.map((item) => item.replace(/\s+/g, " ").trim())
+		.map((item) => safeText(item).replace(/\s+/g, " ").trim())
 		.filter((item) => item.length > 0)
 		.map((item) => (item.length <= 120 ? item : `${item.slice(0, 119)}…`));
 	if (shown.length === 0) return undefined;
@@ -187,7 +194,7 @@ function formatActivitySummaryLine(summary: NonNullable<RunRecord["activitySumma
 		const maxFiles = 5;
 		const files = summary.editedFiles
 			.slice(0, maxFiles)
-			.map((entry) => `${entry.path} (${entry.changedLines}L)`);
+			.map((entry) => `${safeText(entry.path)} (${entry.changedLines}L)`);
 		const extra = summary.editedFiles.length > maxFiles ? ` (+${summary.editedFiles.length - maxFiles} more)` : "";
 		parts.push(`edited ${files.join(", ")}${extra}`);
 	}
@@ -211,7 +218,7 @@ function formatFallbackOutputTail(raw: string): {
 	outputLines: number;
 	totalLines: number;
 } {
-	const trimmed = raw.trim();
+	const trimmed = safeText(raw).trim();
 	if (!trimmed) return { content: "", truncated: false, outputLines: 0, totalLines: 0 };
 	const tail = truncateTail(trimmed, { maxLines: FALLBACK_TAIL_LINES, maxBytes: FALLBACK_TAIL_BYTES });
 	return {
@@ -223,6 +230,7 @@ function formatFallbackOutputTail(raw: string): {
 }
 
 export function runSummary(run: RunRecord, options: { pane?: boolean; output?: boolean } = {}): string {
+	const adaptive = isAdaptiveHumanProgressEnabled();
 	const duration = formatDuration(run.startedAt, run.finishedAt);
 	const usage = formatUsage(run.usage);
 	// Activity describes what the child is doing right now. An interrupted run is
@@ -230,29 +238,32 @@ export function runSummary(run: RunRecord, options: { pane?: boolean; output?: b
 	// live phase worth reporting. A queued run never has one (nothing has started),
 	// so this is false for it as well.
 	const activity = holdsChild(run.status) ? formatActivity(run.activity) : undefined;
+	const progress = adaptive ? humanProgressForRun(run) : undefined;
 	const lines = [
 		// The same headline the list view uses for a run without a detail block,
 		// shared so the two cannot drift apart (see runHeadline).
 		runHeadline({ id: run.id, status: run.status, ...(duration === undefined ? {} : { durationText: duration }), ...(usage === undefined ? {} : { usageText: usage }) }),
-		`  task: ${run.task.split("\n", 1)[0]?.slice(0, 100) ?? run.task}`,
-		...(run.role ? [`  role: ${run.role}`] : []),
-		`  model: ${run.provider}/${run.model} (${run.thinking})`,
+		...(progress ? [`  progress: ${progress.headline}`] : []),
+		`  task: ${safeText(run.task).split("\n", 1)[0]?.slice(0, 100) ?? safeText(run.task)}`,
+		...(run.role ? [`  role: ${safeText(run.role)}`] : []),
+		`  model: ${safeText(`${run.provider}/${run.model} (${run.thinking})`)}`,
+		...(adaptive && !usage ? ["  usage: unknown"] : []),
 	];
 	if (activity) lines.push(`  activity: ${activity}`);
 	const activitySummaryLine = formatActivitySummaryLine(run.activitySummary);
 	if (activitySummaryLine) lines.push(`  activity summary: ${activitySummaryLine}`);
-	lines.push(`  attach: ${run.attachCommand}`);
-	if (run.sessionFile) lines.push(`  child session: ${run.sessionFile}`);
+	lines.push(`  attach: ${safeText(run.attachCommand)}`);
+	if (run.sessionFile) lines.push(`  child session: ${safeText(run.sessionFile)}`);
 	if (run.report) {
 		// The pointer first: it is what a consumer follows for the complete text.
 		// The bounded head already lives in the record; this line only says where
 		// the rest is and whether the reader had to degrade.
 		lines.push(
-			`  report: ${run.report.artifactPath} (${run.report.artifactBytes} bytes${run.report.truncated ? ", bounded copy in this record" : ""})`,
+			`  report: ${safeText(run.report.artifactPath)} (${run.report.artifactBytes} bytes${run.report.truncated ? ", bounded copy in this record" : ""})`,
 		);
-		if (run.report.degradation) lines.push(`  report degraded: ${run.report.degradation}`);
+		if (run.report.degradation) lines.push(`  report degraded: ${safeText(run.report.degradation)}`);
 		if (run.report.status) {
-			const normalizedSummary = run.report.summary?.trim().replace(/\s+/g, " ");
+			const normalizedSummary = run.report.summary ? safeText(run.report.summary).trim().replace(/\s+/g, " ") : undefined;
 			const summaryDigest =
 				normalizedSummary && normalizedSummary.length > REPORT_SUMMARY_DIGEST_CHARS
 					? `${normalizedSummary.slice(0, REPORT_SUMMARY_DIGEST_CHARS - 1)}…`
@@ -290,11 +301,12 @@ export function runSummary(run: RunRecord, options: { pane?: boolean; output?: b
 	if (run.mode && run.mode !== "standalone") lines.push(`  handoff: ${run.mode}`);
 	if (run.resumeOf) lines.push(`  resumed from: ${run.resumeOf}`);
 	if (run.attempt && run.attempt > 1) lines.push(`  attempt: ${run.attempt}`);
-	if (options.pane && run.pane) lines.push("", run.pane);
+	if (options.pane && run.pane) lines.push("", safeText(run.pane));
 	let displayedOutput: string | undefined;
 	if (options.output && run.output) {
-		lines.push("", run.output);
-		displayedOutput = run.output;
+		const safeOutput = safeText(run.output);
+		lines.push("", safeOutput);
+		displayedOutput = safeOutput;
 	} else if (!holdsChild(run.status) && !run.report?.status) {
 		const fallbackSource =
 			run.output ?? (run.report?.head && run.report.head !== run.error ? run.report.head : undefined);
@@ -315,6 +327,7 @@ export function runSummary(run: RunRecord, options: { pane?: boolean; output?: b
 			}
 		}
 	}
-	if (run.error && !(displayedOutput && displayedOutput.includes(run.error))) lines.push("", `Error: ${run.error}`);
+	const safeError = run.error ? safeText(run.error) : undefined;
+	if (safeError && !(displayedOutput && displayedOutput.includes(safeError))) lines.push("", `Error: ${safeError}`);
 	return lines.join("\n");
 }

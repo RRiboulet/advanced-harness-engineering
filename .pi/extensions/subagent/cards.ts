@@ -9,9 +9,15 @@ import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 
 import type { RunRecord } from "./domain/run.ts";
 import type { PlanRecord } from "./plan.ts";
-import { formatElapsedDuration, type SubagentStatusKind } from "./status.ts";
+import { redactDisplayText } from "./presentation/redaction.ts";
+import { formatElapsedDuration, humanStatusLabel, isAdaptiveHumanProgressEnabled, type SubagentStatusKind } from "./status.ts";
 import { computePlanWaves, formatRunLabel, sanitizeAnsiForTui, statusGlyph } from "./tui-format.ts";
 import { formatUsage, type RunUsage } from "./usage.ts";
+
+function cardText(text: string): string {
+	const safe = sanitizeAnsiForTui(text);
+	return isAdaptiveHumanProgressEnabled() ? redactDisplayText(safe) : safe;
+}
 
 export type LifecycleToolName =
 	| "subagent"
@@ -51,7 +57,7 @@ function truncateText(text: string, maxChars: number): string {
 }
 
 function firstLinePreview(text: string | undefined, maxChars = MAX_TASK_PREVIEW_CHARS): string {
-	const sanitized = text ? sanitizeAnsiForTui(text) : undefined;
+	const sanitized = text ? cardText(text) : undefined;
 	const trimmed = sanitized?.trim();
 	if (!trimmed) return "";
 	const firstLine = trimmed.split("\n", 1)[0] ?? trimmed;
@@ -96,9 +102,9 @@ function resolveRunStatusKind(run: RunRecord): SubagentStatusKind {
 function oneLineSummary(run: RunRecord): string {
 	const reportSummary = run.report?.summary?.trim();
 	if (reportSummary) {
-		return truncateText(collapseWhitespace(sanitizeAnsiForTui(reportSummary)), MAX_SUMMARY_CHARS);
+		return truncateText(collapseWhitespace(cardText(reportSummary)), MAX_SUMMARY_CHARS);
 	}
-	const taskSummary = firstLinePreview(sanitizeAnsiForTui(run.task), MAX_SUMMARY_CHARS);
+	const taskSummary = firstLinePreview(cardText(run.task), MAX_SUMMARY_CHARS);
 	if (taskSummary) return taskSummary;
 	return run.status;
 }
@@ -114,7 +120,7 @@ function extractErrorLines(run: RunRecord, kind: SubagentStatusKind, maxLines?: 
 					? "Run cancelled"
 					: "";
 	if (!source) return [];
-	const sanitized = sanitizeAnsiForTui(source);
+	const sanitized = cardText(source);
 	const lines = sanitized
 		.split(/\r?\n/)
 		.map((line) => line.trimEnd())
@@ -276,7 +282,8 @@ function renderSingleRunLines(
 	];
 	if (metrics) headerParts.push(fg(theme, "muted", metrics));
 
-	const lines: string[] = [`${headerParts.join(" ")}  ${summary}`];
+	const statusPrefix = isAdaptiveHumanProgressEnabled() ? `${humanStatusLabel(kind)} · ` : "";
+	const lines: string[] = [`${headerParts.join(" ")}  ${statusPrefix}${summary}`];
 
 	const isFailureLike = kind === "failed" || kind === "stalled" || kind === "cancelled";
 	if (isFailureLike) {
@@ -303,13 +310,13 @@ function renderSingleRunLines(
 		}
 		if (run.pane) {
 			lines.push(`  ${fg(theme, "dim", "pane:")}`);
-			for (const paneLine of sanitizeAnsiForTui(run.pane).split(/\r?\n/)) {
+			for (const paneLine of cardText(run.pane).split(/\r?\n/)) {
 				lines.push(`    ${paneLine}`);
 			}
 		}
 		if (run.output) {
 			lines.push(`  ${fg(theme, "dim", "output:")}`);
-			for (const outLine of sanitizeAnsiForTui(run.output).split(/\r?\n/)) {
+			for (const outLine of cardText(run.output).split(/\r?\n/)) {
 				lines.push(`    ${outLine}`);
 			}
 		}
@@ -366,7 +373,7 @@ function extractStepErrorLines(
 	}
 	const raw = step.error?.trim();
 	if (!raw) return [];
-	const lines = sanitizeAnsiForTui(raw)
+	const lines = cardText(raw)
 		.split(/\r?\n/)
 		.map((line) => line.trimEnd())
 		.filter((line) => line.trim().length > 0);
@@ -433,7 +440,7 @@ function renderPlanLines(
 	const lines: string[] = [header];
 	if (plan.reason) {
 		const reasonColor: ThemeColor = plan.status === "failed" ? "error" : "muted";
-		lines.push(`  ${fg(theme, reasonColor, sanitizeAnsiForTui(plan.reason))}`);
+		lines.push(`  ${fg(theme, reasonColor, cardText(plan.reason))}`);
 	}
 
 	const waves = computePlanWaves(plan.steps);
@@ -500,13 +507,13 @@ function renderPlanLines(
 				}
 				if (stepRun?.pane) {
 					lines.push(`      ${fg(theme, "dim", "pane:")}`);
-					for (const paneLine of sanitizeAnsiForTui(stepRun.pane).split(/\r?\n/)) {
+					for (const paneLine of cardText(stepRun.pane).split(/\r?\n/)) {
 						lines.push(`        ${paneLine}`);
 					}
 				}
 				if (stepRun?.output) {
 					lines.push(`      ${fg(theme, "dim", "output:")}`);
-					for (const outLine of sanitizeAnsiForTui(stepRun.output).split(/\r?\n/)) {
+					for (const outLine of cardText(stepRun.output).split(/\r?\n/)) {
 						lines.push(`        ${outLine}`);
 					}
 				}
@@ -585,7 +592,7 @@ export function renderLifecycleResultLines(
 	}
 
 	const textPart = result.content?.find((part) => part.type === "text" && typeof part.text === "string");
-	const fallbackText = textPart?.text ? sanitizeAnsiForTui(textPart.text) : "(no output)";
+	const fallbackText = textPart?.text ? cardText(textPart.text) : "(no output)";
 	return fallbackText.split(/\r?\n/);
 }
 
