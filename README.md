@@ -4,6 +4,8 @@ Harness engineering setup for the **`pi` coding agent**, hosted at `https://gith
 
 This repository provides **31 canonical Agent Skills** ([`skills/`](skills/)), **10 `pi` extensions** (`.pi/extensions/`), and devcontainer/worktree isolation tooling (`bin/`, [`.devcontainer/`](.devcontainer/devcontainer.json)).
 
+Strategic direction is tracked in [`ROADMAP.md`](ROADMAP.md), with product principles in [`docs/strategy/vision.md`](docs/strategy/vision.md) and the baseline investigation in [`docs/strategy/assessments/2026-12-27-harness-assessment.md`](docs/strategy/assessments/2026-12-27-harness-assessment.md).
+
 ---
 
 ## Quick Start
