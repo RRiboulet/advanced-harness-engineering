@@ -1,6 +1,6 @@
 ---
 id: "wave1-06"
-status: ready
+status: done
 blocked-by: ["wave1-01"]
 ---
 
@@ -9,7 +9,7 @@ blocked-by: ["wave1-01"]
 **Parent:** [Wave 1 foundations integration specification](../2026-12-28-wave-1-foundations.md)
 **Requirements:** R4
 **Blocked by:** wave1-01
-**Status:** ready
+**Status:** done
 
 ## Scope
 
@@ -23,10 +23,10 @@ No changing test files, commands, or concurrency to beat a timing limit; no time
 
 ## Acceptance criteria
 
-- [ ] Reproducible timed full-suite runs record exact command, revision, host load start/end, test/pass/fail/cancelled/skipped/todo counts, duration, and failures/limitations, compared against the 240s limit and historical 119–132s timings; comparisons are only made between comparable recorded host loads.
-- [ ] The 240s→900s `pi-subagent-tests` question from `ROADMAP.md` is either removed by a measured performance fix or explained with reproducible evidence; the final timeout choice (retain, raise, or lower) is supported by separate reproducible runtime/count evidence.
-- [ ] No timeout change hides a regression: timeouts, cancellations, and failures remain failures in evidence; any timeout change records old/new value, rationale, and supporting measurements.
-- [ ] Evidence is reproducible from repository commands/artifacts rather than an ephemeral `/tmp` log alone, and records limitations and shared-file coordination.
+- [x] Reproducible timed full-suite runs record exact command, revision, host load start/end, test/pass/fail/cancelled/skipped/todo counts, duration, and failures/limitations, compared against the 240s limit and historical 119–132s timings; comparisons are only made between comparable recorded host loads.
+- [x] The 240s→900s `pi-subagent-tests` question from `ROADMAP.md` is either removed by a measured performance fix or explained with reproducible evidence; the final timeout choice (retain, raise, or lower) is supported by separate reproducible runtime/count evidence.
+- [x] No timeout change hides a regression: timeouts, cancellations, and failures remain failures in evidence; any timeout change records old/new value, rationale, and supporting measurements.
+- [x] Evidence is reproducible from repository commands/artifacts rather than an ephemeral `/tmp` log alone, and records limitations and shared-file coordination.
 
 ## Failure conditions
 
@@ -69,3 +69,28 @@ This ticket remains **open** pending the timed full-suite measurements above.
 
 - `node --test .pi/extensions/subagent/test/orchestrator-reservations.test.ts .pi/extensions/subagent/test/session-cost-lifecycle.test.ts` × 3 at host load `1.46–1.64` (`cat /proc/loadavg`): each run 49 tests, 49 pass, 0 fail (durations 6,724 ms / 6,767 ms / 6,802 ms, total per invocation).
 - Limitations: no full-suite timed run, no concurrency change, no `.agent/quality.yaml` or `docs/harness/testing.md` edit, and no timeout change in this follow-up; the final timeout choice and reproducible timed counts/runtime remain pending wave1-03/wave1-10 coordination and the Validation commands above.
+
+### 2026-12-28 — timed full-suite runs and final timeout decision (integrated HEAD `ba3daa7`)
+
+**Revision and environment:** `ba3daa7026dc6d9555ea2f0c57cc6bae4144903b` (`feature/wave1-foundations` after serial integration of `w1-git`, `w1-checks`, `w1-bench`, `w1-timing`, and `w1-onb`; includes the onboarding suite), clean working tree before this evidence edit; `node v24.22.2`, `git 2.43.0`. Timed command (exact `pi-subagent-tests` command from `.agent/quality.yaml`, explicit shell timeout above 400s):
+
+```sh
+timeout 600 node --test --test-concurrency=8 .pi/extensions/subagent/test/*.test.ts
+```
+
+Two runs were executed serially with no other profiling or gate workload. Host load (`cat /proc/loadavg`) and `ps` were recorded immediately before/after each run; between runs the shell waited for the first run's load average to decay to the same low baseline (run 2 started at 1-minute load `0.38` versus run 1's `0.33`, with the same low-CPU `pi`/text-embeddings processes and no competing suite).
+
+| Run | Start–end (UTC) | Load before | Load after | Exit | Wall (ms) | `duration_ms` | tests | suites | pass | fail | cancelled | skipped | todo |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 16:17:12–16:21:01 | `0.33 0.74 1.23 1/539 2400007` | `10.30 6.82 3.66 5/543 2432910` | 0 | 229,553 | 229,489.76 | 2,585 | 13 | 2,585 | 0 | 0 | 0 | 0 |
+| 2 | 16:29:58–16:33:49 | `0.38 1.51 2.22 2/540 2442643` | `10.28 6.94 4.33 4/542 2475503` | 0 | 231,127 | 231,061.34 | 2,585 | 13 | 2,585 | 0 | 0 | 0 | 0 |
+
+`ps` before both runs showed only low-CPU background processes (`pi` 6.6%, `text-embeddings` 1.4%, `pi` 0.5%); the high load average immediately after each run is the suite's own 8-way test concurrency, not a competing workload. Both runs exited 0 with 2,585 executed passing tests and no failures, cancellations, skipped tests, or todos. Both durations are under the configured 240s timeout (margin about 9–11s, ~4–5%), and above the historical 119–132s `--test-concurrency=8` record in `docs/harness/testing.md` (measured 2026-11-16, different revision and pre-onboarding suite size). No test file, command, concurrency, or timeout was altered to hit this window.
+
+**240s→900s explanation and decision:**
+
+- The only 900s setting found is unmerged commit `51c3df6` on `origin/fix/pi-reliability-refactor-current`; `git merge-base --is-ancestor 51c3df6 HEAD` exits 1 at this integrated HEAD. That commit changed `.agent/quality.yaml` `pi-subagent-tests` `timeout_seconds: 240 -> 900` alongside reservation teardown timers, with no recorded runtime measurement; it is an unmeasured capacity increase, not a performance fix.
+- Current integrated HEAD keeps `timeout_seconds: 240` with `require_executed_tests: true`. The two reproducible runs show the current 2,585-test suite completes in 229.5–231.1s under comparable low-load conditions, so 240s is supported for now; no evidence supports raising to 900s.
+- **Decision: retain `timeout_seconds: 240`; no timeout change.** No edit to `.agent/quality.yaml` or `docs/harness/testing.md` was made, preserving the wave1-05 opt-in executed-test contract and wave1-07 onboarding lint/test edits. Any future timeout, cancellation, or failure remains a failure to diagnose rather than something hidden by a larger timeout; the narrow ~9–11s margin and suite growth should trigger a fresh measurement if the suite changes or exceeds 240s under comparable load.
+
+**Limitations:** two runs only, at low 1-minute load (`0.33`/`0.38`) with prior run history still present in 5/15-minute load averages; comparison relies on the matching 1-minute load and low active CPU in `ps` (never compare against historical timings at unknown load). No full gate stage, `bash scripts/test.sh`, or `node --test tools/quality-gate.test.mjs` was run during this serialized measurement; R7 performs the integrated gate separately. Concise run output is recorded here from the repository command above; the `/tmp` logs are not required to reproduce the result.
