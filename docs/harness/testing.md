@@ -43,7 +43,7 @@ There is no `tsconfig.json` and no `tsc` step in this repository (decision recor
 ## Tests
 
 ```bash
-bash -n scripts/install.sh && bash -n scripts/test.sh && for f in skills/*/scripts/*.sh; do bash -n "$f" || exit 1; done && python3 -m py_compile scripts/validate.py && for f in tools/*.mjs; do node --check "$f" || exit 1; done
+bash -n scripts/install.sh && bash -n scripts/bootstrap.sh && bash -n scripts/test.sh && for f in skills/*/scripts/*.sh; do bash -n "$f" || exit 1; done && python3 -m py_compile scripts/validate.py && for f in tools/*.mjs; do node --check "$f" || exit 1; done
 python3 scripts/validate.py                               # skill portability, links, package manifest
 bash scripts/test.sh                                      # installer + validator self-tests
 bash .pi/extensions/subagent/test/setup-deps.sh              # once: link pi's packages

@@ -6,6 +6,10 @@ Keep machine-local provider config, personal routing overrides, and credentials 
 
 ---
 
+## 0. Optional: guided onboarding (`/onboarding`)
+
+On a fresh install, `bash scripts/bootstrap.sh` can create the pending onboarding marker and then the TUI `session_start` hook can start or resume `/onboarding`. The guided dashboard edits the same files described below (`settings.json`, `orchestrator-delegation.json`, or explicit trusted project overrides), previews changes, asks confirmation, backs up existing files, and explains `/reload`. Use `/onboarding status|doctor|models|delegation|integrations|preferences` for targeted checks or edits. Full contract: [`onboarding.md`](onboarding.md).
+
 ## 1. Configure `codemode`-first defaults (`~/.pi/agent/settings.json`)
 
 Copy and adapt [`examples/settings.example.json`](examples/settings.example.json) while preserving any existing `packages`, `lastChangelogVersion`, and `extensionChangelogVersions` entries:
