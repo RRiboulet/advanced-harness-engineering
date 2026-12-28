@@ -7,5 +7,7 @@
     "expectAnswerContains": [
       "POLL_INTERVAL_MS = 500"
     ]
-  }
+  },
+  "fixture": "bench-fixture",
+  "snapshotTreeHash": "bd3d066832551293b7de7650367e6c7015bcdbaa"
 }

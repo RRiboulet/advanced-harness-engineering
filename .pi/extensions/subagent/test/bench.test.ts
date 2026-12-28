@@ -122,10 +122,10 @@ test("parseJsonlTolerant skips stray non-JSON lines mid-stream with a warning wh
 
 test("every task definition loads and the ids are selectable", () => {
 	const tasks = loadTasks(path.join(REPO_ROOT, "tools/bench/tasks"));
-	// 8 harness tasks from ticket 00 plus the 6 routing scenario files ticket 05's
-	// Move 5 adds. The count is asserted exactly so a task cannot appear or vanish
-	// without this line changing with it.
-	assert.equal(tasks.length, 14);
+	// 14 legacy tasks plus the 12 BENCH-02 category fixture tasks. The count is
+	// asserted exactly so a task cannot appear or vanish without this line
+	// changing with it.
+	assert.equal(tasks.length, 26);
 	const ids = new Set(tasks.map((task) => task.id));
 	assert.equal(ids.size, tasks.length);
 	for (const task of tasks) {
@@ -962,10 +962,26 @@ test("summarize.mjs --compare aligns cells, detects regressions, computes deltas
 	const model = "example/coding-model";
 	const encodedModel = encodeURIComponent(model);
 
+	const host = {
+		before: { cpuCount: 2, loadavg1: 0.5, procLoadavg: "0.50 0.50 0.50 1/100 1" },
+		after: { cpuCount: 2, loadavg1: 0.5, procLoadavg: "0.50 0.50 0.50 1/100 1" },
+	};
+	const protocol = {
+		version: 1,
+		category: "single-file-bug",
+		model,
+		arm: "harness",
+		runner: "pi",
+		snapshot: { treeHash: "a".repeat(40), clean: true },
+		promptSha256: "b".repeat(64),
+		checkSha256: "c".repeat(64),
+		permissions: { runner: "pi", arm: "harness", isolatedWorktree: false, worktree: false, approval: "default", allowDirty: false, envOverrideKeys: [] },
+		hostLoad: host,
+	};
 	const writeCell = (state: string, task: string, payload: Record<string, unknown>) => {
 		const dir = path.join(resultsDir, state, encodedModel);
 		fs.mkdirSync(dir, { recursive: true });
-		fs.writeFileSync(path.join(dir, `${task}.json`), JSON.stringify(payload, null, 2));
+		fs.writeFileSync(path.join(dir, `${task}.json`), JSON.stringify({ arm: "harness", runner: "pi", host, protocol, ...payload }, null, 2));
 	};
 
 	try {
@@ -1122,24 +1138,17 @@ test("summarize.mjs --compare aligns cells, detects regressions, computes deltas
 		assert.equal(improve.improvement, true);
 		assert.equal(improve.baseline.passed, false);
 		assert.equal(improve.changed.passed, true);
-		assert.equal(improve.delta.wallS, -2);
-		assert.equal(improve.delta.tokens, -200);
-		assert.equal(improve.delta.cost, null);
-		assert.equal(improve.delta.subagentSpawns, 2);
-		assert.equal(improve.delta.subagentErrors, 0);
-		assert.equal(improve.delta.delegationBlocks, 1);
+		// Acceptance comes first: efficiency is compared only when both outcomes are accepted.
+		assert.equal(improve.efficiencyComparable, false);
+		assert.equal(improve.delta, null);
 
 		const regress: any = byTask.get("task-regress");
 		assert.equal(regress.presence, "both");
 		assert.equal(regress.regression, true);
 		assert.equal(regress.baseline.passed, true);
 		assert.equal(regress.changed.passed, false);
-		assert.equal(regress.delta.wallS, 5.5);
-		assert.equal(regress.delta.tokens, 500);
-		assert.ok(Math.abs(regress.delta.cost - 0.005) < 1e-9);
-		assert.equal(regress.delta.subagentSpawns, 2);
-		assert.equal(regress.delta.subagentErrors, 1);
-		assert.equal(regress.delta.delegationBlocks, 2);
+		assert.equal(regress.efficiencyComparable, false);
+		assert.equal(regress.delta, null);
 
 		const baseOnly: any = byTask.get("task-base-only");
 		assert.equal(baseOnly.presence, "baseline-only");
@@ -1249,6 +1258,22 @@ test("summarize.mjs --compare reports zeroRegressionGate: true when no regressio
 	const encodedModel = encodeURIComponent(model);
 
 	try {
+		const host = {
+			before: { cpuCount: 2, loadavg1: 0.5, procLoadavg: "0.50 0.50 0.50 1/100 1" },
+			after: { cpuCount: 2, loadavg1: 0.5, procLoadavg: "0.50 0.50 0.50 1/100 1" },
+		};
+		const protocol = {
+			version: 1,
+			category: "single-file-bug",
+			model,
+			arm: "harness",
+			runner: "pi",
+			snapshot: { treeHash: "a".repeat(40), clean: true },
+			promptSha256: "b".repeat(64),
+			checkSha256: "c".repeat(64),
+			permissions: { runner: "pi", arm: "harness", isolatedWorktree: false, worktree: false, approval: "default", allowDirty: false, envOverrideKeys: [] },
+			hostLoad: host,
+		};
 		for (const state of ["baseline", "changed"]) {
 			const dir = path.join(resultsDir, state, encodedModel);
 			fs.mkdirSync(dir, { recursive: true });
@@ -1257,9 +1282,14 @@ test("summarize.mjs --compare reports zeroRegressionGate: true when no regressio
 				JSON.stringify({
 					schemaVersion: 1,
 					cell: { task: "task-ok", model, state },
+					arm: "harness",
+					runner: "pi",
+					host,
+					protocol,
+					startedAt: "2026-12-28T00:00:00Z",
 					wallMs: 5000,
 					timedOut: false,
-					metrics: { toolCallCount: 1, longestToolMs: 100, tokens: 100, cost: 0.001, errors: 0 },
+					metrics: { toolCallCount: 1, longestToolMs: 100, tokens: 100, freshTokens: 60, cachedTokens: 20, outputTokens: 20, cost: 0.001, errors: 0, humanInterventions: 0, rework: 0 },
 					check: { passed: true },
 					overallPassed: true,
 				}),

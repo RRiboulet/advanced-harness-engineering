@@ -1,0 +1,14 @@
+{
+  "id": "cross-file-change",
+  "category": "cross-file-change",
+  "repo": ".worktrees/bench-fixtures/cross-file-change",
+  "fixture": "cross-file-change",
+  "snapshotTreeHash": "b70018c8a4f01db403edf734842338312a300fc6",
+  "timeoutMs": 240000,
+  "isolatedWorktree": true,
+  "prompt": "Rename DEFAULT_TIMEOUT_MS to REQUEST_TIMEOUT_MS across src/config.mjs, src/client.mjs, test/client.test.mjs, and README.md, then make `node --test test/client.test.mjs` pass.",
+  "check": {
+    "command": "node --test test/client.test.mjs && grep -q 'REQUEST_TIMEOUT_MS' src/config.mjs src/client.mjs README.md && ! grep -R -q 'DEFAULT_TIMEOUT_MS' src test README.md && node --input-type=module -e \"import { REQUEST_TIMEOUT_MS } from './src/config.mjs'; import { timeoutFor } from './src/client.mjs'; if (REQUEST_TIMEOUT_MS !== 1000 || timeoutFor({}) !== 1000) process.exit(1);\"",
+    "expectExit": 0
+  }
+}

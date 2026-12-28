@@ -34,6 +34,7 @@
 //     gone. A cell that will be written is never preflighted late: the check
 //     runs before any cell starts.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -56,6 +57,7 @@ import {
   unregisterActiveChildPid,
 } from "./lib/worktree.mjs";
 import { suiteFromAnswer } from "./lib/suite.mjs";
+import { ensureTaskFixtures } from "./lib/fixtures.mjs";
 
 const BENCH_DIR = import.meta.dirname;
 const DEFAULT_TASKS_DIR = path.join(BENCH_DIR, "tasks");
@@ -74,6 +76,48 @@ const ALLOWLISTED_ENV_KEYS = new Set([
   "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_TERMINAL_PROMPT",
   "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
 ]);
+
+function sha256(value) {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+function roundLoad(value, digits = 2) {
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+function readHostLoad() {
+  let procLoadavg = null;
+  try {
+    procLoadavg = fs.readFileSync("/proc/loadavg", "utf8").trim();
+  } catch {
+    procLoadavg = null;
+  }
+  const [one, five, fifteen] = os.loadavg();
+  return {
+    cpuCount: os.cpus().length,
+    loadavg1: roundLoad(one),
+    loadavg5: roundLoad(five),
+    loadavg15: roundLoad(fifteen),
+    procLoadavg,
+  };
+}
+
+function gitTreeHash(cwd, commit) {
+  if (!commit) return null;
+  const res = spawnSync("git", ["-C", cwd, "rev-parse", `${commit}^{tree}`], { encoding: "utf8" });
+  return res.status === 0 ? res.stdout.trim() : null;
+}
+
+function checkMaterial(check) {
+  if (!check) return null;
+  return {
+    expectAnswerContains: [...(check.expectAnswerContains ?? [])],
+    command: check.command ?? null,
+    expectContains: [...(check.expectContains ?? [])],
+    expectExit: check.expectExit ?? null,
+  };
+}
 
 function usage() {
   return `usage: node tools/bench/run.mjs --state <label> [options]
@@ -672,6 +716,7 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
       : undefined;
     existing.check = await runCheck({ ...(resolvedCheck ?? {}), answer: existing.answer }, { repo: task.repo, timeoutMs: task.timeoutMs, redact });
     existing.overallPassed = existing.check.passed;
+    if (existing.protocol) existing.protocol.checkSha256 = sha256(JSON.stringify(checkMaterial(resolvedCheck)));
     if (task.parseSuite) existing.suite = suiteFromAnswer(existing.answer);
     const recheckSessionDir = existing.sessionDir || path.join(stateDir, "sessions", task.id);
     const parentSessionId = (existing.runner ?? "pi") === "pi" ? extractSessionIdFromDir(recheckSessionDir) : null;
@@ -720,6 +765,8 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
         }
       : undefined;
     const timeoutMs = timeoutOverride ?? task.timeoutMs;
+    const promptSha256 = sha256(prompt);
+    const checkSha256 = sha256(JSON.stringify(checkMaterial(resolvedCheck)));
     const sessionDir = path.join(stateDir, "sessions", task.id);
     fs.rmSync(sessionDir, { recursive: true, force: true });
     fs.mkdirSync(sessionDir, { recursive: true });
@@ -733,6 +780,7 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
     });
 
     const startedAt = new Date().toISOString();
+    const hostBefore = readHostLoad();
     const runnerArgs = runnerObj.buildArgs({
       model,
       prompt,
@@ -778,6 +826,44 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
           )
         : null;
     const overallPassed = check.passed && (oracleCheck ? oracleCheck.passed : true);
+    const hostAfter = readHostLoad();
+    const snapshotCommit = worktree ? worktree.head : (repo.head || null);
+    const snapshotTreeHash = gitTreeHash(runCwd, snapshotCommit);
+    const snapshotClean = worktree ? true : !repo.dirty;
+    const permissions = {
+      runner,
+      arm,
+      isolatedWorktree: Boolean(task.isolatedWorktree),
+      worktree: Boolean(worktree),
+      approval: worktree
+        ? runner === "pi"
+          ? "--approve"
+          : runner === "claude"
+            ? "--dangerously-skip-permissions"
+            : "--allow-all"
+        : "default",
+      allowDirty: Boolean(allowDirty || task.allowDirty),
+      envOverrideKeys: Object.keys(envOverrides ?? {}).sort(),
+    };
+    const protocol = {
+      version: 1,
+      category: task.category ?? null,
+      model,
+      arm,
+      runner,
+      snapshot: {
+        fixture: task.fixture ?? null,
+        commit: snapshotCommit,
+        treeHash: snapshotTreeHash,
+        clean: snapshotClean,
+        expectedTreeHash: task.snapshotTreeHash ?? null,
+      },
+      promptSha256,
+      checkSha256,
+      permissions,
+      config: maskEnvOverrides(envOverrides),
+      hostLoad: { before: hostBefore, after: hostAfter },
+    };
     const suite = task.parseSuite ? suiteFromAnswer(summary.finalAnswer) : null;
     const metrics = {
       toolCallCount: summary.toolCallCount,
@@ -787,6 +873,12 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
       longestToolMs: summary.longestToolMs,
       toolDurations: summary.toolDurations,
       tokens: summary.tokens,
+      freshTokens: summary.freshTokens ?? null,
+      cachedTokens: summary.cachedTokens ?? null,
+      outputTokens: summary.outputTokens ?? null,
+      cacheWriteTokens: summary.cacheWriteTokens ?? null,
+      humanInterventions: 0,
+      rework: 0,
       cost: summary.cost,
       assistantMessages: summary.assistantMessages,
       turns: summary.turns,
@@ -841,6 +933,10 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
           }
         : {}),
       startedAt,
+      host: { before: hostBefore, after: hostAfter },
+      protocol,
+      humanInterventions: 0,
+      rework: 0,
       wallMs: run.wallMs,
       exitCode: run.code,
       signal: run.signal,
@@ -1003,7 +1099,7 @@ async function main() {
     // The catalogue view: the effective repo (so `--repo` shows up here), and
     // nothing touched on disk, so this prints before any fixture exists.
     for (const task of resolveTaskRepos(loadTasks(args.tasksDir), { repoOverride: args.repo })) {
-      console.log(`${task.id}\t${task.repo}\t${task.timeoutMs} ms`);
+      console.log(`${task.id}\t${task.repo}\t${task.timeoutMs} ms\t${task.category ?? "-"}\t${task.snapshotTreeHash ?? "-"}`);
     }
     console.log(`models\t${normalizeModels(args.models, args.runner).join(", ")}`);
     return;
@@ -1015,6 +1111,7 @@ async function main() {
     const tasks = resolveTaskRepos(selectTasks(loadTasks(args.tasksDir), args.tasks), {
       repoOverride: args.repo,
     });
+    ensureTaskFixtures(tasks, { repoOverride: args.repo });
     await validateOracles(tasks, { timeoutOverride: args.timeout });
     return;
   }
@@ -1036,6 +1133,7 @@ async function main() {
   const tasks = resolveTaskRepos(selectTasks(loadTasks(args.tasksDir), args.tasks), {
     repoOverride: args.repo,
   });
+  ensureTaskFixtures(tasks, { repoOverride: args.repo });
   // Cells first, preflight second: the skip decision needs no repo access, and
   // it decides which repos are even in scope. A cell whose result already
   // exists (and is not forced or rechecked) is skipped, so its task's repo is

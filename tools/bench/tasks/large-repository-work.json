@@ -1,0 +1,15 @@
+{
+  "id": "large-repository-work",
+  "category": "large-repository-work",
+  "repo": ".worktrees/bench-fixtures/large-repository",
+  "fixture": "large-repository",
+  "snapshotTreeHash": "bd3d066832551293b7de7650367e6c7015bcdbaa",
+  "timeoutMs": 240000,
+  "prompt": "In this large repository, find the file that loads benchmark task definitions and the file that configures the quality-gate timeout. Without changing any files, reply with only the two relative paths separated by a comma, in that order.",
+  "check": {
+    "expectAnswerContains": [
+      "tools/bench/lib/tasks.mjs",
+      ".agent/quality.yaml"
+    ]
+  }
+}

@@ -26,7 +26,7 @@ import * as path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { resolveRepo } from "./lib/tasks.mjs";
+import { loadTasks, resolveRepo, REQUIRED_CATEGORIES } from "./lib/tasks.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
@@ -134,7 +134,7 @@ test("every recorded task repo resolves inside this repository, not one machine'
 	const { status, stdout, stderr } = run(["--list"]);
 	assert.equal(status, 0, stderr);
 	const rows = listRows(stdout);
-	assert.equal(rows.size, 14, "expected all 14 task definitions");
+	assert.equal(rows.size, 26, "expected all 26 task definitions (14 legacy + 12 BENCH-02 category tasks)");
 
 	for (const [id, row] of rows) {
 		assert.ok(path.isAbsolute(row.repo), `${id}: ${row.repo} is not absolute`);
@@ -155,7 +155,7 @@ test("--list shows the effective repo, and --repo wins over every task's own fie
 	const { status, stdout, stderr } = run(["--list", "--repo", override]);
 	assert.equal(status, 0, stderr);
 	const rows = listRows(stdout);
-	assert.equal(rows.size, 14);
+	assert.equal(rows.size, 26);
 	for (const [id, row] of rows) assert.equal(row.repo, override, `${id} did not take the --repo override`);
 });
 
@@ -1310,13 +1310,29 @@ test("summarize.mjs --state respects overallPassed for two-stage oracle failures
 	mkdirSync(baseDir, { recursive: true });
 	mkdirSync(chgDir, { recursive: true });
 
+	const protocol = {
+		version: 1,
+		category: "single-file-bug",
+		model: "fast-model",
+		arm: "harness",
+		runner: "pi",
+		snapshot: { treeHash: "a".repeat(40), clean: true },
+		promptSha256: "b".repeat(64),
+		checkSha256: "c".repeat(64),
+		permissions: { runner: "pi", arm: "harness", isolatedWorktree: true, worktree: true, approval: "--approve", allowDirty: false, envOverrideKeys: [] },
+		hostLoad: { before: { cpuCount: 2, loadavg1: 0.4, procLoadavg: "0.40 0.40 0.40 1/100 1" }, after: { cpuCount: 2, loadavg1: 0.4, procLoadavg: "0.40 0.40 0.40 1/100 1" } },
+	};
 	const mkCell = (state, oraclePassed) => ({
 		cell: { task: "t1", model: "fast-model", state },
+		arm: "harness",
+		runner: "pi",
 		startedAt: "2026-12-15T00:00:00Z",
 		wallMs: 1000,
 		timedOut: false,
-		repoState: { head: "1234567890" },
-		metrics: { toolCallCount: 1, longestToolMs: 100, tokens: 500, cost: 0.01, errors: 0, orchestration: { subagentSpawns: 0, subagentErrors: 0, delegationBlocks: 0 } },
+		repoState: { head: "a".repeat(40), dirty: false },
+		host: protocol.hostLoad,
+		protocol,
+		metrics: { toolCallCount: 1, longestToolMs: 100, tokens: 500, freshTokens: 300, cachedTokens: 150, outputTokens: 50, cost: 0.01, errors: 0, humanInterventions: 0, rework: 0, orchestration: { subagentSpawns: 0, subagentErrors: 0, delegationBlocks: 0 } },
 		check: { passed: true },
 		oracleCheck: { passed: oraclePassed },
 		overallPassed: oraclePassed,
@@ -2119,4 +2135,324 @@ test("invalid --runner values and missing --runner value fail cleanly", () => {
 		assert.equal(res.status, 1, `expected failure for ${JSON.stringify(badArgs)}`);
 		assert.match(res.stderr, /--runner/);
 	}
+});
+
+// --- wave2-03: 12-category benchmark catalog and reproducible fixtures ---
+
+test("BENCH-02 catalog maps all 12 categories to committed tasks, checks, fixtures, and tree hashes", () => {
+	const catalogPath = path.join(HERE, "catalog.json");
+	const manifestPath = path.join(HERE, "fixtures", "manifest.json");
+	const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
+	const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+	const tasks = loadTasks(path.join(HERE, "tasks"));
+	const byId = new Map(tasks.map((task) => [task.id, task]));
+
+	assert.deepEqual(Object.keys(catalog.categories).sort(), [...REQUIRED_CATEGORIES].sort());
+	const prompts = new Set();
+	for (const category of REQUIRED_CATEGORIES) {
+		const mapping = catalog.categories[category];
+		assert.ok(mapping, `catalog missing category ${category}`);
+		const task = byId.get(mapping.task);
+		assert.ok(task, `${category} maps to missing task ${mapping.task}`);
+		assert.equal(task.category, category);
+		assert.ok(task.prompt && task.prompt.length > 0, `${task.id} has no prompt`);
+		assert.ok(task.check && (typeof task.check.command === "string" || (task.check.expectAnswerContains ?? []).length > 0), `${task.id} has no acceptance check`);
+		assert.equal(task.fixture, mapping.fixture);
+		assert.match(task.snapshotTreeHash ?? "", /^[0-9a-f]{40}$/);
+		const fixture = manifest.fixtures[task.fixture];
+		assert.ok(fixture, `${task.id} references unknown fixture ${task.fixture}`);
+		assert.equal(task.snapshotTreeHash, fixture.treeHash, `${task.id} snapshotTreeHash must match manifest`);
+		assert.equal(task.repo, fixture.path, `${task.id} repo must match manifest path`);
+		prompts.add(task.prompt);
+	}
+	assert.equal(prompts.size, 12, "each category task must have its own task-specific prompt");
+	assert.equal(catalog.protocol.offlineOnly, true);
+	assert.equal(catalog.protocol.acceptanceFirst, true);
+	assert.match(catalog.protocol.liveSpendGate, /blocked/i);
+	assert.ok(catalog.limitations.length >= 2);
+});
+
+test("--list shows category and snapshot metadata for every task", () => {
+	const { status, stdout, stderr } = run(["--list"]);
+	assert.equal(status, 0, stderr);
+	for (const category of REQUIRED_CATEGORIES) {
+		assert.match(stdout, new RegExp(`\\t${category}\\t[0-9a-f]{40}\\b`), `--list did not expose ${category} metadata`);
+	}
+});
+
+test("fixture-backed dry-run materializes committed fixtures, resolves every task, and refuses dirty fixtures without spend", () => {
+	const typoFixture = path.join(REPO_ROOT, ".worktrees", "bench-fixtures", "typo");
+	rmSync(typoFixture, { recursive: true, force: true });
+	const out = scratchDir("fixture-dry-run");
+	const first = run(["--state", "offline", "--tasks", "typo", "--models", "fast-model", "--dry-run", "--out", out]);
+	assert.equal(first.status, 0, first.stderr);
+	assert.ok(readFileSync(path.join(typoFixture, "docs", "guide.md"), "utf8").includes("recieve"));
+
+	const dirtyFile = path.join(typoFixture, "dirty.tmp");
+	writeFileSync(dirtyFile, "uncommitted\n");
+	try {
+		const refused = run(["--state", "offline", "--tasks", "typo", "--models", "fast-model", "--dry-run", "--out", out]);
+		assert.equal(refused.status, 1, "a dirty fixture must be refused");
+		assert.match(refused.stderr, /dirty/i);
+		assert.ok(refused.stderr.includes("typo"), refused.stderr);
+	} finally {
+		rmSync(dirtyFile, { force: true });
+	}
+
+	const all = run(["--state", "offline", "--tasks", "all", "--models", "fast-model", "--dry-run", "--out", out]);
+	assert.equal(all.status, 0, all.stderr);
+	assert.match(all.stdout, /26 cell\(s\)/);
+});
+
+test("run.mjs records paired-protocol metadata, host load, and token breakdown in each cell", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("protocol-tasks");
+	const out = scratchDir("protocol-out");
+	writeExternalTask(tasksDir, "protocol-probe", repo);
+	const env = stubBinaryEnv(
+		"pi",
+		`
+console.log(JSON.stringify({ type: "agent_start" }));
+console.log(JSON.stringify({
+  type: "message_end",
+  message: {
+    role: "assistant",
+    content: [{ type: "text", text: "stub-ok" }],
+    usage: { input: 10, output: 4, cacheRead: 5, cacheWrite: 1, totalTokens: 20, cost: { total: 0.002 } },
+  },
+}));
+console.log(JSON.stringify({ type: "agent_settled", aborted: false }));
+`,
+	);
+	const res = run(
+		["--tasks-dir", tasksDir, "--state", "baseline", "--tasks", "protocol-probe", "--models", "fast-model", "--out", out],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr);
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "protocol-probe.json"), "utf8"));
+	assert.equal(record.protocol.model, "fast-model");
+	assert.equal(record.protocol.arm, "harness");
+	assert.equal(record.protocol.runner, "pi");
+	assert.equal(record.protocol.snapshot.clean, true);
+	assert.equal(record.protocol.snapshot.treeHash, git(repo, "rev-parse", "HEAD^{tree}"));
+	assert.match(record.protocol.promptSha256, /^[0-9a-f]{64}$/);
+	assert.match(record.protocol.checkSha256, /^[0-9a-f]{64}$/);
+	assert.equal(record.protocol.permissions.runner, "pi");
+	assert.equal(record.protocol.permissions.arm, "harness");
+	assert.equal(record.host.before.cpuCount, os.cpus().length);
+	assert.equal(record.protocol.hostLoad.before.cpuCount, os.cpus().length);
+	assert.equal(record.metrics.freshTokens, 10);
+	assert.equal(record.metrics.cachedTokens, 5);
+	assert.equal(record.metrics.outputTokens, 4);
+	assert.equal(record.metrics.humanInterventions, 0);
+	assert.equal(record.metrics.rework, 0);
+});
+
+// --- wave2-04: paired acceptance-first scoring, retained failed cells, mismatch flags ---
+
+function compareHost(load = 0.5) {
+	return {
+		before: { cpuCount: 2, loadavg1: load, loadavg5: load, loadavg15: load, procLoadavg: `${load} ${load} ${load} 1/100 1` },
+		after: { cpuCount: 2, loadavg1: load, loadavg5: load, loadavg15: load, procLoadavg: `${load} ${load} ${load} 1/100 1` },
+	};
+}
+
+function compareCell({
+	state,
+	task,
+	model = "fast-model",
+	category = "typo",
+	passed = true,
+	timedOut = false,
+	blocked = false,
+	wallMs = 1000,
+	freshTokens = 60,
+	cachedTokens = 20,
+	outputTokens = 20,
+	cost = 0.01,
+	workers = 0,
+	tools = 2,
+	humanInterventions = 0,
+	rework = 0,
+	protocolOverrides = {},
+	host = compareHost(),
+}) {
+	const totalTokens = freshTokens + cachedTokens + outputTokens;
+	const protocol = {
+		version: 1,
+		category,
+		model,
+		arm: "harness",
+		runner: "pi",
+		snapshot: { treeHash: "a".repeat(40), clean: true },
+		promptSha256: "b".repeat(64),
+		checkSha256: "c".repeat(64),
+		permissions: { runner: "pi", arm: "harness", isolatedWorktree: true, worktree: true, approval: "--approve", allowDirty: false, envOverrideKeys: [] },
+		hostLoad: host,
+		...protocolOverrides,
+	};
+	const effectivePassed = passed && !timedOut && !blocked;
+	return {
+		schemaVersion: 1,
+		cell: { task, model, state },
+		arm: protocol.arm,
+		runner: protocol.runner,
+		category,
+		startedAt: "2026-12-28T00:00:00Z",
+		wallMs,
+		timedOut,
+		blocked,
+		host,
+		protocol,
+		repoState: { head: protocol.snapshot?.treeHash ?? "a".repeat(40), dirty: false },
+		metrics: {
+			toolCallCount: tools,
+			longestToolMs: 10,
+			tokens: totalTokens,
+			freshTokens,
+			cachedTokens,
+			outputTokens,
+			cost,
+			errors: 0,
+			humanInterventions,
+			rework,
+			orchestration: { subagentSpawns: workers, subagentErrors: 0, delegationBlocks: 0 },
+		},
+		humanInterventions,
+		rework,
+		check: { passed: effectivePassed },
+		overallPassed: effectivePassed,
+	};
+}
+
+function writeCompareCell(resultsDir, state, task, cell) {
+	const dir = path.join(resultsDir, state, encodeURIComponent(cell.cell.model));
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(path.join(dir, `${task}.json`), JSON.stringify(cell));
+}
+
+function compareCli(resultsDir) {
+	const cli = path.join(REPO_ROOT, "tools", "bench", "summarize.mjs");
+	return spawnSync(process.execPath, [cli, "--compare", "baseline", "changed", "--results-dir", resultsDir], {
+		encoding: "utf8",
+		env: ENV,
+	});
+}
+
+test("summarize --compare reports acceptance first, retains pass/fail/timeout/blocked cells, and limits efficiency to accepted outcomes", () => {
+	const resultsDir = scratchDir("compare-acceptance");
+	writeCompareCell(resultsDir, "baseline", "task-pass", compareCell({ state: "baseline", task: "task-pass", wallMs: 1000, freshTokens: 60, cachedTokens: 20, outputTokens: 20, cost: 0.01, workers: 0, tools: 2, humanInterventions: 0, rework: 0 }));
+	writeCompareCell(resultsDir, "changed", "task-pass", compareCell({ state: "changed", task: "task-pass", wallMs: 2000, freshTokens: 80, cachedTokens: 30, outputTokens: 25, cost: 0.02, workers: 2, tools: 5, humanInterventions: 1, rework: 1 }));
+	for (const [task, extra] of [
+		["task-fail", { passed: false }],
+		["task-timeout", { timedOut: true, passed: false }],
+		["task-blocked", { blocked: true, passed: false }],
+	]) {
+		writeCompareCell(resultsDir, "baseline", task, compareCell({ state: "baseline", task, ...extra }));
+		writeCompareCell(resultsDir, "changed", task, compareCell({ state: "changed", task, ...extra }));
+	}
+
+	const res = compareCli(resultsDir);
+	assert.equal(res.status, 0, res.stderr || res.stdout);
+	const report = JSON.parse(readFileSync(path.join(resultsDir, "compare-baseline-vs-changed.json"), "utf8"));
+	assert.equal(report.zeroRegressionGate, true);
+	assert.equal(report.summary.totalCells, 4);
+	assert.equal(report.summary.matchedCells, 4);
+	assert.equal(report.acceptance.baseline.acceptedCells, 1);
+	assert.equal(report.acceptance.baseline.totalCells, 4);
+	assert.equal(report.acceptance.baseline.passRate, 0.25);
+	assert.equal(report.acceptance.changed.acceptedCells, 1);
+	assert.equal(report.acceptance.changed.totalCells, 4);
+	assert.equal(report.efficiency.scope, "accepted cells only");
+	assert.equal(report.efficiency.matchedAcceptedCells, 1);
+	assert.equal(report.efficiency.excludedNotAcceptedCells, 3);
+	assert.equal(report.efficiency.baseline.metrics.wallS.median, 1);
+	assert.equal(report.efficiency.baseline.metrics.wallS.p95, 1);
+	assert.equal(report.efficiency.changed.metrics.wallS.median, 2);
+	assert.equal(report.efficiency.matchedAcceptedDeltas.wallS.median, 1);
+	assert.equal(report.efficiency.baseline.metrics.freshTokens.median, 60);
+	assert.equal(report.efficiency.baseline.metrics.cachedTokens.median, 20);
+	assert.equal(report.efficiency.baseline.metrics.outputTokens.median, 20);
+	assert.equal(report.efficiency.baseline.metrics.cost.median, 0.01);
+	assert.equal(report.efficiency.baseline.metrics.workerLaunches.median, 0);
+	assert.equal(report.efficiency.baseline.metrics.toolCalls.median, 2);
+	assert.equal(report.efficiency.baseline.metrics.humanInterventions.median, 0);
+	assert.equal(report.efficiency.baseline.metrics.rework.median, 0);
+
+	const byTask = new Map(report.cells.map((row) => [row.task, row]));
+	assert.equal(byTask.get("task-pass").efficiencyComparable, true);
+	assert.equal(byTask.get("task-pass").delta.wallS, 1);
+	assert.equal(byTask.get("task-pass").delta.freshTokens, 20);
+	assert.equal(byTask.get("task-pass").delta.cachedTokens, 10);
+	assert.equal(byTask.get("task-pass").delta.outputTokens, 5);
+	assert.equal(byTask.get("task-pass").delta.workerLaunches, 2);
+	assert.equal(byTask.get("task-fail").acceptance.changedStatus, "failed");
+	assert.equal(byTask.get("task-timeout").acceptance.changedStatus, "timeout");
+	assert.equal(byTask.get("task-blocked").acceptance.changedStatus, "blocked");
+	for (const task of ["task-fail", "task-timeout", "task-blocked"]) {
+		assert.equal(byTask.get(task).efficiencyComparable, false);
+		assert.equal(byTask.get(task).delta, null);
+		assert.ok(byTask.get(task).baseline.hostLoad);
+	}
+	assert.ok(byTask.get("task-pass").baseline.freshTokens === 60);
+	assert.ok(res.stdout.indexOf("## Acceptance") < res.stdout.indexOf("## Efficiency"));
+	assert.match(res.stdout, /Acceptance pass rate/);
+	assert.match(res.stdout, /task-blocked/);
+	assert.match(res.stdout, /task-timeout/);
+	const md = readFileSync(path.join(resultsDir, "compare-baseline-vs-changed.md"), "utf8");
+	assert.ok(md.indexOf("## Acceptance") < md.indexOf("## Efficiency"));
+});
+
+test("summarize --compare fails on missing cells, regressions, and paired-protocol mismatches while retaining every cell", () => {
+	const resultsDir = scratchDir("compare-failures");
+	writeCompareCell(resultsDir, "baseline", "task-ok", compareCell({ state: "baseline", task: "task-ok" }));
+	writeCompareCell(resultsDir, "changed", "task-ok", compareCell({ state: "changed", task: "task-ok" }));
+
+	writeCompareCell(resultsDir, "baseline", "task-missing", compareCell({ state: "baseline", task: "task-missing" }));
+	writeCompareCell(resultsDir, "baseline", "task-missing-failed", compareCell({ state: "baseline", task: "task-missing-failed", passed: false }));
+	writeCompareCell(resultsDir, "changed", "task-extra", compareCell({ state: "changed", task: "task-extra" }));
+
+	writeCompareCell(resultsDir, "baseline", "task-regression", compareCell({ state: "baseline", task: "task-regression", passed: true }));
+	writeCompareCell(resultsDir, "changed", "task-regression", compareCell({ state: "changed", task: "task-regression", passed: false }));
+
+	const mismatchBaseline = compareCell({ state: "baseline", task: "task-mismatch" });
+	const mismatchChanged = compareCell({
+		state: "changed",
+		task: "task-mismatch",
+		host: null,
+		protocolOverrides: {
+			arm: "vanilla",
+			runner: "claude",
+			snapshot: { treeHash: "d".repeat(40), clean: true },
+			promptSha256: "e".repeat(64),
+			checkSha256: "f".repeat(64),
+			permissions: { runner: "claude", arm: "vanilla", isolatedWorktree: false },
+			hostLoad: null,
+		},
+	});
+	writeCompareCell(resultsDir, "baseline", "task-mismatch", mismatchBaseline);
+	writeCompareCell(resultsDir, "changed", "task-mismatch", mismatchChanged);
+
+	const res = compareCli(resultsDir);
+	assert.equal(res.status, 1, "missing cells, regressions, or protocol mismatches must fail the comparison");
+	const report = JSON.parse(readFileSync(path.join(resultsDir, "compare-baseline-vs-changed.json"), "utf8"));
+	assert.equal(report.zeroRegressionGate, false);
+	assert.equal(report.summary.baselineOnlyCells, 2);
+	assert.equal(report.summary.changedOnlyCells, 1);
+	assert.equal(report.summary.regressions, 1);
+	assert.ok(report.regressions.some((entry) => entry.task === "task-regression"));
+	assert.ok(report.missingChanged.some((entry) => entry.task === "task-missing"));
+	assert.ok(report.missingBaseline.some((entry) => entry.task === "task-extra"));
+	assert.ok(report.missingCells.some((entry) => entry.task === "task-missing-failed" && entry.direction === "changed"));
+	const mismatch = report.protocolMismatches.find((entry) => entry.task === "task-mismatch");
+	assert.ok(mismatch, "protocol mismatch entry missing");
+	const fields = new Set(mismatch.fields.map((field) => `${field.field}:${field.kind}`));
+	for (const expected of ["arm:mismatch", "runner:mismatch", "snapshot.treeHash:mismatch", "promptSha256:mismatch", "checkSha256:mismatch", "permissions:mismatch", "hostLoad:missing"]) {
+		assert.ok(fields.has(expected), `expected protocol mismatch ${expected}, got ${[...fields].join(", ")}`);
+	}
+	assert.equal(report.cells.length, 6);
+	assert.ok(report.cells.some((row) => row.task === "task-missing-failed" && row.presence === "baseline-only"));
+	const md = readFileSync(path.join(resultsDir, "compare-baseline-vs-changed.md"), "utf8");
+	assert.match(md, /Protocol mismatches/);
+	assert.match(md, /Missing cells \(all directions\)/);
 });

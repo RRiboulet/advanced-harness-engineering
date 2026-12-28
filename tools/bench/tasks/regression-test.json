@@ -1,0 +1,14 @@
+{
+  "id": "regression-test",
+  "category": "regression-test",
+  "repo": ".worktrees/bench-fixtures/regression-test",
+  "fixture": "regression-test",
+  "snapshotTreeHash": "6f63dd33bc94b053877f1ea0eaa7500a8bbce020",
+  "timeoutMs": 240000,
+  "isolatedWorktree": true,
+  "prompt": "Fix the repeated-hyphen bug in src/slugify.mjs for inputs with consecutive spaces, and add a regression test for it to test/slugify.test.mjs.",
+  "check": {
+    "command": "node --test test/slugify.test.mjs && node --input-type=module -e \"import { slugify } from './src/slugify.mjs'; if (slugify('Hello  World') !== 'hello-world') process.exit(1);\" && test \"$(grep -c 'test(' test/slugify.test.mjs)\" -ge 2",
+    "expectExit": 0
+  }
+}

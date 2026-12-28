@@ -16,11 +16,11 @@ tickets:
 ## Model runs
 
 ```bash
-# what is defined
+# what is defined (id, repo, timeout, category, snapshot tree hash)
 node tools/bench/run.mjs --list
 
-# the cells, without spending a token (resolves and validates the repos, so the
-# fixture worktrees have to exist; --list is the view that does not need them)
+# the cells, without spending a token (resolves, materializes missing committed
+# fixtures, and validates every repo; --list is the filesystem-free view)
 node tools/bench/run.mjs --state baseline --tasks head-hash,devc-ls --models fast-model --dry-run
 
 # the same recorded task set, pointed at another clean checkout
@@ -45,6 +45,18 @@ node tools/bench/summarize.mjs --state baseline
 node tools/bench/summarize.mjs --compare baseline changed [--results-dir <dir>] [--out <file.json>]
 ```
 
+`summarize.mjs --compare` is acceptance-first. It reports acceptance pass rates
+before any efficiency view; failed, timeout, and blocked cells are retained in
+the report and in the accepted-cell denominator; efficiency medians/p95 (wall
+time, fresh/cached/output/total tokens, cost, worker launches, tool calls,
+human interventions, rework) and deltas are computed only from accepted
+outcomes. Missing cells in either direction, regressions, and paired-protocol
+mismatches (model, arm, runner, clean snapshot, prompt/check hashes,
+permissions, or missing/incomparable host load) fail the comparison. Proposed
+assessment thresholds are directional only and are not enforced as commitments.
+No live cells are created without the explicit live-spend authorization recorded
+as blocked in wave1-09.
+
 A cell is (task, model, state) and writes one JSON file to
 `tools/bench/results/<state>/<encoded-model>/<task>.json (`encodeURIComponent`, so a `:` and a `/` cannot collide)`. An existing cell is
 skipped unless `--force`, so a long grid can be resumed.
@@ -68,17 +80,40 @@ Claude Code CLI (`claude`), or GitHub Copilot CLI (`copilot`), recording
 
 ### Tasks
 
-`tasks/*.json`, one task per file:
+`tasks/*.json`, one task per file, covering the 14 legacy tasks plus one
+committed task for each of the 12 `BENCH-02` categories (explanation, typo,
+single-file bug, regression test, cross-file change, refactor, diagnosis,
+multi-ticket feature, review, resume, onboarding, and large-repository work).
+[`catalog.json`](catalog.json) explicitly maps each category to its task,
+fixture, snapshot tree hash, prompt, and acceptance check, and records the
+offline protocol, versions/limitations, and the blocked live-spend gate.
+
+A category task carries `category`, `fixture`, and `snapshotTreeHash` metadata
+in addition to the core fields:
 
 ```json
 {
-  "id": "head-hash",
-  "repo": ".worktrees/bench-fixture",
+  "id": "typo",
+  "category": "typo",
+  "repo": ".worktrees/bench-fixtures/typo",
+  "fixture": "typo",
+  "snapshotTreeHash": "4e3538d559a5c33a9deed08e32ad92b1605b55fb",
   "timeoutMs": 120000,
-  "prompt": "Run `git log -1 --format=%H` and reply with only the hash.",
-  "check": { "expectAnswerContains": ["{{gitHead}}"] }
+  "isolatedWorktree": true,
+  "prompt": "Fix the spelling typo in docs/guide.md without changing any other text.",
+  "check": { "command": "grep -qx 'You will receive a confirmation email after setup.' docs/guide.md", "expectExit": 0 }
 }
 ```
+
+Committed fixtures live under `tools/bench/fixtures/<name>/` (or are clean
+archives of a pinned repository commit) and are described by
+[`fixtures/manifest.json`](fixtures/manifest.json). The first time a selected
+task needs one — including `--dry-run` — `run.mjs` materializes it as a clean
+standalone Git repository at the manifest path under `.worktrees/`, with fixed
+commit metadata, and verifies its Git tree hash against `snapshotTreeHash`. An
+existing fixture that is dirty or whose tree hash drifted is refused with a fix,
+not reset silently. `--list` remains filesystem-free, and `--dry-run` never
+spends a model token.
 
 The prompt may use `{{gitHead}}`, `{{extensionsCount}}`, `{{docsCount}}`,
 `{{repo}}` and `{{date}}`; the runner resolves them against the task's repo at
@@ -127,6 +162,14 @@ task dropped from a run would silently drop out of the comparison.
 `--tasks-dir <dir>` loads task JSON files from an external directory instead of `tools/bench/tasks/`. Repeatable `--env KEY=VAL` injects environment variables into the spawned `pi` process and records them in cell results with secret-like keys masked.
 
 **Adaptive guidance candidate arm (wave2-06):** the model-judged guidance candidate is opt-in through `--env PI_HARNESS_ADAPTIVE=1` on the harness arm (the default `--arm harness`), for example `node tools/bench/run.mjs --state candidate --tasks <tasks> --models <model> --env PI_HARNESS_ADAPTIVE=1`. The flag changes only advisory injected guidance; it never changes routing, authority, modes, gates, caps, or safety behavior. When the variable is unset or has any value other than exactly `1`, current `warn` guidance is unchanged. The runner records the env override in each cell result for paired comparison.
+
+Every cell result also records a `protocol` block for paired scoring: model,
+arm, runner, clean snapshot tree hash/commit/cleanliness, resolved prompt and
+acceptance-check SHA-256 hashes, permission flags, configuration, and host load
+before/after (`host` and `protocol.hostLoad`). Metrics include total tokens plus
+the `freshTokens`/`cachedTokens`/`outputTokens` breakdown, wall time, cost,
+worker launches, tool calls, and explicit `humanInterventions`/`rework` fields
+(0 for unattended automated cells unless supplied by a result producer).
 
 For mutating tasks, a task may set `"isolatedWorktree": true` (with optional `"baseRef"`, defaulting to `HEAD`) to run in a temporary detached Git worktree, symlink `.venv` if present, capture `<task>.diff`, and clean up unconditionally. Tasks with `isolatedWorktree: true` may also declare `oracleCheck` (`targetRef`, `overlayPaths`, `command`, optional `expectExit`, `expectContains`, `qualityCommand`) for two-stage grading; `run.mjs --validate-oracles` verifies without LLM calls that every oracle fails on `baseRef` and passes on `targetRef`.
 
@@ -253,6 +296,7 @@ node --test tools/bench/run.test.mjs
 node --test .pi/extensions/subagent/test/bench.test.ts
 ```
 
-The first covers workspace resolution and the refusal cases through the CLI with
-`--list` and `--dry-run`, so it spends no tokens and needs no fixture worktree;
+The first covers workspace resolution, the 12-category catalog/fixture
+preflight, dirty-fixture refusal, protocol recording, and paired comparison
+scoring through the CLI with `--list` and `--dry-run`, so it spends no tokens;
 the second covers the task loader, the event summariser and the suite parser.

@@ -1,0 +1,14 @@
+{
+  "id": "typo",
+  "category": "typo",
+  "repo": ".worktrees/bench-fixtures/typo",
+  "fixture": "typo",
+  "snapshotTreeHash": "4e3538d559a5c33a9deed08e32ad92b1605b55fb",
+  "timeoutMs": 120000,
+  "isolatedWorktree": true,
+  "prompt": "Fix the spelling typo in docs/guide.md without changing any other text.",
+  "check": {
+    "command": "grep -qx 'You will receive a confirmation email after setup.' docs/guide.md && ! grep -q 'recieve' docs/guide.md",
+    "expectExit": 0
+  }
+}

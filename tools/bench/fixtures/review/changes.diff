@@ -1,0 +1,11 @@
+diff --git a/src/export.mjs b/src/export.mjs
+new file mode 100644
+--- /dev/null
++++ b/src/export.mjs
+@@ -0,0 +1,6 @@
++import { execSync } from "node:child_process";
++
++export function exportReport(name) {
++  const out = execSync(`tar -czf /tmp/${name}.tgz reports`).toString();
++  return out;
++}

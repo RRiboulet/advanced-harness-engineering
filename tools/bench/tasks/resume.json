@@ -1,0 +1,14 @@
+{
+  "id": "resume",
+  "category": "resume",
+  "repo": ".worktrees/bench-fixtures/resume",
+  "fixture": "resume",
+  "snapshotTreeHash": "b69a63eaa77d85c37b7b73797b72ede81df9474a",
+  "timeoutMs": 240000,
+  "isolatedWorktree": true,
+  "prompt": "Resume the work described in WORKLOG.md: implement the remaining checklist items in src/todo.mjs and make `node --test test/todo.test.mjs` pass.",
+  "check": {
+    "command": "node --test test/todo.test.mjs && node --input-type=module -e \"import { TodoStore } from './src/todo.mjs'; const s=new TodoStore(); s.add('a'); if(s.toggle(1)!==true||s.items[0].done!==true||s.toggle(99)!==null)process.exit(1); if(s.remove(1)!==true||s.remove(1)!==false)process.exit(1);\"",
+    "expectExit": 0
+  }
+}

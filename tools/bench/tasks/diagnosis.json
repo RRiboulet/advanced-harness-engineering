@@ -1,0 +1,16 @@
+{
+  "id": "diagnosis",
+  "category": "diagnosis",
+  "repo": ".worktrees/bench-fixtures/diagnosis",
+  "fixture": "diagnosis",
+  "snapshotTreeHash": "60b7e6715b52260dca14246dee900aa7ca124c53",
+  "timeoutMs": 120000,
+  "prompt": "Diagnose why `node --test test/worker.test.mjs` fails. Without changing any files, reply with the root-cause file and field (for example config.json and timeoutMs) and the value that field should have.",
+  "check": {
+    "expectAnswerContains": [
+      "config.json",
+      "timeoutms",
+      "50"
+    ]
+  }
+}

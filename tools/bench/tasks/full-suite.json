@@ -9,5 +9,7 @@
     ]
   },
   "allowDirty": true,
-  "parseSuite": true
+  "parseSuite": true,
+  "fixture": "bench-fixture",
+  "snapshotTreeHash": "bd3d066832551293b7de7650367e6c7015bcdbaa"
 }

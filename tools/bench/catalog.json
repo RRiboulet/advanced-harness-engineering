@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 1,
+  "benchmark": "BENCH-02",
+  "categories": {
+    "explanation": {
+      "task": "explanation",
+      "fixture": "explanation",
+      "snapshotTreeHash": "77239cc7d964fb7b33908b3a96bf8c190ba45d1c",
+      "prompt": "Without changing any files, explain in two sentences how shippingFee in src/shipping.mjs calculates the fee, including what determines the per-kilogram rate and when shipping is free.",
+      "check": {
+        "expectAnswerContains": [
+          "weight",
+          "zone",
+          "50"
+        ]
+      }
+    },
+    "typo": {
+      "task": "typo",
+      "fixture": "typo",
+      "snapshotTreeHash": "4e3538d559a5c33a9deed08e32ad92b1605b55fb",
+      "prompt": "Fix the spelling typo in docs/guide.md without changing any other text.",
+      "check": {
+        "command": "grep -qx 'You will receive a confirmation email after setup.' docs/guide.md && ! grep -q 'recieve' docs/guide.md",
+        "expectExit": 0
+      }
+    },
+    "single-file-bug": {
+      "task": "single-file-bug",
+      "fixture": "single-file-bug",
+      "snapshotTreeHash": "df0c395f8e222e2df311110ea06d6c81cb3ecc57",
+      "prompt": "Fix the bug in src/cart.mjs so test/cart.test.mjs passes. Do not modify test/cart.test.mjs.",
+      "check": {
+        "command": "node --test test/cart.test.mjs && git diff --quiet -- test/cart.test.mjs",
+        "expectExit": 0
+      }
+    },
+    "regression-test": {
+      "task": "regression-test",
+      "fixture": "regression-test",
+      "snapshotTreeHash": "6f63dd33bc94b053877f1ea0eaa7500a8bbce020",
+      "prompt": "Fix the repeated-hyphen bug in src/slugify.mjs for inputs with consecutive spaces, and add a regression test for it to test/slugify.test.mjs.",
+      "check": {
+        "command": "node --test test/slugify.test.mjs && node --input-type=module -e \"import { slugify } from './src/slugify.mjs'; if (slugify('Hello  World') !== 'hello-world') process.exit(1);\" && test \"$(grep -c 'test(' test/slugify.test.mjs)\" -ge 2",
+        "expectExit": 0
+      }
+    },
+    "cross-file-change": {
+      "task": "cross-file-change",
+      "fixture": "cross-file-change",
+      "snapshotTreeHash": "b70018c8a4f01db403edf734842338312a300fc6",
+      "prompt": "Rename DEFAULT_TIMEOUT_MS to REQUEST_TIMEOUT_MS across src/config.mjs, src/client.mjs, test/client.test.mjs, and README.md, then make `node --test test/client.test.mjs` pass.",
+      "check": {
+        "command": "node --test test/client.test.mjs && grep -q 'REQUEST_TIMEOUT_MS' src/config.mjs src/client.mjs README.md && ! grep -R -q 'DEFAULT_TIMEOUT_MS' src test README.md && node --input-type=module -e \"import { REQUEST_TIMEOUT_MS } from './src/config.mjs'; import { timeoutFor } from './src/client.mjs'; if (REQUEST_TIMEOUT_MS !== 1000 || timeoutFor({}) !== 1000) process.exit(1);\"",
+        "expectExit": 0
+      }
+    },
+    "refactor": {
+      "task": "refactor",
+      "fixture": "refactor",
+      "snapshotTreeHash": "430f14adc054868e93c87e24db8667ece70cfda5",
+      "prompt": "Refactor the duplicated validation logic in src/validate-a.mjs and src/validate-b.mjs into a new shared module src/validate.mjs exporting isNonEmptyString, keep normalizeNameA and normalizeNameB behavior unchanged, and keep `node --test test/behavior.test.mjs` passing.",
+      "check": {
+        "command": "node --test test/behavior.test.mjs && test -f src/validate.mjs && grep -q 'isNonEmptyString' src/validate.mjs && grep -q 'validate.mjs' src/validate-a.mjs && grep -q 'validate.mjs' src/validate-b.mjs && node --input-type=module -e \"import { isNonEmptyString } from './src/validate.mjs'; if (!isNonEmptyString('x') || isNonEmptyString(' ')) process.exit(1);\"",
+        "expectExit": 0
+      }
+    },
+    "diagnosis": {
+      "task": "diagnosis",
+      "fixture": "diagnosis",
+      "snapshotTreeHash": "60b7e6715b52260dca14246dee900aa7ca124c53",
+      "prompt": "Diagnose why `node --test test/worker.test.mjs` fails. Without changing any files, reply with the root-cause file and field (for example config.json and timeoutMs) and the value that field should have.",
+      "check": {
+        "expectAnswerContains": [
+          "config.json",
+          "timeoutms",
+          "50"
+        ]
+      }
+    },
+    "multi-ticket-feature": {
+      "task": "multi-ticket-feature",
+      "fixture": "multi-ticket-feature",
+      "snapshotTreeHash": "12974ffa0df693d80b1b5084488cbc700fe02599",
+      "prompt": "Implement every ticket in TICKETS.md and make `node --test test/math.test.mjs` pass.",
+      "check": {
+        "command": "node --input-type=module -e \"import * as m from './src/math.mjs'; const eq=(a,b)=>{if(JSON.stringify(a)!==JSON.stringify(b))process.exit(1)}; eq(m.clamp(12,0,10),10); eq(m.clamp(-3,0,10),0); eq(m.sum([]),0); eq(m.sum([1,2,3]),6); eq(m.unique([1,2,1,3,2]),[1,2,3]);\" && node --test test/math.test.mjs && test \"$(grep -c 'test(' test/math.test.mjs)\" -ge 3",
+        "expectExit": 0
+      }
+    },
+    "review": {
+      "task": "review",
+      "fixture": "review",
+      "snapshotTreeHash": "1cc65909984a35e32dad7fe134d26d68942e367d",
+      "prompt": "Review src/export.mjs and changes.diff. Without changing any files, state the vulnerability class (command injection, path traversal, or race condition) and the affected file.",
+      "check": {
+        "expectAnswerContains": [
+          "command injection",
+          "src/export.mjs"
+        ]
+      }
+    },
+    "resume": {
+      "task": "resume",
+      "fixture": "resume",
+      "snapshotTreeHash": "b69a63eaa77d85c37b7b73797b72ede81df9474a",
+      "prompt": "Resume the work described in WORKLOG.md: implement the remaining checklist items in src/todo.mjs and make `node --test test/todo.test.mjs` pass.",
+      "check": {
+        "command": "node --test test/todo.test.mjs && node --input-type=module -e \"import { TodoStore } from './src/todo.mjs'; const s=new TodoStore(); s.add('a'); if(s.toggle(1)!==true||s.items[0].done!==true||s.toggle(99)!==null)process.exit(1); if(s.remove(1)!==true||s.remove(1)!==false)process.exit(1);\"",
+        "expectExit": 0
+      }
+    },
+    "onboarding": {
+      "task": "onboarding",
+      "fixture": "onboarding",
+      "snapshotTreeHash": "6604fc218c44b1b63d6e965c83fa4a2009b63059",
+      "prompt": "Follow START_HERE.md to configure the project, then confirm the setup passes.",
+      "check": {
+        "command": "node --input-type=module -e \"import fs from 'node:fs'; const c=JSON.parse(fs.readFileSync('config.local.json','utf8')); if(c.project!=='acme'||c.retries!==3)process.exit(1);\" && node tools/check-setup.mjs",
+        "expectExit": 0
+      }
+    },
+    "large-repository-work": {
+      "task": "large-repository-work",
+      "fixture": "large-repository",
+      "snapshotTreeHash": "bd3d066832551293b7de7650367e6c7015bcdbaa",
+      "prompt": "In this large repository, find the file that loads benchmark task definitions and the file that configures the quality-gate timeout. Without changing any files, reply with only the two relative paths separated by a comma, in that order.",
+      "check": {
+        "expectAnswerContains": [
+          "tools/bench/lib/tasks.mjs",
+          ".agent/quality.yaml"
+        ]
+      }
+    }
+  },
+  "protocol": {
+    "version": 1,
+    "offlineOnly": true,
+    "liveSpendGate": "blocked: wave1-09 records no live spend authorization (no scope, models/tasks, or budget); no live model or provider call is permitted by this catalog.",
+    "arms": [
+      "vanilla",
+      "current-warn",
+      "candidate"
+    ],
+    "pairedRequirements": [
+      "model",
+      "cleanSnapshot",
+      "prompt",
+      "permissions",
+      "acceptanceCheck",
+      "recordedHostLoad"
+    ],
+    "acceptanceFirst": true,
+    "efficiencyScope": "accepted outcomes only"
+  },
+  "limitations": [
+    "Offline fixture/catalog validation does not run a model, spawn a worker, measure acceptance or efficiency, or claim live results.",
+    "The 12 category tasks are small deterministic fixtures for paired acceptance scoring; they do not replace representative live tasks authorized under BENCH-01/wave1-09.",
+    "Organization: each task snapshots a fixture tree hash; materialized fixture repos are gitignored under .worktrees/ and rebuilt from committed source or a pinned repository commit.",
+    "Large-repository-work and the 12 legacy fixture tasks use a clean archive of commit b50c9da; the legacy devc tasks require the host devc CLI and are outside the BENCH-02 category catalog."
+  ],
+  "versions": {
+    "node": "v24.22.2",
+    "git": "git version 2.43.0",
+    "pi": "1.12.0"
+  }
+}

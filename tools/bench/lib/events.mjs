@@ -190,6 +190,10 @@ export function summarizeEvents(records) {
   const toolResults = [];
   const toolDurations = Object.create(null);
   let tokens = 0;
+  let freshTokens = 0;
+  let cachedTokens = 0;
+  let outputTokens = 0;
+  let cacheWriteTokens = 0;
   let cost = 0;
   let assistantMessages = 0;
   let turns = 0;
@@ -225,6 +229,14 @@ export function summarizeEvents(records) {
       const usage = message.usage ?? {};
       const total = Number(usage.totalTokens ?? 0);
       if (Number.isFinite(total)) tokens += total;
+      const fresh = Number(usage.input ?? 0);
+      if (Number.isFinite(fresh)) freshTokens += fresh;
+      const cached = Number(usage.cacheRead ?? 0);
+      if (Number.isFinite(cached)) cachedTokens += cached;
+      const output = Number(usage.output ?? 0);
+      if (Number.isFinite(output)) outputTokens += output;
+      const cacheWrite = Number(usage.cacheWrite ?? 0);
+      if (Number.isFinite(cacheWrite)) cacheWriteTokens += cacheWrite;
       const totalCost = Number(usage.cost?.total ?? 0);
       if (Number.isFinite(totalCost)) cost += totalCost;
 
@@ -313,6 +325,10 @@ export function summarizeEvents(records) {
     toolTimeMs: toolResults.reduce((sum, result) => sum + result.durationMs, 0),
     longestToolMs: toolResults.reduce((max, result) => Math.max(max, result.durationMs), 0),
     tokens,
+    freshTokens,
+    cachedTokens,
+    outputTokens,
+    cacheWriteTokens,
     cost,
     assistantMessages,
     turns,

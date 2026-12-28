@@ -14,20 +14,40 @@
 //
 // `repo` is recorded either relative to the repository root or as an absolute
 // path, and `--repo` overrides both for one invocation. Relative is the form the
-// 14 task files use, and that is a deliberate choice rather than a convenience:
+// recorded tasks use, and that is a deliberate choice rather than a convenience:
 // a flag alone would leave the recorded set unrunnable by default, because an
 // absolute path under one machine's agent directory names a checkout that exists
 // nowhere else — not in another clone, not in this repository's own container.
-// `.worktrees/bench-fixture` resolves to the same place on any checkout, and
-// `--repo <path>` still wins over it, so the same recorded set can be pointed at
-// any clean checkout without editing 14 files. Absolute paths are still accepted
-// for a workspace genuinely outside this repository, and `.` means the
-// repository root.
+// Fixture-backed paths under `.worktrees/` are materialized from the committed
+// fixture manifest, and `--repo <path>` still wins over them, so the same
+// recorded set can be pointed at any clean checkout without editing every task.
+// Absolute paths are still accepted for a workspace genuinely outside this
+// repository, and `.` means the repository root.
+//
+// Optional metadata: `category` (one of the 12 BENCH-02 categories), `fixture`
+// (a manifest fixture name), and `snapshotTreeHash` (the expected clean Git tree
+// hash for that fixture).
 
 import fs from "node:fs";
 import path from "node:path";
 
 const REQUIRED = ["id", "repo", "prompt", "timeoutMs"];
+
+/** The 12 BENCH-02 coverage categories, one or more committed tasks each. */
+export const REQUIRED_CATEGORIES = [
+  "explanation",
+  "typo",
+  "single-file-bug",
+  "regression-test",
+  "cross-file-change",
+  "refactor",
+  "diagnosis",
+  "multi-ticket-feature",
+  "review",
+  "resume",
+  "onboarding",
+  "large-repository-work",
+];
 
 /** The directory holding `tools/` — what a relative `repo` resolves against. */
 export const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
@@ -100,6 +120,17 @@ export function loadTasks(dir) {
     }
     if (task.isolatedWorktree !== undefined && typeof task.isolatedWorktree !== "boolean") {
       throw new Error(`${full}: isolatedWorktree must be a boolean`);
+    }
+    if (task.category !== undefined) {
+      if (typeof task.category !== "string" || !REQUIRED_CATEGORIES.includes(task.category)) {
+        throw new Error(`${full}: category must be one of ${REQUIRED_CATEGORIES.join(", ")}`);
+      }
+    }
+    if (task.fixture !== undefined && (typeof task.fixture !== "string" || !task.fixture.trim())) {
+      throw new Error(`${full}: fixture must be a non-empty string`);
+    }
+    if (task.snapshotTreeHash !== undefined && !/^[0-9a-f]{40}$/.test(String(task.snapshotTreeHash))) {
+      throw new Error(`${full}: snapshotTreeHash must be a 40-character lowercase hex Git tree hash`);
     }
     if (task.baseRef !== undefined) {
       if (typeof task.baseRef !== "string" || task.baseRef.trim().length === 0) {

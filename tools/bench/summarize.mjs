@@ -8,6 +8,7 @@
 //
 // The per-cell files stay authoritative; this is the view a human reads.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -155,31 +156,258 @@ function effectivePassed(cell) {
   return null;
 }
 
-function extractCellMetrics(cell) {
-  const orch = cell.metrics?.orchestration;
+function sha256(value) {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+function finiteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function firstNumber(...values) {
+  for (const value of values) {
+    const num = finiteNumber(value);
+    if (num !== null) return num;
+  }
+  return null;
+}
+
+function stableStringify(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(",")}}`;
+}
+
+function cellStatus(cell) {
+  const explicit = cell?.status ?? cell?.outcome ?? cell?.check?.status;
+  if (cell?.blocked === true || cell?.check?.blocked === true || explicit === "blocked") return "blocked";
+  if (cell?.timedOut === true || explicit === "timeout" || explicit === "timed-out") return "timeout";
+  const passed = effectivePassed(cell);
+  if (passed === true) return "accepted";
+  if (passed === false) return explicit === "failed" || explicit === "fail" ? "failed" : "failed";
+  return "unknown";
+}
+
+function extractHostLoad(cell) {
+  const host = cell?.protocol?.hostLoad ?? cell?.hostLoad ?? cell?.host ?? null;
+  if (!host || typeof host !== "object") return null;
+  return host;
+}
+
+function extractProtocol(cell) {
+  const protocol = cell?.protocol && typeof cell.protocol === "object" ? cell.protocol : {};
+  const snapshot = protocol.snapshot && typeof protocol.snapshot === "object" ? protocol.snapshot : {};
+  const snapshotTreeHash =
+    snapshot.treeHash ??
+    protocol.snapshotTreeHash ??
+    cell?.snapshotTreeHash ??
+    cell?.worktreeHead ??
+    cell?.repoState?.head ??
+    null;
+  let snapshotClean = null;
+  if (typeof snapshot.clean === "boolean") snapshotClean = snapshot.clean;
+  else if (typeof protocol.snapshotClean === "boolean") snapshotClean = protocol.snapshotClean;
+  else if (cell?.repoState && typeof cell.repoState.dirty === "boolean") snapshotClean = !cell.repoState.dirty;
+  const promptSha256 =
+    protocol.promptSha256 ??
+    cell?.promptSha256 ??
+    (typeof cell?.prompt === "string" ? sha256(cell.prompt) : null);
+  const checkSha256 =
+    protocol.checkSha256 ??
+    cell?.checkSha256 ??
+    (typeof cell?.check?.command === "string" ? sha256(cell.check.command) : null);
+  const permissions = protocol.permissions ?? cell?.permissions ?? null;
   return {
-    passed: effectivePassed(cell),
-    checkPassed: typeof cell.check?.passed === "boolean" ? cell.check.passed : null,
-    oraclePassed: cell.oracleCheck ? (typeof cell.oracleCheck.passed === "boolean" ? cell.oracleCheck.passed : null) : null,
-    wallS: typeof cell.wallMs === "number" ? Number((cell.wallMs / 1000).toFixed(1)) : null,
-    tokens: typeof cell.metrics?.tokens === "number" ? cell.metrics.tokens : null,
-    cost: typeof cell.metrics?.cost === "number" ? cell.metrics.cost : null,
+    model: cell?.cell?.model ?? null,
+    category: protocol.category ?? cell?.category ?? null,
+    arm: protocol.arm ?? cell?.arm ?? null,
+    runner: protocol.runner ?? cell?.runner ?? null,
+    snapshotTreeHash,
+    snapshotClean,
+    promptSha256,
+    checkSha256,
+    permissions,
+    hostLoad: extractHostLoad(cell),
+  };
+}
+
+function hostLoadCpuCount(hostLoad) {
+  if (!hostLoad || typeof hostLoad !== "object") return null;
+  return (
+    finiteNumber(hostLoad.cpuCount) ??
+    finiteNumber(hostLoad.before?.cpuCount) ??
+    finiteNumber(hostLoad.after?.cpuCount) ??
+    null
+  );
+}
+
+function protocolFieldMismatches(baseCell, chgCell) {
+  const base = extractProtocol(baseCell);
+  const chg = extractProtocol(chgCell);
+  const fields = [];
+  const compareRequired = (field, baseline, changed, normalize = (value) => value) => {
+    if (baseline === null || baseline === undefined || changed === null || changed === undefined) {
+      fields.push({ field, kind: "missing", baseline: baseline ?? null, changed: changed ?? null });
+      return;
+    }
+    if (normalize(baseline) !== normalize(changed)) {
+      fields.push({ field, kind: "mismatch", baseline, changed });
+    }
+  };
+  compareRequired("model", base.model, chg.model);
+  compareRequired("arm", base.arm, chg.arm);
+  compareRequired("runner", base.runner, chg.runner);
+  compareRequired("snapshot.treeHash", base.snapshotTreeHash, chg.snapshotTreeHash);
+  if (base.snapshotClean === false || chg.snapshotClean === false) {
+    fields.push({ field: "snapshot.clean", kind: "mismatch", baseline: base.snapshotClean, changed: chg.snapshotClean });
+  } else if (base.snapshotClean === null || chg.snapshotClean === null) {
+    fields.push({ field: "snapshot.clean", kind: "missing", baseline: base.snapshotClean, changed: chg.snapshotClean });
+  }
+  compareRequired("promptSha256", base.promptSha256, chg.promptSha256);
+  compareRequired("checkSha256", base.checkSha256, chg.checkSha256);
+  compareRequired("permissions", base.permissions, chg.permissions, stableStringify);
+  if (!base.hostLoad || !chg.hostLoad) {
+    fields.push({ field: "hostLoad", kind: "missing", baseline: base.hostLoad, changed: chg.hostLoad });
+  } else {
+    const baseCpu = hostLoadCpuCount(base.hostLoad);
+    const chgCpu = hostLoadCpuCount(chg.hostLoad);
+    if (baseCpu === null || chgCpu === null) {
+      fields.push({ field: "hostLoad.cpuCount", kind: "missing", baseline: baseCpu, changed: chgCpu });
+    } else if (baseCpu !== chgCpu) {
+      fields.push({ field: "hostLoad.cpuCount", kind: "mismatch", baseline: baseCpu, changed: chgCpu });
+    }
+  }
+  if (base.category !== null && chg.category !== null && base.category !== chg.category) {
+    fields.push({ field: "category", kind: "mismatch", baseline: base.category, changed: chg.category });
+  }
+  return { base, chg, fields };
+}
+
+function extractCellMetrics(cell) {
+  const orch = cell?.metrics?.orchestration;
+  const protocol = extractProtocol(cell);
+  const status = cellStatus(cell);
+  const passed = effectivePassed(cell);
+  return {
+    status,
+    accepted: passed === true,
+    passed,
+    checkPassed: typeof cell?.check?.passed === "boolean" ? cell.check.passed : null,
+    oraclePassed: cell?.oracleCheck ? (typeof cell.oracleCheck.passed === "boolean" ? cell.oracleCheck.passed : null) : null,
+    timedOut: cell?.timedOut === true,
+    blocked: status === "blocked",
+    wallS: finiteNumber(cell?.wallMs) !== null ? Number((cell.wallMs / 1000).toFixed(3)) : null,
+    tokens: finiteNumber(cell?.metrics?.tokens),
+    freshTokens: firstNumber(
+      cell?.metrics?.freshTokens,
+      cell?.metrics?.inputTokens,
+      cell?.freshTokens,
+      cell?.metrics?.parentFreshTokens,
+    ),
+    cachedTokens: firstNumber(
+      cell?.metrics?.cachedTokens,
+      cell?.metrics?.cacheReadTokens,
+      cell?.cachedTokens,
+      cell?.metrics?.parentCachedTokens,
+    ),
+    outputTokens: firstNumber(
+      cell?.metrics?.outputTokens,
+      cell?.outputTokens,
+      cell?.metrics?.parentOutputTokens,
+    ),
+    cost: finiteNumber(cell?.metrics?.cost),
+    workerLaunches: firstNumber(
+      orch?.subagentSpawns,
+      cell?.metrics?.workerLaunches,
+      cell?.workerLaunches,
+      cell?.metrics?.subagentSpawns,
+    ),
+    toolCalls: firstNumber(cell?.metrics?.toolCallCount, cell?.toolCalls),
+    humanInterventions: firstNumber(cell?.metrics?.humanInterventions, cell?.humanInterventions, cell?.interventions),
+    rework: firstNumber(cell?.metrics?.rework, cell?.rework),
+    hostLoad: protocol.hostLoad,
+    category: protocol.category,
     orchestration: {
-      subagentSpawns: typeof orch?.subagentSpawns === "number" ? orch.subagentSpawns : 0,
-      subagentErrors: typeof orch?.subagentErrors === "number" ? orch.subagentErrors : 0,
-      delegationBlocks: typeof orch?.delegationBlocks === "number" ? orch.delegationBlocks : 0,
+      subagentSpawns: finiteNumber(orch?.subagentSpawns) ?? 0,
+      subagentErrors: finiteNumber(orch?.subagentErrors) ?? 0,
+      delegationBlocks: finiteNumber(orch?.delegationBlocks) ?? 0,
     },
   };
 }
 
+function deltaOrNull(base, chg) {
+  return base !== null && chg !== null ? Number((chg - base).toFixed(6)) : null;
+}
+
 function computeDelta(base, chg) {
   return {
-    wallS: base.wallS !== null && chg.wallS !== null ? Number((chg.wallS - base.wallS).toFixed(1)) : null,
-    tokens: base.tokens !== null && chg.tokens !== null ? chg.tokens - base.tokens : null,
-    cost: base.cost !== null && chg.cost !== null ? Number((chg.cost - base.cost).toFixed(6)) : null,
+    wallS: deltaOrNull(base.wallS, chg.wallS),
+    tokens: deltaOrNull(base.tokens, chg.tokens),
+    freshTokens: deltaOrNull(base.freshTokens, chg.freshTokens),
+    cachedTokens: deltaOrNull(base.cachedTokens, chg.cachedTokens),
+    outputTokens: deltaOrNull(base.outputTokens, chg.outputTokens),
+    cost: deltaOrNull(base.cost, chg.cost),
+    workerLaunches: deltaOrNull(base.workerLaunches, chg.workerLaunches),
+    toolCalls: deltaOrNull(base.toolCalls, chg.toolCalls),
+    humanInterventions: deltaOrNull(base.humanInterventions, chg.humanInterventions),
+    rework: deltaOrNull(base.rework, chg.rework),
     subagentSpawns: chg.orchestration.subagentSpawns - base.orchestration.subagentSpawns,
     subagentErrors: chg.orchestration.subagentErrors - base.orchestration.subagentErrors,
     delegationBlocks: chg.orchestration.delegationBlocks - base.orchestration.delegationBlocks,
+  };
+}
+
+function numericStats(values) {
+  const sorted = values.filter((value) => typeof value === "number" && Number.isFinite(value)).sort((a, b) => a - b);
+  if (sorted.length === 0) return { count: 0, median: null, p95: null };
+  const median =
+    sorted.length % 2 ? sorted[(sorted.length - 1) / 2] : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
+  const p95Index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(0.95 * sorted.length) - 1));
+  return { count: sorted.length, median, p95: sorted[p95Index] };
+}
+
+const EFFICIENCY_METRICS = [
+  "wallS",
+  "freshTokens",
+  "cachedTokens",
+  "outputTokens",
+  "tokens",
+  "cost",
+  "workerLaunches",
+  "toolCalls",
+  "humanInterventions",
+  "rework",
+];
+
+function summarizeAcceptedEfficiency(cells) {
+  const accepted = cells.filter((cell) => effectivePassed(cell) === true);
+  const metrics = accepted.map((cell) => extractCellMetrics(cell));
+  const summary = {};
+  for (const metric of EFFICIENCY_METRICS) {
+    summary[metric] = numericStats(metrics.map((entry) => entry[metric]));
+  }
+  return { acceptedCells: accepted.length, totalCells: cells.length, metrics: summary };
+}
+
+function acceptanceSummary(cells) {
+  const totalCells = cells.length;
+  const acceptedCells = cells.filter((cell) => effectivePassed(cell) === true).length;
+  const byCategory = {};
+  for (const cell of cells) {
+    const category = extractProtocol(cell).category ?? "uncategorized";
+    if (!byCategory[category]) byCategory[category] = { accepted: 0, total: 0 };
+    byCategory[category].total += 1;
+    if (effectivePassed(cell) === true) byCategory[category].accepted += 1;
+  }
+  for (const entry of Object.values(byCategory)) {
+    entry.passRate = entry.total > 0 ? entry.accepted / entry.total : null;
+  }
+  return {
+    totalCells,
+    acceptedCells,
+    passRate: totalCells > 0 ? acceptedCells / totalCells : null,
+    byCategory,
   };
 }
 
@@ -198,6 +426,7 @@ function fmtPair(b, c, d, digits) {
   if (b === null && c === null) return "-";
   if (b === null) return `- -> ${fmtNum(c, digits)}`;
   if (c === null) return `${fmtNum(b, digits)} -> -`;
+  if (d === null) return `${fmtNum(b, digits)} -> ${fmtNum(c, digits)}`;
   return `${fmtNum(b, digits)} -> ${fmtNum(c, digits)} (${fmtSigned(d, digits)})`;
 }
 
@@ -205,6 +434,20 @@ function fmtPass(passed) {
   if (passed === true) return "pass";
   if (passed === false) return "FAIL";
   return "?";
+}
+
+function fmtHostLoad(hostLoad) {
+  if (!hostLoad || typeof hostLoad !== "object") return "-";
+  const cpu = hostLoadCpuCount(hostLoad);
+  const before = hostLoad.before ?? hostLoad;
+  const after = hostLoad.after ?? null;
+  const load1 = before?.loadavg1 ?? before?.loadavg ?? null;
+  const afterLoad1 = after?.loadavg1 ?? null;
+  const proc = before?.procLoadavg ?? hostLoad.procLoadavg ?? null;
+  if (load1 !== null && afterLoad1 !== null) return `${cpu ?? "?"}cpu ${load1}->${afterLoad1}`;
+  if (load1 !== null) return `${cpu ?? "?"}cpu ${load1}`;
+  if (proc) return `${cpu ?? "?"}cpu ${proc}`;
+  return `${cpu ?? "?"}cpu`;
 }
 
 function compareStates({ baseline, changed }, resultsDir, outArg) {
@@ -223,6 +466,9 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
   const rows = [];
   const regressions = [];
   const missingChanged = [];
+  const missingBaseline = [];
+  const missingCells = [];
+  const protocolMismatches = [];
   let matchedCells = 0;
   let baselineOnlyCells = 0;
   let changedOnlyCells = 0;
@@ -240,43 +486,98 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
 
     const baseMetrics = baseRaw ? extractCellMetrics(baseRaw) : null;
     const chgMetrics = chgRaw ? extractCellMetrics(chgRaw) : null;
-    const delta = baseMetrics && chgMetrics ? computeDelta(baseMetrics, chgMetrics) : null;
-
+    const protocol = baseRaw && chgRaw ? protocolFieldMismatches(baseRaw, chgRaw) : { base: null, chg: null, fields: [] };
+    if (protocol.fields.length > 0) {
+      protocolMismatches.push({ task, model, fields: protocol.fields });
+    }
+    const category = baseMetrics?.category ?? chgMetrics?.category ?? "uncategorized";
     const regression = Boolean(baseMetrics?.passed === true && chgMetrics?.passed === false);
     const improvement = Boolean(baseMetrics?.passed === false && chgMetrics?.passed === true);
     if (improvement) improvements++;
-
     if (regression) {
       regressions.push({
         task,
         model,
         baselinePassed: baseMetrics.passed,
         changedPassed: chgMetrics.passed,
+        baselineStatus: baseMetrics.status,
+        changedStatus: chgMetrics.status,
+      });
+    }
+    if (presence === "baseline-only") {
+      if (baseMetrics?.passed === true) {
+        missingChanged.push({
+          task,
+          model,
+          baselinePassed: baseMetrics.passed,
+        });
+      }
+      missingCells.push({
+        task,
+        model,
+        direction: "changed",
+        baselinePassed: baseMetrics?.passed ?? null,
+        baselineStatus: baseMetrics?.status ?? "unknown",
+      });
+    }
+    if (presence === "changed-only") {
+      if (chgMetrics?.passed === true) {
+        missingBaseline.push({
+          task,
+          model,
+          changedPassed: chgMetrics.passed,
+        });
+      }
+      missingCells.push({
+        task,
+        model,
+        direction: "baseline",
+        changedPassed: chgMetrics?.passed ?? null,
+        changedStatus: chgMetrics?.status ?? "unknown",
       });
     }
 
-    if (presence === "baseline-only" && baseMetrics?.passed === true) {
-      missingChanged.push({
-        task,
-        model,
-        baselinePassed: baseMetrics.passed,
-      });
-    }
+    const efficiencyComparable = Boolean(
+      baseRaw && chgRaw && baseMetrics?.passed === true && chgMetrics?.passed === true,
+    );
+    const delta = efficiencyComparable ? computeDelta(baseMetrics, chgMetrics) : null;
 
     rows.push({
       task,
       model,
+      category,
       presence,
       regression,
       improvement,
+      acceptance: {
+        baseline: baseMetrics ? baseMetrics.passed : null,
+        changed: chgMetrics ? chgMetrics.passed : null,
+        baselineStatus: baseMetrics?.status ?? null,
+        changedStatus: chgMetrics?.status ?? null,
+      },
+      efficiencyComparable,
+      protocolMismatches: protocol.fields,
       baseline: baseMetrics,
       changed: chgMetrics,
       delta,
     });
   }
 
-  const zeroRegressionGate = regressions.length === 0 && baselineOnlyCells === 0;
+  const zeroRegressionGate =
+    regressions.length === 0 &&
+    baselineOnlyCells === 0 &&
+    changedOnlyCells === 0 &&
+    protocolMismatches.length === 0;
   const generatedAt = new Date().toISOString();
+  const baseAcceptance = acceptanceSummary(baseLoaded.cells);
+  const chgAcceptance = acceptanceSummary(chgLoaded.cells);
+  const baseEfficiency = summarizeAcceptedEfficiency(baseLoaded.cells);
+  const chgEfficiency = summarizeAcceptedEfficiency(chgLoaded.cells);
+  const matchedAcceptedRows = rows.filter((row) => row.efficiencyComparable);
+  const matchedAcceptedDelta = {};
+  for (const metric of EFFICIENCY_METRICS) {
+    matchedAcceptedDelta[metric] = numericStats(matchedAcceptedRows.map((row) => row.delta?.[metric]));
+  }
 
   const report = {
     schemaVersion: 1,
@@ -292,10 +593,28 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
       changedOnlyCells,
       regressions: regressions.length,
       missingChanged: missingChanged.length,
+      missingBaseline: missingBaseline.length,
+      missingCells: missingCells.length,
+      protocolMismatches: protocolMismatches.length,
       improvements,
     },
+    protocolMismatches,
     regressions,
     missingChanged,
+    missingBaseline,
+    missingCells,
+    acceptance: {
+      baseline: baseAcceptance,
+      changed: chgAcceptance,
+    },
+    efficiency: {
+      scope: "accepted cells only",
+      baseline: baseEfficiency,
+      changed: chgEfficiency,
+      matchedAcceptedCells: matchedAcceptedRows.length,
+      excludedNotAcceptedCells: rows.filter((row) => row.presence === "both" && !row.efficiencyComparable).length,
+      matchedAcceptedDeltas: matchedAcceptedDelta,
+    },
     cells: rows,
   };
 
@@ -309,17 +628,24 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
   const gateReasons = [];
   if (regressions.length > 0) gateReasons.push(`${regressions.length} regression(s)`);
   if (baselineOnlyCells > 0) gateReasons.push(`${baselineOnlyCells} missing cell(s) in changed`);
+  if (changedOnlyCells > 0) gateReasons.push(`${changedOnlyCells} missing cell(s) in baseline`);
+  if (protocolMismatches.length > 0) gateReasons.push(`${protocolMismatches.length} paired-protocol mismatch(es)`);
   lines.push(
     `Zero-regression gate: ${zeroRegressionGate ? "PASS (0 regressions)" : `FAIL (${gateReasons.join(", ")})`}.`,
   );
   lines.push("");
-  lines.push("| task | model | status | pass (base -> chg) | wall s | tokens | cost | spawns | subagent err | del blocks |");
-  lines.push("|---|---|---|---|---|---|---|---|---|---|");
 
+  lines.push("## Acceptance (reported first)");
+  lines.push("");
+  lines.push(
+    `Acceptance pass rate: baseline ${baseAcceptance.acceptedCells}/${baseAcceptance.totalCells} (${baseAcceptance.passRate === null ? "-" : `${(baseAcceptance.passRate * 100).toFixed(1)}%`}); changed ${chgAcceptance.acceptedCells}/${chgAcceptance.totalCells} (${chgAcceptance.passRate === null ? "-" : `${(chgAcceptance.passRate * 100).toFixed(1)}%`}).`,
+  );
+  lines.push("");
+  lines.push("| task | model | category | presence | acceptance (base -> chg) | status (base -> chg) | host load base | host load chg |");
+  lines.push("|---|---|---|---|---|---|---|---|");
   for (const row of rows) {
     const b = row.baseline;
     const c = row.changed;
-    const d = row.delta;
     const fmtStagePass = (m) => {
       if (!m) return "-";
       const overall = fmtPass(m.passed);
@@ -332,13 +658,66 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
     else if (row.regression) passText = `${fmtStagePass(b)} -> ${fmtStagePass(c)} (REGRESSION)`;
     else if (row.improvement) passText = `${fmtStagePass(b)} -> ${fmtStagePass(c)} (improved)`;
     else passText = `${fmtStagePass(b)} -> ${fmtStagePass(c)}`;
-
+    const statusText = `${b?.status ?? "-"} -> ${c?.status ?? "-"}`;
     lines.push(
-      `| ${row.task} | ${row.model} | ${row.presence} | ${passText} | ${fmtPair(b?.wallS ?? null, c?.wallS ?? null, d?.wallS ?? null, 1)} | ${fmtPair(b?.tokens ?? null, c?.tokens ?? null, d?.tokens ?? null)} | ${fmtPair(b?.cost ?? null, c?.cost ?? null, d?.cost ?? null, 4)} | ${fmtPair(b?.orchestration.subagentSpawns ?? null, c?.orchestration.subagentSpawns ?? null, d?.subagentSpawns ?? null)} | ${fmtPair(b?.orchestration.subagentErrors ?? null, c?.orchestration.subagentErrors ?? null, d?.subagentErrors ?? null)} | ${fmtPair(b?.orchestration.delegationBlocks ?? null, c?.orchestration.delegationBlocks ?? null, d?.delegationBlocks ?? null)} |`,
+      `| ${row.task} | ${row.model} | ${row.category} | ${row.presence} | ${passText} | ${statusText} | ${fmtHostLoad(b?.hostLoad)} | ${fmtHostLoad(c?.hostLoad)} |`,
     );
   }
-
   lines.push("");
+
+  lines.push("## Protocol mismatches");
+  lines.push("");
+  if (protocolMismatches.length === 0) {
+    lines.push("None.");
+  } else {
+    for (const mismatch of protocolMismatches) {
+      const detail = mismatch.fields.map((field) => `${field.field}:${field.kind}`).join(", ");
+      lines.push(`- \`${mismatch.task}\` (${mismatch.model}): ${detail}`);
+    }
+  }
+  lines.push("");
+
+  lines.push("## Efficiency (accepted cells only)");
+  lines.push("");
+  lines.push(
+    `Baseline accepted ${baseEfficiency.acceptedCells}/${baseEfficiency.totalCells}; changed accepted ${chgEfficiency.acceptedCells}/${chgEfficiency.totalCells}; matched accepted pairs ${matchedAcceptedRows.length}; excluded non-accepted pairs ${rows.filter((row) => row.presence === "both" && !row.efficiencyComparable).length}.`,
+  );
+  lines.push("");
+  lines.push("### Median and p95 over accepted cells");
+  lines.push("");
+  lines.push("| metric | baseline median | baseline p95 | changed median | changed p95 | matched accepted delta median | matched accepted delta p95 |");
+  lines.push("|---|---|---|---|---|---|---|");
+  for (const metric of EFFICIENCY_METRICS) {
+    const b = baseEfficiency.metrics[metric];
+    const c = chgEfficiency.metrics[metric];
+    const d = matchedAcceptedDelta[metric];
+    lines.push(
+      `| ${metric} | ${fmtNum(b.median, 3)} | ${fmtNum(b.p95, 3)} | ${fmtNum(c.median, 3)} | ${fmtNum(c.p95, 3)} | ${fmtNum(d.median, 3)} | ${fmtNum(d.p95, 3)} |`,
+    );
+  }
+  lines.push("");
+  lines.push("Per-cell metrics are retained for every cell; deltas and aggregates include accepted outcomes only.");
+  lines.push("");
+  lines.push("| task | model | comparable | wall s | fresh tok | cached tok | output tok | total tok | cost | workers | tools | human | rework | host load (chg) |");
+  lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+  for (const row of rows) {
+    const b = row.baseline;
+    const c = row.changed;
+    const d = row.delta;
+    const value = (metric, digits) => {
+      if (row.presence === "baseline-only") return `${fmtNum(b?.[metric], digits)} -> -`;
+      if (row.presence === "changed-only") return `- -> ${fmtNum(c?.[metric], digits)}`;
+      if (!row.efficiencyComparable) {
+        return `${fmtNum(b?.[metric], digits)} -> ${fmtNum(c?.[metric], digits)} (not compared)`;
+      }
+      return fmtPair(b?.[metric] ?? null, c?.[metric] ?? null, d?.[metric] ?? null, digits);
+    };
+    lines.push(
+      `| ${row.task} | ${row.model} | ${row.efficiencyComparable ? "yes" : "no"} | ${value("wallS", 3)} | ${value("freshTokens", 0)} | ${value("cachedTokens", 0)} | ${value("outputTokens", 0)} | ${value("tokens", 0)} | ${value("cost", 6)} | ${value("workerLaunches", 0)} | ${value("toolCalls", 0)} | ${value("humanInterventions", 0)} | ${value("rework", 0)} | ${fmtHostLoad(c?.hostLoad ?? b?.hostLoad)} |`,
+    );
+  }
+  lines.push("");
+
   lines.push("## Regressions");
   lines.push("");
   if (regressions.length === 0) {
@@ -348,7 +727,6 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
       lines.push(`- \`${r.task}\` (${r.model}): baseline=pass, changed=FAIL`);
     }
   }
-
   lines.push("");
   lines.push("## Missing in changed (passed in baseline)");
   lines.push("");
@@ -357,6 +735,28 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
   } else {
     for (const m of missingChanged) {
       lines.push(`- \`${m.task}\` (${m.model}): baseline=pass, changed=MISSING`);
+    }
+  }
+  lines.push("");
+  lines.push("## Missing in baseline (passed in changed)");
+  lines.push("");
+  if (missingBaseline.length === 0) {
+    lines.push("None.");
+  } else {
+    for (const m of missingBaseline) {
+      lines.push(`- \`${m.task}\` (${m.model}): baseline=MISSING, changed=pass`);
+    }
+  }
+  lines.push("");
+  lines.push("## Missing cells (all directions)");
+  lines.push("");
+  if (missingCells.length === 0) {
+    lines.push("None.");
+  } else {
+    for (const m of missingCells) {
+      lines.push(
+        `- \`${m.task}\` (${m.model}): missing in ${m.direction} (baseline=${m.baselineStatus ?? "-"}, changed=${m.changedStatus ?? "-"})`,
+      );
     }
   }
 
