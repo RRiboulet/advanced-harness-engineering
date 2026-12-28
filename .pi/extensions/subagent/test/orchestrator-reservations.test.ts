@@ -607,7 +607,13 @@ test("the lock holds across processes, not just across promises", async () => {
 	const { promisify } = await import("node:util");
 	const execFileP = promisify(execFileCb);
 	const modulePath = path.resolve(new URL("../../orchestrator/workspace.ts", import.meta.url).pathname);
+	const barrierDir = path.join(fixture.root, ".git", "reservation-lock-race-barrier");
+	const releaseFile = path.join(barrierDir, "release");
+	await rm(barrierDir, { recursive: true, force: true });
+	await mkdir(barrierDir, { recursive: true });
 	const script = `
+		const { existsSync } = await import("node:fs");
+		const { writeFile } = await import("node:fs/promises");
 		const m = await import(process.env.WORKSPACE_MODULE);
 		const paths = m.buildReservationPaths(process.env.CWD, ["src/a.ts"]);
 		const result = await m.reservePaths(process.env.REGISTRY, {
@@ -618,10 +624,15 @@ test("the lock holds across processes, not just across promises", async () => {
 			reason: "cross-process race",
 			now: Date.now(),
 		});
-		// Stay alive until the other process has had its turn: a reservation is
-		// held by a live pid, so exiting immediately would (correctly) expire this
-		// claim before the contender's check.
-		await new Promise((resolve) => setTimeout(resolve, 400));
+		// Hold the outcome until the parent has seen both contenders finish their
+		// lock attempt: a reservation is held by a live pid, so exiting on a
+		// wall-clock timer would let the slower contender legitimately sweep it.
+		await writeFile(process.env.READY_FILE, "ready", "utf8");
+		const deadline = Date.now() + 10_000;
+		while (!existsSync(process.env.RELEASE_FILE)) {
+			if (Date.now() > deadline) throw new Error("lock race barrier timed out");
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
 		console.log(JSON.stringify({ ok: result.ok }));
 	`;
 	const runChild = (sessionId: string) =>
@@ -632,13 +643,34 @@ test("the lock holds across processes, not just across promises", async () => {
 				CWD: fixture.root,
 				REGISTRY: `${fixture.root}/.git/pi-agents`,
 				SESSION_ID: sessionId,
+				READY_FILE: path.join(barrierDir, `${sessionId}.ready`),
+				RELEASE_FILE: releaseFile,
 			},
+			// Bound cleanup if a child hangs before or at the barrier.
+			timeout: 15_000,
 		});
-	const [a, b] = await Promise.all([runChild("process-a"), runChild("process-b")]);
-	const results = [a, b].map((result) => JSON.parse(result.stdout.trim()) as { ok: boolean });
-	assert.equal(results.filter((result) => result.ok).length, 1, "exactly one process wins the lock race");
-	const records = await readReservations(`${fixture.root}/.git/pi-agents`);
-	assert.equal(records.reservations.length, 1);
+	const children = [runChild("process-a"), runChild("process-b")];
+	for (const child of children) child.catch(() => undefined);
+	try {
+		const deadline = Date.now() + 10_000;
+		while (
+			!existsSync(path.join(barrierDir, "process-a.ready")) ||
+			!existsSync(path.join(barrierDir, "process-b.ready"))
+		) {
+			if (Date.now() > deadline) throw new Error("children did not reach the lock race barrier");
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
+		await writeFile(releaseFile, "go", "utf8");
+		const [a, b] = await Promise.all(children);
+		const results = [a, b].map((result) => JSON.parse(result.stdout.trim()) as { ok: boolean });
+		assert.equal(results.filter((result) => result.ok).length, 1, "exactly one process wins the lock race");
+		const records = await readReservations(`${fixture.root}/.git/pi-agents`);
+		assert.equal(records.reservations.length, 1);
+	} finally {
+		await writeFile(releaseFile, "go", "utf8").catch(() => undefined);
+		await Promise.allSettled(children);
+		await rm(barrierDir, { recursive: true, force: true }).catch(() => undefined);
+	}
 });
 
 // --- Lock scope: default is worktree, `"repo"` opts into one namespace ---

@@ -5,13 +5,15 @@ import { test } from "node:test";
 
 import sessionCostExtension from "../../session-cost/index.ts";
 import { ORCHESTRATION_EVENTS } from "../../orchestrator/events.ts";
+import { writeJsonAtomic } from "../persistence/coordinator.ts";
 import { createHarness, withHarness } from "./lifecycle-harness.ts";
 import { waitFor } from "./helpers.ts";
 
 async function writeSessionRuns(agentDir: string, sessionId: string, runs: unknown[]): Promise<string> {
-	const dir = path.join(agentDir, "tmux-subagents", sessionId);
+	const dir = path.join(agentDir, "subagents", sessionId);
 	await mkdir(dir, { recursive: true });
-	await writeFile(path.join(dir, "runs.json"), JSON.stringify(runs), "utf8");
+	// Match production: canonical session index replaced atomically (temp + rename).
+	await writeJsonAtomic(path.join(dir, "runs.json"), runs);
 	return dir;
 }
 
@@ -198,7 +200,7 @@ test("TUI footer refreshes on turn_end, tool_execution_end, agent_settled, sessi
 test("live run polling in TUI mode updates footer, stops on settle, and restores built-in footer on shutdown", async () => {
 	await withHarness({}, async (h, agentDir) => {
 		const sessionId = (h.ctx.sessionManager as { getSessionId: () => string }).getSessionId();
-		const runDir = path.join(agentDir, "tmux-subagents", sessionId);
+		const runDir = path.join(agentDir, "subagents", sessionId);
 		await mkdir(runDir, { recursive: true });
 		const childFile = path.join(runDir, "live.jsonl");
 		await writeFile(
@@ -476,7 +478,7 @@ test("orchestrator:run-started before runs.json persistence keeps poll loop arme
 			assert.equal(activeIntervals, 1, "poll timer must remain armed across pre-persist refresh");
 
 			// Now persist runs.json + child JSONL shortly after, with no turn/tool event
-			const runDir = path.join(agentDir, "tmux-subagents", sessionId, "r-race");
+			const runDir = path.join(agentDir, "subagents", sessionId, "r-race");
 			const sessionDir = path.join(runDir, "session");
 			await mkdir(sessionDir, { recursive: true });
 			await writeFile(
@@ -603,7 +605,7 @@ test("orchestrator:runs-snapshot before runs.json persistence keeps poll loop ar
 			await new Promise((resolve) => setTimeout(resolve, 10));
 			assert.equal(activeIntervals, 1, "poll timer must stay armed after non-empty runs-snapshot");
 
-			const runDir = path.join(agentDir, "tmux-subagents", sessionId, "r-snap");
+			const runDir = path.join(agentDir, "subagents", sessionId, "r-snap");
 			await mkdir(path.join(runDir, "session"), { recursive: true });
 			await writeFile(
 				path.join(runDir, "session", "2026-01-01T00-00-00-000Z_r-snap.jsonl"),
