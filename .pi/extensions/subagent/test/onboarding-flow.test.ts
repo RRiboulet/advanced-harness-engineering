@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 
@@ -1128,4 +1128,189 @@ test("sanitizeDraft preserves only safe progress fields for review hydration", (
 	const target = resolveConfigTarget({ scope: "global", cwd: "/tmp/project", agentDir: "/tmp/agent", trusted: false });
 	assert.equal(target.settingsPath, "/tmp/agent/settings.json");
 	assert.deepEqual(readTargetSettingsBase(target), {});
+});
+
+test("natural-language preference proposals are opt-in, share validated preview/confirm/backup/apply, and refuse unsupported/ambiguous requests without writes", async () => {
+	const ws = createTempWorkspace();
+	try {
+		const settingsPath = path.join(ws.agentDir, "settings.json");
+		const delegationPath = path.join(ws.agentDir, "orchestrator-delegation.json");
+		writeJson(settingsPath, { theme: "dark", codemode: { mode: "on" } });
+		writeJson(delegationPath, { mode: "warn", keep: true });
+		const initialSettings = readFileSync(settingsPath, "utf8");
+		const initialDelegation = readFileSync(delegationPath, "utf8");
+		const scopeGlobal = `Global agent dir — ${ws.agentDir}`;
+		const now = () => new Date("2026-01-01T00:00:00.000Z");
+
+		// Without opt-in, no prompts and no writes; names the opt-in and native control.
+		const gated = createOnboardingHost({ cwd: ws.cwd, trusted: true, modelRegistry: { getAvailable: () => [] } });
+		onboardingExtension(gated.host.pi, { agentDir: () => ws.agentDir, env: {}, now });
+		await gated.host.runCommand("onboarding", "preferences disable cache miss notices");
+		assert.equal(gated.selectCalls.length, 0);
+		assert.equal(gated.confirmCalls.length, 0);
+		assert.ok(
+			gated.host.notifications.some(
+				(n) => /PI_HARNESS_ADAPTIVE=1/.test(n.message) && /No changes were written/.test(n.message),
+			),
+		);
+		assert.equal(readFileSync(settingsPath, "utf8"), initialSettings);
+
+		const setup = createOnboardingHost({ cwd: ws.cwd, trusted: true, modelRegistry: { getAvailable: () => [] } });
+		onboardingExtension(setup.host.pi, {
+			agentDir: () => ws.agentDir,
+			env: { PI_HARNESS_ADAPTIVE: "1" },
+			now,
+		});
+
+		// Supported request previews, asks, then applies with backup and preserves unrelated keys.
+		setup.selectAnswers.push(scopeGlobal);
+		setup.confirmAnswers.push(true);
+		await setup.host.runCommand("onboarding", "preferences disable cache miss notices");
+		assert.equal(setup.confirmCalls.length, 1);
+		assert.match(setup.confirmCalls[0]!.message, /Cache miss notices/);
+		assert.match(setup.confirmCalls[0]!.message, /settings\.json/);
+		const settingsAfter = readJson(settingsPath);
+		assert.deepEqual(settingsAfter.notices, { cacheMisses: false });
+		assert.equal(settingsAfter.theme, "dark");
+		assert.deepEqual(settingsAfter.codemode, { mode: "on" });
+		const backupDir = path.join(ws.agentDir, "onboarding-backups");
+		assert.ok(existsSync(backupDir));
+		const afterApply = readFileSync(settingsPath, "utf8");
+		assert.ok(setup.host.notifications.some((n) => /Onboarding changes applied/.test(n.message)));
+
+		// Cancel writes nothing and leaves backups/bytes unchanged.
+		const backupsBefore = readdirSync(backupDir).sort();
+		setup.selectAnswers.push(scopeGlobal);
+		setup.confirmAnswers.push(false);
+		await setup.host.runCommand("onboarding", "preferences enable cache miss notices");
+		assert.equal(setup.confirmCalls.length, 2);
+		assert.equal(readFileSync(settingsPath, "utf8"), afterApply);
+		assert.deepEqual(readdirSync(backupDir).sort(), backupsBefore);
+
+		// Ambiguous request asks naming both owning preferences, with no scope prompt or write.
+		const selectCountAfterCancel = setup.selectCalls.length;
+		const confirmCountAfterCancel = setup.confirmCalls.length;
+		await setup.host.runCommand("onboarding", "preferences disable notices");
+		assert.equal(setup.selectCalls.length, selectCountAfterCancel);
+		assert.equal(setup.confirmCalls.length, confirmCountAfterCancel);
+		assert.ok(
+			setup.host.notifications.some(
+				(n) =>
+					/ambiguous/i.test(n.message) &&
+					n.message.includes("notices.cacheMisses") &&
+					n.message.includes("notices.compactionCosts") &&
+					/No changes were written/.test(n.message),
+			),
+		);
+		assert.equal(readFileSync(settingsPath, "utf8"), afterApply);
+
+		// Unsupported safety/trust request refuses and names the native control, no write.
+		await setup.host.runCommand("onboarding", "preferences disable project trust");
+		assert.equal(setup.selectCalls.length, selectCountAfterCancel);
+		assert.equal(setup.confirmCalls.length, confirmCountAfterCancel);
+		assert.ok(
+			setup.host.notifications.some(
+				(n) =>
+					/unsupported/i.test(n.message) &&
+					/native control|project trust|not edited by onboarding/i.test(n.message) &&
+					/No changes were written/.test(n.message),
+			),
+		);
+		assert.equal(readFileSync(settingsPath, "utf8"), afterApply);
+
+		// Delegation-owned preference applies through the owning delegation config and real reader.
+		setup.selectAnswers.push(scopeGlobal);
+		setup.confirmAnswers.push(true);
+		await setup.host.runCommand("onboarding", "preferences set delegation mode to enforce");
+		assert.equal(setup.confirmCalls.length, confirmCountAfterCancel + 1);
+		assert.match(setup.confirmCalls.at(-1)!.message, /Delegation mode/);
+		assert.match(setup.confirmCalls.at(-1)!.message, /orchestrator-delegation\.json/);
+		assert.equal(readJson(delegationPath).mode, "enforce");
+		assert.equal(readJson(delegationPath).keep, true);
+		assert.equal(readFileSync(settingsPath, "utf8"), afterApply);
+		assert.equal(readDelegationConfig(ws.cwd, { agentDir: ws.agentDir, env: {} }).config.mode, "enforce");
+		assert.equal(readFileSync(delegationPath, "utf8") === initialDelegation, false);
+
+		// Unsupported value for a supported key refuses and names the native control.
+		const confirmCountBeforeBadValue = setup.confirmCalls.length;
+		await setup.host.runCommand("onboarding", "preferences set delegation mode to sometimes");
+		assert.equal(setup.confirmCalls.length, confirmCountBeforeBadValue);
+		assert.ok(
+			setup.host.notifications.some(
+				(n) =>
+					/unsupported/i.test(n.message) &&
+					/Delegation mode|\/delegation/.test(n.message) &&
+					/No changes were written/.test(n.message),
+			),
+		);
+
+		// Requests and notifications never echo secret-shaped text.
+		const secret = "sk-live-secret-should-not-echo";
+		await setup.host.runCommand("onboarding", `preferences disable cache miss notices ${secret}`);
+		for (const notification of setup.host.notifications) {
+			assert.ok(!notification.message.includes(secret));
+		}
+
+		// Outside the TUI the same request yields only a validated preview and never writes.
+		const print = createOnboardingHost({
+			cwd: ws.cwd,
+			trusted: true,
+			mode: "print",
+			hasUI: false,
+			modelRegistry: { getAvailable: () => [] },
+		});
+		onboardingExtension(print.host.pi, {
+			agentDir: () => ws.agentDir,
+			env: { PI_HARNESS_ADAPTIVE: "1" },
+			now,
+		});
+		const beforePrint = readFileSync(settingsPath, "utf8");
+		const beforePrintDelegation = readFileSync(delegationPath, "utf8");
+		await print.host.runCommand("onboarding", "preferences enable cache miss notices");
+		assert.equal(print.selectCalls.length, 0);
+		assert.equal(print.confirmCalls.length, 0);
+		assert.equal(readFileSync(settingsPath, "utf8"), beforePrint);
+		assert.equal(readFileSync(delegationPath, "utf8"), beforePrintDelegation);
+		assert.ok(
+			print.host.notifications.some(
+				(n) => /Validated preference proposal preview/.test(n.message) && /Cache miss notices/.test(n.message) && /no changes were written/i.test(n.message),
+			),
+		);
+	} finally {
+		ws.cleanup();
+	}
+});
+
+test("interactive preferences edits delegation-owned mode through the same shared registry and apply path", async () => {
+	const ws = createTempWorkspace();
+	try {
+		const settingsPath = path.join(ws.agentDir, "settings.json");
+		const delegationPath = path.join(ws.agentDir, "orchestrator-delegation.json");
+		writeJson(settingsPath, { theme: "dark" });
+		writeJson(delegationPath, { mode: "warn", keep: true });
+		const beforeSettings = readFileSync(settingsPath, "utf8");
+		const setup = createOnboardingHost({ cwd: ws.cwd, trusted: true, modelRegistry: { getAvailable: () => [] } });
+		onboardingExtension(setup.host.pi, {
+			agentDir: () => ws.agentDir,
+			env: {},
+			now: () => new Date("2026-01-01T00:00:00.000Z"),
+		});
+		const scopeGlobal = `Global agent dir — ${ws.agentDir}`;
+		setup.selectAnswers.push(
+			scopeGlobal,
+			"Delegation mode: keep current (current: warn)",
+			"enforce",
+			"Finish and review",
+		);
+		setup.confirmAnswers.push(true);
+		await setup.host.runCommand("onboarding", "preferences");
+		assert.equal(setup.confirmCalls.length, 1);
+		assert.match(setup.confirmCalls[0]!.message, /Delegation mode/);
+		assert.equal(readJson(delegationPath).mode, "enforce");
+		assert.equal(readJson(delegationPath).keep, true);
+		assert.equal(readFileSync(settingsPath, "utf8"), beforeSettings);
+		assert.equal(readDelegationConfig(ws.cwd, { agentDir: ws.agentDir, env: {} }).config.mode, "enforce");
+	} finally {
+		ws.cleanup();
+	}
 });

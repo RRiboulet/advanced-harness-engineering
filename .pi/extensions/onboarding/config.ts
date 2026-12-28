@@ -628,6 +628,7 @@ export function buildOnboardingPlan(
 		}
 	}
 
+	let delegationModePreference: { label: string; value: DelegationMode } | undefined;
 	for (const [id, value] of Object.entries(draft.preferences)) {
 		const definition = findPreference(id);
 		if (!definition) {
@@ -641,6 +642,14 @@ export function buildOnboardingPlan(
 		const allowed = definition.values.find((candidate) => Object.is(candidate, value));
 		if (allowed === undefined) {
 			errors.push(`Invalid value for ${definition.label}: ${String(value)}`);
+			continue;
+		}
+		if (definition.owner === "delegation") {
+			if (definition.path.length !== 1 || definition.path[0] !== "mode" || !isValidDelegationMode(allowed)) {
+				errors.push(`Unsupported delegation preference: ${id}`);
+				continue;
+			}
+			delegationModePreference = { label: definition.label, value: allowed };
 			continue;
 		}
 		const previous = getAtPath(settings, definition.path);
@@ -669,14 +678,27 @@ export function buildOnboardingPlan(
 		layer = delegationDoc;
 	}
 
+	let selectedDelegationMode: { label: string; value: DelegationMode } | undefined;
 	if (draft.delegationMode !== "keep") {
 		if (!isValidDelegationMode(draft.delegationMode)) {
 			errors.push(`Invalid delegation mode: ${String(draft.delegationMode)}`);
 		} else {
-			const previous = layer.mode;
-			layer.mode = draft.delegationMode;
-			recordFieldChange(delegationSummary, "delegation mode", previous, draft.delegationMode);
+			selectedDelegationMode = { label: "delegation mode", value: draft.delegationMode };
 		}
+	}
+	if (delegationModePreference) {
+		if (selectedDelegationMode && selectedDelegationMode.value !== delegationModePreference.value) {
+			errors.push(
+				`Conflicting delegation mode selections: ${selectedDelegationMode.value} (delegation step) and ${delegationModePreference.value} (${delegationModePreference.label})`,
+			);
+		} else if (!selectedDelegationMode) {
+			selectedDelegationMode = delegationModePreference;
+		}
+	}
+	if (selectedDelegationMode) {
+		const previous = layer.mode;
+		layer.mode = selectedDelegationMode.value;
+		recordFieldChange(delegationSummary, selectedDelegationMode.label, previous, selectedDelegationMode.value);
 	}
 
 	const roles = draft.roles;
