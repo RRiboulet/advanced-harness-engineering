@@ -406,11 +406,45 @@ function isBroadWildcardSegment(segment: string): boolean {
 function globTargetsSkillCatalog(lowerGlob: string): boolean {
 	if (lowerGlob.includes("skill.md")) return true;
 	if (/(?:^|\/|\*)skill\./.test(lowerGlob)) return true;
-	return lowerGlob.split("/").some((segment) => segment === "skill" || segment === "skills");
+	return lowerGlob.split("/").some(
+		(segment) =>
+			segment === "skill" ||
+			segment === "skills" ||
+			/^skills?[*?]/.test(segment),
+	);
 }
 
-// Discovery/search readers may scan skills/* broadly without targeting a lock.
-const ADAPTIVE_BROAD_SCAN_COMMANDS = new Set(["find", "grep", "rg", "ag", "ack", "fd", "ls"]);
+function patternTargetsSkillCatalogFile(pathPattern: string): boolean {
+	const lower = pathPattern.toLowerCase();
+	if (lower.includes("skill.md")) return true;
+	if (/(?:^|\/|\*)skill\./.test(lower)) return true;
+	return lower.split("/").some((segment) => {
+		if (segment === "skills" || segment === "skill") return false;
+		return segment.startsWith("skill.") || segment.startsWith("skill*") || segment.startsWith("skill?");
+	});
+}
+
+// Only provable name-only listing commands may scan skills/* broadly.
+const ADAPTIVE_BROAD_LISTING_COMMANDS = new Set(["find", "fd", "ls"]);
+
+const FIND_EXECUTION_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir", "-delete"]);
+
+function hasExecutableListingArgs(cmdName: string, tokens: readonly string[]): boolean {
+	if (cmdName === "find") {
+		return tokens.slice(1).some((tok) => FIND_EXECUTION_FLAGS.has(tok));
+	}
+	if (cmdName === "fd") {
+		return tokens.slice(1).some(
+			(tok) =>
+				tok === "-x" ||
+				tok === "-X" ||
+				tok.startsWith("-x") ||
+				tok.startsWith("-X") ||
+				tok.startsWith("--exec"),
+		);
+	}
+	return false;
+}
 
 function isSkillsAncestorPath(rawPath: string, cwd?: string): boolean {
 	const unixPath = rawPath.replace(/\\/g, "/");
@@ -689,6 +723,9 @@ export function detectLockedSkillAccess(
 ): string | null {
 	if (!isRecord(input)) return null;
 	const adaptive = adaptiveSkillDiscoveryEnabled();
+	const ambiguousShell = hasShellPipelineOrSubstitution(
+		typeof input.command === "string" ? input.command : "",
+	);
 
 	if (toolName === "bash" || toolName === "powershell") {
 		const cmd = typeof input.command === "string" ? input.command : "";
@@ -750,7 +787,10 @@ export function detectLockedSkillAccess(
 									const broadAdaptiveScan =
 										adaptive &&
 										isBroadWildcardSegment(globMatch[1]) &&
-										ADAPTIVE_BROAD_SCAN_COMMANDS.has(cmdName);
+										ADAPTIVE_BROAD_LISTING_COMMANDS.has(cmdName) &&
+										!patternTargetsSkillCatalogFile(norm) &&
+										!ambiguousShell &&
+										!hasExecutableListingArgs(cmdName, stripped.tokens);
 									if (!broadAdaptiveScan) return globHit;
 								}
 							}
@@ -798,6 +838,7 @@ export function detectLockedSkillAccess(
 		return null;
 	}
 
+	const adaptiveNameListingTool = adaptive && (toolName === "find" || toolName === "glob");
 	if (
 		toolName === "read" ||
 		toolName === "grep" ||
@@ -877,16 +918,13 @@ export function detectLockedSkillAccess(
 			const globVal = scopeRaw.trim();
 			if (globVal) {
 				const { values: expandedGlobs, truncated } = expandSimpleBraces(globVal);
-				let allSkillsSubSafe = !truncated;
-				let sawSkillsSub = false;
-				let hasBroadSkillsScan = false;
 				for (const expanded of expandedGlobs) {
 					const normalizedGlob = path.posix.normalize(expanded.replace(/\\/g, "/"));
 					const lowerGlob = normalizedGlob.toLowerCase();
+					let allowBroadSkillsListing = false;
 
 					const skillsSubMatch = normalizedGlob.match(/(?:^|\/)skills\/([^/]+)(?:\/|$)/i);
 					if (skillsSubMatch) {
-						sawSkillsSub = true;
 						const seg = skillsSubMatch[1].toLowerCase();
 						if (!/[*?[\]{}]/.test(seg)) {
 							if (userOnlySkills.has(seg) && !unlockedSkills.has(seg)) {
@@ -894,17 +932,18 @@ export function detectLockedSkillAccess(
 							}
 							continue;
 						}
-						if (adaptive && isBroadWildcardSegment(seg)) {
-							hasBroadSkillsScan = true;
-							continue;
+						if (
+							adaptiveNameListingTool &&
+							isBroadWildcardSegment(seg) &&
+							!patternTargetsSkillCatalogFile(normalizedGlob)
+						) {
+							allowBroadSkillsListing = true;
+						} else {
+							const globHit = matchLockedSkillGlob(seg, userOnlySkills, unlockedSkills);
+							if (globHit) return globHit;
+							const fallbackLocked = firstLockedSkill(userOnlySkills, unlockedSkills);
+							if (fallbackLocked) return fallbackLocked;
 						}
-						allSkillsSubSafe = false;
-						const globHit = matchLockedSkillGlob(seg, userOnlySkills, unlockedSkills);
-						if (globHit) return globHit;
-						const fallbackLocked = firstLockedSkill(userOnlySkills, unlockedSkills);
-						if (fallbackLocked) return fallbackLocked;
-					} else {
-						allSkillsSubSafe = false;
 					}
 
 					for (const seg of lowerGlob.split("/")) {
@@ -913,8 +952,10 @@ export function detectLockedSkillAccess(
 						}
 					}
 
-					const targetsSkillMd = adaptive
-						? globTargetsSkillCatalog(lowerGlob) && !hasBroadSkillsScan
+					if (allowBroadSkillsListing) continue;
+
+					const targetsSkillMd = adaptiveNameListingTool
+						? globTargetsSkillCatalog(lowerGlob)
 						: lowerGlob.includes("skill.md") ||
 							/(?:^|\/|\*)skill\./.test(lowerGlob) ||
 							/(?:^|\/|\*)skills?(?:\*|\/|$)/.test(lowerGlob);
@@ -938,14 +979,62 @@ export function detectLockedSkillAccess(
 					const fallbackLocked = firstLockedSkill(userOnlySkills, unlockedSkills);
 					if (fallbackLocked) return fallbackLocked;
 				}
-				if (sawSkillsSub && allSkillsSubSafe) {
-					return null;
-				}
 			}
 		}
 	}
 
 	return null;
+}
+
+function hasShellPipelineOrSubstitution(command: string): boolean {
+	let inSingle = false;
+	let inDouble = false;
+	let escaped = false;
+	for (let i = 0; i < command.length; i += 1) {
+		const ch = command[i];
+		if (escaped) {
+			escaped = false;
+			continue;
+		}
+		if (inSingle) {
+			if (ch === "'") inSingle = false;
+			continue;
+		}
+		if (inDouble) {
+			if (ch === "\\") {
+				escaped = true;
+				continue;
+			}
+			if (ch === '"') {
+				inDouble = false;
+				continue;
+			}
+			if (ch === "`" || (ch === "$" && command[i + 1] === "(")) return true;
+			continue;
+		}
+		if (ch === "\\") {
+			escaped = true;
+			continue;
+		}
+		if (ch === "'") {
+			inSingle = true;
+			continue;
+		}
+		if (ch === '"') {
+			inDouble = true;
+			continue;
+		}
+		if (
+			ch === "`" ||
+			ch === "|" ||
+			(ch === "$" && command[i + 1] === "(") ||
+			(ch === "<" && command[i + 1] === "(") ||
+			(ch === ">" && command[i + 1] === "(")
+		) {
+			return true;
+		}
+	}
+	return false;
 }
 
 function splitCommandSegments(command: string): string[] {

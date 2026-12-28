@@ -745,22 +745,25 @@ test("wave2-09: opt-in broad skill discovery avoids false positives while preser
 	// Default behavior stays unchanged until the adaptive candidate is opted in.
 	assert.equal(detectLockedSkillAccess("glob", { path: ".", pattern: "skills/*" }, locked, unlocked), "arena");
 	assert.equal(detectLockedSkillAccess("find", { path: ".", pattern: "**/*skill*" }, locked, unlocked), "arena");
+	assert.equal(detectLockedSkillAccess("bash", { command: "ls skills/*" }, locked, unlocked), "arena");
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "find . -path 'skills/*'" }, locked, unlocked),
+		"arena",
+	);
 
 	await withEnv({ PI_HARNESS_ADAPTIVE: "1" }, async () => {
-		// Broad read-only discovery/search may mention skill names or scan under skills/.
+		// Only provable name-only listings and benign mentions may bypass the broad skills wildcard.
 		const allowed: Array<[string, Record<string, unknown>]> = [
 			["glob", { path: ".", pattern: "skills/*" }],
 			["find", { path: ".", pattern: "skills/*" }],
-			["grep", { path: ".", pattern: "to-spec", glob: "skills/*" }],
-			["glob", { path: ".", pattern: "skills/*/SKILL.md" }],
 			["glob", { path: ".", pattern: "**/*skill*" }],
 			["find", { path: ".", pattern: "**/*skill*" }],
 			["find", { path: ".", pattern: "**/*locked*" }],
-			["grep", { path: ".", pattern: "foo", glob: "**/*skill*" }],
 			["grep", { path: ".", pattern: "skills/arena/SKILL.md" }],
+			["grep", { path: ".", pattern: "arena" }],
 			["bash", { command: "find . -path 'skills/*'" }],
-			["bash", { command: "grep -r secret skills/*" }],
 			["bash", { command: "grep -r 'skills/arena/SKILL.md' ." }],
+			["bash", { command: "find . -name '*skill*'" }],
 			["bash", { command: "ls skills/*" }],
 		];
 		for (const [tool, input] of allowed) {
@@ -796,6 +799,29 @@ test("wave2-09: opt-in broad skill discovery avoids false positives while preser
 			["bash", { command: "git show HEAD:skills/arena/SKILL.md" }, "arena"],
 			["bash", { command: "grep -r secret skills/arena" }, "arena"],
 			["bash", { command: "grep -e 'skills/arena/SKILL.md' skills/arena" }, "arena"],
+			["grep", { path: ".", pattern: "to-spec", glob: "skills/*" }, "arena"],
+			["grep", { path: ".", pattern: "to-spec", glob: "skills/**" }, "arena"],
+			["grep", { path: ".", pattern: "to-spec", glob: "skills/*/SKILL.md" }, "arena"],
+			["grep", { path: ".", pattern: "foo", glob: "**/*skill*" }, "arena"],
+			["glob", { path: ".", pattern: "skills/*/SKILL.md" }, "arena"],
+			["glob", { path: ".", pattern: "{skills/*,skills/*/SKILL.md}" }, "arena"],
+			["find", { path: ".", pattern: "{**/*skill*,skills/*/SKILL.md}" }, "arena"],
+			["bash", { command: "grep -r secret skills/*" }, "arena"],
+			["bash", { command: "rg secret skills/*" }, "arena"],
+			["bash", { command: "ag secret skills/*" }, "arena"],
+			["bash", { command: "ack secret skills/*" }, "arena"],
+			["bash", { command: "ls skills/*/SKILL.md" }, "arena"],
+			["bash", { command: "find . -path 'skills/*/SKILL.md'" }, "arena"],
+			["bash", { command: "find . -path 'skills/*' -exec cat {} \\;" }, "arena"],
+			["bash", { command: "find . -path 'skills/*' -execdir cat {} \\;" }, "arena"],
+			["bash", { command: "find . -path 'skills/*' -ok cat {} \\;" }, "arena"],
+			["bash", { command: "find . -path 'skills/*' -delete" }, "arena"],
+			["bash", { command: "fd --exec cat skills/*" }, "arena"],
+			["bash", { command: "fd -x cat skills/*" }, "arena"],
+			["bash", { command: "fd -X cat skills/*" }, "arena"],
+			["bash", { command: "find . -path 'skills/*' | xargs cat" }, "arena"],
+			["bash", { command: "ls skills/* | xargs cat" }, "arena"],
+			["bash", { command: "ls skills/* skills/*/SKILL.md" }, "arena"],
 		];
 		for (const [tool, input, expected] of denied) {
 			assert.equal(
@@ -835,6 +861,18 @@ test("wave2-09: adaptive opt-in preserves workflow-only unlock, relock, and stru
 			undefined,
 			"opt-in broad skill-name discovery is allowed",
 		);
+		const contentGlob = (await host.fire("tool_call", {
+			toolName: "grep",
+			input: { path: ".", pattern: "secret", glob: "skills/*" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(contentGlob?.block, true);
+		assert.match(contentGlob?.reason ?? "", /workflow:user-only-skill:arena:v1/);
+		const execListing = (await host.fire("tool_call", {
+			toolName: "bash",
+			input: { command: "find . -path 'skills/*' -exec cat {} \\;" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(execListing?.block, true);
+		assert.match(execListing?.reason ?? "", /workflow:user-only-skill:arena:v1/);
 
 		const locked = (await host.fire("tool_call", {
 			toolName: "read",
