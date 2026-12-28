@@ -142,40 +142,76 @@ function isBlockedHostname(hostname: string): boolean {
 	return BLOCKED_HOSTNAMES.has(host) || BLOCKED_HOSTNAME_SUFFIXES.some((suffix) => host.endsWith(suffix));
 }
 
-async function assertAllowedDestination(url: URL): Promise<void> {
+class DestinationError extends Error {}
+class TerminalDestinationError extends DestinationError {}
+
+type Deadline = {
+	signal: AbortSignal;
+	check: () => AbortSignal;
+	dispose: () => void;
+};
+
+function cancelUnreadBody(body: Response["body"]) {
+	try { void body?.cancel().catch(() => {}); } catch {}
+}
+
+async function assertAllowedDestination(url: URL, budget: Deadline): Promise<void> {
+	budget.check();
 	const hostname = url.hostname;
 	const bare = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
 	if (net.isIP(bare)) {
-		if (isBlockedAddress(bare)) throw new Error("Destination address is not allowed.");
+		if (isBlockedAddress(bare)) throw new DestinationError("Destination address is not allowed.");
 		return;
 	}
-	if (isBlockedHostname(bare)) throw new Error("Destination hostname is not allowed.");
-	let addresses: Array<{ address: string }>;
+	if (isBlockedHostname(bare)) throw new DestinationError("Destination hostname is not allowed.");
+	let lookup: Promise<Array<{ address: string }>>;
+	budget.check();
 	try {
-		addresses = await dns.promises.lookup(bare, { all: true, verbatim: true });
+		lookup = dns.promises.lookup(bare, { all: true, verbatim: true });
 	} catch {
-		throw new Error("Destination hostname could not be resolved.");
+		throw new DestinationError("Destination hostname could not be resolved.");
 	}
+	// Attach handlers before racing so a late completion or failure stays consumed.
+	const result = await raceWithSignal(lookup.then(
+		(addresses) => ({ ok: true as const, addresses }),
+		() => ({ ok: false as const }),
+	), budget);
+	budget.check();
+	if (!result.ok) throw new DestinationError("Destination hostname could not be resolved.");
+	const { addresses } = result;
 	if (!Array.isArray(addresses) || addresses.length === 0 || addresses.some(({ address }) => isBlockedAddress(address))) {
-		throw new Error("Destination address is not allowed.");
+		throw new DestinationError("Destination address is not allowed.");
 	}
 	// Residual: fetch may resolve DNS again when connecting, so a rebinding race
 	// after this successful public lookup is not pinned here.
 }
 
-async function fetchFollowRedirects(start: URL, signal: AbortSignal): Promise<{ response: Response; url: URL }> {
+async function fetchFollowRedirects(start: URL, budget: Deadline): Promise<{ response: Response; url: URL }> {
+	const signal = budget.signal;
 	let current = start;
 	let redirects = 0;
 	while (true) {
-		const response = await fetch(current, { signal, redirect: "manual" });
+		budget.check();
+		const response = await raceWithSignal(
+			fetch(current, { signal, redirect: "manual" }),
+			budget,
+			(late) => cancelUnreadBody(late.body),
+		);
+		try {
+			budget.check();
+		} catch (error) {
+			cancelUnreadBody(response.body);
+			throw error;
+		}
 		if (!REDIRECT_STATUSES.has(response.status)) return { response, url: current };
-		void response.body?.cancel().catch(() => {});
+		cancelUnreadBody(response.body);
 		if (redirects >= MAX_REDIRECTS) throw new Error("Too many redirects.");
 		const location = response.headers.get("location");
 		if (!location) throw new Error("Redirect response is missing a Location header.");
 		const next = httpDestination(location, current);
 		if (!next) throw new Error("Invalid redirect destination.");
-		await assertAllowedDestination(next);
+		await assertAllowedDestination(next, budget);
+		budget.check();
 		current = next;
 		redirects++;
 	}
@@ -196,10 +232,105 @@ function requestSignal(signal: AbortSignal | undefined, timeoutMs: number): Abor
 	return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
+function timeoutError() {
+	return new DOMException("The web_fetch deadline expired.", "TimeoutError");
+}
+
+function createDeadlineBudget(signal: AbortSignal | undefined, timeoutMs: number): Deadline {
+	const controller = new AbortController();
+	const deadlineAt = performance.now() + timeoutMs;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let onCallerAbort: (() => void) | undefined;
+	let disposed = false;
+	const clearTimer = () => {
+		if (timer === undefined) return;
+		clearTimeout(timer);
+		timer = undefined;
+	};
+	const dispose = () => {
+		if (disposed) return;
+		disposed = true;
+		clearTimer();
+		if (signal && onCallerAbort) {
+			signal.removeEventListener("abort", onCallerAbort);
+			onCallerAbort = undefined;
+		}
+	};
+	const expire = () => {
+		if (disposed || controller.signal.aborted) return;
+		clearTimer();
+		controller.abort(timeoutError());
+	};
+	const check = () => {
+		if (!disposed && !controller.signal.aborted && performance.now() >= deadlineAt) expire();
+		controller.signal.throwIfAborted();
+		return controller.signal;
+	};
+	if (signal?.aborted) {
+		controller.abort(signal.reason);
+	} else {
+		if (signal) {
+			onCallerAbort = () => {
+				clearTimer();
+				if (controller.signal.aborted) return;
+				controller.abort(performance.now() >= deadlineAt ? timeoutError() : signal.reason);
+			};
+			signal.addEventListener("abort", onCallerAbort, { once: true });
+		}
+		timer = setTimeout(() => {
+			timer = undefined;
+			expire();
+		}, timeoutMs);
+	}
+	return { signal: controller.signal, check, dispose };
+}
+
+function raceWithSignal<T>(promise: Promise<T>, budget: Deadline, onLateResolve?: (value: T) => void): Promise<T> {
+	const signal = budget.signal;
+	return new Promise<T>((resolve, reject) => {
+		let settled = false;
+		const onAbort = () => {
+			if (settled) return;
+			settled = true;
+			reject(signal.reason);
+		};
+		promise.then(
+			(value) => {
+				if (settled) {
+					try { onLateResolve?.(value); } catch {}
+					return;
+				}
+				settled = true;
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error) => {
+				if (settled) return;
+				settled = true;
+				signal.removeEventListener("abort", onAbort);
+				try {
+					budget.check();
+				} catch (deadlineError) {
+					reject(deadlineError);
+					return;
+				}
+				reject(error);
+			},
+		);
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+function isAbortLike(error: unknown): boolean {
+	return error instanceof DOMException && (error.name === "AbortError" || error.name === "TimeoutError")
+		|| error instanceof Error && error.name === "AbortError";
+}
+
 function checkHttpStatus(response: Response, provider: string) {
 	if (response.ok) return;
 	// Start cleanup before fallback, but never wait for it or mask the status.
-	void response.body?.cancel().catch(() => {});
+	cancelUnreadBody(response.body);
 	throw new Error(`${provider} HTTP ${response.status}`);
 }
 
@@ -316,21 +447,33 @@ const webSearch = defineTool({
 
 type FetchResult = { title: string; content: string; links: string[] };
 
-async function readPage(body: Response["body"], signal: AbortSignal) {
+async function readPage(body: Response["body"], budget: Deadline) {
+	const signal = budget.signal;
+	try {
+		budget.check();
+	} catch (error) {
+		cancelUnreadBody(body);
+		throw error;
+	}
 	if (!body) return { raw: "", truncated: false };
 	const reader = body.getReader();
 	// Cancellation settles pending reads even if the source's cleanup never resolves.
-	const cancel = () => { void reader.cancel().catch(() => {}); };
+	let cancelStarted = false;
+	const cancel = () => {
+		if (cancelStarted) return;
+		cancelStarted = true;
+		try { void reader.cancel().catch(() => {}); } catch {}
+	};
 	const decoder = new TextDecoder();
 	let remaining = 256 * 1024;
 	let raw = "";
 	signal.addEventListener("abort", cancel);
 	try {
-		if (signal.aborted) cancel();
+		budget.check();
 		while (true) {
 			// At exactly the limit, look for EOF before marking a preview as cut.
 			const { done, value } = await reader.read();
-			signal.throwIfAborted();
+			budget.check();
 			if (done) return { raw: raw + decoder.decode(), truncated: false };
 			raw += decoder.decode(value.subarray(0, remaining), { stream: true });
 			if (value.byteLength > remaining) {
@@ -340,9 +483,12 @@ async function readPage(body: Response["body"], signal: AbortSignal) {
 			}
 			remaining -= value.byteLength;
 		}
+	} catch (error) {
+		budget.check();
+		throw error;
 	} finally {
 		signal.removeEventListener("abort", cancel);
-		reader.releaseLock();
+		try { reader.releaseLock(); } catch {}
 	}
 }
 
@@ -823,12 +969,26 @@ function formatPage({ title, content, links }: FetchResult) {
 	return `# ${title}\n\n${content}${list}`;
 }
 
-async function fetchPage(target: URL, reader: boolean, signal: AbortSignal): Promise<FetchResult> {
-	await assertAllowedDestination(target);
+async function fetchPage(target: URL, reader: boolean, budget: Deadline): Promise<FetchResult> {
+	budget.check();
+	try {
+		await assertAllowedDestination(target, budget);
+	} catch (error) {
+		if (error instanceof DestinationError) throw new TerminalDestinationError(error.message);
+		throw error;
+	}
+	budget.check();
 	const initial = reader ? new URL(`https://r.jina.ai/${target}`) : target;
-	const { response, url: responseUrl } = await fetchFollowRedirects(initial, signal);
+	const { response, url: responseUrl } = await fetchFollowRedirects(initial, budget);
+	try {
+		budget.check();
+	} catch (error) {
+		cancelUnreadBody(response.body);
+		throw error;
+	}
 	checkHttpStatus(response, reader ? "Jina Reader" : "Direct fetch");
-	const { raw, truncated } = await readPage(response.body, signal);
+	const { raw, truncated } = await readPage(response.body, budget);
+	budget.check();
 	const html = !reader && (/html/i.test(response.headers.get("content-type") ?? "") || /<html[\s>]/i.test(raw));
 	const limit = Math.min(12_000, positiveInt(process.env.WEB_FETCH_MAX_CHARS, 12_000));
 	const parsed = html ? htmlPage(raw) : markdownPage(raw, limit);
@@ -848,7 +1008,7 @@ async function fetchPage(target: URL, reader: boolean, signal: AbortSignal): Pro
 const webFetch = defineTool({
 	name: "web_fetch",
 	label: "Web fetch",
-	description: "Preview the first 256 KiB of an HTTP(S) page (up to 12,000 characters and 20 links). Invalid FETCH_PROVIDER blocks requests. FETCH_PROVIDER=direct always skips Jina. Otherwise an explicit provider overrides the default without fallback. With no provider, jina uses Jina Reader only; auto (default) tries Jina, then direct once on failure unless cancelled.",
+	description: "Preview the first 256 KiB of an HTTP(S) page (up to 12,000 characters and 20 links). Invalid FETCH_PROVIDER blocks requests. FETCH_PROVIDER=direct always skips Jina. Otherwise an explicit provider overrides the default without fallback. With no provider, jina uses Jina Reader only; auto (default) tries Jina, then direct once on failure unless cancelled. One shared timeout budget covers DNS, redirects, headers, body reads and fallback (WEB_FETCH_TIMEOUT_MS or FETCH_TIMEOUT_MS, default 30,000 ms).",
 	promptSnippet: "Fetch a URL as readable text or Markdown.",
 	parameters: Type.Object({
 		url: Type.String({ description: "Absolute HTTP(S) URL to read." }),
@@ -863,14 +1023,31 @@ const webFetch = defineTool({
 		}
 		const provider = configured === "direct" ? "direct" : params.provider ?? configured;
 		const timeout = positiveInt(process.env.WEB_FETCH_TIMEOUT_MS ?? process.env.FETCH_TIMEOUT_MS, 30_000);
+		if (signal?.aborted) throw signal.reason;
+		const budget = createDeadlineBudget(signal, timeout);
 		let page: FetchResult;
 		try {
-			page = await fetchPage(target, provider !== "direct", requestSignal(signal, timeout));
-		} catch (error) {
-			if (provider !== "auto" || signal?.aborted) throw error;
-			page = await fetchPage(target, false, requestSignal(signal, timeout));
+			try {
+				budget.check();
+				page = await fetchPage(target, provider !== "direct", budget);
+			} catch (error) {
+				if (error === budget.signal.reason || budget.signal.aborted && isAbortLike(error)) {
+					throw budget.signal.reason;
+				}
+				// Initial target rejections are terminal and never retried; redirect
+				// destination failures remain eligible for the prior auto route.
+				if (error instanceof TerminalDestinationError) throw error;
+				// A provider failure that already won before cleanup-triggered abort
+				// stays the terminal error and never starts a fallback.
+				if (provider !== "auto" || budget.signal.aborted) throw error;
+				budget.check();
+				page = await fetchPage(target, false, budget);
+			}
+			budget.check();
+			return toolResult(formatPage(page), page);
+		} finally {
+			budget.dispose();
 		}
-		return toolResult(formatPage(page), page);
 	},
 });
 

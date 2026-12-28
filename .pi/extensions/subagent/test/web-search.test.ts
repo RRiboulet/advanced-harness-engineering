@@ -14,6 +14,55 @@ async function start(signal?: AbortSignal) {
 	return host;
 }
 
+async function flushAsync(rounds = 4) {
+	for (let i = 0; i < rounds; i++) await new Promise((resolve) => setImmediate(resolve));
+}
+
+function abortablePendingResponse(signal?: AbortSignal) {
+	return new Promise<Response>((_resolve, reject) => {
+		if (!signal) return;
+		if (signal.aborted) {
+			reject(signal.reason);
+			return;
+		}
+		signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+	});
+}
+
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	let reject!: (reason?: unknown) => void;
+	const promise = new Promise<T>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
+}
+
+function enableDeadlineClock(t: TestContext) {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	let monotonic = 0;
+	t.mock.method(performance, "now", () => monotonic);
+	t.after(() => t.mock.timers.reset());
+	return {
+		now: () => monotonic,
+		// Advance monotonic time and the wall clock/timer queue together.
+		advance(ms: number) {
+			monotonic += ms;
+			t.mock.timers.tick(ms);
+		},
+		// Advance both clocks without firing a delayed timer callback.
+		advanceElapsed(ms: number) {
+			monotonic += ms;
+			t.mock.timers.setTime(Date.now() + ms);
+		},
+		// Move only the wall clock, leaving monotonic time and timers unchanged.
+		adjustWallClock(ms: number) {
+			t.mock.timers.setTime(Date.now() + ms);
+		},
+	};
+}
+
 const env = process.env;
 const originalLookup = dns.promises.lookup;
 beforeEach(() => {
@@ -528,7 +577,7 @@ for (const failure of ["abort", "timeout", "read error"]) {
 		const body = new ReadableStream<Uint8Array>({
 			pull(controller) {
 				if (failure === "read error") return controller.error(new Error("broken stream"));
-				// Bound the test and keep the event loop alive for AbortSignal.timeout.
+				// Bound the test and keep the event loop alive for the shared deadline.
 				const timer = setTimeout(() => controller.error(new Error("read stalled")), 1000);
 				t.after(() => clearTimeout(timer));
 				if (failure === "abort") queueMicrotask(() => caller.abort());
@@ -544,6 +593,9 @@ for (const failure of ["abort", "timeout", "read error"]) {
 		const page = host.callTool("web_fetch", { url: target });
 		if (failure === "abort") {
 			await assert.rejects(page, { name: "AbortError" });
+			assert.equal(request.mock.callCount(), 1);
+		} else if (failure === "timeout") {
+			await assert.rejects(page, { name: "TimeoutError" });
 			assert.equal(request.mock.callCount(), 1);
 		} else {
 			assert.equal((await page).content[0].text, "# example.org\n\ndirect page");
@@ -1041,6 +1093,941 @@ test("web_fetch never falls back after caller cancellation", async (t) => {
 	assert.equal(request.mock.calls[0].arguments[1]?.signal?.aborted, true);
 });
 
+for (const cleanup of ["pending", "rejected"] as const) {
+	test(`web_fetch ignores ${cleanup} body cleanup at the shared deadline`, { timeout: 2000 }, async (t) => {
+		process.env.WEB_FETCH_TIMEOUT_MS = "100";
+		const clock = enableDeadlineClock(t);
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		t.after(() => process.off("unhandledRejection", onUnhandled));
+		let cancelled = 0;
+		const body = new ReadableStream<Uint8Array>({
+			pull() {
+				return new Promise(() => {});
+			},
+			cancel() {
+				cancelled++;
+				return cleanup === "rejected" ? Promise.reject(new Error("private cleanup")) : new Promise<void>(() => {});
+			},
+		}, { highWaterMark: 0 });
+		const request = t.mock.method(globalThis, "fetch", async (input) =>
+			String(input) === reader ? new Response(body) : new Response("direct page"));
+		const host = await start();
+		const call = host.callTool("web_fetch", { url: target });
+		call.catch(() => {});
+		let settledAt: number | undefined;
+		const outcome = call.then(
+			() => { settledAt = Date.now(); return { ok: true as const }; },
+			(error) => { settledAt = Date.now(); return { ok: false as const, error }; },
+		);
+		await flushAsync();
+		clock.advance(100);
+		await flushAsync();
+		const result = await outcome;
+		assert.equal(result.ok, false);
+		assert.equal(result.error.name, "TimeoutError");
+		assert.equal(settledAt, 100);
+		assert.equal(cancelled, 1);
+		assert.equal(body.locked, false);
+		assert.equal(request.mock.callCount(), 1);
+		assert.deepEqual(unhandled, []);
+		assert.deepEqual(getEventListeners(request.mock.calls[0].arguments[1]!.signal!, "abort"), []);
+	});
+}
+
+test("web_fetch shares one 100 ms budget across Jina failure and direct fallback", { timeout: 2000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "100";
+	const clock = enableDeadlineClock(t);
+	const attempts: Array<{ at: number; url: string; signal?: AbortSignal }> = [];
+	let failJina!: (error: Error) => void;
+	let rejectDirect!: (error: Error) => void;
+	const request = t.mock.method(globalThis, "fetch", (input: string | URL, init?: RequestInit) => {
+		const url = String(input);
+		attempts.push({ at: Date.now(), url, signal: init?.signal ?? undefined });
+		return new Promise<Response>((_resolve, reject) => {
+			if (url.startsWith("https://r.jina.ai/")) failJina = reject;
+			else rejectDirect = reject;
+		});
+	});
+	const host = await start();
+	const call = host.callTool("web_fetch", { url: target });
+	call.catch(() => {});
+	let settledAt: number | undefined;
+	const outcome = call.then(
+		() => { settledAt = Date.now(); return { ok: true as const }; },
+		(error) => { settledAt = Date.now(); return { ok: false as const, error }; },
+	);
+	await flushAsync();
+	assert.equal(attempts.length, 1);
+	assert.equal(attempts[0].at, 0);
+	clock.advance(70);
+	failJina(new Error("Jina Reader HTTP 503"));
+	await flushAsync();
+	assert.equal(attempts.length, 2);
+	assert.equal(attempts[1].at, 70);
+	assert.equal(attempts[1].url, target);
+	clock.advance(29);
+	await flushAsync();
+	assert.equal(settledAt, undefined);
+	assert.equal(attempts[1].signal?.aborted, false);
+	clock.advance(1);
+	await flushAsync();
+	// A late second-provider error must not replace the expired budget.
+	rejectDirect(new Error("Direct fetch HTTP 404"));
+	await flushAsync();
+	const result = await outcome;
+	assert.equal(result.ok, false);
+	assert.equal(result.error.name, "TimeoutError");
+	assert.equal(settledAt, 100);
+	assert.equal(Date.now(), 100);
+	assert.equal(attempts[1].signal?.aborted, true);
+	assert.equal(request.mock.callCount(), 2);
+});
+
+test("web_fetch does not retry a stalled first transport at the shared deadline", { timeout: 2000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "100";
+	const clock = enableDeadlineClock(t);
+	const request = t.mock.method(globalThis, "fetch", (input: string | URL, init?: RequestInit) =>
+		abortablePendingResponse(init?.signal ?? undefined));
+	const host = await start();
+	const call = host.callTool("web_fetch", { url: target });
+	call.catch(() => {});
+	let settledAt: number | undefined;
+	const outcome = call.then(
+		() => { settledAt = Date.now(); return { ok: true as const }; },
+		(error) => { settledAt = Date.now(); return { ok: false as const, error }; },
+	);
+	await flushAsync();
+	clock.advance(100);
+	await flushAsync();
+	const result = await outcome;
+	assert.equal(request.mock.callCount(), 1);
+	assert.equal(result.ok, false);
+	assert.equal(result.error.name, "TimeoutError");
+	assert.equal(settledAt, 100);
+	assert.equal(Date.now(), 100);
+});
+
+test("web_fetch does not retry a stalled first body at the shared deadline", { timeout: 2000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "100";
+	const clock = enableDeadlineClock(t);
+	let cancelled = 0;
+	const body = new ReadableStream<Uint8Array>({
+		pull() {
+			return new Promise(() => {});
+		},
+		cancel() {
+			cancelled++;
+		},
+	}, { highWaterMark: 0 });
+	const request = t.mock.method(globalThis, "fetch", async (input) =>
+		String(input) === reader ? new Response(body) : new Response("direct page"));
+	const host = await start();
+	const call = host.callTool("web_fetch", { url: target });
+	call.catch(() => {});
+	let settledAt: number | undefined;
+	const outcome = call.then(
+		() => { settledAt = Date.now(); return { ok: true as const }; },
+		(error) => { settledAt = Date.now(); return { ok: false as const, error }; },
+	);
+	await flushAsync();
+	clock.advance(100);
+	await flushAsync();
+	const result = await outcome;
+	assert.equal(request.mock.callCount(), 1);
+	assert.equal(cancelled, 1);
+	assert.equal(body.locked, false);
+	assert.equal(result.ok, false);
+	assert.equal(result.error.name, "TimeoutError");
+	assert.equal(settledAt, 100);
+});
+
+test("web_fetch retries early Jina failure with a timely bounded direct preview", { timeout: 2000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "100";
+	process.env.WEB_FETCH_MAX_CHARS = "10";
+	const clock = enableDeadlineClock(t);
+	const attempts: Array<{ at: number; url: string }> = [];
+	let failJina!: (error: Error) => void;
+	t.mock.method(globalThis, "fetch", (input: string | URL) => {
+		const url = String(input);
+		attempts.push({ at: Date.now(), url });
+		if (url.startsWith("https://r.jina.ai/")) {
+			return new Promise<Response>((_resolve, reject) => { failJina = reject; });
+		}
+		return Promise.resolve(new Response("0123456789abcdef"));
+	});
+	const host = await start();
+	const call = host.callTool("web_fetch", { url: target });
+	call.catch(() => {});
+	const outcome = call.then(
+		(value) => ({ ok: true as const, value }),
+		(error) => ({ ok: false as const, error }),
+	);
+	await flushAsync();
+	clock.advance(20);
+	failJina(new Error("Jina Reader HTTP 503"));
+	await flushAsync();
+	const result = await outcome;
+	assert.equal(result.ok, true);
+	assert.deepEqual(attempts.map(({ at, url }) => ({ at, url })), [
+		{ at: 0, url: reader },
+		{ at: 20, url: target },
+	]);
+	assert.deepEqual(result.value.details, { title: "example.org", content: "0123456789\n…[truncated]", links: [] });
+});
+
+test("web_fetch surfaces the direct error after two early failures", { timeout: 2000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "100";
+	const clock = enableDeadlineClock(t);
+	let failJina!: (error: Error) => void;
+	let failDirect!: (error: Error) => void;
+	t.mock.method(globalThis, "fetch", (input: string | URL) => {
+		const url = String(input);
+		return new Promise<Response>((_resolve, reject) => {
+			if (url.startsWith("https://r.jina.ai/")) failJina = reject;
+			else failDirect = reject;
+		});
+	});
+	const host = await start();
+	const call = host.callTool("web_fetch", { url: target });
+	call.catch(() => {});
+	let settledAt: number | undefined;
+	const outcome = call.then(
+		() => { settledAt = Date.now(); return { ok: true as const }; },
+		(error) => { settledAt = Date.now(); return { ok: false as const, error }; },
+	);
+	await flushAsync();
+	clock.advance(20);
+	failJina(new Error("Jina Reader HTTP 503"));
+	await flushAsync();
+	clock.advance(10);
+	failDirect(new Error("Direct fetch HTTP 404"));
+	await flushAsync();
+	const result = await outcome;
+	assert.equal(result.ok, false);
+	assert.equal(result.error.message, "Direct fetch HTTP 404");
+	assert.equal(settledAt, 30);
+});
+
+test("web_fetch abort before dispatch starts no DNS or fetch", { timeout: 2000 }, async (t) => {
+	let lookups = 0;
+	dns.promises.lookup = (async () => {
+		lookups++;
+		return [{ address: "93.184.216.34", family: 4 }];
+	}) as unknown as typeof dns.promises.lookup;
+	const request = t.mock.method(globalThis, "fetch", async () => new Response("page body"));
+	const controller = new AbortController();
+	controller.abort();
+	const host = await start(controller.signal);
+	await assert.rejects(host.callTool("web_fetch", { url: target }), { name: "AbortError" });
+	assert.equal(lookups, 0);
+	assert.equal(request.mock.callCount(), 0);
+	assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+});
+
+test("web_fetch real-timer smoke keeps fallback inside one deadline", { timeout: 3000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "300";
+	let directSignal: AbortSignal | undefined;
+	let rejectJina!: (error: Error) => void;
+	t.mock.method(globalThis, "fetch", (input: string | URL, init?: RequestInit) => {
+		const url = String(input);
+		if (url.startsWith("https://r.jina.ai/")) {
+			return new Promise<Response>((_resolve, reject) => { rejectJina = reject; });
+		}
+		directSignal = init?.signal ?? undefined;
+		return abortablePendingResponse(directSignal);
+	});
+	const host = await start();
+	const started = Date.now();
+	const call = host.callTool("web_fetch", { url: target });
+	call.catch(() => {});
+	const outcome = call.then(
+		() => ({ ok: true as const, elapsed: Date.now() - started }),
+		(error) => ({ ok: false as const, error, elapsed: Date.now() - started }),
+	);
+	await new Promise((resolve) => setTimeout(resolve, 150));
+	rejectJina(new Error("Jina Reader HTTP 503"));
+	const result = await outcome;
+	assert.equal(result.ok, false);
+	assert.equal(result.error.name, "TimeoutError");
+	assert.ok(result.elapsed < 300 + 120, `expected one 300 ms budget within 120 ms tolerance, took ${result.elapsed} ms`);
+	assert.equal(directSignal?.aborted, true);
+});
+
+for (const lateOutcome of ["resolve", "reject"] as const) {
+	test(`web_fetch times out stalled initial DNS with late ${lateOutcome} ignored`, { timeout: 2000 }, async (t) => {
+		process.env.WEB_FETCH_TIMEOUT_MS = "100";
+		const clock = enableDeadlineClock(t);
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		t.after(() => process.off("unhandledRejection", onUnhandled));
+		const lookup = deferred<Array<{ address: string; family: number }>>();
+		let lookups = 0;
+		dns.promises.lookup = (async () => {
+			lookups++;
+			if (lookups === 1) return lookup.promise;
+			return [{ address: "93.184.216.34", family: 4 }];
+		}) as unknown as typeof dns.promises.lookup;
+		const request = t.mock.method(globalThis, "fetch", async () => new Response("page body"));
+		const controller = new AbortController();
+		const host = await start(controller.signal);
+		const call = host.callTool("web_fetch", { url: target });
+		call.catch(() => {});
+		let settledAt: number | undefined;
+		let settleCount = 0;
+		const outcome = call.then(
+			() => { settledAt = Date.now(); settleCount++; return { ok: true as const }; },
+			(error) => { settledAt = Date.now(); settleCount++; return { ok: false as const, error }; },
+		);
+		await flushAsync();
+		assert.equal(lookups, 1);
+		clock.advance(100);
+		await flushAsync();
+		clock.advance(50);
+		if (lateOutcome === "resolve") lookup.resolve([{ address: "93.184.216.34", family: 4 }]);
+		else lookup.reject(new Error("late lookup failure"));
+		await flushAsync();
+		const result = await outcome;
+		assert.equal(result.ok, false);
+		assert.equal(result.error.name, "TimeoutError");
+		assert.equal(settledAt, 100);
+		assert.equal(settleCount, 1);
+		assert.equal(lookups, 1);
+		assert.equal(request.mock.callCount(), 0);
+		assert.deepEqual(unhandled, []);
+		assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+	});
+}
+
+for (const cleanup of ["resolve", "reject", "pending"] as const) {
+	test(`web_fetch times out stalled redirect DNS with ${cleanup} redirect-body cleanup`, { timeout: 2000 }, async (t) => {
+		process.env.WEB_FETCH_TIMEOUT_MS = "100";
+		const clock = enableDeadlineClock(t);
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		t.after(() => process.off("unhandledRejection", onUnhandled));
+		const lookup = deferred<Array<{ address: string; family: number }>>();
+		let lookups = 0;
+		dns.promises.lookup = (async (hostname: string) => {
+			lookups++;
+			if (hostname === "redirect.example") return lookup.promise;
+			return [{ address: "93.184.216.34", family: 4 }];
+		}) as unknown as typeof dns.promises.lookup;
+		let cancelled = 0;
+		const redirectBody = new ReadableStream<Uint8Array>({
+			pull() {
+				return new Promise(() => {});
+			},
+			cancel() {
+				cancelled++;
+				if (cleanup === "reject") return Promise.reject(new Error("private cleanup"));
+				if (cleanup === "pending") return new Promise<void>(() => {});
+			},
+		}, { highWaterMark: 0 });
+		const request = t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+			if (String(input) === "https://example.org/start") {
+				return new Response(redirectBody, { status: 302, headers: { location: "https://redirect.example/final" } });
+			}
+			if (init?.signal?.aborted) throw init.signal.reason;
+			return new Response("final");
+		});
+		const controller = new AbortController();
+		const host = await start(controller.signal);
+		const call = host.callTool("web_fetch", { url: "https://example.org/start", provider: "direct" });
+		call.catch(() => {});
+		let settledAt: number | undefined;
+		const outcome = call.then(
+			() => { settledAt = Date.now(); return { ok: true as const }; },
+			(error) => { settledAt = Date.now(); return { ok: false as const, error }; },
+		);
+		await flushAsync();
+		assert.equal(lookups, 2);
+		assert.equal(cancelled, 1);
+		clock.advance(100);
+		await flushAsync();
+		clock.advance(50);
+		lookup.resolve([{ address: "93.184.216.34", family: 4 }]);
+		await flushAsync();
+		const result = await outcome;
+		assert.equal(result.ok, false);
+		assert.equal(result.error.name, "TimeoutError");
+		assert.equal(settledAt, 100);
+		assert.equal(lookups, 2);
+		assert.equal(request.mock.callCount(), 1);
+		assert.deepEqual(unhandled, []);
+		assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+	});
+}
+
+for (const lateOutcome of ["resolve", "reject"] as const) {
+	test(`web_fetch cancels during initial DNS and ignores late ${lateOutcome}`, { timeout: 2000 }, async (t) => {
+		process.env.WEB_FETCH_TIMEOUT_MS = "100";
+		const clock = enableDeadlineClock(t);
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		t.after(() => process.off("unhandledRejection", onUnhandled));
+		const lookup = deferred<Array<{ address: string; family: number }>>();
+		let lookups = 0;
+		dns.promises.lookup = (async () => {
+			lookups++;
+			return lookup.promise;
+		}) as unknown as typeof dns.promises.lookup;
+		const request = t.mock.method(globalThis, "fetch", async () => new Response("page body"));
+		const controller = new AbortController();
+		const host = await start(controller.signal);
+		const call = host.callTool("web_fetch", { url: target });
+		call.catch(() => {});
+		let settledAt: number | undefined;
+		let settleCount = 0;
+		const outcome = call.then(
+			() => { settledAt = Date.now(); settleCount++; return { ok: true as const }; },
+			(error) => { settledAt = Date.now(); settleCount++; return { ok: false as const, error }; },
+		);
+		await flushAsync();
+		assert.equal(lookups, 1);
+		clock.advance(20);
+		controller.abort();
+		await flushAsync();
+		clock.advance(130);
+		if (lateOutcome === "resolve") lookup.resolve([{ address: "93.184.216.34", family: 4 }]);
+		else lookup.reject(new Error("late lookup failure"));
+		await flushAsync();
+		const result = await outcome;
+		assert.equal(result.ok, false);
+		assert.equal(result.error.name, "AbortError");
+		assert.equal(settledAt, 20);
+		assert.equal(settleCount, 1);
+		assert.equal(lookups, 1);
+		assert.equal(request.mock.callCount(), 0);
+		assert.deepEqual(unhandled, []);
+		assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+	});
+}
+
+test("web_fetch cancels during direct fallback streaming and releases the reader", { timeout: 2000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "100";
+	const clock = enableDeadlineClock(t);
+	let cancelled = 0;
+	const body = new ReadableStream<Uint8Array>({
+		pull() {
+			return new Promise(() => {});
+		},
+		cancel() {
+			cancelled++;
+			return new Promise<void>(() => {});
+		},
+	}, { highWaterMark: 0 });
+	let failJina!: (error: Error) => void;
+	let directSignal: AbortSignal | undefined;
+	const request = t.mock.method(globalThis, "fetch", (input: string | URL, init?: RequestInit) => {
+		const url = String(input);
+		if (url.startsWith("https://r.jina.ai/")) {
+			return new Promise<Response>((_resolve, reject) => { failJina = reject; });
+		}
+		directSignal = init?.signal ?? undefined;
+		return Promise.resolve(new Response(body));
+	});
+	const controller = new AbortController();
+	const host = await start(controller.signal);
+	const call = host.callTool("web_fetch", { url: target });
+	call.catch(() => {});
+	let settledAt: number | undefined;
+	const outcome = call.then(
+		() => { settledAt = Date.now(); return { ok: true as const }; },
+		(error) => { settledAt = Date.now(); return { ok: false as const, error }; },
+	);
+	await flushAsync();
+	clock.advance(20);
+	failJina(new Error("Jina Reader HTTP 503"));
+	await flushAsync();
+	assert.equal(request.mock.callCount(), 2);
+	clock.advance(30);
+	controller.abort();
+	await flushAsync();
+	const result = await outcome;
+	assert.equal(result.ok, false);
+	assert.equal(result.error.name, "AbortError");
+	assert.equal(settledAt, 50);
+	assert.equal(request.mock.callCount(), 2);
+	assert.equal(cancelled, 1);
+	assert.equal(body.locked, false);
+	assert.equal(directSignal?.aborted, true);
+	assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+	assert.deepEqual(getEventListeners(directSignal!, "abort"), []);
+});
+
+for (const order of ["cancel-first", "timeout-first"] as const) {
+	test(`web_fetch preserves first terminal reason: ${order}`, { timeout: 2000 }, async (t) => {
+		process.env.WEB_FETCH_TIMEOUT_MS = "100";
+		const clock = enableDeadlineClock(t);
+		const request = t.mock.method(globalThis, "fetch", (input: string | URL, init?: RequestInit) =>
+			abortablePendingResponse(init?.signal ?? undefined));
+		const controller = new AbortController();
+		const host = await start(controller.signal);
+		const call = host.callTool("web_fetch", { url: target });
+		call.catch(() => {});
+		let settledAt: number | undefined;
+		const outcome = call.then(
+			() => { settledAt = Date.now(); return { ok: true as const }; },
+			(error) => { settledAt = Date.now(); return { ok: false as const, error }; },
+		);
+		await flushAsync();
+		if (order === "cancel-first") {
+			clock.advance(40);
+			controller.abort();
+			await flushAsync();
+			clock.advance(60);
+		} else {
+			clock.advance(100);
+			await flushAsync();
+			controller.abort();
+		}
+		await flushAsync();
+		const result = await outcome;
+		assert.equal(result.ok, false);
+		assert.equal(result.error.name, order === "cancel-first" ? "AbortError" : "TimeoutError");
+		assert.equal(settledAt, order === "cancel-first" ? 40 : 100);
+		assert.equal(request.mock.callCount(), 1);
+		assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+		assert.deepEqual(getEventListeners(request.mock.calls[0].arguments[1]!.signal!, "abort"), []);
+	});
+}
+
+for (const trigger of ["timeout", "caller"] as const) {
+	test(`web_fetch cancels a late transport response body once after ${trigger} abort`, { timeout: 2000 }, async (t) => {
+		process.env.WEB_FETCH_TIMEOUT_MS = "100";
+		const clock = enableDeadlineClock(t);
+		let cancelled = 0;
+		const body = new ReadableStream<Uint8Array>({
+			pull() {
+				return new Promise(() => {});
+			},
+			cancel() {
+				cancelled++;
+				return new Promise<void>(() => {});
+			},
+		}, { highWaterMark: 0 });
+		let resolveLate!: (response: Response) => void;
+		const request = t.mock.method(globalThis, "fetch", () => new Promise<Response>((resolve) => {
+			resolveLate = resolve;
+		}));
+		const controller = new AbortController();
+		const host = await start(controller.signal);
+		const call = host.callTool("web_fetch", { url: target });
+		call.catch(() => {});
+		let settledAt: number | undefined;
+		let settleCount = 0;
+		const outcome = call.then(
+			() => { settledAt = Date.now(); settleCount++; return { ok: true as const }; },
+			(error) => { settledAt = Date.now(); settleCount++; return { ok: false as const, error }; },
+		);
+		await flushAsync();
+		if (trigger === "timeout") {
+			clock.advance(100);
+		} else {
+			clock.advance(20);
+			controller.abort();
+		}
+		await flushAsync();
+		resolveLate(new Response(body));
+		await flushAsync();
+		const result = await outcome;
+		assert.equal(result.ok, false);
+		assert.equal(result.error.name, trigger === "timeout" ? "TimeoutError" : "AbortError");
+		assert.equal(settledAt, trigger === "timeout" ? 100 : 20);
+		assert.equal(settleCount, 1);
+		assert.equal(request.mock.callCount(), 1);
+		assert.equal(cancelled, 1);
+		assert.equal(body.locked, false);
+		assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+		assert.deepEqual(getEventListeners(request.mock.calls[0].arguments[1]!.signal!, "abort"), []);
+	});
+}
+
+test("web_fetch enforces an elapsed deadline before fallback when the timer callback is delayed", { timeout: 2000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "100";
+	const clock = enableDeadlineClock(t);
+	const attempts: string[] = [];
+	let failJina!: (error: Error) => void;
+	t.mock.method(globalThis, "fetch", (input: string | URL) => {
+		const url = String(input);
+		attempts.push(url);
+		if (url.startsWith("https://r.jina.ai/")) {
+			return new Promise<Response>((_resolve, reject) => { failJina = reject; });
+		}
+		return Promise.resolve(new Response("direct page"));
+	});
+	const host = await start();
+	const call = host.callTool("web_fetch", { url: target });
+	call.catch(() => {});
+	let settledAt: number | undefined;
+	const outcome = call.then(
+		() => { settledAt = Date.now(); return { ok: true as const }; },
+		(error) => { settledAt = Date.now(); return { ok: false as const, error }; },
+	);
+	await flushAsync();
+	assert.deepEqual(attempts, [reader]);
+	// Advance both clocks past the budget without running the delayed timer callback.
+	clock.advanceElapsed(150);
+	failJina(new Error("Jina Reader HTTP 503"));
+	await flushAsync();
+	const result = await outcome;
+	assert.equal(result.ok, false);
+	assert.equal(result.error.name, "TimeoutError");
+	assert.equal(settledAt, 150);
+	assert.deepEqual(attempts, [reader]);
+	clock.advance(100);
+	await flushAsync();
+	assert.deepEqual(attempts, [reader]);
+});
+
+test("web_fetch enforces an elapsed deadline on a response when the timer callback is delayed", { timeout: 2000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "100";
+	const clock = enableDeadlineClock(t);
+	let pulls = 0;
+	let cancelled = 0;
+	const body = new ReadableStream<Uint8Array>({
+		pull(controller) {
+			pulls++;
+			controller.enqueue(new TextEncoder().encode("late page"));
+			controller.close();
+		},
+		cancel() {
+			cancelled++;
+			return new Promise<void>(() => {});
+		},
+	}, { highWaterMark: 0 });
+	let resolveLate!: (response: Response) => void;
+	const request = t.mock.method(globalThis, "fetch", () => new Promise<Response>((resolve) => {
+		resolveLate = resolve;
+	}));
+	const host = await start();
+	const call = host.callTool("web_fetch", { url: target });
+	call.catch(() => {});
+	let settledAt: number | undefined;
+	const outcome = call.then(
+		() => { settledAt = Date.now(); return { ok: true as const }; },
+		(error) => { settledAt = Date.now(); return { ok: false as const, error }; },
+	);
+	await flushAsync();
+	clock.advanceElapsed(150);
+	resolveLate(new Response(body));
+	await flushAsync();
+	const result = await outcome;
+	assert.equal(result.ok, false);
+	assert.equal(result.error.name, "TimeoutError");
+	assert.equal(settledAt, 150);
+	assert.equal(request.mock.callCount(), 1);
+	assert.equal(pulls, 0);
+	assert.equal(cancelled, 1);
+	assert.equal(body.locked, false);
+	clock.advance(100);
+	await flushAsync();
+	assert.equal(request.mock.callCount(), 1);
+	assert.equal(cancelled, 1);
+});
+
+test("web_fetch times out a direct transport rejection after the elapsed deadline when the timer callback is delayed", { timeout: 2000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "100";
+	const clock = enableDeadlineClock(t);
+	let rejectTransport!: (error: Error) => void;
+	const request = t.mock.method(globalThis, "fetch", () => new Promise<Response>((_resolve, reject) => {
+		rejectTransport = reject;
+	}));
+	const host = await start();
+	const call = host.callTool("web_fetch", { url: target, provider: "direct" });
+	call.catch(() => {});
+	let settledAt: number | undefined;
+	let settleCount = 0;
+	const outcome = call.then(
+		() => { settledAt = clock.now(); settleCount++; return { ok: true as const }; },
+		(error) => { settledAt = clock.now(); settleCount++; return { ok: false as const, error }; },
+	);
+	await flushAsync();
+	assert.equal(request.mock.callCount(), 1);
+	const transportSignal = request.mock.calls[0].arguments[1]!.signal!;
+	clock.advanceElapsed(150);
+	rejectTransport(new Error("Direct fetch HTTP 404"));
+	await flushAsync();
+	const result = await outcome;
+	assert.equal(result.ok, false);
+	assert.equal(result.error.name, "TimeoutError");
+	assert.equal(settledAt, 150);
+	assert.equal(settleCount, 1);
+	assert.equal(request.mock.callCount(), 1);
+	assert.equal(transportSignal.aborted, true);
+	assert.deepEqual(getEventListeners(transportSignal, "abort"), []);
+	clock.advance(100);
+	await flushAsync();
+	assert.equal(settleCount, 1);
+});
+
+test("web_fetch times out a fallback transport rejection after the elapsed deadline when the timer callback is delayed", { timeout: 2000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "100";
+	const clock = enableDeadlineClock(t);
+	const attempts: string[] = [];
+	let directSignal: AbortSignal | undefined;
+	let failJina!: (error: Error) => void;
+	let rejectDirect!: (error: Error) => void;
+	const request = t.mock.method(globalThis, "fetch", (input: string | URL, init?: RequestInit) => {
+		const url = String(input);
+		attempts.push(url);
+		return new Promise<Response>((_resolve, reject) => {
+			if (url.startsWith("https://r.jina.ai/")) failJina = reject;
+			else {
+				directSignal = init?.signal ?? undefined;
+				rejectDirect = reject;
+			}
+		});
+	});
+	const host = await start();
+	const call = host.callTool("web_fetch", { url: target });
+	call.catch(() => {});
+	let settledAt: number | undefined;
+	let settleCount = 0;
+	const outcome = call.then(
+		() => { settledAt = clock.now(); settleCount++; return { ok: true as const }; },
+		(error) => { settledAt = clock.now(); settleCount++; return { ok: false as const, error }; },
+	);
+	await flushAsync();
+	assert.deepEqual(attempts, [reader]);
+	clock.advance(20);
+	failJina(new Error("Jina Reader HTTP 503"));
+	await flushAsync();
+	assert.deepEqual(attempts, [reader, target]);
+	clock.advanceElapsed(130);
+	rejectDirect(new Error("Direct fetch HTTP 404"));
+	await flushAsync();
+	const result = await outcome;
+	assert.equal(result.ok, false);
+	assert.equal(result.error.name, "TimeoutError");
+	assert.equal(settledAt, 150);
+	assert.equal(settleCount, 1);
+	assert.equal(request.mock.callCount(), 2);
+	assert.equal(directSignal?.aborted, true);
+	assert.deepEqual(getEventListeners(directSignal!, "abort"), []);
+	clock.advance(100);
+	await flushAsync();
+	assert.equal(settleCount, 1);
+});
+
+test("web_fetch times out a direct body read rejection after the elapsed deadline when the timer callback is delayed", { timeout: 2000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "100";
+	const clock = enableDeadlineClock(t);
+	let streamController!: ReadableStreamDefaultController<Uint8Array>;
+	let cancelled = 0;
+	const body = new ReadableStream<Uint8Array>({
+		start(controller) {
+			streamController = controller;
+		},
+		pull() {
+			return new Promise(() => {});
+		},
+		cancel() {
+			cancelled++;
+		},
+	}, { highWaterMark: 0 });
+	const request = t.mock.method(globalThis, "fetch", async () => new Response(body));
+	const host = await start();
+	const call = host.callTool("web_fetch", { url: target, provider: "direct" });
+	call.catch(() => {});
+	let settledAt: number | undefined;
+	let settleCount = 0;
+	const outcome = call.then(
+		() => { settledAt = clock.now(); settleCount++; return { ok: true as const }; },
+		(error) => { settledAt = clock.now(); settleCount++; return { ok: false as const, error }; },
+	);
+	await flushAsync();
+	assert.equal(body.locked, true);
+	clock.advanceElapsed(150);
+	streamController.error(new Error("Direct body read failed"));
+	await flushAsync();
+	const result = await outcome;
+	assert.equal(result.ok, false);
+	assert.equal(result.error.name, "TimeoutError");
+	assert.equal(settledAt, 150);
+	assert.equal(settleCount, 1);
+	assert.equal(request.mock.callCount(), 1);
+	assert.equal(body.locked, false);
+	assert.ok(cancelled <= 1);
+	assert.deepEqual(getEventListeners(request.mock.calls[0].arguments[1]!.signal!, "abort"), []);
+});
+
+test("web_fetch times out a fallback body read rejection after the elapsed deadline when the timer callback is delayed", { timeout: 2000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "100";
+	const clock = enableDeadlineClock(t);
+	let streamController!: ReadableStreamDefaultController<Uint8Array>;
+	let cancelled = 0;
+	const body = new ReadableStream<Uint8Array>({
+		start(controller) {
+			streamController = controller;
+		},
+		pull() {
+			return new Promise(() => {});
+		},
+		cancel() {
+			cancelled++;
+		},
+	}, { highWaterMark: 0 });
+	let directSignal: AbortSignal | undefined;
+	let failJina!: (error: Error) => void;
+	const attempts: string[] = [];
+	const request = t.mock.method(globalThis, "fetch", (input: string | URL, init?: RequestInit) => {
+		const url = String(input);
+		attempts.push(url);
+		if (url.startsWith("https://r.jina.ai/")) {
+			return new Promise<Response>((_resolve, reject) => { failJina = reject; });
+		}
+		directSignal = init?.signal ?? undefined;
+		return Promise.resolve(new Response(body));
+	});
+	const host = await start();
+	const call = host.callTool("web_fetch", { url: target });
+	call.catch(() => {});
+	let settledAt: number | undefined;
+	let settleCount = 0;
+	const outcome = call.then(
+		() => { settledAt = clock.now(); settleCount++; return { ok: true as const }; },
+		(error) => { settledAt = clock.now(); settleCount++; return { ok: false as const, error }; },
+	);
+	await flushAsync();
+	clock.advance(20);
+	failJina(new Error("Jina Reader HTTP 503"));
+	await flushAsync();
+	assert.deepEqual(attempts, [reader, target]);
+	assert.equal(body.locked, true);
+	clock.advanceElapsed(130);
+	streamController.error(new Error("Direct body read failed"));
+	await flushAsync();
+	const result = await outcome;
+	assert.equal(result.ok, false);
+	assert.equal(result.error.name, "TimeoutError");
+	assert.equal(settledAt, 150);
+	assert.equal(settleCount, 1);
+	assert.equal(request.mock.callCount(), 2);
+	assert.equal(body.locked, false);
+	assert.ok(cancelled <= 1);
+	assert.equal(directSignal?.aborted, true);
+	assert.deepEqual(getEventListeners(directSignal!, "abort"), []);
+});
+
+test("web_fetch ignores a forward wall-clock adjustment before the monotonic deadline", { timeout: 2000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "100";
+	const clock = enableDeadlineClock(t);
+	const attempts: string[] = [];
+	let failJina!: (error: Error) => void;
+	const request = t.mock.method(globalThis, "fetch", (input: string | URL) => {
+		const url = String(input);
+		attempts.push(url);
+		if (url.startsWith("https://r.jina.ai/")) {
+			return new Promise<Response>((_resolve, reject) => { failJina = reject; });
+		}
+		return Promise.resolve(new Response("direct page"));
+	});
+	const host = await start();
+	const call = host.callTool("web_fetch", { url: target });
+	call.catch(() => {});
+	const outcome = call.then(
+		(value) => ({ ok: true as const, value }),
+		(error) => ({ ok: false as const, error }),
+	);
+	await flushAsync();
+	assert.deepEqual(attempts, [reader]);
+	clock.advance(20);
+	clock.adjustWallClock(10_000);
+	failJina(new Error("Jina Reader HTTP 503"));
+	await flushAsync();
+	const result = await outcome;
+	assert.equal(result.ok, true);
+	assert.equal(result.value.content[0].text, "# example.org\n\ndirect page");
+	assert.deepEqual(attempts, [reader, target]);
+	assert.equal(clock.now(), 20);
+	assert.equal(request.mock.callCount(), 2);
+});
+
+test("web_fetch uses monotonic elapsed time when the wall clock moves backward", { timeout: 2000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "100";
+	const clock = enableDeadlineClock(t);
+	clock.adjustWallClock(10_000);
+	let rejectTransport!: (error: Error) => void;
+	const request = t.mock.method(globalThis, "fetch", () => new Promise<Response>((_resolve, reject) => {
+		rejectTransport = reject;
+	}));
+	const host = await start();
+	const call = host.callTool("web_fetch", { url: target, provider: "direct" });
+	call.catch(() => {});
+	let settledAt: number | undefined;
+	let settleCount = 0;
+	const outcome = call.then(
+		() => { settledAt = clock.now(); settleCount++; return { ok: true as const }; },
+		(error) => { settledAt = clock.now(); settleCount++; return { ok: false as const, error }; },
+	);
+	await flushAsync();
+	clock.advanceElapsed(150);
+	clock.adjustWallClock(-10_000);
+	rejectTransport(new Error("Direct fetch HTTP 404"));
+	await flushAsync();
+	const result = await outcome;
+	assert.equal(result.ok, false);
+	assert.equal(result.error.name, "TimeoutError");
+	assert.equal(settledAt, 150);
+	assert.equal(settleCount, 1);
+	assert.equal(request.mock.callCount(), 1);
+});
+
+test("web_fetch preserves an earlier caller abort when a transport rejection arrives after the elapsed deadline", { timeout: 2000 }, async (t) => {
+	process.env.WEB_FETCH_TIMEOUT_MS = "100";
+	const clock = enableDeadlineClock(t);
+	let rejectTransport!: (error: Error) => void;
+	const request = t.mock.method(globalThis, "fetch", () => new Promise<Response>((_resolve, reject) => {
+		rejectTransport = reject;
+	}));
+	const controller = new AbortController();
+	const host = await start(controller.signal);
+	const call = host.callTool("web_fetch", { url: target, provider: "direct" });
+	call.catch(() => {});
+	let settledAt: number | undefined;
+	let settleCount = 0;
+	const outcome = call.then(
+		() => { settledAt = clock.now(); settleCount++; return { ok: true as const }; },
+		(error) => { settledAt = clock.now(); settleCount++; return { ok: false as const, error }; },
+	);
+	await flushAsync();
+	const transportSignal = request.mock.calls[0].arguments[1]!.signal!;
+	clock.advance(20);
+	controller.abort();
+	await flushAsync();
+	clock.advanceElapsed(130);
+	rejectTransport(new Error("Direct fetch HTTP 404"));
+	await flushAsync();
+	const result = await outcome;
+	assert.equal(result.ok, false);
+	assert.equal(result.error.name, "AbortError");
+	assert.equal(settledAt, 20);
+	assert.equal(settleCount, 1);
+	assert.equal(request.mock.callCount(), 1);
+	assert.equal(transportSignal.aborted, true);
+	assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+	assert.deepEqual(getEventListeners(transportSignal, "abort"), []);
+});
+
+test("web_fetch does not retry terminal destination validation failures", { timeout: 2000 }, async (t) => {
+	let lookups = 0;
+	dns.promises.lookup = (async () => {
+		lookups++;
+		return [{ address: "10.0.0.1", family: 4 }];
+	}) as unknown as typeof dns.promises.lookup;
+	const request = t.mock.method(globalThis, "fetch", async () => new Response("page body"));
+	const host = await start();
+	await assert.rejects(host.callTool("web_fetch", { url: "https://public.example/page" }), /not allowed/i);
+	assert.equal(lookups, 1);
+	assert.equal(request.mock.callCount(), 0);
+});
+
 for (const url of [
 	"http://127.0.0.1/",
 	"http://10.1.2.3/",
@@ -1168,6 +2155,28 @@ test("web_fetch follows a public redirect manually and returns the final body", 
 	for (const { arguments: [, init] } of request.mock.calls) {
 		assert.equal(init?.redirect, "manual");
 	}
+});
+
+test("web_fetch falls back to the safe original URL after a Jina redirect lookup failure", async (t) => {
+	const lookups: string[] = [];
+	dns.promises.lookup = (async (hostname: string) => {
+		lookups.push(hostname);
+		if (hostname === "redirect.example") throw new Error("redirect lookup failed");
+		return [{ address: "93.184.216.34", family: 4 }];
+	}) as unknown as typeof dns.promises.lookup;
+	const request = t.mock.method(globalThis, "fetch", async (input) => {
+		const url = String(input);
+		if (url === reader) {
+			return new Response(null, { status: 302, headers: { location: "https://redirect.example/final" } });
+		}
+		assert.equal(url, target);
+		return new Response("direct page");
+	});
+	const host = await start();
+	const result = await host.callTool("web_fetch", { url: target });
+	assert.equal(result.content[0].text, "# example.org\n\ndirect page");
+	assert.deepEqual(request.mock.calls.map(({ arguments: [input] }) => String(input)), [reader, target]);
+	assert.deepEqual(lookups, ["example.org", "redirect.example", "example.org"]);
 });
 
 test("session_start leaves existing tools alone, including a standalone pi-webfetch install", async () => {
