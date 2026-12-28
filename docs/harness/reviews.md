@@ -11,6 +11,18 @@ Both user-requested and delegation-gated reviews inherit the parent session’s 
   - by dispatching an isolated `subagent({ role: "reviewer", ... })`, `security-reviewer`, or `/review`. An isolated review is required for parent-edited diffs once the review gate triggers while `reviewer` is enabled, or whenever any self-review threshold check trips, unless bypassed by explicit user `/gate override <reason>`. Security-sensitive diffs specifically require `security-reviewer`.
   Any subsequent review-eligible edit after `reviewVerified` was set resets `reviewVerified` unconditionally, even if the follow-up edit is below the initial file/line threshold.
 
+## Review finding continuity and explicit acceptance
+
+Open review findings are carried across later reviews for the same change. A later review report cannot erase a finding, lower an earlier finding's severity (even with changed evidence or supporting text), or self-accept deferred risk; only an evidenced `fixed`/`disproved` disposition or explicit user acceptance removes a blocking finding. For the user to accept specific open findings as deferred risk, the explicit syntax is:
+
+```
+/gate override --accept-findings <id> [<id> ...] -- <reason>
+```
+
+- `--accept-findings` must be the first token after `override`, followed by one or more whitespace-delimited finding ids, a standalone `--`, and a non-empty reason.
+- Ids are matched exactly and case-sensitively as whole tokens (never scanned from prose before or after the directive, and never interpreted as regex/glob patterns).
+- Only the listed ids are deferred; an ordinary `/gate override <reason>` remains a one-shot soft-workflow bypass and does not permanently accept findings. Findings whose ids contain whitespace or are exactly `--` cannot be named by this syntax and must be fixed or disproved instead.
+
 ## One ad-hoc review, only on request
 
 Never start an ad-hoc `/review` automatically because a change seems non-trivial. When the user requests a review, run one isolated review:

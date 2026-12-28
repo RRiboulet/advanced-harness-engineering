@@ -1,4 +1,39 @@
 export const MAX_TURNS_ENV = "PI_SUBAGENT_MAX_TURNS";
+const DEFAULT_MAX_TURNS_CODER = 30;
+const DEFAULT_MAX_TURNS_READONLY_OR_REVIEW = 20;
+export const SUBAGENT_MAX_TURNS_MARGIN = 0.15;
+
+export function applyMaxTurnsMargin(turns: number): number {
+	return Math.min(
+		Number.MAX_SAFE_INTEGER,
+		Math.max(turns + 1, Math.ceil(turns * (1 + SUBAGENT_MAX_TURNS_MARGIN))),
+	);
+}
+
+/** Resolve the effective role/explicit turn budget with the safety margin applied. */
+export function resolveMaxTurns(explicit: number | undefined, role: string | undefined): number {
+	let base: number;
+	if (explicit !== undefined) {
+		if (!Number.isSafeInteger(explicit) || explicit < 1) {
+			throw new Error(`maxTurns must be a safe integer >= 1 (got ${String(explicit)}).`);
+		}
+		base = explicit;
+	} else {
+		const normalized = role?.trim().toLowerCase();
+		if (
+			normalized === "explore" ||
+			normalized === "research" ||
+			normalized === "oracle" ||
+			normalized === "reviewer" ||
+			normalized === "security-reviewer"
+		) {
+			base = DEFAULT_MAX_TURNS_READONLY_OR_REVIEW;
+		} else {
+			base = DEFAULT_MAX_TURNS_CODER;
+		}
+	}
+	return applyMaxTurnsMargin(base);
+}
 
 export interface TurnBudgetWarning {
 	customType: "subagent-turn-budget";

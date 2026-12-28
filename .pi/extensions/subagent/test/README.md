@@ -35,38 +35,91 @@ regression test.
 
 ## Layout
 
+### Domain layout and discovery
+
+Subagent-specific tests live under domain-boundary directories that mirror the
+production owners:
+
+| Directory | Scope |
+|---|---|
+| `domain/` | planning, handoff, reports, usage, worker launch/brief/policy and pure helpers |
+| `runtime/` | lifecycle, scheduling/plan execution, recovery, takeover, clean/configuration wiring and runtime owners |
+| `authorization/` | worker authorization, guardrails, UCE and security-policy integration |
+| `rpc/` | RPC supervisor, JSONL/transport, activity attribution, owned termination and usage |
+| `persistence/` | persistence coordinator and restart recovery |
+| `presentation/` | cards, status/classifier, list view, widget, TUI formatting and live inspector |
+| `adapters/` | tool adapters, tool validation, wait tool and codemode catalog |
+| `composition/` | entry point, parent composition and compatible export surface |
+| `support/` | subagent harness helpers: `lifecycle-harness.ts`, `rpc-harness.ts`, `worker-startup-fixture.ts` |
+
+The default **Suite** command expands only top-level `test/*.test.ts`. Every
+moved `<name>.test.ts` keeps a top-level `test/<name>.test.ts` entry that
+enables Node's module compile cache and then imports
+`./<domain>/<name>.test.ts` in-process (no wrapper process, same file
+parallelism and equivalent assertions). `test-discovery.test.ts` guards
+that every nested domain test has its discoverable root entry. The root
+`lifecycle-harness.ts` and `rpc-harness.ts` paths remain compatibility
+re-exports for existing root harness tests; `support/worker-startup-fixture.ts`
+is imported directly (its unused root re-export was removed). Unrelated
+repository/harness checks (orchestrator, sibling extensions, skills, tooling,
+architecture, manifest, changelog) remain at the test root.
+
+The table below names test files; a moved subagent test lives in its domain
+directory while the root file of the same name is its discovery entry.
+
 | File | Covers |
 |---|---|
-| `export.test.ts` | the `__test__` block in `index.ts` still exists (guards a future re-vendor) |
+| `test-discovery.test.ts` | test-layout guard: every nested domain test has a top-level Suite entry importing it, harness helpers with root consumers keep compatibility re-exports, and the unused root worker-startup-fixture entry stays removed |
+| `export.test.ts` | the `__test__` block re-exported by `index.ts` (defined in `composition/compatibility.ts`) still exists (guards a future re-vendor) |
+| `composition-characterization.test.ts` | composition boundary: default/named/`__test__` exports, import purity, attach/legacy-child/parent selection and isolated parent/child surfaces |
+| `entrypoint-composition.test.ts` | structural guard: `index.ts` stays a sub-100-line composition/registration selector |
+| `parent-runtime-characterization.test.ts` | session-switch characterization: `session_switch` clears deferred completion notifications and fails pending parent takeover delivery closed |
+| `parent-composition.test.ts` | structural guard: `bootstrap/parent.ts` stays under 500 lines of composition wiring with no mutable closure collections |
+| `parent-runtime-owners.test.ts` | runtime owner units: stream subscriptions, management exposure memo, wait-abort formatting, status widget TUI/ordering and session reload restoration |
 | `pure.test.ts` | `shellQuote` (now in `shell.ts`), `PI_SUBAGENT_*` env parsing, `isSameOrDescendant`, `resolveModel`, `validateCwd`, `--attach-subagent` parsing |
 | `status.test.ts` | `runSummary`, `isTerminal`, `holdsChild`, `runDirOwnsLiveTranscript`, `statusDetail`, `formatDuration`, `truncateToolText`, `textFromAssistant` |
 | `classifier.test.ts` | the status classifier: phase classification, stall/recovery transitions, monotonicity against stale snapshots, `interrupted` authority |
 | `listview.test.ts` | the bounded `subagent_status` list: the total detail budget, `compact`, one-line rows, the withheld-output note, and the run→row projection |
 | `widget.test.ts` | `renderStatusRows` and the widget component: icons, capping, task trimming, width fitting, and the click surface (`onRowClick`, press-before-click gating, the un-clickable overflow line, ignored wheel/right/middle/move/drag, and the input-inert default) |
 | `report.test.ts` | the child report contract (`report.ts`): envelope extraction (the last block wins, an unrelated JSON fence is ignored, an unterminated block is still read), every required field and list type, a compatible older/newer version accepted with skew recorded, an incompatible version reported as skew rather than thrown, missing and malformed reports as values, structured-field-vs-text resolution, bounded report fields with pi's limits, the run-record builder, the bounded artifact head with its full size, and the prompt and parser agreeing on the fence tag |
-| `subagent-wait.test.ts` | `subagent_wait` (local patch 19): the scripted three-child fan-out (3 starts + 1 wait, zero `subagent_status` calls), a settle resolving within ~1s of the child's result, a still-running child that neither resolves early nor returns before its timeout (current record + latest pane), a queued run reported as `queued`, every terminal transition (cancel, interrupt, dead pane, failed-to-start) returning at once, the `ids` timeout returning settled plus still-running runs, argument validation, a pending wait released by `session_shutdown`, and the descriptions' start-then-wait-once teaching |
-| `rpc-supervisor.test.ts` | the RPC child supervisor (`rpc-supervisor.ts`): JSONL stream framing, `agent_settled` and turn completion handling, `extension_ui_request` capability confirmation forwarding, abort/cancel cleanup, and live activity snapshots |
+| `subagent-wait.test.ts` | `subagent_wait`: the scripted three-child fan-out (3 starts + 1 wait, zero `subagent_status` calls), a settle resolving within ~1s of the child's result, a still-running child that neither resolves early nor returns before its timeout (current record + latest pane), a queued run reported as `queued`, every terminal transition (cancel, interrupt, dead pane, failed-to-start) returning at once, the `ids` timeout returning settled plus still-running runs, argument validation, a pending wait released by `session_shutdown`, and the descriptions' start-then-wait-once teaching |
+| `rpc-supervisor.test.ts` | the RPC child supervisor (`rpc-supervisor.ts` compatibility facade over `rpc/*`): JSONL stream framing, `agent_settled` and turn completion handling, `extension_ui_request` capability confirmation forwarding, abort/cancel cleanup, and live activity snapshots |
 | `rpc-supervisor-hardening.test.ts` | RPC supervisor edge cases: malformed/oversized JSONL lines, mid-stream process exit, stderr capture, and race-free settlement |
+| `rpc-decomposition-characterization.test.ts` | pre-extraction RPC characterization: controlled test-owned child successful exchange and clean termination, split/combined JSONL frames with UTF-8, early exit, final-result/exit race, and pending-callback shutdown with no timer re-arm or duplicate settlement |
+| `rpc-owners.test.ts` | RPC owner units: JSONL parser/transport, stream journal, usage tracker, settlement gate/payload, failure state and activity summary |
 | `live-inspector.test.ts` | the in-TUI live inspector overlay and CLI attach (`inspector.ts`): transcript accumulation, scroll/follow-tail state, widget click opening `ctx.ui.custom`, and `runAttachSubagentCli` streaming |
 | `orchestrator-policy.test.ts` | the capability & host-integrity policy (`orchestrator/policy.ts`): user-only skill lock/unlock, host-integrity shell/chmod/symlink/path-bypass blocks, capability detection (`git:push`, `gh:write`, `env:deploy`, `system:sudo`), and `PI_ALLOW_CAPABILITIES` / interactive confirmation gating |
 | `usage.test.ts` | child session usage/cost accounting |
 | `handoff.test.ts` | child launch argv per mode, lineage/fork session seeding, live-branch fork ordering, and the usage baseline |
 | `lifecycle-launch.test.ts` | the front of the lifecycle: launch, task/cwd validation, concurrency queueing, `subagent_cancel`, `subagent_status` (list, one run, the pane budget, the withheld-output note), `subagent_clean`, and the two harness self-checks (the fake exercises the parent branch even inside a child; a socket path containing `-V` is not read as the version probe) |
-| `plan.test.ts` | the pure dependency-plan rules (`plan.ts`): readiness with no edges, dependency order and a diamond, cycle/self-dependency/unknown-dependency/duplicate-id rejection at creation, the `stop` and `continue` failure policies, transitive dependent cancellation, independent-sibling survival, the retry cap with per-attempt run ids and visible attempts, an attempt counted before launch so a broken launch cannot retry forever, settlement idempotency (duplicate and stale attempts launch nothing), cancellation settling a step under each policy and taking a whole plan without disturbing completed records, and reload reconciliation (live children left alone, unrecorded runs adopted, missed settlements folded in, orphaned attempts failed and never completed, and idempotency on a second pass) |
+| `plan.test.ts` | the pure dependency-plan rules (`plan.ts`): readiness with no edges, dependency order and a diamond, cycle/self-dependency/unknown-dependency/duplicate-id rejection at creation, the `stop` and `continue` failure policies, transitive dependent cancellation, independent-sibling survival, the retry cap with per-attempt run ids and visible attempts, an attempt counted before launch so a broken launch cannot retry forever, settlement idempotency (duplicate and stale attempts launch nothing), cancellation settling a step under each policy and taking a whole plan without disturbing completed records, and reload reconciliation (live children left alone, unrecorded runs adopted, missed settlements folded in, orphaned attempts failed and never completed, and idempotency on a second pass), plus the launch-abandonment helpers (`cancelPreparedPlanStep`, `abandonQueuedPlanStep`) |
+| `scheduling-plan-characterization.test.ts` | pre-extraction scheduling/plan characterization: saturated capacity with peak occupancy and no slot leak/oversubscription, queued cancellation spawning no worker, simultaneous slot release, simultaneous plan dependency settlement launching only eligible work once per attempt, bounded retry attempts, both `stop` and `continue` policies with failed dependencies, plan wait behavior and test-owned worker cleanup |
+| `scheduling-plan-execution-owners.test.ts` | owner units: `scheduler.ts` capacity/launch-barrier admission, cancellation during admission, shutdown drain wait and simultaneous release; `planning-execution.ts` stop/continue retry and dependency policies, simultaneous settlement, duplicate settlement and reload reconciliation; `rpc/worker-transport.ts` adapter forwarding launch options and returning a handle |
 | `lifecycle-plan.test.ts` | fan-out and plans through the real factory: one request launching N children with per-step overrides returned in request order, the shared concurrency budget with a standalone run, a dependent step waiting for its dependency, cycle/self-dependency rejection leaving nothing launched, `stop` abandoning a queued step and failing the plan, `continue` cancelling only dependents while an independent sibling completes, the retry cap across two new run ids with the attempts in `plans.json`, and `task`/`tasks` mutual exclusion |
 | `lifecycle-plan-reload.test.ts` | a plan across a reload, and the crash window between the two indexes: two harnesses over one agent dir proving orphaned/reconciled runs and hand-seeded indexes settle properly: a step the plan never recorded is adopted instead of relaunched, a completed step is never run again, a step with no live run is reported failed (never complete) under both policies, a cancellation recorded only in `runs.json` is folded in, a resumed step settling right after `session_start` produces one attempt, and a resumed fork handoff taking the loading session's branch |
+| `persistence-coordinator.test.ts` | the persistence coordinator (`persistence/coordinator.ts`): `runs.json` then `plans.json` write order with the existing pretty JSON/0600 format, call-time snapshots and serialized concurrent writes, persist-time plan usage synced once, plans→runs→persist→reconcile reload sequencing (one-shot), legacy fallback only on missing canonical indexes, and expired session-dir GC preserving the active session |
+| `persistence-recovery.test.ts` | restart recovery across the partial-write window: a newer `runs.json` than `plans.json` adopts completed work without relaunching it, follows dependency order, keeps summed usage stable on a second reload, cleanup after a restart retains a resumed run's ancestor transcript, and a controlled `plans.json` write failure leaves the partial write that a fresh instance recovers |
 | `lifecycle-plan-cancel.test.ts` | the cancel cascade: a cancelled step settling a `continue` plan instead of wedging it, dependents cancelled while an independent branch finishes, `stop` starting nothing further and ending the plan as `cancelled`, a plan-level cancel stopping live children and keeping completed records, a plan that is already over, an interrupted child released by the cancel that settles its plan, and the reply naming the plan effect (a standalone cancel unchanged) |
 | `lifecycle-plan-status.test.ts` | plan status inside the list budget: a plan as one row with its step runs folded in (the machine-readable list still holds every run), a ten-step plan spending one detail block, a plan plus standalone runs both reported within `LIST_DETAIL_BUDGET`, `compact` as one line per plan and per run, the stop reason on the one-line row and in the block, inspection by plan id with every step's run id, and `subagent_wait({ plan })` resolving only when every wave is over (plus its timeout and plan-id-in-`ids` errors) |
 | `lifecycle-result.test.ts` | result finalisation: RPC settlement completing or failing a run, the notification staying inert, and usage accounting on completion, cancellation, and failure |
 | `lifecycle-report.test.ts` | the report artifact at settlement: the complete final text written to the report artifact including text beyond the display cap, the bounded copy plus pointer in the run record with `output` unchanged, a missing or malformed report degrading while the run still completes, a newer compatible version accepted with skew and an incompatible one degraded rather than failing the run, a text-only envelope read when no structured field arrived, `runs.json` never holding the tail, and the failure path still leaving a readable artifact |
 | `lifecycle-failures.test.ts` | failure detection: RPC worker spawn failure, mid-stream exit, aborted/errored turns, and cancel-mid-settle handling |
-| `lifecycle-activity.test.ts` | liveness (RPC activity snapshots): the status line, monotonicity, live phase/tool updates, and the stall rule the widget applies to a silent run (thresholds, a queued run never being stalled) |
 | `lifecycle-interrupt.test.ts` | turn-level interrupt: RPC `abort` delivery, confirmation from `agent_settled(aborted: true)`, unconfirmed interrupt handling, the interrupted status keeping its concurrency slot, consecutive interrupts, and `subagent_cancel` releasing it |
 | `lifecycle-shutdown.test.ts` | shutdown and reload: timers stopping on `session_shutdown`, the flag being per load, state persisted cleanly, and kill-on-shutdown terminating live RPC workers and recording usage |
 | `lifecycle-widget.test.ts` | the live widget: lazy install above the editor and TUI-only, the row following the child, an interrupted run never reading as active, the ticker refreshing elapsed time, clear-on-last-finish, interrupted rows sorting last, elapsed time measured from the start, and clicking a widget row opening the Live Inspector overlay (`ctx.ui.custom`) |
 | `lifecycle-handoff.test.ts` | context handoff and resume: fork inheriting only the live branch, lineage linking without copying, one transcript per resume (including two fired in parallel), resume refusing a live child (when `mode` is omitted), and `subagent_clean` retaining a run dir that still owns a live run's transcript |
-| `lifecycle-exposure.test.ts` | lazy tool exposure (local patch 15): declared when pi cannot reach them on demand, hidden behind codemode/`tool_search` but never `subagent`, re-checked on `/tools` changes, the note only when hidden, one registration per load, and an unbound `pi` leaving everything declared |
-| `lifecycle-harness.ts` | the fake `ExtensionAPI` and `rpc-harness.ts` the `lifecycle-*.test.ts` files drive, plus their waits (`waitForRunStatus`, `completeRun`); `ctx.ui.confirm` is recorded and scripted (`confirmAnswer`) and `ctx.hasUI` is an option, so the human gate is exercised in both modes |
+| `lifecycle-ownership.test.ts` | lifecycle characterization: overlapping waits resolve on interrupt while the worker still owns its slot/transcript and refuses a second process; controlled prompt failure leaves the run interrupted, successful steering reuses the same worker |
+| `lifecycle-service.test.ts` | lifecycle owner units: validated lifecycle transitions and separate wait-completion/settled answers, run identity registry, worker handles and transcript occupancy |
+| `lifecycle-waiters-notifications.test.ts` | waiter/notification characterization: overlapping run/plan waiters resolve once under out-of-order duplicate completions with notification suppression; aborting one overlapping waiter keeps the other's claim; interrupt settlement order for status, capture, persistence, announcement, waiters and widget refresh; stale activity and repeated interrupt confirmation authority; controlled prompt response gating rejected/successful resume ordering and announcement reset; pending completion notification dedup during an active turn |
+| `lifecycle-waiter-notification-owners.test.ts` | waiter/notification owner units: `waiters.ts` overlap/abort/timeout/end and plan wait semantics; `notifications.ts` delivery claims, duplicate/pending/review/shutdown suppression, operational-warning dedup, announcement dedup/reset and snapshot filtering; neither mutates run status |
+| `lifecycle-exposure.test.ts` | lazy tool exposure: declared when pi cannot reach them on demand, hidden behind codemode/`tool_search` but never `subagent`, re-checked on `/tools` changes, the note only when hidden, one registration per load, and an unbound `pi` leaving everything declared |
+| `tool-adapters-characterization.test.ts` | pre-extraction tool-boundary characterization: exact tool schemas/descriptions/exposure, command/shortcut registration, and queued/active/stalled/interrupted/completed results, refusals and clean summaries |
+| `tool-adapters.test.ts` | adapter units over fake runtime operations: thin validation/translation for `subagent` launch, wait/status/cancel/interrupt/resume/clean tools and command/shortcut routing; frozen snapshots stay unmutated and validation refusals skip the runtime |
+| `worker-extension-paths.test.ts` | stale optional RTK path recovery: standalone, bundled, duplicate and removed RTK paths load once with one handler from temporary agent directories, required/unknown/authorization failures are diagnosed, and a stale path is surfaced through launch diagnostics |
+| `worker-startup-smoke.ts` | isolated real Pi RPC startup smoke (run explicitly by the final gate/CI): deterministic local provider, extension registration marker, RPC request/response, settlement, removed-RTK-path coverage, missing-prerequisite and timeout failure paths, and teardown/leak checks; uses `support/worker-startup-fixture.ts` |
+| `worker-launch-characterization.test.ts` | launch-boundary characterization: launch record and brief identity, role/mode, effective tools, capability ceiling, policy version/fingerprint and redaction for default, restricted and explicitly requested workers |
+| `worker-launch-authorization.test.ts` | immutable per-launch decision: artifact agreement for default/restricted/explicit permissions, stale/mismatched/broadened grant rejection, and independent child enforcement of role ceilings, capability scope and stale grant responses |
+| `support/lifecycle-harness.ts` (root compatibility re-export: `lifecycle-harness.ts`) | the fake `ExtensionAPI` and `rpc-harness.ts` the `lifecycle-*.test.ts` files drive, plus their waits (`waitForRunStatus`, `completeRun`); registered commands/shortcuts are recorded, `ctx.ui.confirm` is recorded and scripted (`confirmAnswer`) and `ctx.hasUI` is an option, so the human gate is exercised in both modes |
 | `review.test.ts` | the vendored `/review`: strict-ESM load guard, the `__test__` surface, arg parsing (`tokenizeArgs`/`parseArgs`/`parseReviewPaths`/`parsePrReference`), and the verdict/findings rubric (`hasNeedsAttentionVerdict`, `hasBlockingReviewFindings`, code-fence skipping, verdict fall-through) |
 | `orchestrator-gate.test.ts` | the settlement gate (`.pi/extensions/orchestrator/`): the pure decision function's five conditions and their reasons, report-only with no config, a configured condition blocking once and then reporting, `attemptCap` bounding every block and `0` disabling them, an override reporting instead of blocking, a child session never acting, a timed-out verification failing open while a passing or failing one still continues once, `reconstructGateState`'s last-entry/blocked-condition/loop-entry/ticket-08/malformed cases, `scanEditVerification` (the ticket-08 proxy with no command; only the configured command with one; the gate's own passing run) and `scanFailures`, the todo reader's format/closed-status/missing-dir/non-directory cases, the config reader's defaults/malformed/invalid/legacy-`retryCap` cases, and the factory through `fake-pi.ts` — every condition in one verdict, `gate-decided` published with `action: "settle"`, an earlier handler's entries carried forward, `continue` left alone when a goal owns it, block-then-settle across a simulated resume, an override consumed once, resume and tree navigation preserving the budget and blocked conditions, a non-completed outcome and an unevaluable todo condition reported rather than acted on, the override tool registered only for an opted-in project, and `/gate` with and without `--json` (the JSON now carries the advisor record as well) |
 | `orchestrator-loop.test.ts` | the loop breaker: the pure no-progress rules (no fire on status polling or on a status command after each edit, fire on the third identical invocation with no edit in between, fire on a repeated failure signature across edits, no fire on a changed result or a two-call retry, a result-less record is not evidence, order-independent signatures, the bounded window) and the `tool_call` guard through `fake-pi.ts` — inert with no config, the third identical call blocked and recorded with the override named, non-loop tools never blocked, the override letting the call through and being consumed, the per-turn cap with the next turn re-arming it, the branch budget bounding loop blocks, a child session never blocking, a blocked call not becoming evidence, and `/gate` showing the loop block |
@@ -103,14 +156,15 @@ concurrently with each other and with the rest of the suite.
 
 ## Not covered here
 
-About 20% of `index.ts` lines are still untested. The gaps, in rough order of
-size:
+The parent composition wiring in `bootstrap/parent.ts` is largely straight
+owner assembly over the tested runtime/presentation owners. The remaining
+behavioral gaps, in rough order of size:
 
 - **the widget's placement in a real terminal.** The tests render the component
   directly with a fake TUI and theme, so `setWidget` is called with the right
   key and placement but nothing proves the strip looks right in a live TUI.
   See "Manual check" below.
-- **`registerChildReporter`** (index.ts:550 onward) — its activity wiring is exercised
+- **the child reporter** (`bootstrap/child.ts`) — its activity wiring is exercised
   (the harness fires the events and reads the snapshot back), as is the
   interrupted settle, but the atomic result writing and the shutdown fallback
   still need a real child pi process.
@@ -152,7 +206,7 @@ that was never set.
 
 ## Tool exposure
 
-`lifecycle-exposure.test.ts` covers local patch 15: the six management tools are
+`lifecycle-exposure.test.ts` covers lazy tool exposure: the six management tools are
 registered with `exposure: "codemode"` when the harness reports
 `codemode`/`tool_search` in the ACTIVE set, and plain otherwise; `subagent` is
 never hidden; `/tools` switching discovery off mid-session re-registers them direct

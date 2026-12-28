@@ -122,6 +122,49 @@ function validModeSource(value: unknown): value is AuthorizationContext["modeSou
 	return value === "explicit" || value === "inferred" || value === "none";
 }
 
+const READ_ONLY_REVIEW_ROLES = new Set([
+	"reviewer",
+	"security-reviewer",
+	"explore",
+	"research",
+	"oracle",
+]);
+
+/** Mode provenance implied by a worker role when no explicit source is supplied. */
+export function defaultWorkerPolicyModeSource(
+	role: string | undefined,
+	mode: AuthorizationContext["mode"],
+): AuthorizationContext["modeSource"] {
+	if (mode !== "review" && mode !== "plan") return "none";
+	return mode === "review" && READ_ONLY_REVIEW_ROLES.has((role ?? "").trim().toLowerCase())
+		? "inferred"
+		: "explicit";
+}
+
+/**
+ * Normalize mode provenance once when a policy update is applied so the policy
+ * session and the child's trusted launch record cannot disagree about whether
+ * an explicit ceiling is in force.
+ */
+export function normalizeWorkerPolicyModeUpdate(
+	update: WorkerPolicyUpdate,
+	previous: {
+		mode: AuthorizationContext["mode"];
+		modeSource?: AuthorizationContext["modeSource"];
+		role?: string;
+	},
+): WorkerPolicyUpdate {
+	const previousModeSource =
+		previous.modeSource ?? defaultWorkerPolicyModeSource(previous.role, previous.mode);
+	const mode = update.mode ?? previous.mode;
+	const modeSource =
+		update.modeSource ??
+		(mode === previous.mode
+			? previousModeSource
+			: defaultWorkerPolicyModeSource(update.role ?? previous.role, mode));
+	return { ...update, mode, modeSource };
+}
+
 export function workerPolicyRejection(
 	code: ExactId,
 	remedy: string,

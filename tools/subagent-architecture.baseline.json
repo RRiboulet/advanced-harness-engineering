@@ -1,0 +1,5 @@
+{
+  "schemaVersion": 1,
+  "description": "Architecture migration baseline (empty after SUB-11). Every violation must be fixed at its owner; new violations are always rejected.",
+  "entries": []
+}

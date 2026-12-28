@@ -4,7 +4,8 @@ import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 
-import type { RpcStreamEvent } from "./rpc-supervisor.ts";
+import { redactSecrets } from "../orchestrator/events.ts";
+import type { RpcStreamEvent } from "./contracts/rpc.ts";
 import type { RunUsage } from "./usage.ts";
 
 export interface InspectorRunView {
@@ -93,6 +94,36 @@ function summarizeArgs(args: unknown): string {
 	return keys.length > 0 ? keys.slice(0, 3).join(", ") : "";
 }
 
+function sanitizeText(text: string): string {
+	return redactSecrets(text);
+}
+
+/** Sanitize an accumulated streaming buffer, including partial credential tokens. */
+function sanitizeStreamingText(text: string): string {
+	const redacted = redactSecrets(text);
+	return redacted
+		.replace(
+			/\b(?:sk-[A-Za-z0-9_-]*|gh[pousr]_[A-Za-z0-9]*|github_pat_[A-Za-z0-9_]*|AKIA[0-9A-Z]*|xox[baprs]-[A-Za-z0-9-]*|Bearer\s+[A-Za-z0-9._~+/=-]+|Basic\s+[A-Za-z0-9+/=]+)/giu,
+			(match) => {
+				if (/^bearer\s/iu.test(match)) return "Bearer [redacted]";
+				if (/^basic\s/iu.test(match)) return "Basic [redacted]";
+				return "[redacted]";
+			},
+		)
+		.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]*:[^\s/@]*/gu, "$1[redacted]");
+}
+
+function dedupeLines(lines: readonly string[]): string[] {
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const line of lines) {
+		if (seen.has(line)) continue;
+		seen.add(line);
+		out.push(line);
+	}
+	return out;
+}
+
 export class TranscriptAccumulator {
 	readonly lines: string[] = [];
 	private readonly entries: TranscriptEntry[] = [];
@@ -105,6 +136,7 @@ export class TranscriptAccumulator {
 	private streamingTextIndex: number | null = null;
 	private streamingTextEntryIndex: number | null = null;
 	private capturePushed: string[] | null = null;
+	private captureChanged: string[] | null = null;
 
 	private trimToCap(): void {
 		const overflow = this.lines.length - MAX_TRANSCRIPT_LINES;
@@ -137,6 +169,7 @@ export class TranscriptAccumulator {
 	private pushLine(line: string): void {
 		this.lines.push(line);
 		this.capturePushed?.push(line);
+		this.captureChanged?.push(line);
 		this.trimToCap();
 	}
 
@@ -193,6 +226,14 @@ export class TranscriptAccumulator {
 			const entry = this.entries[this.streamingTextEntryIndex];
 			if (entry && entry.kind === "assistant") entry.streaming = false;
 		}
+		if (this.streamingThinkingIndex !== null) {
+			const line = this.lines[this.streamingThinkingIndex];
+			if (line !== undefined) this.captureChanged?.push(line);
+		}
+		if (this.streamingTextIndex !== null) {
+			const line = this.lines[this.streamingTextIndex];
+			if (line !== undefined) this.captureChanged?.push(line);
+		}
 		this.streamingThinking = "";
 		this.streamingThinkingIndex = null;
 		this.streamingThinkingEntryIndex = null;
@@ -204,6 +245,7 @@ export class TranscriptAccumulator {
 	private setLine(index: number | null, text: string): number {
 		if (index !== null && index >= 0 && index < this.lines.length) {
 			this.lines[index] = text;
+			this.captureChanged?.push(text);
 			return index;
 		}
 		this.pushLine(text);
@@ -213,13 +255,14 @@ export class TranscriptAccumulator {
 	/** Push a plain informational line (e.g. local steer echo). */
 	pushNote(line: string): void {
 		this.flushStreamingIndices();
-		this.pushLine(line);
-		if (line.startsWith("[steer] ")) {
-			this.pushEntry({ kind: "user", text: line.slice("[steer] ".length), isSteer: true });
-		} else if (line.startsWith("[error] ")) {
-			this.pushEntry({ kind: "system", text: line.slice("[error] ".length), tone: "error" });
+		const safeLine = sanitizeText(line);
+		this.pushLine(safeLine);
+		if (safeLine.startsWith("[steer] ")) {
+			this.pushEntry({ kind: "user", text: safeLine.slice("[steer] ".length), isSteer: true });
+		} else if (safeLine.startsWith("[error] ")) {
+			this.pushEntry({ kind: "system", text: safeLine.slice("[error] ".length), tone: "error" });
 		} else {
-			this.pushEntry({ kind: "system", text: line, tone: "muted" });
+			this.pushEntry({ kind: "system", text: safeLine, tone: "muted" });
 		}
 	}
 
@@ -228,26 +271,33 @@ export class TranscriptAccumulator {
 		return this.entries;
 	}
 
-	/** Apply one RPC stream record and return newly appended lines (even when at cap). */
-	applyRecordWithLines(record: Record<string, unknown>): { changed: boolean; pushedLines: string[] } {
+	/** Apply one RPC stream record and return newly appended and touched lines (even when at cap). */
+	applyRecordWithLines(record: Record<string, unknown>): {
+		changed: boolean;
+		pushedLines: string[];
+		changedLines: string[];
+	} {
 		this.capturePushed = [];
+		this.captureChanged = [];
 		try {
 			const changed = this.applyRecord(record);
-			return { changed, pushedLines: this.capturePushed };
+			return { changed, pushedLines: this.capturePushed, changedLines: dedupeLines(this.captureChanged) };
 		} finally {
 			this.capturePushed = null;
+			this.captureChanged = null;
 		}
 	}
 
 	/** Apply one RPC stream record and return true if visible transcript changed. */
 	applyRecord(record: Record<string, unknown> | RpcStreamEvent): boolean {
 		const rec = record as Record<string, unknown>;
-		if (typeof rec.seq === "number" && Number.isFinite(rec.seq)) {
+		const type = typeof rec.type === "string" ? rec.type.trim() : "";
+		if (!type) return false;
+		if (rec.seq !== undefined) {
+			if (typeof rec.seq !== "number" || !Number.isFinite(rec.seq) || rec.seq <= 0) return false;
 			if (rec.seq <= this.lastSeq) return false;
 			this.lastSeq = rec.seq;
 		}
-		const type = typeof rec.type === "string" ? rec.type : "";
-		if (!type) return false;
 
 		if (type === "agent_start") {
 			this.pushLine("[agent] started");
@@ -270,23 +320,25 @@ export class TranscriptAccumulator {
 			const delta = typeof ev.delta === "string" ? ev.delta : "";
 			if (evType === "thinking_delta" && delta) {
 				this.streamingThinking += delta;
+				const safeText = sanitizeStreamingText(this.streamingThinking);
 				this.streamingThinkingIndex = this.setLine(
 					this.streamingThinkingIndex,
-					`[thought] ${this.streamingThinking}`,
+					`[thought] ${safeText}`,
 				);
 				this.streamingThinkingEntryIndex = this.setEntry(this.streamingThinkingEntryIndex, {
 					kind: "thinking",
-					text: this.streamingThinking,
+					text: safeText,
 					streaming: true,
 				});
 				return true;
 			}
 			if (evType === "text_delta" && delta) {
 				this.streamingText += delta;
-				this.streamingTextIndex = this.setLine(this.streamingTextIndex, this.streamingText);
+				const safeText = sanitizeStreamingText(this.streamingText);
+				this.streamingTextIndex = this.setLine(this.streamingTextIndex, safeText);
 				this.streamingTextEntryIndex = this.setEntry(this.streamingTextEntryIndex, {
 					kind: "assistant",
-					text: this.streamingText,
+					text: safeText,
 					streaming: true,
 				});
 				return true;
@@ -312,7 +364,7 @@ export class TranscriptAccumulator {
 				}
 				let changed = false;
 				if (thoughts.length > 0) {
-					const thoughtText = thoughts.join("\n");
+					const thoughtText = sanitizeText(thoughts.join("\n"));
 					this.setLine(this.streamingThinkingIndex, `[thought] ${thoughtText}`);
 					this.streamingThinkingEntryIndex = this.setEntry(this.streamingThinkingEntryIndex, {
 						kind: "thinking",
@@ -322,7 +374,7 @@ export class TranscriptAccumulator {
 					changed = true;
 				}
 				if (texts.length > 0) {
-					const bodyText = texts.join("\n");
+					const bodyText = sanitizeText(texts.join("\n"));
 					this.setLine(this.streamingTextIndex, bodyText);
 					this.streamingTextEntryIndex = this.setEntry(this.streamingTextEntryIndex, {
 						kind: "assistant",
@@ -335,7 +387,7 @@ export class TranscriptAccumulator {
 				return changed;
 			}
 			if (role === "user") {
-				const text = extractTextFromContent(msg.content).trim();
+				const text = sanitizeText(extractTextFromContent(msg.content).trim());
 				if (text) {
 					this.flushStreamingIndices();
 					this.pushLine(`[user] ${text}`);
@@ -349,8 +401,8 @@ export class TranscriptAccumulator {
 		if (type === "tool_execution_start") {
 			this.flushStreamingIndices();
 			const callId = typeof rec.toolCallId === "string" ? rec.toolCallId : undefined;
-			const toolName = typeof rec.toolName === "string" ? rec.toolName : "tool";
-			const summary = summarizeArgs(rec.args);
+			const toolName = sanitizeText(typeof rec.toolName === "string" ? rec.toolName : "tool");
+			const summary = sanitizeText(summarizeArgs(rec.args));
 			this.pushLine(summary ? `[tool] ${toolName}(${summary})` : `[tool] ${toolName}`);
 			this.pushEntry({
 				kind: "tool",
@@ -365,9 +417,9 @@ export class TranscriptAccumulator {
 
 		if (type === "tool_execution_update") {
 			const callId = typeof rec.toolCallId === "string" ? rec.toolCallId : undefined;
-			const toolName = typeof rec.toolName === "string" ? rec.toolName : undefined;
+			const toolName = typeof rec.toolName === "string" ? sanitizeText(rec.toolName) : undefined;
 			const partial = isRecord(rec.partialResult) ? rec.partialResult : undefined;
-			const text = partial ? extractTextFromContent(partial.content).trim() : "";
+			const text = partial ? sanitizeText(extractTextFromContent(partial.content).trim()) : "";
 			if (text) {
 				const rawLines = text.split("\n");
 				const tail = rawLines.slice(-5).join("\n");
@@ -384,10 +436,10 @@ export class TranscriptAccumulator {
 
 		if (type === "tool_execution_end") {
 			const callId = typeof rec.toolCallId === "string" ? rec.toolCallId : undefined;
-			const toolName = typeof rec.toolName === "string" ? rec.toolName : "tool";
+			const toolName = sanitizeText(typeof rec.toolName === "string" ? rec.toolName : "tool");
 			const isError = Boolean(rec.isError);
 			const resultObj = isRecord(rec.result) ? rec.result : undefined;
-			const outputText = resultObj ? extractTextFromContent(resultObj.content).trim() : "";
+			const outputText = resultObj ? sanitizeText(extractTextFromContent(resultObj.content).trim()) : "";
 			const header = isError ? `[tool error] ${toolName}` : `[tool ok] ${toolName}`;
 			const rawLines = outputText ? outputText.split("\n") : [];
 			if (outputText) {
@@ -421,8 +473,10 @@ export class TranscriptAccumulator {
 		}
 
 		if (type === "extension_ui_request") {
-			const method = typeof rec.method === "string" ? rec.method : "ui";
-			const title = typeof rec.title === "string" ? rec.title : typeof rec.message === "string" ? rec.message : "";
+			const method = sanitizeText(typeof rec.method === "string" ? rec.method : "ui");
+			const title = sanitizeText(
+				typeof rec.title === "string" ? rec.title : typeof rec.message === "string" ? rec.message : "",
+			);
 			this.pushLine(title ? `[ui:${method}] ${title}` : `[ui:${method}]`);
 			this.pushEntry({ kind: "ui", method, title });
 			return true;
@@ -590,13 +644,17 @@ async function discoverRuns(agentDir: string): Promise<DiscoveredRun[]> {
 }
 
 function formatCliRecord(record: Record<string, unknown>, acc: TranscriptAccumulator): { inline?: string; lines?: string[] } {
-	const { changed, pushedLines } = acc.applyRecordWithLines(record);
+	const { changed, pushedLines, changedLines } = acc.applyRecordWithLines(record);
 	if (!changed) return {};
 	if (record.type === "message_update" && isRecord(record.assistantMessageEvent)) {
 		const ev = record.assistantMessageEvent;
-		if (typeof ev.delta === "string" && ev.delta) return { inline: ev.delta };
+		if (typeof ev.type === "string" && ev.type.endsWith("_delta")) {
+			// Hold raw incremental fragments; the sanitized message_end or flush is emitted instead.
+			return {};
+		}
 	}
-	return { lines: pushedLines };
+	const lines = dedupeLines([...changedLines, ...pushedLines]);
+	return lines.length > 0 ? { lines } : {};
 }
 
 export async function runAttachSubagentCli(

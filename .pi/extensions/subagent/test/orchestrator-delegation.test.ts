@@ -147,6 +147,7 @@ async function startOrchestrator(
 }
 
 async function runPrompt(host: FakeHost, prompt: string, sections: Record<string, string> = {}) {
+	await host.fire("input", { text: prompt, source: "interactive" });
 	const event = {
 		type: "before_agent_start",
 		messageType: "user",
@@ -1580,17 +1581,19 @@ test("subagent tool_call routes configured models in-place, guards explicit over
 		assert.equal(overrideRes?.block, true);
 		assert.match(overrideRes?.reason ?? "", /Omit provider\/model/);
 
-		// Allowed when prompt mentions a model
+		// Explicit provider/model is rejected when the prompt only mentions a model name
 		await runPrompt(host, "Use opus for explore on this search");
-		const allowedWithMention: Record<string, unknown> = {
-			role: "explore",
-			provider: "example-anthropic",
-			model: "frontier-model",
-			task: "search",
-		};
-		assert.equal(await host.fire("tool_call", { toolName: "subagent", input: allowedWithMention }), undefined);
-		assert.equal(allowedWithMention.provider, "example-anthropic");
-		assert.equal(allowedWithMention.model, "frontier-model");
+		const blockedWithMention = (await host.fire("tool_call", {
+			toolName: "subagent",
+			input: {
+				role: "explore",
+				provider: "example-anthropic",
+				model: "frontier-model",
+				task: "search",
+			},
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(blockedWithMention?.block, true);
+		assert.match(blockedWithMention?.reason ?? "", /Omit provider\/model/);
 
 		// Allowed when !direct AND role routing still resolves when provider/model omitted
 		await runPrompt(host, "!direct Run a check");
@@ -3349,11 +3352,11 @@ test("evaluateDiscovery and isSubagentArtifactRead accept single string or reado
 });
 
 test("ROLE_BASELINE_SKILLS in subagent/index.ts stays in parity with Delegation Rule 2 in formatDelegationSection", () => {
-	const subagentSource = readFileSync(new URL("../../subagent/index.ts", import.meta.url), "utf8");
+	const subagentSource = readFileSync(new URL("../../subagent/worker-options.ts", import.meta.url), "utf8");
 	const match = subagentSource.match(
 		/const ROLE_BASELINE_SKILLS:\s*Readonly<Record<string,\s*readonly string\[\]>>\s*=\s*(\{[\s\S]*?\n\});/,
 	);
-	assert.ok(match, "ROLE_BASELINE_SKILLS constant must exist in .pi/extensions/subagent/index.ts");
+	assert.ok(match, "ROLE_BASELINE_SKILLS constant must exist in .pi/extensions/subagent/worker-options.ts");
 	const baselineMap = new Function(`return (${match[1]});`)() as Record<string, readonly string[]>;
 
 	const section = formatDelegationSection(enforceConfig());
@@ -4697,9 +4700,9 @@ test("Ticket 01: formatDelegationSection and subagent tool description include o
 	assert.match(section, /\*\*Delegate by default \(`subagent`\):\*\*.*`oracle`/);
 	assert.match(section, /Steer at most 2 times.*`oracle`.*direct parent editing unlocks/s);
 
-	const subagentSource = readFileSync(new URL("../../subagent/index.ts", import.meta.url), "utf8");
+	const subagentSource = readFileSync(new URL("../../subagent/bootstrap/parent.ts", import.meta.url), "utf8");
 	const descMatch = subagentSource.match(/const SUBAGENT_DESCRIPTION =\s*"([^"]+)";/);
-	assert.ok(descMatch, "SUBAGENT_DESCRIPTION must exist in .pi/extensions/subagent/index.ts");
+	assert.ok(descMatch, "SUBAGENT_DESCRIPTION must exist in .pi/extensions/subagent/bootstrap/parent.ts");
 	assert.match(descMatch[1]!, /role \(explore\|research\|oracle\|coder\|reviewer\|security-reviewer\)/);
 });
 
@@ -6538,6 +6541,11 @@ test("Review report blocking enforcement: blocked/partial/failed keeps gate arme
 			status: "ok",
 			summary: "All findings resolved",
 			unresolved: [".pi/ is untracked in git; follow up in a separate chore"],
+			findings: [
+				{ summary: "Null check missing in handler", disposition: "fixed", supportingEvidence: "handler guard verified" },
+				{ summary: "Could not verify edge case", disposition: "disproved", supportingEvidence: "edge case covered by test" },
+				{ summary: "Missing test for empty input", disposition: "fixed", supportingEvidence: "empty-input test added" },
+			],
 		},
 	});
 	assert.equal(state.reviewVerified, true);
@@ -6682,7 +6690,7 @@ test("parseReadOnlyPipeline rejects non-ASCII/control whitespace in unquoted tok
 	assert.equal(isReadOnlyBashAllowed("git grep -e hello -ex\x7f-e -O/tmp/pwn.sh"), false);
 });
 
-test("Pure review turn (dirtyReviewFiles.size === 0) with blocked report does not arm reviewFindingsBlocking or block completion", () => {
+test("R9: blocked review of a pre-existing diff records a ledger blocker even without session dirty tracking", () => {
 	const cfg = { ...DEFAULT_DELEGATION_CONFIG, mode: "enforce" as const };
 	const state = createDelegationState();
 	resetTurnState(state, classifyTurn("Review PR #42", cfg));
@@ -6701,8 +6709,9 @@ test("Pure review turn (dirtyReviewFiles.size === 0) with blocked report does no
 		},
 	});
 
-	assert.equal(state.reviewFindingsBlocking, false);
-	assert.deepEqual(evaluateCompletionGate(state, cfg).pending, []);
+	assert.equal(state.reviewFindingsBlocking, true);
+	assert.match(state.lastReviewFindingsSummary ?? "", /PR bug X/);
+	assert.deepEqual(evaluateCompletionGate(state, cfg).pending, ["code-review"]);
 });
 
 test("reviewFindingsBlocking with postReviewDirtyFiles.size > 0 emits delta re-review prompt naming postReviewDirtyFiles and prior findings", () => {
@@ -6740,7 +6749,99 @@ test("reviewFindingsBlocking with postReviewDirtyFiles.size > 0 emits delta re-r
 	const afterFixGate = evaluateCompletionGate(state, cfg);
 	assert.deepEqual(afterFixGate.pending, ["code-review"]);
 	assert.match(afterFixGate.reason, /subagent\(\{ role: "reviewer"/);
-	assert.match(afterFixGate.reason, /Verify prior blocking review findings \(Validate empty payload\) are resolved in the delta files: src\/handler\.ts/);
+	assert.match(afterFixGate.reason, /Verify prior blocking review findings \([^)]*Validate empty payload\) are resolved in the delta files: src\/handler\.ts/);
+});
+
+function serializedSubagentTask(reason: string, role: "reviewer" | "security-reviewer"): string {
+	const marker = `subagent({ role: "${role}", task: `;
+	const start = reason.indexOf(marker);
+	assert.ok(start >= 0, `expected ${role} subagent suggestion in gate reason: ${reason}`);
+	const rest = reason.slice(start + marker.length);
+	assert.equal(rest[0], '"', "task must be a JSON string literal");
+	let end = 1;
+	let escaped = false;
+	for (; end < rest.length; end += 1) {
+		const char = rest[end];
+		if (escaped) {
+			escaped = false;
+			continue;
+		}
+		if (char === "\\") {
+			escaped = true;
+			continue;
+		}
+		if (char === '"') break;
+	}
+	assert.ok(end < rest.length, "task literal must terminate");
+	const task = JSON.parse(rest.slice(0, end + 1));
+	assert.equal(typeof task, "string");
+	assert.ok(rest.slice(end + 1).startsWith(" })"), "subagent suggestion must close as valid syntax");
+	return task;
+}
+
+test("completion gate serializes hostile findings and filenames in reviewer task suggestions", () => {
+	const cfg = { ...DEFAULT_DELEGATION_CONFIG, mode: "enforce" as const };
+	const hostileFinding = 'Check "quoted" value with backslash \\ and newline\nsecond line';
+	const hostileFile = 'src/we"ird\\name.ts';
+	const state = createDelegationState();
+	resetTurnState(state, classifyTurn("Implement feature", cfg));
+
+	recordFileMutation(state, cfg, hostileFile, 60, 100);
+	recordPassedCommand(state, cfg, "npm test", 110);
+	recordChildSettled(state, cfg, {
+		runId: "rev-hostile",
+		status: "completed",
+		role: "reviewer",
+		startedAt: 120,
+		finishedAt: 130,
+		report: {
+			status: "blocked",
+			summary: "hostile finding",
+			unresolved: [hostileFinding],
+		},
+	});
+	recordFileMutation(state, cfg, hostileFile, 5, 140);
+	recordPassedCommand(state, cfg, "npm test", 145);
+
+	const gate = evaluateCompletionGate(state, cfg);
+	assert.deepEqual(gate.pending, ["code-review"]);
+	const task = serializedSubagentTask(gate.reason, "reviewer");
+	assert.match(task, /Verify prior blocking review findings/);
+	assert.ok(task.includes(hostileFinding), "reviewer task must preserve the hostile finding text");
+	assert.ok(task.includes(hostileFile), "reviewer task must preserve the hostile filename");
+});
+
+test("completion gate serializes hostile findings and filenames in security-reviewer task suggestions", () => {
+	const cfg = { ...DEFAULT_DELEGATION_CONFIG, mode: "enforce" as const };
+	const hostileFinding = 'Audit "token" path with backslash \\ and newline\nsecond line';
+	const hostileFile = 'src/auth/we"ird\\name.ts';
+	const state = createDelegationState();
+	resetTurnState(state, classifyTurn("Audit security auth change", cfg));
+
+	recordFileMutation(state, cfg, hostileFile, 10, 100);
+	recordPassedCommand(state, cfg, "npm test", 110);
+	recordChildSettled(state, cfg, {
+		runId: "sec-hostile",
+		status: "completed",
+		role: "security-reviewer",
+		startedAt: 120,
+		finishedAt: 130,
+		report: {
+			status: "blocked",
+			summary: "hostile finding",
+			unresolved: [hostileFinding],
+		},
+	});
+	recordFileMutation(state, cfg, hostileFile, 5, 140);
+	recordPassedCommand(state, cfg, "npm test", 145);
+
+	const gate = evaluateCompletionGate(state, cfg);
+	assert.deepEqual(gate.pending, ["code-review"]);
+	assert.equal(state.securitySensitiveDirty, true);
+	const task = serializedSubagentTask(gate.reason, "security-reviewer");
+	assert.match(task, /Verify prior blocking review findings/);
+	assert.ok(task.includes(hostileFinding), "security-reviewer task must preserve the hostile finding text");
+	assert.ok(task.includes(hostileFile), "security-reviewer task must preserve the hostile filename");
 });
 
 test("V5 retro: DEFAULT_ROLES['security-reviewer'].thinking defaults to 'medium'", () => {
@@ -6847,6 +6948,9 @@ test("PR26 T02: recordMainModelReview cannot clear reviewFindingsBlocking set by
 			status: "ok",
 			summary: "All blocking findings resolved",
 			unresolved: [],
+			findings: [
+				{ summary: "Guard empty input in handler", disposition: "fixed", supportingEvidence: "empty input guard added; tests pass" },
+			],
 		},
 	});
 	assert.equal(state.reviewFindingsBlocking, false);
@@ -9269,7 +9373,7 @@ test("Ticket 03 (RB-2 / AC-3): reviewer PASS with concurrent excluded dist/ buil
 		report: { status: "blocked", summary: "Fix null check in src/feature.ts", unresolved: ["Null check missing"] },
 	});
 	assert.equal(state.reviewFindingsBlocking, true);
-	assert.equal(state.lastReviewFindingsSummary, "Null check missing");
+	assert.match(state.lastReviewFindingsSummary ?? "", /Null check missing/);
 	assert.equal(state.reviewVerified, false);
 
 	// Coder fixes src/feature.ts
@@ -9285,7 +9389,14 @@ test("Ticket 03 (RB-2 / AC-3): reviewer PASS with concurrent excluded dist/ buil
 		role: "reviewer",
 		startedAt: 150,
 		finishedAt: 160,
-		report: { status: "ok", summary: "Null check verified", unresolved: [] },
+		report: {
+			status: "ok",
+			summary: "Null check verified",
+			unresolved: [],
+			findings: [
+				{ summary: "Null check missing", disposition: "fixed", supportingEvidence: "null check verified in src/feature.ts" },
+			],
+		},
 	});
 
 	assert.equal(state.reviewFindingsBlocking, false);
@@ -9319,7 +9430,7 @@ test("Ticket 03 (RB-2 / AC-4): reviewer PASS with post-start source edit clears 
 		report: { status: "blocked", summary: "Fix null check in src/feature.ts", unresolved: ["Null check missing"] },
 	});
 	assert.equal(state.reviewFindingsBlocking, true);
-	assert.equal(state.lastReviewFindingsSummary, "Null check missing");
+	assert.match(state.lastReviewFindingsSummary ?? "", /Null check missing/);
 
 	// Coder fixes src/feature.ts at 140
 	recordFileMutation(state, cfg, "src/feature.ts", 10, 140, undefined, { source: "child" });
@@ -9336,7 +9447,14 @@ test("Ticket 03 (RB-2 / AC-4): reviewer PASS with post-start source edit clears 
 		role: "reviewer",
 		startedAt: 150,
 		finishedAt: 160,
-		report: { status: "ok", summary: "Null check verified", unresolved: [] },
+		report: {
+			status: "ok",
+			summary: "Null check verified",
+			unresolved: [],
+			findings: [
+				{ summary: "Null check missing", disposition: "fixed", supportingEvidence: "null check verified in src/feature.ts" },
+			],
+		},
 	});
 
 	assert.equal(state.reviewFindingsBlocking, false);
@@ -9503,7 +9621,7 @@ test("Review fix 2: parallel reviewer blocked after sibling reviewer ok still bl
 
 	assert.equal(state.reviewVerified, false);
 	assert.equal(state.reviewFindingsBlocking, true);
-	assert.equal(state.lastReviewFindingsSummary, "sql injection");
+	assert.match(state.lastReviewFindingsSummary ?? "", /sql injection/);
 	assert.deepEqual(Array.from(state.dirtyReviewFiles), ["src/db.ts"]);
 	const gate = evaluateCompletionGate(state, cfg);
 	assert.ok(gate.pending.includes("code-review"), `expected code-review pending, got: ${JSON.stringify(gate)}`);
@@ -9562,7 +9680,7 @@ test("Review fix: parallel reviewer ok after sibling reviewer blocked does not c
 	});
 	assert.equal(state.reviewFindingsBlocking, true);
 	assert.equal(state.reviewVerified, false);
-	assert.equal(state.lastReviewFindingsSummary, "sql injection");
+	assert.match(state.lastReviewFindingsSummary ?? "", /sql injection/);
 
 	// Sibling B (started at t=2000, BEFORE A settled at 2500) settles ok second at t=2600
 	recordChildSettled(state, cfg, {
@@ -9575,7 +9693,7 @@ test("Review fix: parallel reviewer ok after sibling reviewer blocked does not c
 	});
 	assert.equal(state.reviewFindingsBlocking, true);
 	assert.equal(state.reviewVerified, false);
-	assert.equal(state.lastReviewFindingsSummary, "sql injection");
+	assert.match(state.lastReviewFindingsSummary ?? "", /sql injection/);
 	const gateAfterSiblingOk = evaluateCompletionGate(state, cfg);
 	assert.ok(
 		gateAfterSiblingOk.pending.includes("code-review"),
@@ -9589,7 +9707,14 @@ test("Review fix: parallel reviewer ok after sibling reviewer blocked does not c
 		role: "reviewer",
 		startedAt: 3000,
 		finishedAt: 3100,
-		report: { status: "ok", summary: "Fix verified", unresolved: [] },
+		report: {
+			status: "ok",
+			summary: "Fix verified",
+			unresolved: [],
+			findings: [
+				{ summary: "sql injection", disposition: "fixed", supportingEvidence: "parameterized query added; regression test passes" },
+			],
+		},
 	});
 	assert.equal(state.reviewFindingsBlocking, false);
 	assert.equal(state.reviewVerified, true);

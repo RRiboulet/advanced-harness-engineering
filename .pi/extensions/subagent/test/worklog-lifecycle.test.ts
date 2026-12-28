@@ -972,6 +972,7 @@ test("warn mode, !direct (directBypass), settleAttemptCap, and orchestrator_over
 	);
 	const { host: directHost } = createGitHost({ sessionId: "parent-direct-teardown" });
 	await directHost.fire("session_start", {});
+	await directHost.fire("input", { text: "!direct fix quickly", source: "interactive" });
 	await directHost.fire("before_agent_start", { prompt: "!direct fix quickly", systemPrompt: "sys" });
 	await directHost.callTool(WORKLOG_TOOL, { action: "start", runId: "run-direct", closing: true });
 	await directHost.fire("tool_result", {

@@ -398,42 +398,397 @@ fsync_file() {
 	sync
 }
 
+# Write stdin into an already-created instruction stage through verified,
+# non-symlink ownership. The mode is set on the open descriptor so a replaced
+# pathname cannot redirect either the write or the chmod.
+write_stage_nofollow() {
+	local stage="$1" id="$2" mode="$3"
+	if ! command -v python3 >/dev/null 2>&1; then
+		printf 'error: python3 is required to stage instruction files safely\n' >&2
+		return 1
+	fi
+	python3 -c '
+import os, stat, sys
+path, expected, mode = sys.argv[1], sys.argv[2], int(sys.argv[3], 8)
+try:
+    dev_s, ino_s = expected.split(":", 1)
+    dev, ino = int(dev_s), int(ino_s)
+except Exception:
+    sys.exit(42)
+flags = os.O_WRONLY
+if hasattr(os, "O_NOFOLLOW"):
+    flags |= os.O_NOFOLLOW
+try:
+    fd = os.open(path, flags)
+except OSError:
+    sys.exit(42)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_dev != dev or st.st_ino != ino:
+        sys.exit(42)
+    data = sys.stdin.buffer.read()
+    os.ftruncate(fd, 0)
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            sys.exit(1)
+        view = view[n:]
+    os.fchmod(fd, mode)
+    os.fsync(fd)
+finally:
+    os.close(fd)
+try:
+    st = os.lstat(path)
+except OSError:
+    sys.exit(42)
+if not stat.S_ISREG(st.st_mode) or st.st_dev != dev or st.st_ino != ino:
+    sys.exit(42)
+' "$stage" "$id" "$mode"
+}
+
+path_identity() {
+	stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1"
+}
+
+# Identity for a live destination entry: inode plus the metadata preserved by
+# an atomic rename. This detects an inode reused by a concurrent replacement
+# without treating the ctime change from our own aside rename as a change.
+path_identity_entry() {
+	local out=""
+	if out="$(stat -c '%d:%i:%f:%s:%y:%h' "$1" 2>/dev/null)"; then
+		printf '%s\n' "$out"
+		return 0
+	fi
+	if out="$(stat -f '%d:%i:%p:%z:%m:%l' "$1" 2>/dev/null)"; then
+		printf '%s\n' "$out"
+		return 0
+	fi
+	return 1
+}
+
+# Identity and permissions read from an already-open descriptor, not by
+# resolving its pathname again.
+fd_identity_entry() {
+	local fd="$1" out=""
+	if out="$(stat -L -c '%d:%i:%f:%s:%y:%h' "/dev/fd/$fd" 2>/dev/null)"; then
+		printf '%s\n' "$out"
+		return 0
+	fi
+	if out="$(stat -L -f '%d:%i:%p:%z:%m:%l' "/dev/fd/$fd" 2>/dev/null)"; then
+		printf '%s\n' "$out"
+		return 0
+	fi
+	return 1
+}
+
+fd_mode() {
+	local fd="$1"
+	stat -L -c %a "/dev/fd/$fd" 2>/dev/null || stat -L -f %OLp "/dev/fd/$fd" 2>/dev/null
+}
+
+seek_fd_start() {
+	python3 -c 'import os,sys; os.lseek(int(sys.argv[1]), 0, os.SEEK_SET)' "$1"
+}
+
+# Create a private stage and return its path and the identity read from the
+# descriptor opened as part of creation. The initial identity is never
+# recaptured by statting a mktemp pathname.
+create_private_stage() {
+	local parent="$1" prefix="$2" kind="$3" helper="$REPO/scripts/install-fs.py"
+	if ! command -v python3 >/dev/null 2>&1; then
+		printf 'error: python3 is required to create private staging safely\n' >&2
+		return 1
+	fi
+	if [ ! -f "$helper" ]; then
+		printf 'error: missing staging helper: %s\n' "$helper" >&2
+		return 1
+	fi
+	python3 "$helper" create "$kind" "$parent" "$prefix"
+}
+
+# Exact, no-clobber rename: never move a stage inside an existing directory
+# and never replace an unexpected entry that appeared at the live name.
+GNU_MV_EXACT=0
+if mv -n -T --version >/dev/null 2>&1; then GNU_MV_EXACT=1; fi
+move_exact_new() {
+	local src="$1" dst="$2" src_id=""
+	if [ -e "$dst" ] || [ -L "$dst" ]; then return 1; fi
+	src_id="$(path_identity "$src")" || return 1
+	if [ "$GNU_MV_EXACT" -eq 1 ]; then
+		mv -n -T -- "$src" "$dst" || return 1
+	elif command -v python3 >/dev/null 2>&1; then
+		python3 - "$src" "$dst" <<'PY'
+import ctypes, errno, os, sys
+
+src, dst = [os.fsencode(a) for a in sys.argv[1:3]]
+if os.path.lexists(dst):
+    sys.stderr.write("destination exists: %s\n" % os.fsdecode(dst))
+    sys.exit(1)
+
+libc = None
+try:
+    libc = ctypes.CDLL(None, use_errno=True)
+except Exception:
+    pass
+
+if libc is not None:
+    fn = getattr(libc, "renameat2", None)
+    if fn is not None:
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        if fn(-100, src, -100, dst, 1) == 0:  # AT_FDCWD, RENAME_NOREPLACE
+            sys.exit(0)
+        err = ctypes.get_errno()
+        if err not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+            sys.stderr.write("rename failed: %s\n" % os.strerror(err))
+            sys.exit(1)
+    fn = getattr(libc, "renamex_np", None)
+    if fn is not None:
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        if fn(src, dst, 0x00000004) == 0:  # RENAME_EXCL (macOS)
+            sys.exit(0)
+        err = ctypes.get_errno()
+        if err not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+            sys.stderr.write("rename failed: %s\n" % os.strerror(err))
+            sys.exit(1)
+
+sys.stderr.write("exact no-clobber rename is unsupported on this platform\n")
+sys.exit(1)
+PY
+		return $?
+	else
+		printf 'error: exact no-clobber rename is unsupported on this platform\n' >&2
+		return 1
+	fi
+	if [ -e "$src" ] || [ -L "$src" ]; then return 1; fi
+	if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then return 1; fi
+	[ "$(path_identity "$dst" 2>/dev/null || true)" = "$src_id" ] || return 1
+	return 0
+}
+
+stage_path_owned() {
+	local stage="$1" id="$2"
+	[ ! -L "$stage" ] && [ -d "$stage" ] &&
+		[ "$(path_identity "$stage" 2>/dev/null || true)" = "$id" ]
+}
+
+verify_stage_owned() {
+	local stage="$1" id="$2" kind="${3:-}"
+	case "$kind" in
+		link) [ -L "$stage" ] && [ "$(path_identity "$stage" 2>/dev/null || true)" = "$id" ] ;;
+		copy) stage_path_owned "$stage" "$id" ;;
+		file)
+			[ -f "$stage" ] && [ ! -L "$stage" ] &&
+				[ "$(path_identity "$stage" 2>/dev/null || true)" = "$id" ]
+			;;
+		*) [ "$(path_identity "$stage" 2>/dev/null || true)" = "$id" ] ;;
+	esac
+}
+
+verify_stage_ready() {
+	local stage="$1" id="$2" kind="${3:-}" expected_link="${4:-}"
+	verify_stage_owned "$stage" "$id" "$kind" || return 1
+	if [ "$kind" = "copy" ]; then
+		[ -f "$stage/$COPY_MARKER" ] && [ ! -L "$stage/$COPY_MARKER" ] &&
+			[ "$(cat "$stage/$COPY_MARKER" 2>/dev/null || true)" = "$REPO" ] || return 1
+	elif [ "$kind" = "link" ] && [ -n "$expected_link" ]; then
+		[ "$(readlink "$stage" 2>/dev/null || true)" = "$expected_link" ] || return 1
+	fi
+	return 0
+}
+
+cleanup_stage() {
+	local stage="$1" id="${2:-}" kind="${3:-}"
+	[ -n "$id" ] || return 0
+	if verify_stage_owned "$stage" "$id" "$kind"; then
+		rm -rf -- "$stage"
+	elif [ -L "$stage" ] && [ "$kind" != "file" ]; then
+		rm -f -- "$stage"
+	fi
+}
+
+physical_cwd() {
+	if [ -x /bin/pwd ]; then
+		/bin/pwd -P
+	else
+		python3 -c 'import os; print(os.getcwd())'
+	fi
+}
+
+remove_orphaned_stage() {
+	local dest_dir="$1" expected="$2" actual="$3"
+	[ -n "$actual" ] || return 0
+	case "$actual" in
+		"$dest_dir"/.agent-skills-stage.*) ;;
+		*) return 0 ;;
+	esac
+	[ "$(path_identity "$actual" 2>/dev/null || true)" = "$expected" ] || return 0
+	rm -rf -- "$actual"
+}
+
 # Replace target with a sibling stage. The live name is not removed until the stage is complete.
 # A failed final rename restores the previous name. before-swap exits after the stage exists.
 swap_into_place() {
-	local stage="$1" target="$2" aside=""
-	if [ "${AGENT_SKILLS_FAILPOINT:-}" = "before-swap" ]; then
-		die "failpoint before-swap"
+	local stage="$1" target="$2" failpoint="${3:-before-swap}" stage_id="${4:-}" stage_kind="${5:-}" expected_link="${6:-}"
+	local dest_present="${7:-}" dest_id="${8:-}"
+	local aside_dir="" aside="" current_present=0 current_id=""
+	if [ "${AGENT_SKILLS_FAILPOINT:-}" = "$failpoint" ]; then
+		die "failpoint $failpoint"
 	fi
+	if [ -n "$stage_id" ] && ! verify_stage_ready "$stage" "$stage_id" "$stage_kind" "$expected_link"; then
+		cleanup_stage "$stage" "$stage_id" "$stage_kind"
+		die "staging path for publication was replaced"
+	fi
+	# Verify the live destination still matches the identity captured before
+	# staging. Never displace a foreign entry that appeared or replaced it.
 	if [ -e "$target" ] || [ -L "$target" ]; then
-		aside="$(mktemp -u "$(dirname "$target")/.agent-skills-aside.XXXXXX" 2>/dev/null)" ||
-			aside="$(dirname "$target")/.agent-skills-aside.$$.$RANDOM"
-		if ! mv "$target" "$aside"; then
-			rm -rf "$stage"
+		current_present=1
+		current_id="$(path_identity_entry "$target" 2>/dev/null || true)"
+	fi
+	if [ "$dest_present" = "1" ]; then
+		if [ "$current_present" -ne 1 ] || [ -z "$dest_id" ] || [ "$current_id" != "$dest_id" ]; then
+			cleanup_stage "$stage" "$stage_id" "$stage_kind"
+			die "destination $target changed before publication; leaving the current entry intact"
+		fi
+	else
+		if [ "$current_present" -ne 0 ]; then
+			cleanup_stage "$stage" "$stage_id" "$stage_kind"
+			die "unexpected entry appeared at $target before publication; leaving it intact"
+		fi
+	fi
+	if [ "$current_present" -eq 1 ]; then
+		aside_dir="$(mktemp -d "$(dirname "$target")/.agent-skills-aside.XXXXXX")" || {
+			cleanup_stage "$stage" "$stage_id" "$stage_kind"
+			die "could not stage aside for $target"
+		}
+		aside="$aside_dir/previous"
+		if ! move_exact_new "$target" "$aside"; then
+			if { [ -e "$aside" ] || [ -L "$aside" ]; } &&
+				{ [ ! -e "$target" ] && [ ! -L "$target" ]; } &&
+				move_exact_new "$aside" "$target"; then
+				rmdir "$aside_dir" 2>/dev/null || true
+				cleanup_stage "$stage" "$stage_id" "$stage_kind"
+				die "destination $target changed during the aside move; unexpected entry preserved"
+			fi
+			if [ -e "$aside" ] || [ -L "$aside" ]; then
+				cleanup_stage "$stage" "$stage_id" "$stage_kind"
+				die "destination $target changed during the aside move; unexpected entry retained at $aside"
+			fi
+			rmdir "$aside_dir" 2>/dev/null || true
+			cleanup_stage "$stage" "$stage_id" "$stage_kind"
 			die "failed to move $target aside"
 		fi
-	fi
-	if ! mv "$stage" "$target"; then
-		if [ -n "$aside" ] && ! mv "$aside" "$target"; then
-			die "failed to restore $target after a failed swap"
+		if [ "$(path_identity_entry "$aside" 2>/dev/null || true)" != "$dest_id" ]; then
+			if { [ ! -e "$target" ] && [ ! -L "$target" ]; } && move_exact_new "$aside" "$target"; then
+				rmdir "$aside_dir" 2>/dev/null || true
+				cleanup_stage "$stage" "$stage_id" "$stage_kind"
+				die "destination $target was replaced during the aside move; unexpected entry preserved"
+			fi
+			cleanup_stage "$stage" "$stage_id" "$stage_kind"
+			die "destination $target was replaced during the aside move; unexpected entry retained at $aside"
 		fi
-		rm -rf "$stage"
+	fi
+	if [ -n "$stage_id" ] && ! verify_stage_ready "$stage" "$stage_id" "$stage_kind" "$expected_link"; then
+		if [ -n "$aside" ]; then
+			if [ "$(path_identity_entry "$aside" 2>/dev/null || true)" = "$dest_id" ] &&
+				move_exact_new "$aside" "$target"; then
+				rmdir "$aside_dir" 2>/dev/null || true
+				aside_dir=""
+			else
+				cleanup_stage "$stage" "$stage_id" "$stage_kind"
+				die "failed to replace $target; previous installation retained at $aside"
+			fi
+		fi
+		cleanup_stage "$stage" "$stage_id" "$stage_kind"
+		die "staging path for publication was replaced"
+	fi
+	if ! move_exact_new "$stage" "$target"; then
+		local stage_lost=0 quarantine_dir="" quarantine_path=""
+		if [ -n "$stage_id" ] && ! verify_stage_owned "$stage" "$stage_id" "$stage_kind"; then
+			stage_lost=1
+		fi
+		if [ "$stage_lost" -eq 1 ] && { [ -e "$target" ] || [ -L "$target" ]; }; then
+			if [ -n "$aside_dir" ]; then
+				quarantine_dir="$aside_dir"
+				quarantine_path="$aside_dir/substituted"
+			else
+				quarantine_dir="$(mktemp -d "$(dirname "$target")/.agent-skills-unexpected.XXXXXX")" || quarantine_dir=""
+				quarantine_path="$quarantine_dir/substituted"
+			fi
+			if [ -n "$quarantine_path" ] && move_exact_new "$target" "$quarantine_path"; then
+				if [ -n "$aside" ]; then
+					if [ "$(path_identity_entry "$aside" 2>/dev/null || true)" = "$dest_id" ] &&
+						move_exact_new "$aside" "$target"; then
+						die "publication replaced $target; previous installation restored; unexpected entry retained at $quarantine_path"
+					fi
+					die "failed to replace $target; previous installation retained at $aside; unexpected entry retained at $quarantine_path"
+				fi
+				die "publication replaced $target; unexpected entry retained at $quarantine_path"
+			fi
+		fi
+		if [ -n "$aside" ]; then
+			if [ "$(path_identity_entry "$aside" 2>/dev/null || true)" = "$dest_id" ] &&
+				move_exact_new "$aside" "$target"; then
+				rmdir "$aside_dir" 2>/dev/null || true
+				aside_dir=""
+			else
+				cleanup_stage "$stage" "$stage_id" "$stage_kind"
+				die "failed to replace $target; previous installation retained at $aside"
+			fi
+		fi
+		cleanup_stage "$stage" "$stage_id" "$stage_kind"
 		die "failed to replace $target"
 	fi
-	if [ -n "$aside" ]; then
-		rm -rf "$aside"
+	if [ -n "$stage_id" ] && ! verify_stage_ready "$target" "$stage_id" "$stage_kind" "$expected_link"; then
+		local quarantine_dir="" quarantine_path=""
+		if [ -n "$aside_dir" ]; then
+			quarantine_dir="$aside_dir"
+			quarantine_path="$aside_dir/substituted"
+		else
+			quarantine_dir="$(mktemp -d "$(dirname "$target")/.agent-skills-unexpected.XXXXXX")" || quarantine_dir=""
+			quarantine_path="$quarantine_dir/substituted"
+		fi
+		if [ -n "$quarantine_path" ] && move_exact_new "$target" "$quarantine_path"; then
+			if [ -n "$aside" ]; then
+				if [ "$(path_identity_entry "$aside" 2>/dev/null || true)" = "$dest_id" ] &&
+					move_exact_new "$aside" "$target"; then
+					die "publication replaced $target; previous installation restored; unexpected entry retained at $quarantine_path"
+				fi
+				die "failed to replace $target; previous installation retained at $aside; unexpected entry retained at $quarantine_path"
+			fi
+			die "publication replaced $target; unexpected entry retained at $quarantine_path"
+		fi
+		if [ -n "$aside" ]; then
+			if [ "$(path_identity_entry "$aside" 2>/dev/null || true)" = "$dest_id" ] &&
+				move_exact_new "$aside" "$target"; then
+				rmdir "$aside_dir" 2>/dev/null || true
+				die "publication replaced $target; previous installation restored"
+			fi
+			die "publication replaced $target; previous installation retained at $aside"
+		fi
+		die "publication replaced $target"
+	fi
+	if [ -n "$aside_dir" ]; then
+		if [ "$(path_identity_entry "$aside" 2>/dev/null || true)" != "$dest_id" ]; then
+			die "published $target; displaced entry changed identity and is retained at $aside"
+		fi
+		rm -rf "$aside_dir"
 	fi
 }
 
 install_skill() {
 	local dest_dir="$1" name="$2"
 	local target="$dest_dir/$name" src="$SKILLS_SRC/$name"
-	local stage="" link_tmp=""
+	local stage="" link_tmp="" dest_present=0 dest_id=""
 	if [ "$mode" = "link" ] && is_our_link "$target" && [ "$(readlink "$target")" = "$src" ]; then
 		say "  unchanged $name"
 		return 0
 	fi
 	if [ -e "$target" ] || [ -L "$target" ]; then
+		dest_present=1
+		dest_id="$(path_identity_entry "$target")" || die "could not identify $target"
 		if is_our_link "$target" || is_our_copy "$target"; then
 			: # stage the replacement, then swap; do not remove the live target yet
 		elif [ "$force" -eq 1 ]; then
@@ -456,27 +811,81 @@ install_skill() {
 		return 0
 	fi
 	if [ "$mode" = "link" ]; then
-		link_tmp="$(mktemp "$dest_dir/.agent-skills-link.XXXXXX")" || die "could not stage link for $name"
-		rm -f "$link_tmp"
-		if ! ln -s "$src" "$link_tmp"; then
-			rm -f "$link_tmp"
+		local link_id="" attempt=0
+		while [ "$attempt" -lt 32 ]; do
+			link_tmp="$dest_dir/.agent-skills-link.$$.$RANDOM.$attempt"
+			if ln -s "$src" "$link_tmp" 2>/dev/null; then
+				break
+			fi
+			if [ -e "$link_tmp" ] || [ -L "$link_tmp" ]; then
+				link_tmp=""
+				attempt=$((attempt + 1))
+				continue
+			fi
 			die "failed to link $name"
+		done
+		[ -n "$link_tmp" ] || die "could not stage link for $name"
+		link_id="$(path_identity "$link_tmp")" || {
+			[ -L "$link_tmp" ] && rm -f -- "$link_tmp"
+			die "could not identify link stage for $name"
+		}
+		if ! verify_stage_ready "$link_tmp" "$link_id" link "$src" ||
+			[ "$(readlink "$link_tmp" 2>/dev/null || true)" != "$src" ]; then
+			cleanup_stage "$link_tmp" "$link_id" link
+			die "staging path for $name was replaced"
 		fi
-		swap_into_place "$link_tmp" "$target"
+		swap_into_place "$link_tmp" "$target" before-swap "$link_id" link "$src" "$dest_present" "$dest_id"
 		say "  linked $name"
 	else
-		stage="$(mktemp -d "$dest_dir/.agent-skills-stage.XXXXXX")" || die "could not stage $name"
-		rmdir "$stage"
-		if ! cp -R "$src" "$stage"; then
-			rm -rf "$stage"
+		local stage_id="" stage_info="" copy_status=0
+		stage_info="$(create_private_stage "$dest_dir" ".agent-skills-stage." dir)" || die "could not stage $name"
+		stage="${stage_info%%$'\t'*}"
+		stage_id="${stage_info#*$'\t'}"
+		[ -n "$stage" ] && [ -n "$stage_id" ] && [ "$stage" != "$stage_info" ] || die "could not stage $name"
+		if ! stage_path_owned "$stage" "$stage_id"; then
+			cleanup_stage "$stage" "$stage_id" copy
+			die "staging path for $name was replaced"
+		fi
+		# Pin the owned directory as the working directory for copy and marker.
+		# Substituting the staging pathname then cannot redirect either write outside.
+		(
+			cd -P -- "$stage" 2>/dev/null || exit 42
+			stage_path_owned "." "$stage_id" || exit 42
+			if ! cp -R "$src/." .; then
+				if ! stage_path_owned "$stage" "$stage_id"; then
+					actual="$(physical_cwd 2>/dev/null || true)"
+					cd / 2>/dev/null || true
+					remove_orphaned_stage "$dest_dir" "$stage_id" "$actual"
+					exit 42
+				fi
+				exit 1
+			fi
+			if ! stage_path_owned "." "$stage_id" || ! stage_path_owned "$stage" "$stage_id"; then
+				actual="$(physical_cwd 2>/dev/null || true)"
+				cd / 2>/dev/null || true
+				remove_orphaned_stage "$dest_dir" "$stage_id" "$actual"
+				exit 42
+			fi
+			rm -f -- "./$COPY_MARKER" || exit 1
+			printf '%s\n' "$REPO" >"./$COPY_MARKER" || exit 1
+			if ! stage_path_owned "." "$stage_id" || ! stage_path_owned "$stage" "$stage_id"; then
+				actual="$(physical_cwd 2>/dev/null || true)"
+				cd / 2>/dev/null || true
+				remove_orphaned_stage "$dest_dir" "$stage_id" "$actual"
+				exit 42
+			fi
+		) || copy_status=$?
+		if [ "$copy_status" -ne 0 ]; then
+			cleanup_stage "$stage" "$stage_id" copy
+			if [ "$copy_status" -eq 42 ]; then
+				die "staging path for $name was replaced"
+			fi
 			die "failed to copy $name"
 		fi
-		printf '%s\n' "$REPO" >"$stage/$COPY_MARKER"
-		swap_into_place "$stage" "$target"
+		swap_into_place "$stage" "$target" before-swap "$stage_id" copy "" "$dest_present" "$dest_id"
 		say "  copied $name"
 	fi
 }
-
 uninstall_skill() {
 	local target="$1/$2"
 	if is_our_link "$target" || is_our_copy "$target"; then
@@ -532,10 +941,68 @@ for dest in ${dests[@]+"${dests[@]}"}; do
 	fi
 done
 
+instruction_marker_state() {
+	awk -v b="$BEGIN_MARK" -v e="$END_MARK" "$AWK_NORM"'
+		{ l = norm($0) }
+		l == b { if (seen || open) bad = 1; open = 1; seen = 1; next }
+		l == e { if (!open) bad = 1; open = 0 }
+		END { print (bad || open) ? "bad" : (seen ? "one" : "none") }'
+}
+
+instruction_remove_block() {
+	awk -v b="$BEGIN_MARK" -v e="$END_MARK" "$AWK_NORM"'
+		{ l = norm($0) }
+		l == b { skip = 1; next }
+		skip && l == e { skip = 0; next }
+		skip { next }
+		{ lines[++n] = $0 }
+		END {
+			while (n > 0 && norm(lines[n]) == "") n--
+			for (i = 1; i <= n; i++) print lines[i]
+		}'
+}
+
+instruction_render_block() {
+	# Match the file's line endings so a CRLF file stays CRLF.
+	awk -v b="$BEGIN_MARK" -v e="$END_MARK" -v snippet="$SNIPPET" -v loc="$skills_location" "$AWK_NORM"'
+		NR == 1 && /\r$/ { eol = "\r" }
+		function emit(   i) {
+			print b eol
+			for (i = 1; i <= m; i++) print block[i] eol
+			if (loc != "") {
+				print "" eol
+				print "Skill files: `" loc "/<name>/SKILL.md`." eol
+			}
+			print e eol
+		}
+		BEGIN { while ((getline line < snippet) > 0) block[++m] = line }
+		{ l = norm($0) }
+		l == b { emit(); skip = 1; done = 1; next }
+		skip && l == e { skip = 0; next }
+		skip { next }
+		{ print; last = l; n++ }
+		END {
+			if (!done) {
+				if (n > 0 && last != "") print "" eol
+				emit()
+			}
+		}'
+}
+
+instruction_fd_matches_path() {
+	local fd="$1" real="$2" expected="$3" actual=""
+	actual="$(fd_identity_entry "$fd" 2>/dev/null || true)"
+	[ -n "$actual" ] && [ "$actual" = "$expected" ] || return 1
+	[ ! -L "$real" ] && [ -f "$real" ] || return 1
+	[ "$(path_identity_entry "$real" 2>/dev/null || true)" = "$expected" ]
+}
+
 # Rewrite FILE with the snippet block added or refreshed in place, or removed.
-# Writes through any symlink and keeps the file's permissions.
+# Writes through any symlink and keeps the file's permissions. The destination
+# is opened once before validation; validation, rendering and publication all
+# use that verified object and its captured identity.
 update_instructions() {
-	local file="$1" state="none" real="" input="" stage mode_bits resolve_rc=0 missing=0
+	local file="$1" state="none" real="" stage="" stage_id="" stage_info="" mode_bits="" resolve_rc=0 missing=0 write_status=0 dest_present=0 dest_id="" fd_open=0
 
 	case "$file" in
 		*$'\n'*) die "instruction path contains a newline; refusing" ;;
@@ -570,84 +1037,98 @@ update_instructions() {
 		[ "$dry" -eq 1 ] || die "$file is not a regular file"
 	fi
 	if [ -f "$real" ]; then
-		input="$real"
-		state="$(awk -v b="$BEGIN_MARK" -v e="$END_MARK" "$AWK_NORM"'
-			{ l = norm($0) }
-			l == b { if (seen || open) bad = 1; open = 1; seen = 1; next }
-			l == e { if (!open) bad = 1; open = 0 }
-			END { print (bad || open) ? "bad" : (seen ? "one" : "none") }' "$real")"
+		if ! exec 9<"$real"; then
+			die "cannot open instruction file $file"
+		fi
+		fd_open=1
+		dest_present=1
+		dest_id="$(fd_identity_entry 9)" || {
+			exec 9<&- 2>/dev/null || true
+			die "cannot identify $real"
+		}
+		mode_bits="$(fd_mode 9)" || {
+			exec 9<&- 2>/dev/null || true
+			die "cannot read permissions of $real"
+		}
+		if ! instruction_fd_matches_path 9 "$real" "$dest_id"; then
+			exec 9<&- 2>/dev/null || true
+			die "$file changed while opening instructions; leaving the current entry intact"
+		fi
+		state="$(instruction_marker_state <&9)"
 	else
-		input="/dev/null"
+		mode_bits="$(new_file_mode)"
 	fi
-	[ "$state" != "bad" ] || die "$file has misordered, unbalanced, or repeated agent-skills markers; fix them by hand"
+	[ "$state" != "bad" ] || {
+		[ "$fd_open" -eq 0 ] || exec 9<&- 2>/dev/null || true
+		die "$file has misordered, unbalanced, or repeated agent-skills markers; fix them by hand"
+	}
+	if [ "$fd_open" -eq 1 ] && ! instruction_fd_matches_path 9 "$real" "$dest_id"; then
+		exec 9<&- 2>/dev/null || true
+		die "$file changed during validation; leaving the current entry intact"
+	fi
 	if [ "$dry" -eq 1 ]; then
 		if [ "$uninstall" -eq 1 ]; then
 			say "[dry-run] remove the agent-skills block from $file"
 		else
 			say "[dry-run] add or refresh the agent-skills block in $file"
 		fi
+		if [ "$fd_open" -eq 1 ]; then exec 9<&- 2>/dev/null || true; fi
 		return 0
 	fi
-	stage="$(mktemp "$(dirname "$real")/.agent-skills-instructions.XXXXXX")" || die "could not stage instructions for $file"
+	stage_info="$(create_private_stage "$(dirname "$real")" ".agent-skills-instructions." file)" || die "could not stage instructions for $file"
+	stage="${stage_info%%$'\t'*}"
+	stage_id="${stage_info#*$'\t'}"
+	[ -n "$stage" ] && [ -n "$stage_id" ] && [ "$stage" != "$stage_info" ] || die "could not stage instructions for $file"
+	if ! verify_stage_owned "$stage" "$stage_id" file; then
+		cleanup_stage "$stage" "$stage_id" file
+		if [ "$fd_open" -eq 1 ]; then exec 9<&- 2>/dev/null || true; fi
+		die "staging path for instructions was replaced"
+	fi
+	if [ "$fd_open" -eq 1 ]; then
+		if ! seek_fd_start 9 || ! instruction_fd_matches_path 9 "$real" "$dest_id"; then
+			cleanup_stage "$stage" "$stage_id" file
+			exec 9<&- 2>/dev/null || true
+			die "$file changed before rendering; leaving the current entry intact"
+		fi
+	fi
+	write_status=0
 	if [ "$uninstall" -eq 1 ]; then
-		awk -v b="$BEGIN_MARK" -v e="$END_MARK" "$AWK_NORM"'
-			{ l = norm($0) }
-			l == b { skip = 1; next }
-			skip && l == e { skip = 0; next }
-			skip { next }
-			{ lines[++n] = $0 }
-			END {
-				while (n > 0 && norm(lines[n]) == "") n--
-				for (i = 1; i <= n; i++) print lines[i]
-			}' "$input" >"$stage"
-		say "Instructions: removed the agent-skills block from $file"
+		if [ "$fd_open" -eq 1 ]; then
+			instruction_remove_block <&9 | write_stage_nofollow "$stage" "$stage_id" "$mode_bits" || write_status=$?
+		else
+			instruction_remove_block </dev/null | write_stage_nofollow "$stage" "$stage_id" "$mode_bits" || write_status=$?
+		fi
+		if [ "$write_status" -eq 0 ]; then
+			say "Instructions: removed the agent-skills block from $file"
+		fi
 	else
-		# Match the file's line endings so a CRLF file stays CRLF.
-		awk -v b="$BEGIN_MARK" -v e="$END_MARK" -v snippet="$SNIPPET" -v loc="$skills_location" "$AWK_NORM"'
-			NR == 1 && /\r$/ { eol = "\r" }
-			function emit(   i) {
-				print b eol
-				for (i = 1; i <= m; i++) print block[i] eol
-				if (loc != "") {
-					print "" eol
-					print "Skill files: `" loc "/<name>/SKILL.md`." eol
-				}
-				print e eol
-			}
-			BEGIN { while ((getline line < snippet) > 0) block[++m] = line }
-			{ l = norm($0) }
-			l == b { emit(); skip = 1; done = 1; next }
-			skip && l == e { skip = 0; next }
-			skip { next }
-			{ print; last = l; n++ }
-			END {
-				if (!done) {
-					if (n > 0 && last != "") print "" eol
-					emit()
-				}
-			}' "$input" >"$stage"
-		say "Instructions: added or refreshed the agent-skills block in $file"
+		if [ "$fd_open" -eq 1 ]; then
+			instruction_render_block <&9 | write_stage_nofollow "$stage" "$stage_id" "$mode_bits" || write_status=$?
+		else
+			instruction_render_block </dev/null | write_stage_nofollow "$stage" "$stage_id" "$mode_bits" || write_status=$?
+		fi
+		if [ "$write_status" -eq 0 ]; then
+			say "Instructions: added or refreshed the agent-skills block in $file"
+		fi
 	fi
-	if [ -f "$real" ]; then
-		mode_bits="$(file_mode "$real")" || {
-			rm -f "$stage"
-			die "cannot read permissions of $real"
-		}
-	else
-		mode_bits="$(new_file_mode)"
+	if [ "$write_status" -ne 0 ]; then
+		cleanup_stage "$stage" "$stage_id" file
+		if [ "$fd_open" -eq 1 ]; then exec 9<&- 2>/dev/null || true; fi
+		if [ "$write_status" -eq 42 ]; then
+			die "staging path for instructions was replaced"
+		fi
+		die "could not stage instructions for $file"
 	fi
-	chmod "$mode_bits" "$stage" || {
-		rm -f "$stage"
-		die "cannot set permissions on stage for $file"
-	}
-	fsync_file "$stage"
+	if [ "$fd_open" -eq 1 ] && ! instruction_fd_matches_path 9 "$real" "$dest_id"; then
+		cleanup_stage "$stage" "$stage_id" file
+		exec 9<&- 2>/dev/null || true
+		die "$file changed before publication; leaving the current entry intact"
+	fi
 	if [ "${AGENT_SKILLS_FAILPOINT:-}" = "instructions-replace" ]; then
 		die "failpoint instructions-replace"
 	fi
-	if ! mv -f "$stage" "$real"; then
-		rm -f "$stage"
-		die "failed to replace $file"
-	fi
+	swap_into_place "$stage" "$real" "instructions-replace" "$stage_id" file "" "$dest_present" "$dest_id"
+	if [ "$fd_open" -eq 1 ]; then exec 9<&- 2>/dev/null || true; fi
 }
 
 skills_location=""

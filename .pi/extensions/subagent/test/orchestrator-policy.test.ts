@@ -744,21 +744,35 @@ test("R4: bash reader commands targeting skills root or ancestors hit locked ski
 
 	for (const command of [
 		"grep -r secret skills",
-		"grep -r secret .",
-		"rg secret .",
-		"rg secret",
 		"ag secret skills",
-		"ack secret ..",
-		"find . -name permissions.json",
 		"fd secret skills",
 		"ls skills",
-		"ls",
 		"cat skills",
-		"cat",
-		"head -n 5 ..",
 		"tail -n 5 skills",
 	]) {
 		assert.ok(detectLockedSkillAccess("bash", { command }, locked, unlocked), `expected block for: ${command}`);
+	}
+
+	// Ordinary source searches, git history and test inventories are not skill access.
+	for (const command of [
+		"ls -la",
+		"ls",
+		"cat",
+		"rg foo",
+		"rg secret .",
+		"grep -r secret .",
+		"find . -name '*.ts'",
+		"find . -name '*.test.ts' | head -20",
+		"git log --oneline -5 | head -20",
+		"git status --short | cat",
+		"head -n 5 ..",
+		"echo arena",
+	]) {
+		assert.equal(
+			detectLockedSkillAccess("bash", { command }, locked, unlocked),
+			null,
+			`expected allow for: ${command}`,
+		);
 	}
 
 	assert.equal(
@@ -885,4 +899,135 @@ test("buildCapabilityPromptTitle collapses huge multi-line commands and stays <=
 	assert.match(deployTitle, /env vars|creds|state/i);
 	assert.match(deployTitle, /proxy|network/i);
 	assert.match(deployTitle, /digest|:latest/i);
+});
+
+test("retro-01: source inspections stay allowed through direct and codemode dispatch while real locked-skill denials remain scoped", async () => {
+	await withIsolatedPolicyEnv({}, async (cwd) => {
+		const host = await startParentHost(cwd, { hasUI: true });
+		host.ctx.ui.confirm = async () => true;
+
+		const compositeInspection =
+			"git status --short && git log --oneline -5 | head -20 && rg --files | head -20 && find . -name '*.test.ts' | head -20 && grep -r arena src";
+		const isolatedCommands = [
+			"rg foo",
+			"rg secret .",
+			"grep -r secret .",
+			"find . -name '*.ts'",
+			"find . -name '*.test.ts' | head -20",
+			"git log --oneline -5 | head -20",
+			"git status --short | cat",
+			"ls -la",
+			"cat",
+			"head -n 5 ..",
+			"echo arena",
+		];
+
+		// Only ordinary text is present; no user-only workflow is active. Neither
+		// the composite request nor isolated source/test commands may be classified
+		// as arena access, directly or through codemode.
+		assert.equal(
+			await host.fire("tool_call", { toolName: "bash", input: { command: compositeInspection } }),
+			undefined,
+		);
+		assert.equal(
+			await host.fire("tool_call", {
+				toolName: "bash",
+				parentToolCallId: "cm-retro-01",
+				input: { command: compositeInspection },
+			}),
+			undefined,
+		);
+		for (const command of isolatedCommands) {
+			assert.equal(
+				await host.fire("tool_call", { toolName: "bash", input: { command } }),
+				undefined,
+				`direct source inspection must be allowed: ${command}`,
+			);
+			assert.equal(
+				await host.fire("tool_call", {
+					toolName: "bash",
+					parentToolCallId: "cm-retro-01",
+					input: { command },
+				}),
+				undefined,
+				`nested source inspection must be allowed: ${command}`,
+			);
+		}
+		assert.equal(
+			await host.fire("tool_call", { toolName: "read", input: { path: "src/arena.ts" } }),
+			undefined,
+			"a source file whose name mentions a locked skill is not skill access",
+		);
+		assert.equal(
+			await host.fire("tool_call", { toolName: "grep", input: { pattern: "arena", path: "src" } }),
+			undefined,
+		);
+
+		// A real locked-skill request is still denied directly and in codemode,
+		// with a structured workflow rejection reason.
+		const directLocked = (await host.fire("tool_call", {
+			toolName: "read",
+			input: { path: "skills/to-spec/SKILL.md" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(directLocked?.block, true);
+		assert.match(directLocked?.reason ?? "", /workflow-denied/);
+		assert.match(directLocked?.reason ?? "", /workflow:user-only-skill:to-spec:v1/);
+
+		const nestedLocked = (await host.fire("tool_call", {
+			toolName: "bash",
+			parentToolCallId: "cm-retro-01",
+			input: { command: "cat skills/arena/SKILL.md" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(nestedLocked?.block, true);
+		assert.match(nestedLocked?.reason ?? "", /workflow-denied/);
+		assert.match(nestedLocked?.reason ?? "", /workflow:user-only-skill:arena:v1/);
+
+		// The denial must not poison the next unrelated request, directly or nested.
+		assert.equal(
+			await host.fire("tool_call", {
+				toolName: "bash",
+				input: { command: "git log --oneline -5 | head -20" },
+			}),
+			undefined,
+		);
+		assert.equal(
+			await host.fire("tool_call", {
+				toolName: "bash",
+				parentToolCallId: "cm-retro-01",
+				input: { command: "rg --files | head -20" },
+			}),
+			undefined,
+		);
+
+		// Shell commands are not exempt wholesale: a real skills catalog search
+		// still denies even with only an unrelated workflow context.
+		const skillsSearch = (await host.fire("tool_call", {
+			toolName: "bash",
+			input: { command: "grep -r secret skills" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(skillsSearch?.block, true);
+		assert.match(skillsSearch?.reason ?? "", /workflow-denied|user-only/);
+
+		// User activation authorizes that exact skill (direct + codemode) while
+		// other user-only skills remain locked.
+		await host.fire("input", { text: "/skill:to-spec retro inspection", source: "interactive" });
+		assert.equal(
+			await host.fire("tool_call", { toolName: "read", input: { path: "skills/to-spec/SKILL.md" } }),
+			undefined,
+		);
+		assert.equal(
+			await host.fire("tool_call", {
+				toolName: "bash",
+				parentToolCallId: "cm-retro-01",
+				input: { command: "cat skills/to-spec/SKILL.md" },
+			}),
+			undefined,
+		);
+		const stillLocked = (await host.fire("tool_call", {
+			toolName: "read",
+			input: { path: "skills/implement/SKILL.md" },
+		})) as { block?: boolean; reason?: string } | undefined;
+		assert.equal(stillLocked?.block, true);
+		assert.match(stillLocked?.reason ?? "", /\/skill:implement|user-only/);
+	});
 });
