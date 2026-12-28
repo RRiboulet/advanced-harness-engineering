@@ -46,3 +46,26 @@ node --test tools/quality-gate.test.mjs
 ```
 
 If invoking the gate stage to observe configured enforcement, use `node tools/quality-gate.mjs --stage full_test --no-cache` or a targeted `--check pi-subagent-tests` run with a disposable config only where needed to measure timeout behavior without modifying production timeouts first. Manual observation: inspect `ROADMAP.md` and `docs/harness/testing.md` for the historical 240s→900s record, compare current counts/runtime, repeat any timing made under a different load, and record the decision and any `timeout_seconds` diff. Record revision, commands, outputs, host load, and limitations in the ticket Evidence.
+
+## Evidence
+
+### 2026-12-28 — focused gate-failure follow-up (base `05728ad`, branch `w1-timing`, test fix `dca7133`)
+
+This ticket remains **open** pending the timed full-suite measurements above.
+
+**Historical 240s→900s question status:**
+
+- `ROADMAP.md` CONS-04 and `docs/harness/testing.md:7-13` remain the references (historical `--test-concurrency=8` timing 119–132s on 2 vCPUs).
+- Current `feature/wave1-foundations` `.agent/quality.yaml` still sets `pi-subagent-tests` `timeout_seconds: 240` with `require_executed_tests: true`; this branch did not change `.agent/quality.yaml` or any timeout.
+- Commit `51c3df6` (`test(subagent): synchronize settlement and reservation cleanup under load`) on `origin/fix/pi-reliability-refactor-current` changes that timeout `240 -> 900` and adds reservation-test teardown timers, but is unmerged here: `git merge-base --is-ancestor 51c3df6 HEAD` exits 1. That commit is not a measured performance fix and does not resolve this ticket's timeout question; no 900s value is adopted.
+
+**Cons04 gate failure causes and test-only fixes:**
+
+- Prior gate evidence `/tmp/cons04-final-gate.json` recorded `pi-subagent-tests`: 2,475 tests, 2,473 pass, 2 fail, duration 228,049 ms, timeout 240s; failures were `.pi/extensions/subagent/test/orchestrator-reservations.test.ts:639` (`2 !== 1`) and `.pi/extensions/subagent/test/session-cost-lifecycle.test.ts:248` (`waitFor` timeout). Its reported `treeHash` (`1e3a70d5a91e...`) does not match `05728ad` or `bf87f68`, so that artifact is not fully reproducible and is not used as timing evidence.
+- Reservation cross-process race: the test kept each child alive for a fixed 400 ms (`setTimeout`), while `sweepReservationsLocked` (`workspace.ts:1108-1114`) legitimately removes reservations whose pid is gone. A focused two-process reproduction where the first child exits before the second starts returned both `ok:true` with one surviving record. Fix `dca7133` replaces the fixed sleep with a parent-controlled ready/release barrier (both children finish `reservePaths`, then release together) with a 10s barrier bound and 15s `execFile` timeout for guaranteed cleanup; the winner/loser and record-count assertions are unchanged.
+- Session-cost poll timeout: the lifecycle fixture wrote legacy `tmux-subagents/<sessionId>/runs.json` with non-atomic `writeFile`, while production persists canonical `subagents/<sessionId>/runs.json` through `writeJsonAtomic` (temp + rename, `.pi/extensions/subagent/persistence/coordinator.ts:25-29`). A focused partial/truncated-file probe confirmed `readSubagentSessionCost` returns `runCount:0, hasLiveRuns:false, cost:0`, and a concurrent non-atomic `writeFile` loop observed empty/no-live reads, which makes `refresh()` call `stopPollTimer()` (`session-cost/index.ts:175-186`). Fix `dca7133` makes the fixture write canonical `subagents/<sessionId>/runs.json` via `writeJsonAtomic` and uses matching canonical run directories; no assertions or wait bounds were changed.
+
+**Focused verification (not a timed full-suite measurement):**
+
+- `node --test .pi/extensions/subagent/test/orchestrator-reservations.test.ts .pi/extensions/subagent/test/session-cost-lifecycle.test.ts` × 3 at host load `1.46–1.64` (`cat /proc/loadavg`): each run 49 tests, 49 pass, 0 fail (durations 6,724 ms / 6,767 ms / 6,802 ms, total per invocation).
+- Limitations: no full-suite timed run, no concurrency change, no `.agent/quality.yaml` or `docs/harness/testing.md` edit, and no timeout change in this follow-up; the final timeout choice and reproducible timed counts/runtime remain pending wave1-03/wave1-10 coordination and the Validation commands above.
