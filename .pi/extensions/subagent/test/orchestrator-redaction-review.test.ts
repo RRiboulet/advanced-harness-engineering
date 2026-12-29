@@ -1,12 +1,26 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
 import { test } from "node:test";
 
 import { redactSecrets, sanitizeStructuredValue } from "../../orchestrator/advisor.ts";
+import { captureCandidate } from "../../orchestrator/candidate.ts";
 import { CONTEXT_DELTA_MESSAGE_TYPE } from "../../orchestrator/context-delta.ts";
+import {
+	MAX_DIAGNOSTIC_BYTES,
+	STRICT_DIAGNOSTIC_SCHEMA,
+	STRICT_QUARANTINE_SCHEMA,
+	computeEnvironmentDigest,
+	readEvidenceArtifact,
+	replayEvidenceArtifact,
+	storeDiagnosticArtifact,
+	storeEvidenceArtifact,
+	validateEvidenceArtifact,
+} from "../../orchestrator/strict-evidence.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
 import {
 	createLoopState,
@@ -508,5 +522,397 @@ test("review 2: compaction delivery and audit redact a shell-escaped Unicode pas
 		});
 	} finally {
 		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+async function strictEvidenceGit(repo: string, ...args: string[]): Promise<string> {
+	return execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+async function createStrictEvidenceRepo(repo: string, options: { untrackedText?: string } = {}) {
+	await mkdir(repo, { recursive: true });
+	await strictEvidenceGit(repo, "init", "-q");
+	await strictEvidenceGit(repo, "config", "user.email", "test@example.com");
+	await strictEvidenceGit(repo, "config", "user.name", "Test");
+	await writeFile(path.join(repo, "base.txt"), "base\n");
+	await writeFile(path.join(repo, "tracked.txt"), "old\n");
+	await writeFile(path.join(repo, "remove-me.txt"), "gone\n");
+	await writeFile(path.join(repo, "tool.sh"), "#!/bin/sh\necho old\n");
+	await strictEvidenceGit(repo, "add", ".");
+	await strictEvidenceGit(repo, "commit", "-qm", "base");
+	const base = await strictEvidenceGit(repo, "rev-parse", "HEAD");
+	await writeFile(path.join(repo, "head.txt"), "head\n");
+	await strictEvidenceGit(repo, "add", "head.txt");
+	await strictEvidenceGit(repo, "commit", "-qm", "head");
+	const head = await strictEvidenceGit(repo, "rev-parse", "HEAD");
+	await writeFile(path.join(repo, "tracked.txt"), "staged\n");
+	await strictEvidenceGit(repo, "add", "tracked.txt");
+	await writeFile(path.join(repo, "tracked.txt"), "working\n");
+	await strictEvidenceGit(repo, "rm", "-q", "remove-me.txt");
+	await chmod(path.join(repo, "tool.sh"), 0o755);
+	await strictEvidenceGit(repo, "add", "tool.sh");
+	const binary = Buffer.from([0, 1, 2, 255, 10, 13]);
+	await writeFile(path.join(repo, "new.bin"), binary);
+	await writeFile(path.join(repo, "new-note.txt"), options.untrackedText ?? "new note\n");
+	await symlink("tracked.txt", path.join(repo, "new-link"));
+	return { base, head, binary };
+}
+
+const SYNTHETIC_VERDICT_OUTPUT_DIGEST = createHash("sha256").update("focused ok\n").digest("hex");
+
+function strictInput(
+	snapshot: ReturnType<typeof captureCandidate>,
+	overrides: Record<string, unknown> = {},
+) {
+	return {
+		snapshot,
+		commands: [],
+		versions: {
+			node: process.version,
+			platform: process.platform,
+			arch: process.arch,
+			toolVersion: "test-tool/1.0",
+			policyVersion: "strict-policy/v1",
+		},
+		environmentDigest: computeEnvironmentDigest({ PATH: "/usr/bin" }),
+		loadObservations: [],
+		verdicts: [],
+		...overrides,
+	};
+}
+
+test("W3-R3: strict evidence artifact is write-once, metadata-complete, and replays identity plus verdicts", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "strict-evidence-replay-"));
+	const repo = path.join(root, "repo");
+	const storeDir = path.join(root, "store");
+	const replayRoot = path.join(root, "replay");
+	try {
+		await mkdir(replayRoot, { recursive: true });
+		const { base, head, binary } = await createStrictEvidenceRepo(repo);
+		const snapshot = captureCandidate(repo, base, "policy-v1");
+		const envDigest = computeEnvironmentDigest({
+			PATH: "/usr/bin",
+			SECRET_KEY: "SYNTHETIC_ENV_SECRET",
+			EMPTY: undefined,
+		});
+		assert.match(envDigest, /^[0-9a-f]{64}$/u);
+		assert.equal(envDigest, computeEnvironmentDigest({ SECRET_KEY: "SYNTHETIC_ENV_SECRET", PATH: "/usr/bin" }));
+		assert.ok(!envDigest.includes("SYNTHETIC"));
+
+		const commands = [{
+			id: "focused",
+			executable: "node",
+			args: ["--test", "focused.test.ts"],
+			cwd: ".",
+			timeoutMs: 30_000,
+			maxOutputBytes: 8192,
+			expectedTests: "focused.test.ts",
+			successPattern: "pass",
+		}];
+		const input = strictInput(snapshot, {
+			commands,
+			environmentDigest: envDigest,
+			loadObservations: [
+				{ phase: "verify", metric: "host-load-1m", value: 0.42, unit: "load" },
+				{ phase: "verify", metric: "duration", value: null, unit: "ms" },
+			],
+			verdicts: [{
+				candidateId: snapshot.id,
+				subject: "focused verification",
+				commandId: "focused",
+				status: "passed",
+				exitCode: 0,
+				outputDigest: SYNTHETIC_VERDICT_OUTPUT_DIGEST,
+				summary: "focused tests passed",
+			}],
+		});
+		const stored = storeEvidenceArtifact(storeDir, input);
+		assert.equal(stored.candidateId, snapshot.id);
+		assert.match(stored.digest, /^[0-9a-f]{64}$/u);
+		assert.equal(stored.artifact.digest, stored.digest);
+		assert.equal(path.basename(stored.path), `${snapshot.id}.json`);
+		assert.equal((await lstat(stored.path)).mode & 0o077, 0, "artifact file must be private");
+		assert.equal((await lstat(storeDir)).mode & 0o077, 0, "store root must be private");
+		const storedBytes = await readFile(stored.path);
+		assert.equal(storedBytes.length, stored.byteLength);
+
+		const payload = stored.artifact.payload;
+		assert.equal(payload.candidate.id, snapshot.id);
+		assert.equal(payload.candidate.base, base);
+		assert.equal(payload.candidate.head, head);
+		assert.equal(payload.candidate.policyDigest, "policy-v1");
+		assert.equal(payload.environmentDigest, envDigest);
+		assert.equal(payload.versions.toolVersion, "test-tool/1.0");
+		assert.equal(payload.commands[0]?.id, "focused");
+		assert.equal(payload.commands[0]?.expectedTests, "focused.test.ts");
+		assert.equal(payload.commands[0]?.successPattern, "pass");
+		assert.deepEqual(payload.loadObservations.map((entry) => entry.metric), ["host-load-1m", "duration"]);
+		assert.equal(payload.loadObservations[1]?.value, null);
+		assert.equal(payload.verdicts[0]?.status, "passed");
+		assert.equal(payload.verdicts[0]?.outputDigest, SYNTHETIC_VERDICT_OUTPUT_DIGEST);
+		assert.ok(payload.files.some((entry) =>
+			entry.path === "new.bin" &&
+			entry.kind === "file" &&
+			entry.untracked &&
+			entry.mode === "100644" &&
+			entry.sha256 === createHash("sha256").update(binary).digest("hex") &&
+			entry.size === binary.length,
+		));
+		assert.ok(payload.files.some((entry) =>
+			entry.path === "new-link" && entry.kind === "symlink" && entry.mode === "120000" && entry.untracked,
+		));
+		assert.ok(payload.files.some((entry) => entry.path === "remove-me.txt" && entry.kind === "deleted"));
+		assert.ok(payload.files.some((entry) => entry.path === "tool.sh" && entry.mode === "100755"));
+
+		const loaded = readEvidenceArtifact(storeDir, {
+			candidateId: snapshot.id,
+			digest: stored.digest,
+			base,
+			head,
+			policyDigest: "policy-v1",
+		});
+		assert.equal(loaded.status, "ok");
+		if (loaded.status === "ok") assert.deepEqual(loaded.artifact, stored.artifact);
+
+		await assert.rejects(
+			async () => storeEvidenceArtifact(storeDir, {
+				...input,
+				versions: { ...input.versions, policyVersion: "strict-policy/v2" },
+			}),
+			/write-once|overwrite|exists/iu,
+		);
+		assert.deepEqual(await readFile(stored.path), storedBytes, "write-once store must not overwrite");
+
+		let observedCwd = "";
+		const replay = await replayEvidenceArtifact(
+			storeDir,
+			{ candidateId: snapshot.id, digest: stored.digest, base, policyDigest: "policy-v1" },
+			{
+				sourceRepo: repo,
+				workRoot: replayRoot,
+				exec: async (spec, context) => {
+					assert.equal(spec.id, "focused");
+					observedCwd = context.cwd;
+					assert.equal(await readFile(path.join(context.cwd, "tracked.txt"), "utf8"), "working\n");
+					assert.equal(await readlink(path.join(context.cwd, "new-link")), "tracked.txt");
+					assert.deepEqual(await readFile(path.join(context.cwd, "new.bin")), binary);
+					await assert.rejects(readFile(path.join(context.cwd, "remove-me.txt")));
+					assert.equal((await stat(path.join(context.cwd, "tool.sh"))).mode & 0o111, 0o111);
+					return { status: "passed", exitCode: 0, outputDigest: SYNTHETIC_VERDICT_OUTPUT_DIGEST };
+				},
+			},
+		);
+		assert.equal(replay.status, "ok");
+		assert.equal(replay.reproducedIdentity, true);
+		if (replay.status === "ok") {
+			assert.equal(replay.verification.matched, true);
+			assert.equal(replay.verification.commands[0]?.status, "passed");
+			assert.equal(replay.verification.commands[0]?.matched, true);
+		}
+		assert.ok(observedCwd.startsWith(replayRoot));
+		await assert.rejects(stat(observedCwd), "disposable checkout must be removed by default");
+
+		const mismatch = await replayEvidenceArtifact(
+			storeDir,
+			{ candidateId: snapshot.id, digest: stored.digest },
+			{
+				sourceRepo: repo,
+				workRoot: replayRoot,
+				exec: () => ({ status: "failed", exitCode: 1, outputDigest: SYNTHETIC_VERDICT_OUTPUT_DIGEST }),
+			},
+		);
+		assert.equal(mismatch.status, "mismatch");
+		assert.equal(mismatch.reproducedIdentity, true);
+		if (mismatch.status === "mismatch") {
+			assert.equal(mismatch.verification.matched, false);
+			assert.equal(mismatch.verification.mismatches[0]?.commandId, "focused");
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("W3-R3: tampered, truncated, mismatched and stale artifacts are quarantined without repair", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "strict-evidence-quarantine-"));
+	const repo = path.join(root, "repo");
+	const storeDir = path.join(root, "store");
+	try {
+		const { base } = await createStrictEvidenceRepo(repo, {
+			untrackedText: "SECRET_KEY=SYNTHETIC_QUARANTINE_SECRET\n",
+		});
+		const snapshot = captureCandidate(repo, base, "policy-v1");
+		const stored = storeEvidenceArtifact(storeDir, strictInput(snapshot));
+		const original = await readFile(stored.path, "utf8");
+		const originalDigest = createHash("sha256").update(original).digest("hex");
+
+		const wrongDigest = readEvidenceArtifact(storeDir, { candidateId: snapshot.id, digest: "0".repeat(64) });
+		assert.equal(wrongDigest.status, "quarantined");
+		if (wrongDigest.status === "quarantined") {
+			assert.equal(wrongDigest.report.expectedDigest, "0".repeat(64));
+			assert.equal(wrongDigest.report.observedDigest, originalDigest);
+			assert.equal(wrongDigest.report.repaired, false);
+			assert.equal(wrongDigest.report.originalPreserved, true);
+			assert.equal(wrongDigest.report.reason, "digest-mismatch");
+			const report = JSON.parse(await readFile(wrongDigest.reportPath, "utf8"));
+			assert.equal(report.schema, STRICT_QUARANTINE_SCHEMA);
+			assert.ok(!JSON.stringify(report).includes("SYNTHETIC_QUARANTINE_SECRET"));
+		}
+		assert.equal(await readFile(stored.path, "utf8"), original);
+
+		const stale = readEvidenceArtifact(storeDir, {
+			candidateId: snapshot.id,
+			digest: stored.digest,
+			base: snapshot.head,
+		});
+		assert.equal(stale.status, "quarantined");
+		if (stale.status === "quarantined") assert.equal(stale.report.reason, "stale");
+
+		const tampered = original.replace("strict-policy/v1", "strict-policy/v2");
+		assert.notEqual(tampered, original);
+		await writeFile(stored.path, tampered);
+		const tamperedRead = readEvidenceArtifact(storeDir, { candidateId: snapshot.id, digest: stored.digest });
+		assert.equal(tamperedRead.status, "quarantined");
+		if (tamperedRead.status === "quarantined") {
+			assert.match(tamperedRead.report.reason, /digest-mismatch|corrupted/u);
+			assert.equal(tamperedRead.report.repaired, false);
+		}
+		assert.equal(await readFile(stored.path, "utf8"), tampered, "tampered artifact must not be repaired");
+
+		const truncated = Buffer.from(original).subarray(0, Math.floor(original.length / 2));
+		await writeFile(stored.path, truncated);
+		const truncatedRead = readEvidenceArtifact(storeDir, { candidateId: snapshot.id, digest: stored.digest });
+		assert.equal(truncatedRead.status, "quarantined");
+		if (truncatedRead.status === "quarantined") assert.equal(truncatedRead.report.reason, "truncated");
+		assert.deepEqual(await readFile(stored.path), truncated, "truncated artifact must not be repaired");
+
+		await writeFile(stored.path, original);
+		const foreignId = "a".repeat(64);
+		await writeFile(path.join(storeDir, "artifacts", `${foreignId}.json`), original);
+		const foreign = readEvidenceArtifact(storeDir, { candidateId: foreignId, digest: stored.digest });
+		assert.equal(foreign.status, "quarantined");
+		if (foreign.status === "quarantined") assert.equal(foreign.report.reason, "candidate-mismatch");
+
+		const reports = await readdir(path.join(storeDir, "quarantine"));
+		assert.ok(reports.length >= 4, "each rejection must leave a quarantine report");
+		for (const reportName of reports) {
+			const reportText = await readFile(path.join(storeDir, "quarantine", reportName), "utf8");
+			assert.ok(!reportText.includes("SYNTHETIC_QUARANTINE_SECRET"), reportName);
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("W3-R3: sanitized diagnostics are bounded, redacted and explicitly not replay sources", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "strict-evidence-diagnostic-"));
+	const repo = path.join(root, "repo");
+	const storeDir = path.join(root, "store");
+	try {
+		const { base } = await createStrictEvidenceRepo(repo, {
+			untrackedText: [
+				"SECRET_KEY=SYNTHETIC_DIAG_SECRET",
+				"Authorization: token SYNTHETIC_AUTH_SECRET",
+				"keep me",
+			].join("\n") + "\n",
+		});
+		await writeFile(path.join(repo, "big-note.txt"), "A".repeat(80 * 1024));
+		const snapshot = captureCandidate(repo, base, "policy-v1");
+		const stored = storeEvidenceArtifact(storeDir, strictInput(snapshot, {
+			environmentDigest: computeEnvironmentDigest({ SECRET_KEY: "SYNTHETIC_ENV_SECRET" }),
+			verdicts: [{
+				candidateId: snapshot.id,
+				subject: "security-review",
+				status: "blocked",
+				summary: "password=SYNTHETIC_SUMMARY_SECRET",
+			}],
+		}));
+		assert.ok(!JSON.stringify(stored.artifact).includes("SYNTHETIC_ENV_SECRET"));
+		assert.ok(!JSON.stringify(stored.artifact).includes("SYNTHETIC_SUMMARY_SECRET"));
+
+		const diagnosticStored = storeDiagnosticArtifact(storeDir, stored.artifact);
+		assert.equal(diagnosticStored.candidateId, snapshot.id);
+		assert.ok(diagnosticStored.byteLength <= MAX_DIAGNOSTIC_BYTES);
+		const diagnosticText = await readFile(diagnosticStored.path, "utf8");
+		assert.ok(Buffer.byteLength(diagnosticText) <= MAX_DIAGNOSTIC_BYTES);
+		for (const secret of [
+			"SYNTHETIC_DIAG_SECRET",
+			"SYNTHETIC_AUTH_SECRET",
+			"SYNTHETIC_ENV_SECRET",
+			"SYNTHETIC_SUMMARY_SECRET",
+		]) {
+			assert.ok(!diagnosticText.includes(secret), `diagnostic leaked ${secret}`);
+		}
+		assert.match(diagnosticText, /\[redacted\]/u);
+
+		const diagnostic = JSON.parse(diagnosticText);
+		assert.equal(diagnostic.schema, STRICT_DIAGNOSTIC_SCHEMA);
+		assert.equal(diagnostic.authoritative, false);
+		assert.equal(diagnostic.replayable, false);
+		assert.equal(diagnostic.sourceArtifactDigest, stored.digest);
+		assert.equal("snapshot" in diagnostic, false);
+		assert.equal("payload" in diagnostic, false);
+		assert.equal(diagnostic.bounds.truncated, true);
+		assert.throws(() => validateEvidenceArtifact(diagnostic, stored.digest), /artifact|schema/iu);
+
+		const before = await readFile(diagnosticStored.path);
+		await assert.rejects(
+			async () => storeDiagnosticArtifact(storeDir, stored.artifact),
+			/write-once|overwrite|exists/iu,
+		);
+		assert.deepEqual(await readFile(diagnosticStored.path), before);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("W3-R3: strict evidence rejects credential-bearing specs and stores only redacted verdict text", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "strict-evidence-validation-"));
+	const repo = path.join(root, "repo");
+	const storeDir = path.join(root, "store");
+	try {
+		const { base } = await createStrictEvidenceRepo(repo);
+		const snapshot = captureCandidate(repo, base, "policy-v1");
+		const baseInput = strictInput(snapshot);
+
+		await assert.rejects(
+			async () => storeEvidenceArtifact(storeDir, strictInput(snapshot, {
+				commands: [{
+					id: "bad",
+					executable: "node",
+					args: ["--password=SYNTHETIC_CMD_SECRET"],
+					cwd: ".",
+					timeoutMs: 1000,
+					maxOutputBytes: 1024,
+				}],
+			})),
+			/credential|secret/iu,
+		);
+		await assert.rejects(
+			async () => storeEvidenceArtifact(storeDir, strictInput(snapshot, { environmentDigest: "not-a-digest" })),
+			/environment digest/iu,
+		);
+		await assert.rejects(
+			async () => storeEvidenceArtifact(storeDir, strictInput(snapshot, {
+				commands: [
+					{ id: "dup", executable: "node", args: [], cwd: ".", timeoutMs: 1000, maxOutputBytes: 1024 },
+					{ id: "dup", executable: "node", args: [], cwd: ".", timeoutMs: 1000, maxOutputBytes: 1024 },
+				],
+			})),
+			/duplicate/iu,
+		);
+
+		const stored = storeEvidenceArtifact(storeDir, strictInput(snapshot, {
+			verdicts: [{
+				candidateId: snapshot.id,
+				subject: "review",
+				status: "blocked",
+				summary: "Authorization: token SYNTHETIC_VERDICT_SECRET",
+			}],
+		}));
+		assert.ok(!JSON.stringify(stored.artifact).includes("SYNTHETIC_VERDICT_SECRET"));
+		assert.match(stored.artifact.payload.verdicts[0]?.summary ?? "", /\[redacted\]/u);
+		assert.equal(baseInput.commands.length, 0);
+	} finally {
+		await rm(root, { recursive: true, force: true });
 	}
 });

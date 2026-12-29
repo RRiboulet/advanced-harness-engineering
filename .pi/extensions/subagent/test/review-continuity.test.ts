@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
+
+import { captureCandidate, materializeCandidate } from "../../orchestrator/candidate.ts";
 
 import {
 	DEFAULT_DELEGATION_CONFIG,
@@ -1282,4 +1285,208 @@ test("R9: evidenced remediation restores review verification above threshold whe
 	assert.equal(state.reviewFindingsBlocking, false);
 	assert.equal(state.reviewVerified, true, "successful evidenced remediation must restore verification");
 	assert.deepEqual(evaluateCompletionGate(state, config).pending, []);
+});
+
+const candidateGit = (repo: string, ...args: string[]) =>
+	execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+async function createCandidateRepo(repo: string) {
+	await mkdir(repo, { recursive: true });
+	candidateGit(repo, "init", "-q");
+	candidateGit(repo, "config", "user.email", "test@example.com");
+	candidateGit(repo, "config", "user.name", "Test");
+	await writeFile(path.join(repo, "base.txt"), "base\n");
+	await writeFile(path.join(repo, "staged.txt"), "old\n");
+	await writeFile(path.join(repo, "worktree-delete.txt"), "gone\n");
+	await writeFile(path.join(repo, "staged-delete.txt"), "remove\n");
+	await writeFile(path.join(repo, "exec.sh"), "#!/bin/sh\necho old\n");
+	await symlink("base.txt", path.join(repo, "link-base"));
+	candidateGit(repo, "add", ".");
+	candidateGit(repo, "commit", "-qm", "base");
+	const base = candidateGit(repo, "rev-parse", "HEAD");
+	await writeFile(path.join(repo, "head.txt"), "head\n");
+	candidateGit(repo, "add", "head.txt");
+	candidateGit(repo, "commit", "-qm", "head");
+	const head = candidateGit(repo, "rev-parse", "HEAD");
+	await writeFile(path.join(repo, "staged.txt"), "staged\n");
+	candidateGit(repo, "add", "staged.txt");
+	await writeFile(path.join(repo, "staged.txt"), "working\n");
+	await rm(path.join(repo, "worktree-delete.txt"));
+	candidateGit(repo, "rm", "-q", "staged-delete.txt");
+	await chmod(path.join(repo, "exec.sh"), 0o755);
+	candidateGit(repo, "add", "exec.sh");
+	const binary = Buffer.from([0, 1, 2, 255, 10, 13]);
+	await writeFile(path.join(repo, "new.bin"), binary);
+	await writeFile(path.join(repo, "new-tool.sh"), "#!/bin/sh\n");
+	await chmod(path.join(repo, "new-tool.sh"), 0o755);
+	await symlink("staged.txt", path.join(repo, "new-link"));
+	return { base, head, binary };
+}
+
+test("R1: candidate identity binds staged/unstaged/untracked bytes, modes, links, deletions and base/policy", async () => {
+	const repo = await mkdtemp(path.join(tmpdir(), "candidate-identity-"));
+	try {
+		const { base, head, binary } = await createCandidateRepo(repo);
+		const snapshot = captureCandidate(repo, base, "policy-v1");
+		assert.deepEqual(Object.keys(snapshot).sort(), ["base", "head", "id", "index", "policyDigest", "version", "worktree"]);
+		assert.equal(snapshot.version, 1);
+		assert.equal(snapshot.base, base);
+		assert.equal(snapshot.head, head);
+		assert.equal(snapshot.policyDigest, "policy-v1");
+		assert.match(snapshot.id, /^[0-9a-f]{64}$/);
+		const indexRecord = (p: string) => snapshot.index.find((record) => record.path === p);
+		const worktreeRecord = (p: string) => snapshot.worktree.find((record) => record.path === p);
+		const bytes = (record: { data?: string } | undefined) =>
+			Buffer.from(record?.data ?? "", "base64");
+
+		assert.equal(snapshot.index.some((record) => record.path === "base.txt"), false);
+		assert.equal(snapshot.worktree.some((record) => record.path === "base.txt"), false);
+		assert.ok(snapshot.index.every((record) => record.layer === "index"));
+		assert.ok(snapshot.worktree.every((record) => record.layer === "worktree"));
+
+		const staged = indexRecord("staged.txt");
+		assert.equal(staged?.kind, "file");
+		assert.equal(staged?.mode, "100644");
+		assert.equal(bytes(staged).toString(), "staged\n");
+		const working = worktreeRecord("staged.txt");
+		assert.equal(working?.kind, "file");
+		assert.equal(working?.mode, "100644");
+		assert.equal(bytes(working).toString(), "working\n");
+
+		assert.equal(indexRecord("staged-delete.txt")?.kind, "deleted");
+		assert.equal(worktreeRecord("worktree-delete.txt")?.kind, "deleted");
+		assert.equal(indexRecord("exec.sh")?.mode, "100755");
+		assert.equal(bytes(indexRecord("exec.sh")).toString(), "#!/bin/sh\necho old\n");
+
+		const untrackedBinary = worktreeRecord("new.bin");
+		assert.equal(untrackedBinary?.kind, "file");
+		assert.equal(untrackedBinary?.untracked, true);
+		assert.equal(untrackedBinary?.mode, "100644");
+		assert.deepEqual(bytes(untrackedBinary), binary);
+		assert.equal(worktreeRecord("new-tool.sh")?.mode, "100755");
+		const untrackedLink = worktreeRecord("new-link");
+		assert.equal(untrackedLink?.kind, "symlink");
+		assert.equal(untrackedLink?.mode, "120000");
+		assert.equal(untrackedLink?.untracked, true);
+		assert.equal(bytes(untrackedLink).toString(), "staged.txt");
+
+		const again = captureCandidate(repo, base, "policy-v1");
+		assert.deepEqual(again, snapshot);
+		assert.equal(again.id, snapshot.id);
+
+		// Untracked bytes are bound even when porcelain status text is unchanged.
+		const statusBefore = candidateGit(repo, "status", "--porcelain=v1", "--untracked-files=all");
+		await writeFile(path.join(repo, "new.bin"), Buffer.from([0, 1, 3, 255, 10, 13]));
+		const statusAfter = candidateGit(repo, "status", "--porcelain=v1", "--untracked-files=all");
+		assert.equal(statusAfter, statusBefore);
+		const mutated = captureCandidate(repo, base, "policy-v1");
+		assert.notEqual(mutated.id, snapshot.id);
+		assert.notDeepEqual(
+			bytes(mutated.worktree.find((record) => record.path === "new.bin")).toString("hex"),
+			bytes(untrackedBinary).toString("hex"),
+		);
+		assert.notEqual(captureCandidate(repo, base, "policy-v2").id, mutated.id);
+		assert.notEqual(captureCandidate(repo, head, "policy-v1").id, mutated.id);
+	} finally {
+		await rm(repo, { recursive: true, force: true });
+	}
+});
+
+test("R1: materializeCandidate replays identity into a fresh destination without mutating the source", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "candidate-materialize-"));
+	const repo = path.join(root, "source");
+	const destination = path.join(root, "replayed");
+	try {
+		const { base, head, binary } = await createCandidateRepo(repo);
+		const snapshot = captureCandidate(repo, base, "policy-v1");
+		const sourceStatus = candidateGit(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all");
+		const sourceHead = candidateGit(repo, "rev-parse", "HEAD");
+		const sourceIndex = await readFile(path.join(repo, ".git", "index"));
+		const sourceUntracked = await readFile(path.join(repo, "new.bin"));
+		const sourceObjects = candidateGit(repo, "count-objects", "-v");
+
+		const replayed = materializeCandidate(snapshot, destination, repo);
+		assert.equal(replayed.id, snapshot.id);
+		assert.deepEqual(replayed, snapshot);
+		assert.deepEqual(captureCandidate(destination, snapshot.base, snapshot.policyDigest), snapshot);
+		assert.equal(candidateGit(destination, "rev-parse", "HEAD"), head);
+		assert.equal(await readFile(path.join(destination, "staged.txt"), "utf8"), "working\n");
+		assert.equal(candidateGit(destination, "show", ":staged.txt"), "staged");
+		assert.deepEqual(await readFile(path.join(destination, "new.bin")), binary);
+		assert.equal(await readlink(path.join(destination, "new-link")), "staged.txt");
+		assert.equal(await readlink(path.join(destination, "link-base")), "base.txt");
+		assert.equal((await stat(path.join(destination, "exec.sh"))).mode & 0o111, 0o111);
+		assert.equal((await stat(path.join(destination, "new-tool.sh"))).mode & 0o111, 0o111);
+		await assert.rejects(readFile(path.join(destination, "worktree-delete.txt")));
+		await assert.rejects(readFile(path.join(destination, "staged-delete.txt")));
+
+		// Source worktree, index, HEAD and object store remain untouched.
+		assert.equal(candidateGit(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"), sourceStatus);
+		assert.equal(candidateGit(repo, "rev-parse", "HEAD"), sourceHead);
+		assert.deepEqual(await readFile(path.join(repo, ".git", "index")), sourceIndex);
+		assert.deepEqual(await readFile(path.join(repo, "new.bin")), sourceUntracked);
+		assert.equal(candidateGit(repo, "count-objects", "-v"), sourceObjects);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("R1: candidate capture/materialize reject unsupported, unsafe and tampered states", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "candidate-reject-"));
+	const repo = path.join(root, "source");
+	try {
+		await mkdir(repo, { recursive: true });
+		candidateGit(repo, "init", "-q");
+		candidateGit(repo, "config", "user.email", "test@example.com");
+		candidateGit(repo, "config", "user.name", "Test");
+		await writeFile(path.join(repo, "a.txt"), "base\n");
+		candidateGit(repo, "add", "a.txt");
+		candidateGit(repo, "commit", "-qm", "init");
+		const base = candidateGit(repo, "rev-parse", "HEAD");
+		const snapshot = captureCandidate(repo, base, "policy-v1");
+
+		assert.throws(
+			() => materializeCandidate({ ...snapshot, id: "0".repeat(64) }, path.join(root, "tampered"), repo),
+			/identity|snapshot/i,
+		);
+		assert.equal(existsSync(path.join(root, "tampered")), false);
+		assert.throws(
+			() => materializeCandidate(snapshot, path.join(repo, "inside"), repo),
+			/destination/i,
+		);
+		assert.equal(existsSync(path.join(repo, "inside")), false);
+
+		// Untracked nested repository is an unsupported directory record.
+		const nested = path.join(repo, "nested");
+		await mkdir(nested);
+		candidateGit(nested, "init", "-q");
+		await writeFile(path.join(nested, "x.txt"), "x\n");
+		assert.throws(() => captureCandidate(repo, base, "policy-v1"), /unsupported/i);
+		await rm(nested, { recursive: true, force: true });
+
+		// Intent-to-add and unmerged index entries are rejected.
+		await writeFile(path.join(repo, "ita.txt"), "x\n");
+		candidateGit(repo, "add", "-N", "ita.txt");
+		assert.throws(() => captureCandidate(repo, base, "policy-v1"), /intent-to-add|unsupported/i);
+		candidateGit(repo, "rm", "--cached", "-q", "ita.txt");
+		await rm(path.join(repo, "ita.txt"));
+
+		const branch = candidateGit(repo, "rev-parse", "--abbrev-ref", "HEAD");
+		candidateGit(repo, "checkout", "-q", "-b", "side");
+		await writeFile(path.join(repo, "a.txt"), "side\n");
+		candidateGit(repo, "add", "a.txt");
+		candidateGit(repo, "commit", "-qm", "side");
+		candidateGit(repo, "checkout", "-q", branch);
+		await writeFile(path.join(repo, "a.txt"), "main\n");
+		candidateGit(repo, "add", "a.txt");
+		candidateGit(repo, "commit", "-qm", "main");
+		try {
+			candidateGit(repo, "merge", "side");
+		} catch {
+			// Expected conflict leaves unmerged index entries.
+		}
+		assert.throws(() => captureCandidate(repo, base, "policy-v1"), /unmerged|unsupported/i);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
 });

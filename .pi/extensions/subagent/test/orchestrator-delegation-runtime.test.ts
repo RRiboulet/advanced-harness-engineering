@@ -7376,3 +7376,149 @@ test("R9 runtime: legacy deferred labels renew through explicit acceptance and s
 		);
 	});
 });
+
+test("W3-R1 strict delegation settlement: opt-in controller reuses settlement, binds exact candidate and keeps warn defaults", async () => {
+	const {
+		DEFAULT_DELEGATION_CONFIG,
+		createDelegationState,
+		evaluateCompletionGate,
+	} = await import("../../orchestrator/delegation.ts");
+	const { createStrictClosureController } = await import("../../orchestrator/strict-closure.ts");
+	assert.equal(DEFAULT_DELEGATION_CONFIG.mode, "warn");
+	assert.equal(DEFAULT_DELEGATION_CONFIG.adaptiveGuidance, false);
+
+	const changeKey = "strict-delegation-change";
+	const candidateA = "candidate-delegation-A";
+	const state = createDelegationState();
+	state.reviewChangeKey = changeKey;
+	state.reviewRequired = true;
+	state.reviewVerified = false;
+	state.dirtyReviewFiles.add("src/app.ts");
+	const config = { ...DEFAULT_DELEGATION_CONFIG };
+	const controller = createStrictClosureController({ changeKey, candidateId: candidateA, now: () => 100 });
+
+	assert.equal(controller.pinReviewer({
+		runId: "strict-run-1",
+		candidateId: candidateA,
+		role: "reviewer",
+		reviewer: "independent-security-reviewer",
+		independent: true,
+	}).ok, true);
+	const blocked = controller.settleDelegation({
+		state,
+		config,
+		payload: {
+			runId: "strict-run-1",
+			status: "completed",
+			role: "reviewer",
+			cwd: "/tmp/strict-delegation",
+			startedAt: 1,
+			finishedAt: 2,
+			report: {
+				status: "blocked",
+				summary: "blocking finding",
+				revision: candidateA,
+				findings: [{
+					id: "SD-1",
+					severity: "P1",
+					summary: "Strict finding",
+					evidence: "src/app.ts:1",
+					revision: "rev-original",
+					disposition: "open",
+				}],
+			},
+		},
+	});
+	assert.equal(blocked.accepted, true);
+	assert.equal(blocked.blocking, true);
+	assert.equal(state.strictClosureActive, true);
+	assert.equal(state.strictClosureBlocking, true);
+	assert.ok(evaluateCompletionGate(state, config).pending.includes("code-review"));
+
+	assert.equal(controller.pinReviewer({
+		runId: "strict-run-2",
+		candidateId: candidateA,
+		role: "reviewer",
+		reviewer: "independent-security-reviewer",
+		independent: true,
+	}).ok, true);
+	const closed = controller.settleDelegation({
+		state,
+		config,
+		payload: {
+			runId: "strict-run-2",
+			status: "completed",
+			role: "reviewer",
+			cwd: "/tmp/strict-delegation",
+			startedAt: 3,
+			finishedAt: 4,
+			report: {
+				status: "ok",
+				summary: "fixed",
+				revision: candidateA,
+				findings: [{
+					id: "SD-1",
+					severity: "P1",
+					summary: "Strict finding",
+					evidence: "src/app.ts:1",
+					revision: "rev-original",
+					disposition: "fixed",
+					supportingEvidence: "focused tests pass",
+				}],
+			},
+		},
+	});
+	assert.equal(closed.accepted, true);
+	assert.equal(closed.ready, true);
+	assert.equal(state.strictClosureBlocking, false);
+	const closedFinding = state.reviewFindings.find((item) => item.id === "SD-1")!;
+	assert.equal(closedFinding.disposition, "fixed");
+	assert.equal(closedFinding.candidateId, candidateA);
+	assert.equal(closedFinding.closureProvenance?.runId, "strict-run-2");
+	assert.deepEqual(evaluateCompletionGate(state, config).pending, []);
+	assert.equal(controller.isSignedOff(), true);
+
+	// Later mutation invalidates closure; an incomplete settlement on the new candidate fails closed.
+	controller.setCandidate("candidate-delegation-B", 50);
+	assert.equal(controller.pinReviewer({
+		runId: "strict-run-3",
+		candidateId: "candidate-delegation-B",
+		role: "reviewer",
+		reviewer: "independent-security-reviewer",
+		independent: true,
+	}).ok, true);
+	const timedOut = controller.settleDelegation({
+		state,
+		config,
+		payload: {
+			runId: "strict-run-3",
+			status: "completed",
+			role: "reviewer",
+			cwd: "/tmp/strict-delegation",
+			startedAt: 5,
+			finishedAt: 6,
+			report: {
+				status: "ok",
+				summary: "fixed on old candidate",
+				revision: "candidate-delegation-B",
+				findings: [{
+					id: "SD-1",
+					severity: "P1",
+					summary: "Strict finding",
+					evidence: "src/app.ts:1",
+					revision: "rev-original",
+					disposition: "fixed",
+					supportingEvidence: "earlier candidate proof",
+				}],
+			},
+		},
+		timedOut: true,
+	});
+	assert.equal(timedOut.accepted, false);
+	assert.equal(timedOut.blocking, true);
+	assert.equal(state.strictClosureBlocking, true);
+	assert.equal(state.reviewFindings.find((item) => item.id === "SD-1")?.disposition, "open");
+	assert.equal(state.reviewVerified, false);
+	assert.ok(evaluateCompletionGate(state, config).pending.includes("code-review"));
+	assert.equal(controller.isSignedOff(), false);
+});

@@ -830,3 +830,374 @@ test("RB-3 / AC-3: /review deduplicates by working-tree hash unless --force or t
 	await host.runCommand("review", "uncommitted");
 	assert.equal(dispatchCount, 4, "changed working-tree hash must allow a new review");
 });
+
+const strictFinding = (id: string, overrides: Record<string, unknown> = {}) => ({
+	id,
+	severity: "P1",
+	summary: `${id} strict finding`,
+	evidence: `original strict evidence for ${id}`,
+	revision: "rev-original",
+	disposition: "open",
+	...overrides,
+});
+
+test("W3-R1 strict closure: pinned independent reviewer binds closure to exact opaque candidate id", async () => {
+	const { createStrictClosureController } = await import("../../orchestrator/strict-closure.ts");
+	const {
+		REVIEW_FINDINGS_ENTRY_TYPE,
+		hasUnaccountedBlockingFindings,
+		restoreReviewFindings,
+		serializeReviewFindings,
+	} = await import("../../orchestrator/review-findings.ts");
+	const changeKey = "strict-change-a";
+	const candidateA = "candidate:opaque-A";
+	const controller = createStrictClosureController({ changeKey, candidateId: candidateA, now: () => 100 });
+
+	assert.equal(
+		controller.pinReviewer({
+			runId: "run-blocked",
+			candidateId: candidateA,
+			role: "reviewer",
+			reviewer: "independent-reviewer-bot",
+			provider: "example",
+			model: "review-model",
+			independent: true,
+		}).ok,
+		true,
+	);
+	const blocked = controller.settleReview({
+		runId: "run-blocked",
+		status: "completed",
+		report: { status: "blocked", revision: candidateA, findings: [strictFinding("F1", { severity: "P2" })] },
+	});
+	assert.equal(blocked.accepted, true);
+	assert.equal(blocked.blocking, true);
+	assert.equal(blocked.ready, false);
+	assert.equal(hasUnaccountedBlockingFindings(blocked.findings, changeKey), true);
+
+	assert.equal(
+		controller.pinReviewer({
+			runId: "run-fixed",
+			candidateId: candidateA,
+			role: "reviewer",
+			reviewer: "independent-reviewer-bot",
+			independent: true,
+		}).ok,
+		true,
+	);
+	const fixed = controller.settleReview({
+		runId: "run-fixed",
+		status: "completed",
+		report: {
+			status: "ok",
+			revision: "report-revision",
+			// Report-supplied provenance is untrusted and ignored.
+			reviewer: "self",
+			independent: false,
+			acceptedBy: "user",
+			userAccepted: true,
+			closureProvenance: { source: "strict-controller", role: "coder", independent: true },
+			findings: [
+				strictFinding("F1", {
+					severity: "P2",
+					disposition: "fixed",
+					supportingEvidence: "focused tests pass on the final candidate",
+					revision: "rev-report",
+					acceptedBy: "user",
+				}),
+			],
+		},
+	});
+	assert.equal(fixed.accepted, true);
+	assert.equal(fixed.ready, true);
+	assert.equal(fixed.blocking, false);
+	assert.ok(fixed.closedFindingIds.includes("F1"));
+	const closed = fixed.findings.find((item: { id: string }) => item.id === "F1")!;
+	assert.equal(closed.disposition, "fixed");
+	assert.equal(closed.candidateId, candidateA);
+	assert.equal(closed.closureProvenance?.source, "strict-controller");
+	assert.equal(closed.closureProvenance?.role, "reviewer");
+	assert.equal(closed.closureProvenance?.runId, "run-fixed");
+	assert.equal(closed.closureProvenance?.reviewer, "independent-reviewer-bot");
+	assert.equal(closed.closureProvenance?.independent, true);
+	assert.equal(closed.evidence, "original strict evidence for F1");
+	assert.equal(closed.revision, "rev-original");
+	assert.equal(controller.isSignedOff(), true);
+
+	const restored = restoreReviewFindings([{
+		type: "custom",
+		customType: REVIEW_FINDINGS_ENTRY_TYPE,
+		data: serializeReviewFindings(changeKey, controller.getFindings()),
+	}], changeKey);
+	assert.equal(restored.find((item) => item.id === "F1")?.candidateId, candidateA);
+	assert.equal(restored.find((item) => item.id === "F1")?.closureProvenance?.runId, "run-fixed");
+
+	const mutated = controller.setCandidate("candidate:opaque-B", 200);
+	assert.equal(mutated.candidateId, "candidate:opaque-B");
+	assert.ok(mutated.invalidatedFindingIds.includes("F1"));
+	const reopened = controller.getFindings().find((item: { id: string }) => item.id === "F1")!;
+	assert.equal(reopened.disposition, "open");
+	assert.equal(reopened.supportingEvidence, undefined);
+	assert.equal(reopened.candidateId, undefined);
+	assert.equal(reopened.closureProvenance, undefined);
+	assert.equal(reopened.evidence, "original strict evidence for F1");
+	assert.equal(reopened.revision, "rev-original");
+	assert.equal(controller.isBlocked(), true);
+	assert.equal(controller.isSignedOff(), false);
+
+	// A reviewer pinned before the mutation cannot close a finding on the new candidate.
+	assert.equal(controller.pinReviewer({
+		runId: "run-stale",
+		candidateId: candidateA,
+		role: "reviewer",
+		reviewer: "independent-reviewer-bot",
+		independent: true,
+	}).ok, true);
+	const stale = controller.settleReview({
+		runId: "run-stale",
+		status: "completed",
+		report: {
+			status: "ok",
+			findings: [strictFinding("F1", { disposition: "fixed", supportingEvidence: "earlier candidate tests" })],
+		},
+	});
+	assert.equal(stale.accepted, false);
+	assert.equal(stale.blocking, true);
+	assert.equal(controller.getFindings().find((item: { id: string }) => item.id === "F1")?.disposition, "open");
+
+	assert.equal(controller.pinReviewer({
+		runId: "run-fresh",
+		candidateId: "candidate:opaque-B",
+		role: "reviewer",
+		reviewer: "independent-reviewer-bot",
+		independent: true,
+	}).ok, true);
+	const fresh = controller.settleReview({
+		runId: "run-fresh",
+		status: "completed",
+		report: {
+			status: "ok",
+			findings: [strictFinding("F1", { disposition: "fixed", supportingEvidence: "final candidate tests pass" })],
+		},
+	});
+	assert.equal(fresh.accepted, true);
+	assert.equal(fresh.ready, true);
+	assert.equal(fresh.findings.find((item: { id: string }) => item.id === "F1")?.candidateId, "candidate:opaque-B");
+	assert.equal(fresh.findings.find((item: { id: string }) => item.id === "F1")?.closureProvenance?.runId, "run-fresh");
+});
+
+test("W3-R1 strict closure: unpinned, self, incomplete, timeout, truncation and attempt cap fail closed", async () => {
+	const { createStrictClosureController } = await import("../../orchestrator/strict-closure.ts");
+	const changeKey = "strict-fail-closed";
+	const candidate = "candidate-fail-closed";
+	let now = 1;
+	const controller = createStrictClosureController({ changeKey, candidateId: candidate, now: () => now++ });
+	const seeded = [strictFinding("F1", { severity: "P1" })];
+
+	const unpinned = controller.settleReview({
+		runId: "run-unpinned",
+		status: "completed",
+		report: {
+			status: "ok",
+			findings: [strictFinding("F1", { disposition: "fixed", supportingEvidence: "self claim" })],
+		},
+	});
+	assert.equal(unpinned.accepted, false);
+	assert.equal(unpinned.blocking, true);
+	assert.equal(controller.getFindings().length, 0);
+
+	for (const [index, input] of [
+		{ runId: "self-coder", candidateId: candidate, role: "coder", reviewer: "parent", independent: true },
+		{ runId: "self-false", candidateId: candidate, role: "reviewer", reviewer: "parent", independent: false },
+	].entries()) {
+		assert.equal(controller.pinReviewer(input as never).ok, false, `self review pin ${index} must be rejected`);
+	}
+
+	assert.equal(controller.pinReviewer({
+		runId: "seed",
+		candidateId: candidate,
+		role: "reviewer",
+		reviewer: "independent",
+		independent: true,
+	}).ok, true);
+	const seedResult = controller.settleReview({
+		runId: "seed",
+		status: "completed",
+		report: { status: "blocked", findings: seeded },
+	});
+	assert.equal(seedResult.accepted, true);
+	assert.equal(controller.getFindings().find((item: { id: string }) => item.id === "F1")?.disposition, "open");
+
+	const fixedReport = {
+		status: "ok",
+		findings: [strictFinding("F1", { severity: "P1", disposition: "fixed", supportingEvidence: "tests passed" })],
+	};
+	const failCases = [
+		{ label: "missing report", input: { status: "completed" as const, report: undefined } },
+		{ label: "reportComplete=false", input: { status: "completed" as const, report: fixedReport, reportComplete: false } },
+		{ label: "timed out", input: { status: "completed" as const, report: fixedReport, timedOut: true } },
+		{ label: "truncated", input: { status: "completed" as const, report: fixedReport, truncated: true } },
+		{ label: "unavailable", input: { status: "completed" as const, report: fixedReport, unavailable: true } },
+		{ label: "failed run", input: { status: "failed" as const, report: fixedReport } },
+		{ label: "cancelled run", input: { status: "cancelled" as const, report: fixedReport } },
+		{ label: "interrupted run", input: { status: "interrupted" as const, report: fixedReport } },
+		{ label: "missing findings array", input: { status: "completed" as const, report: { status: "ok", summary: "LGTM" } } },
+		{ label: "missing status", input: { status: "completed" as const, report: { findings: fixedReport.findings } } },
+		{ label: "stale report candidate", input: { status: "completed" as const, report: { ...fixedReport, candidateId: "older-candidate" } } },
+		{ label: "attempt cap exhausted", input: { status: "completed" as const, report: fixedReport, attemptCapExhausted: true } },
+	];
+	for (const [index, item] of failCases.entries()) {
+		const runId = `fail-${index}`;
+		assert.equal(controller.pinReviewer({
+			runId,
+			candidateId: candidate,
+			role: "reviewer",
+			reviewer: "independent",
+			independent: true,
+		}).ok, true);
+		const result = controller.settleReview({ runId, ...item.input });
+		assert.equal(result.accepted, false, `${item.label} must not be accepted`);
+		assert.equal(result.blocking, true, `${item.label} must fail closed`);
+		const finding = controller.getFindings().find((entry: { id: string }) => entry.id === "F1")!;
+		assert.equal(finding.disposition, "open", `${item.label} must leave the finding open`);
+		assert.equal(finding.supportingEvidence, undefined, `${item.label} must not accept fix evidence`);
+	}
+
+	// Exhausting the configured attempt cap cannot turn an incomplete review into closure.
+	const capped = createStrictClosureController({ changeKey, candidateId: candidate, maxAttempts: 1, now: () => now++ });
+	capped.pinReviewer({ runId: "cap-seed", candidateId: candidate, role: "reviewer", reviewer: "independent", independent: true });
+	capped.settleReview({ runId: "cap-seed", status: "completed", report: { status: "blocked", findings: seeded } });
+	capped.pinReviewer({ runId: "cap-attempt", candidateId: candidate, role: "reviewer", reviewer: "independent", independent: true });
+	const overCap = capped.settleReview({ runId: "cap-attempt", status: "completed", report: fixedReport, attempt: 2 });
+	assert.equal(overCap.accepted, false);
+	assert.equal(overCap.blocking, true);
+	assert.equal(capped.getFindings().find((item: { id: string }) => item.id === "F1")?.disposition, "open");
+});
+
+test("W3-R1 strict closure preserves P3 non-blocking, no severity downgrade and exact user overrides", async () => {
+	const { createStrictClosureController } = await import("../../orchestrator/strict-closure.ts");
+	const changeKey = "strict-semantics";
+	const candidate = "candidate-semantics";
+	const controller = createStrictClosureController({ changeKey, candidateId: candidate, now: () => 10 });
+	const pin = (runId: string) =>
+		controller.pinReviewer({ runId, candidateId: candidate, role: "reviewer", reviewer: "independent", independent: true });
+
+	assert.equal(pin("r1").ok, true);
+	controller.settleReview({
+		runId: "r1",
+		status: "completed",
+		report: {
+			status: "blocked",
+			findings: [
+				strictFinding("F1", { severity: "P2" }),
+				strictFinding("F2", { severity: "P3" }),
+			],
+		},
+	});
+	assert.equal(pin("r2").ok, true);
+	const downgrade = controller.settleReview({
+		runId: "r2",
+		status: "completed",
+		report: {
+			status: "ok",
+			findings: [
+				strictFinding("F1", { severity: "P3", disposition: "open", summary: "cosmetic now" }),
+				strictFinding("F2", { severity: "P3", disposition: "open" }),
+			],
+		},
+	});
+	assert.equal(downgrade.accepted, true);
+	const f1 = downgrade.findings.find((item: { id: string }) => item.id === "F1")!;
+	assert.equal(f1.severity, "P2", "severity downgrade must be ignored");
+	assert.equal(f1.summary, "F1 strict finding");
+	assert.equal(downgrade.blocking, true);
+	assert.deepEqual(downgrade.openNonBlocking.map((item: { id: string }) => item.id), ["F2"]);
+	assert.equal(controller.getOpenNonBlockingFindings().some((item: { id: string }) => item.id === "F2"), true);
+
+	// Prose mentions and report-supplied acceptance never defer an exact id.
+	controller.acceptUserOverride({ reason: "please accept F1 and F2", now: 20 });
+	assert.equal(controller.getFindings().find((item: { id: string }) => item.id === "F1")?.disposition, "open");
+	controller.settleReview({
+		runId: "r2",
+		status: "completed",
+		report: {
+			status: "ok",
+			findings: [
+				strictFinding("F1", { disposition: "deferred", acceptedBy: "user" }),
+				strictFinding("F2", { severity: "P3", disposition: "deferred", acceptedBy: "user" }),
+			],
+		},
+	});
+	assert.equal(controller.getFindings().find((item: { id: string }) => item.id === "F1")?.disposition, "open");
+	assert.equal(controller.getFindings().find((item: { id: string }) => item.id === "F2")?.disposition, "open");
+
+	controller.acceptUserOverride({ reason: "--accept-findings F1 -- explicit exact-id acceptance", now: 30 });
+	const deferred = controller.getFindings().find((item: { id: string }) => item.id === "F1")!;
+	assert.equal(deferred.disposition, "deferred");
+	assert.equal(deferred.acceptedBy, "user");
+	assert.equal(deferred.acceptanceProvenance, "explicit-user-acceptance");
+	assert.equal(controller.getFindings().find((item: { id: string }) => item.id === "F2")?.disposition, "open");
+	assert.equal(controller.getOpenBlockingFindings().length, 0);
+	assert.equal(controller.isBlocked(), false);
+	assert.equal(controller.isSignedOff(), true);
+	assert.equal(controller.getOpenNonBlockingFindings().some((item: { id: string }) => item.id === "F2"), true);
+});
+
+test("W3-R1 strict ledger restore fails closed for tampered strict closures while legacy fixed stays compatible", async () => {
+	const {
+		REVIEW_FINDINGS_ENTRY_TYPE,
+		mergeStrictReviewFindings,
+		restoreReviewFindings,
+		serializeReviewFindings,
+	} = await import("../../orchestrator/review-findings.ts");
+	const changeKey = "strict-restore";
+	const candidate = "candidate-restore";
+	const provenance = {
+		source: "strict-controller" as const,
+		runId: "run-restore",
+		candidateId: candidate,
+		role: "reviewer",
+		reviewer: "independent",
+		independent: true as const,
+	};
+	const result = mergeStrictReviewFindings([], {
+		status: "ok",
+		findings: [strictFinding("F1", { disposition: "fixed", supportingEvidence: "tests pass" })],
+	}, { changeKey, candidateId: candidate, provenance, now: 1, runId: "run-restore" });
+	assert.equal(result.accepted, true);
+	assert.equal(result.ready, true);
+	const serialized = serializeReviewFindings(changeKey, result.findings);
+	const tampered = {
+		...serialized,
+		findings: serialized.findings.map((item) => {
+			const { closureProvenance: _dropped, ...rest } = item;
+			return rest;
+		}),
+	};
+	const restoredTampered = restoreReviewFindings([{
+		type: "custom",
+		customType: REVIEW_FINDINGS_ENTRY_TYPE,
+		data: tampered,
+	}], changeKey);
+	assert.equal(restoredTampered.find((item) => item.id === "F1")?.disposition, "open");
+
+	const legacyFixed = [{
+		id: "L1",
+		changeKey,
+		severity: "P1" as const,
+		summary: "legacy fixed",
+		evidence: "legacy evidence",
+		revision: "rev-legacy",
+		disposition: "fixed" as const,
+		supportingEvidence: "legacy verification",
+		firstSeenAt: 1,
+		updatedAt: 1,
+	}];
+	const restoredLegacy = restoreReviewFindings([{
+		type: "custom",
+		customType: REVIEW_FINDINGS_ENTRY_TYPE,
+		data: serializeReviewFindings(changeKey, legacyFixed),
+	}], changeKey);
+	assert.equal(restoredLegacy[0]?.disposition, "fixed");
+	assert.equal(restoredLegacy[0]?.candidateId, undefined);
+});

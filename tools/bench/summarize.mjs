@@ -12,6 +12,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { evaluateModelVerification, totalUsageSignal } from "./lib/events.mjs";
+import { summarizeVerifiedCost } from "./lib/verified-cost.mjs";
 
 const BENCH_DIR = import.meta.dirname;
 
@@ -78,11 +79,21 @@ function loadStateCells(resultsDir, state) {
     }
   }
   cells.sort((a, b) => a.cell.task.localeCompare(b.cell.task) || a.cell.model.localeCompare(b.cell.model));
-  return { root, cells };
+  const stops = [];
+  for (const name of fs.readdirSync(root).filter((entry) => entry.endsWith(".json"))) {
+    try {
+      const record = JSON.parse(fs.readFileSync(path.join(root, name), "utf8"));
+      if (record?.kind === "model-stop" || record?.kind === "budget-stop") stops.push(record);
+    } catch {
+      // Ignore non-JSON/unreadable siblings here; load errors for cell files are reported above.
+    }
+  }
+  return { root, cells, stops };
 }
 
 function summarizeSingleState(state, resultsDir, outArg) {
-  const { root, cells } = loadStateCells(resultsDir, state);
+  const { root, cells, stops } = loadStateCells(resultsDir, state);
+  const verifiedCost = summarizeVerifiedCost([...cells, ...stops], null);
 
   const rows = cells.map((cell) => {
     const verification = cellModelVerification(cell);
@@ -137,6 +148,8 @@ function summarizeSingleState(state, resultsDir, outArg) {
   lines.push("");
   lines.push("Each model contributes **one** run per task, so a median across models is not a distribution. Treat wall-time differences below ~2x as noise until there is a second run.");
   lines.push("");
+  lines.push(...verifiedCostMarkdownLines(verifiedCost));
+  lines.push("");
   lines.push("## Per-task median across models");
   lines.push("");
   lines.push("| task | median wall s | median calls | median tokens |");
@@ -151,7 +164,7 @@ function summarizeSingleState(state, resultsDir, outArg) {
     );
   }
 
-  const summary = { schemaVersion: 1, state, generatedAt: new Date().toISOString(), cells: rows };
+  const summary = { schemaVersion: 1, state, generatedAt: new Date().toISOString(), cells: rows, verifiedCost };
   const out = outArg ?? path.join(root, "summary.json");
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.writeFileSync(out, `${JSON.stringify(summary, null, 2)}\n`);
@@ -528,10 +541,60 @@ function fmtHostLoad(hostLoad) {
   return `${cpu ?? "?"}cpu`;
 }
 
+function verifiedCostMarkdownLines(report) {
+  const lines = [];
+  lines.push("## Verified cost (BENCH-03)");
+  lines.push("");
+  lines.push(
+    `Offline acceptance-first cost per accepted, verified change. Readiness vetoes passed: ${report.readiness.passed ? "yes" : `no (${report.readiness.reasons.join(", ")})`}.`,
+  );
+  const acceptance = report.acceptance;
+  const passRate = acceptance.passRate === null ? "-" : `${(acceptance.passRate * 100).toFixed(1)}%`;
+  lines.push(
+    `Acceptance: ${acceptance.acceptedCells}/${acceptance.plannedCells} planned cells accepted (${passRate}); accepted verified changes ${acceptance.acceptedVerifiedCells}; failures ${report.failures.length}; timeouts ${report.timeouts.length}; blocked ${report.blocked.length}; unknown ${report.unknownCells.length}; unrun ${report.unrunCells.length}.`,
+  );
+  if (report.failures.length + report.timeouts.length + report.blocked.length + report.unknownCells.length + report.unrunCells.length > 0) {
+    const retained = [
+      ...report.failures.map((row) => `${row.task} [failed]`),
+      ...report.timeouts.map((row) => `${row.task} [timeout]`),
+      ...report.blocked.map((row) => `${row.task} [blocked]`),
+      ...report.unknownCells.map((row) => `${row.task} [unknown]`),
+      ...report.unrunCells.map((row) => `${row.task ?? "?"} [unrun]`),
+    ];
+    lines.push(`Retained non-accepted/unrun cells: ${retained.join(", ")}.`);
+  }
+  lines.push("");
+  lines.push("### Per accepted verified change");
+  lines.push("");
+  lines.push("| metric | median | p95 | known | unknown |");
+  lines.push("|---|---|---|---|---|");
+  for (const [metric, stats] of Object.entries(report.perAcceptedVerifiedChange)) {
+    lines.push(
+      `| ${metric} | ${fmtNum(stats.median, 6)} | ${fmtNum(stats.p95, 6)} | ${stats.known} | ${stats.unknown} |`,
+    );
+  }
+  lines.push("");
+  if (report.ranking) {
+    lines.push("Ranking (same verified model identity only, readiness vetoes passed):");
+    for (const group of report.ranking.groups) {
+      lines.push(`- ${group.model}: ${group.order.join(" < ")} (lower cost per accepted verified change is better)`);
+    }
+  } else {
+    lines.push(`Ranking omitted: ${report.rankingReasons.join(", ") || "not available"}.`);
+  }
+  lines.push("Limitations:");
+  for (const limitation of report.limitations) lines.push(`- ${limitation}`);
+  return lines;
+}
+
 function compareStates({ baseline, changed }, resultsDir, outArg) {
   const baseLoaded = loadStateCells(resultsDir, baseline);
   const chgLoaded = loadStateCells(resultsDir, changed);
   const expectedArms = expectedCrossArms(baseline, changed);
+  const verifiedCost = summarizeVerifiedCost(
+    [...baseLoaded.cells, ...baseLoaded.stops, ...chgLoaded.cells, ...chgLoaded.stops],
+    null,
+  );
 
   const cellKey = (cell) => `${cell.cell.task}\0${cell.cell.model}`;
   const baseMap = new Map(baseLoaded.cells.map((c) => [cellKey(c), c]));
@@ -796,6 +859,7 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
       matchedAcceptedDeltas: matchedAcceptedDelta,
     },
     cells: rows,
+    verifiedCost,
   };
 
   const lines = [];
@@ -960,6 +1024,8 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
       );
     }
   }
+  lines.push("");
+  lines.push(...verifiedCostMarkdownLines(verifiedCost));
 
   const out = outArg ?? path.join(resultsDir, `compare-${baseline}-vs-${changed}.json`);
   fs.mkdirSync(path.dirname(out), { recursive: true });

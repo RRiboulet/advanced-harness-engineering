@@ -29,6 +29,7 @@ import { fileURLToPath } from "node:url";
 
 import { loadTasks, resolveRepo, REQUIRED_CATEGORIES } from "./lib/tasks.mjs";
 import { authorizationLedgerPaths } from "./lib/authorization.mjs";
+import { summarizeVerifiedCost } from "./lib/verified-cost.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
@@ -3254,6 +3255,231 @@ test("wave21-04: summarize loads legacy v1 cells and compares only verified capt
 	const crossMismatch = crossReport.protocolMismatches.find((entry) => entry.task === "typo");
 	assert.ok(crossMismatch, "expected captured-model mismatch in protocolMismatches");
 	assert.ok(crossMismatch.fields.some((field) => field.field === "capturedModel" && field.kind === "mismatch"));
+});
+
+test("wave3 R6: summarizeVerifiedCost is acceptance-first, preserves unknowns, and limits per-change metrics to accepted verified cells", () => {
+	const candidate = (task, extra = {}) =>
+		compareCell({ state: "candidate", task, protocolOverrides: { arm: "candidate", ...(extra.protocolOverrides ?? {}) }, ...extra });
+
+	const a1 = candidate("task-a", { wallMs: 1000, freshTokens: 100, cachedTokens: 50, outputTokens: 10, cost: 0.02, workers: 1, tools: 3 });
+	a1.metrics.parentTokens = 120;
+	a1.metrics.subagentTokens = 40;
+	a1.metrics.parentCost = 0.015;
+	a1.metrics.subagentCost = 0.005;
+	a1.metrics.cacheWriteTokens = 5;
+	a1.accounting.toolCalls = { parent: 3, workers: 1, total: 4, known: true };
+
+	const a2 = candidate("task-b", { wallMs: 3000, freshTokens: 200, cachedTokens: 100, outputTokens: 30, cost: 0.06, workers: 0, tools: 1 });
+	a2.metrics.cacheWriteTokens = 7;
+
+	const failed = candidate("task-fail", { passed: false });
+	const timeout = candidate("task-timeout", { timedOut: true, passed: false });
+
+	const mixed = candidate("task-mixed", { workers: 1 });
+	mixed.accounting.workers[0].provider = "other-provider";
+	mixed.accounting.workers[0].model = "other-model";
+	mixed.accounting.workers[0].identity = "other-provider/other-model";
+	mixed.accounting.workers[0].identities = ["other-provider/other-model"];
+	mixed.accounting.tokens.known = false;
+	mixed.accounting.tokens.workersKnown = false;
+
+	const legacy = candidate("task-legacy", { accounting: false });
+
+	const unknownCost = candidate("task-unknown-cost", { wallMs: 2000, freshTokens: 100, cachedTokens: 0, outputTokens: 10, cost: 0.03, workers: 0, tools: 0 });
+	delete unknownCost.metrics.cost;
+	delete unknownCost.metrics.parentCost;
+	delete unknownCost.accounting.parent.tokens.cost;
+	delete unknownCost.metrics.cacheWriteTokens;
+	delete unknownCost.accounting.parent.tokens.cacheWriteTokens;
+	delete unknownCost.accounting.toolCalls;
+
+	const cells = [a1, a2, unknownCost, failed, timeout, mixed, legacy];
+	const result = summarizeVerifiedCost(cells, { ready: false, vetoes: [{ id: "VETO-1", gate: "correctness" }] });
+
+	assert.equal(result.acceptanceFirst, true);
+	const keys = Object.keys(result);
+	assert.ok(keys.indexOf("acceptance") < keys.indexOf("perAcceptedVerifiedChange"), "acceptance must precede per-change metrics");
+	assert.ok(keys.indexOf("readiness") < keys.indexOf("perAcceptedVerifiedChange"), "readiness/veto status must precede metrics");
+	assert.equal(result.readiness.passed, false);
+	assert.ok(result.readiness.reasons.length > 0);
+
+	assert.equal(result.acceptance.totalCells, 7);
+	assert.equal(result.acceptance.acceptedCells, 5);
+	assert.equal(result.acceptance.acceptedVerifiedCells, 3);
+	assert.equal(result.acceptance.statusCounts.failed, 1);
+	assert.equal(result.acceptance.statusCounts.timeout, 1);
+	assert.equal(result.failures.length, 1);
+	assert.equal(result.failures[0].task, "task-fail");
+	assert.equal(result.timeouts.length, 1);
+	assert.equal(result.timeouts[0].task, "task-timeout");
+	assert.equal(result.unrunCells.length, 0);
+
+	const mixedRow = result.cells.find((entry) => entry.task === "task-mixed");
+	assert.equal(mixedRow.accepted, true);
+	assert.equal(mixedRow.modelVerification.status, "mixed");
+	assert.equal(mixedRow.acceptedVerified, false);
+	assert.ok(result.models.mixedCells.some((entry) => entry.task === "task-mixed"));
+	assert.ok(result.models.excludedCells.some((entry) => entry.task === "task-mixed"));
+	const legacyRow = result.cells.find((entry) => entry.task === "task-legacy");
+	assert.equal(legacyRow.modelVerification.status, "legacy-missing");
+	assert.equal(legacyRow.acceptedVerified, false);
+
+	const stats = result.perAcceptedVerifiedChange;
+	assert.equal(stats.wallS.count, 3);
+	assert.equal(stats.wallS.median, 2);
+	assert.equal(stats.wallS.p95, 3);
+	assert.equal(stats.freshTokens.count, 3);
+	assert.equal(stats.freshTokens.median, 100);
+	assert.equal(stats.cachedTokens.median, 50);
+	assert.equal(stats.cacheWriteTokens.count, 2);
+	assert.equal(stats.cacheWriteTokens.unknown, 1);
+	assert.equal(stats.cacheWriteTokens.median, 6);
+	assert.equal(stats.parentTokens.count, 3);
+	assert.equal(stats.workerTokens.count, 3);
+	assert.equal(stats.parentToolCalls.count, 2, "parent tool split stays unknown where not recorded");
+	assert.equal(stats.parentToolCalls.unknown, 1);
+	assert.equal(stats.workerToolCalls.count, 2);
+	assert.equal(stats.workerToolCalls.unknown, 1);
+	assert.equal(stats.cost.count, 2, "unknown cost must stay unknown, not zero");
+	assert.equal(stats.cost.unknown, 1);
+	assert.ok(Math.abs(stats.cost.median - 0.04) < 1e-9);
+	assert.equal(cells.find((c) => c.cell.task === "task-a").metrics.freshTokens, 100, "fresh tokens are not combined with cached tokens");
+	assert.equal(result.metrics.cost.median, stats.cost.median);
+	assert.ok(result.perAcceptedVerifiedChange.freshTokens.median !== result.perAcceptedVerifiedChange.cachedTokens.median);
+
+	assert.equal(result.ranking, null, "failed readiness must suppress ranking");
+	assert.equal(result.rankingSuppressed, true);
+	assert.ok(result.rankingReasons.length > 0);
+	assert.ok(result.limitations.some((line) => /mixed|unknown model/i.test(line)));
+});
+
+test("wave3 R6: summarizeVerifiedCost ranks only same-model verified arms after readiness passes and never compares mixed models", () => {
+	const armCell = (arm, task, cost, model = "fast-model", extra = {}) =>
+		compareCell({
+			state: arm,
+			task,
+			model,
+			cost,
+			wallMs: 1000,
+			protocolOverrides: { arm },
+			...extra,
+		});
+
+	const sameModel = [
+		armCell("vanilla", "task-1", 0.01),
+		armCell("vanilla", "task-2", 0.03),
+		armCell("candidate", "task-1", 0.02),
+		armCell("candidate", "task-2", 0.04),
+	];
+	const ready = { ready: true, vetoes: [], gates: [{ name: "correctness", passed: true }, { name: "safety", passed: true }] };
+	const ranked = summarizeVerifiedCost(sameModel, ready);
+	assert.equal(ranked.readiness.passed, true);
+	assert.ok(ranked.ranking, "readiness pass should permit same-model ranking");
+	assert.equal(ranked.ranking.performed, true);
+	assert.equal(ranked.ranking.groups.length, 1);
+	const group = ranked.ranking.groups[0];
+	assert.equal(group.model, "fixture/fast-model");
+	assert.deepEqual(group.order, ["vanilla", "candidate"]);
+	assert.equal(group.ranked[0].arm, "vanilla");
+	assert.equal(group.ranked[0].rank, 1);
+	assert.equal(group.ranked[1].arm, "candidate");
+	assert.equal(group.ranked[1].rank, 2);
+
+	const vetoed = summarizeVerifiedCost(sameModel, { ready: true, vetoes: [{ id: "P2-1", gate: "review" }] });
+	assert.equal(vetoed.readiness.passed, false, "non-empty vetoes must win over a ready flag");
+	assert.equal(vetoed.ranking, null);
+	assert.ok(vetoed.rankingReasons.some((reason) => /veto/i.test(reason)));
+
+	const crossModel = [
+		armCell("vanilla", "task-1", 0.01, "model-a"),
+		armCell("vanilla", "task-2", 0.03, "model-a"),
+		armCell("candidate", "task-1", 0.02, "model-b"),
+		armCell("candidate", "task-2", 0.04, "model-b"),
+	];
+	const noCross = summarizeVerifiedCost(crossModel, ready);
+	assert.equal(noCross.ranking, null, "different models must not be ranked against each other");
+	assert.ok(noCross.rankingReasons.some((reason) => /same-model|model/i.test(reason)));
+	assert.deepEqual([...new Set(noCross.models.protocolIdentities)].sort(), ["model-a", "model-b"]);
+});
+
+test("wave3 R6: summarizeVerifiedCost retains unrun cells and suppresses rankings for partial pilots or changed tasks/checks", () => {
+	const armCell = (arm, task, extra = {}) =>
+		compareCell({
+			state: arm,
+			task,
+			wallMs: 1000,
+			protocolOverrides: { arm, ...(extra.protocolOverrides ?? {}) },
+			...extra,
+		});
+	const ready = { ready: true, vetoes: [] };
+
+	const complete = [
+		armCell("vanilla", "task-1"),
+		armCell("vanilla", "task-2"),
+		armCell("candidate", "task-1"),
+		armCell("candidate", "task-2"),
+	];
+	assert.ok(summarizeVerifiedCost(complete, ready).ranking);
+
+	const stop = {
+		schemaVersion: 1,
+		kind: "model-stop",
+		state: "candidate",
+		reason: "model-parity-unknown",
+		unrunCells: [{ task: "task-2", model: "fast-model", state: "candidate", arm: "candidate" }],
+	};
+	const withUnrun = summarizeVerifiedCost([
+		armCell("vanilla", "task-1"),
+		armCell("candidate", "task-1"),
+		stop,
+	], ready);
+	assert.equal(withUnrun.unrunCells.length, 1);
+	assert.equal(withUnrun.unrunCells[0].task, "task-2");
+	assert.equal(withUnrun.acceptance.statusCounts.unrun, 1);
+	assert.equal(withUnrun.acceptance.plannedCells, 3);
+	assert.equal(withUnrun.acceptance.passRate, 2 / 3, "unrun cells must remain in the acceptance denominator");
+	assert.equal(withUnrun.ranking, null, "partial pilots with unrun cells cannot produce a ranking");
+	assert.ok(withUnrun.rankingReasons.some((reason) => /unrun|partial/i.test(reason)));
+	assert.ok(withUnrun.limitations.some((line) => /unrun|partial/i.test(line)));
+
+	const uneven = summarizeVerifiedCost([
+		armCell("vanilla", "task-1"),
+		armCell("vanilla", "task-2"),
+		armCell("candidate", "task-1"),
+	], ready);
+	assert.equal(uneven.ranking, null, "partial arm coverage cannot produce a ranking");
+	assert.ok(uneven.rankingReasons.some((reason) => /partial|coverage|missing/i.test(reason)));
+
+	const changedCheck = summarizeVerifiedCost([
+		armCell("vanilla", "task-1"),
+		armCell("vanilla", "task-2"),
+		armCell("candidate", "task-1"),
+		armCell("candidate", "task-2", { protocolOverrides: { checkSha256: "d".repeat(64) } }),
+	], ready);
+	assert.equal(changedCheck.ranking, null, "post-hoc task/check changes cannot become an efficiency verdict");
+	assert.ok(changedCheck.protocolMismatches.some((entry) => entry.task === "task-2" && entry.field === "checkSha256"));
+	assert.ok(changedCheck.rankingReasons.some((reason) => /protocol|check|task/i.test(reason)));
+
+	assert.equal(summarizeVerifiedCost(complete, null).ranking, null, "missing readiness must fail closed");
+	assert.equal(summarizeVerifiedCost(complete, undefined).ranking, null);
+});
+
+test("wave3 R6: summarize CLI emits acceptance-first verified cost data without inventing readiness or ranking", () => {
+	const resultsDir = scratchDir("verified-cost-cli");
+	writeCompareCell(resultsDir, "baseline", "task-1", compareCell({ state: "baseline", task: "task-1", cost: 0.01 }));
+	writeCompareCell(resultsDir, "changed", "task-1", compareCell({ state: "changed", task: "task-1", cost: 0.02 }));
+	const cli = path.join(REPO_ROOT, "tools", "bench", "summarize.mjs");
+	const out = path.join(resultsDir, "compare.json");
+	const res = spawnSync(process.execPath, [cli, "--compare", "baseline", "changed", "--results-dir", resultsDir, "--out", out], { encoding: "utf8", env: ENV });
+	assert.equal(res.status, 0, res.stderr || res.stdout);
+	const report = JSON.parse(readFileSync(out, "utf8"));
+	assert.ok(report.verifiedCost, "compare report must include verifiedCost");
+	assert.equal(report.verifiedCost.acceptanceFirst, true);
+	assert.equal(report.verifiedCost.readiness.passed, false, "CLI has no readiness input and must fail closed");
+	assert.equal(report.verifiedCost.ranking, null);
+	const keys = Object.keys(report.verifiedCost);
+	assert.ok(keys.indexOf("acceptance") < keys.indexOf("perAcceptedVerifiedChange"));
+	assert.match(res.stdout, /Verified cost \(BENCH-03/i);
 });
 
 
