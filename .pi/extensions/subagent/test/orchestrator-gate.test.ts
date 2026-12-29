@@ -13,6 +13,7 @@
 // carries every earlier handler's entries forward.
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -44,6 +45,27 @@ import type { OrchestratorRole } from "../../orchestrator/role.ts";
 import { readOpenTodos, todoDirectory } from "../../orchestrator/todo-state.ts";
 import type { VerificationOutcome } from "../../orchestrator/verify.ts";
 import orchestratorExtension from "../../orchestrator/index.ts";
+import type { CandidateSnapshot } from "../../orchestrator/candidate.ts";
+import type { ReviewFindingRecord, StrictReviewFindingsResult } from "../../orchestrator/review-findings.ts";
+import { createStrictClosureController } from "../../orchestrator/strict-closure.ts";
+import {
+	createEvidenceArtifact,
+	STRICT_EVIDENCE_ARTIFACT_SCHEMA,
+	type EvidenceArtifact,
+} from "../../orchestrator/strict-evidence.ts";
+import { createStrictProgressController } from "../../orchestrator/strict-progress.ts";
+import {
+	STRICT_ENV_DIGEST,
+	strictAttestationDigest,
+	type StrictVerificationAttestation,
+} from "../../orchestrator/strict-verifier.ts";
+import {
+	evaluateStrictReadiness,
+	formatStrictReadinessReport,
+	type StrictReadinessInput,
+	type StrictReadinessReport,
+} from "../../orchestrator/strict-readiness.ts";
+import { summarizeVerifiedCost } from "../../../../tools/bench/lib/verified-cost.mjs";
 import { createFakeHost } from "./fake-pi.ts";
 import { withEnv } from "./helpers.ts";
 
@@ -2590,4 +2612,715 @@ test("cross-repo edits skip ctx.cwd verification command in settlement, while in
 		assert.equal(execCalls, 1, "verification command must run when an edit is inside workspace");
 		assert.equal(insideVerdict.verification?.status, "passed");
 	});
+});
+
+// --- Wave 3 R5: veto-first strict readiness report -------------------------
+
+const STRICT_POLICY_VERSION = "policy-v1";
+const STRICT_CHANGE_KEY = "change-key";
+
+function strictSha256(value: string | Buffer): string {
+	return createHash("sha256").update(value).digest("hex");
+}
+
+function strictCanonicalJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(strictCanonicalJson).join(",")}]`;
+	if (value && typeof value === "object") {
+		const record = value as Record<string, unknown>;
+		const fields = Object.keys(record)
+			.filter((key) => record[key] !== undefined)
+			.sort()
+			.map((key) => `${JSON.stringify(key)}:${strictCanonicalJson(record[key])}`);
+		return `{${fields.join(",")}}`;
+	}
+	return JSON.stringify(value);
+}
+
+function strictCandidate(variant = "primary"): CandidateSnapshot {
+	const content = Buffer.from(`export const strictReadiness = "${variant}";\n`, "utf8");
+	const record = {
+		layer: "worktree" as const,
+		path: "src/strict.ts",
+		kind: "file" as const,
+		mode: "100644" as const,
+		data: content.toString("base64"),
+		sha256: strictSha256(content),
+		untracked: true as const,
+	};
+	const body = {
+		version: 1 as const,
+		base: "b".repeat(40),
+		head: "c".repeat(40),
+		policyDigest: "policy-digest-v1",
+		index: [],
+		worktree: [record],
+	};
+	return { ...body, id: strictSha256(strictCanonicalJson(body)) };
+}
+
+function strictFinding(overrides: Partial<ReviewFindingRecord> = {}): ReviewFindingRecord {
+	return {
+		id: "P2-1",
+		changeKey: STRICT_CHANGE_KEY,
+		severity: "P2",
+		summary: "blocking defect",
+		evidence: "original evidence",
+		revision: "rev-0",
+		disposition: "open",
+		firstSeenAt: 1,
+		updatedAt: 1,
+		...overrides,
+	};
+}
+
+function strictClosure(
+	candidate: CandidateSnapshot,
+	findings: unknown[] = [],
+	options: { existing?: ReviewFindingRecord[] } = {},
+): { closure: StrictReviewFindingsResult; reviewer: Extract<ReturnType<ReturnType<typeof createStrictClosureController>["pinReviewer"]>, { ok: true }>["provenance"] } {
+	const controller = createStrictClosureController({
+		changeKey: STRICT_CHANGE_KEY,
+		candidateId: candidate.id,
+		...(options.existing ? { findings: options.existing } : {}),
+	});
+	const pin = controller.pinReviewer({
+		runId: "review-1",
+		role: "reviewer",
+		reviewer: "fixture/reviewer",
+		policyDigest: candidate.policyDigest,
+	});
+	if (!pin.ok) throw new Error(pin.error);
+	const closure = controller.settleReview({
+		runId: "review-1",
+		status: "completed",
+		report: { status: "ok", findings },
+		reportComplete: true,
+		revision: "rev-1",
+	});
+	return { closure, reviewer: pin.provenance };
+}
+
+function strictUserDeferredClosure(
+	candidate: CandidateSnapshot,
+): { closure: StrictReviewFindingsResult; reviewer: Extract<ReturnType<ReturnType<typeof createStrictClosureController>["pinReviewer"]>, { ok: true }>["provenance"] } {
+	const existing = strictFinding({ id: "P2-1", severity: "P2", summary: "risk accepted by user" });
+	const controller = createStrictClosureController({
+		changeKey: STRICT_CHANGE_KEY,
+		candidateId: candidate.id,
+		findings: [existing],
+	});
+	const pin = controller.pinReviewer({
+		runId: "review-1",
+		role: "reviewer",
+		reviewer: "fixture/reviewer",
+		policyDigest: candidate.policyDigest,
+	});
+	if (!pin.ok) throw new Error(pin.error);
+	controller.settleReview({
+		runId: "review-1",
+		status: "completed",
+		report: { status: "ok", findings: [] },
+		reportComplete: true,
+		revision: "rev-1",
+	});
+	controller.acceptUserOverride({
+		reason: "--accept-findings P2-1 -- accepted residual risk",
+		findingIds: ["P2-1"],
+		now: 5,
+	});
+	const closure = controller.getLastSettlement();
+	if (!closure) throw new Error("missing closure");
+	return { closure, reviewer: pin.provenance };
+}
+
+function strictEvidence(
+	candidate: CandidateSnapshot,
+	options: {
+		commands?: Array<Record<string, unknown>>;
+		verdicts?: Array<Record<string, unknown>>;
+		policyVersion?: string;
+	} = {},
+): EvidenceArtifact {
+	const commands = options.commands ?? [
+		{
+			id: "focused",
+			executable: "node",
+			args: ["--test", "focused.test.ts"],
+			cwd: ".",
+			timeoutMs: 10_000,
+			maxOutputBytes: 64_000,
+			expectedTests: "2",
+			successPattern: null,
+		},
+	];
+	const verdicts = options.verdicts ?? [
+		{
+			candidateId: candidate.id,
+			subject: "focused tests",
+			commandId: "focused",
+			status: "passed",
+			exitCode: 0,
+			outputDigest: "d".repeat(64),
+			summary: "2 tests passed",
+		},
+	];
+	return createEvidenceArtifact({
+		snapshot: candidate,
+		commands: commands as never,
+		versions: {
+			node: "v24.22.2",
+			platform: "linux",
+			arch: "x64",
+			toolVersion: "wave3",
+			policyVersion: options.policyVersion ?? STRICT_POLICY_VERSION,
+		},
+		environmentDigest: "e".repeat(64),
+		loadObservations: [],
+		verdicts: verdicts as never,
+	});
+}
+
+function strictAttestation(
+	candidate: CandidateSnapshot,
+	overrides: Record<string, unknown> = {},
+): StrictVerificationAttestation {
+	const base = {
+		version: 1 as const,
+		kind: "strict-verification-attestation" as const,
+		verifier: "strict-verifier" as const,
+		verifierVersion: 1 as const,
+		check: "focused",
+		candidateId: candidate.id,
+		candidateBase: candidate.base,
+		candidateHead: candidate.head,
+		policyDigest: candidate.policyDigest,
+		configDigest: "1".repeat(64),
+		commandDigest: "2".repeat(64),
+		envDigest: STRICT_ENV_DIGEST,
+		status: "passed" as const,
+		reason: "ok" as const,
+		evidence: null,
+		executed: true,
+		exitCode: 0,
+		timedOut: false,
+		truncated: false,
+		durationMs: 25,
+		expectedTests: 2,
+		observedTests: 2,
+		outputDigest: "3".repeat(64),
+		outputExcerpt: "2 tests passed",
+		isolation: {
+			available: true as const,
+			mechanism: "bwrap" as const,
+			hostWorkspaceAccess: "none" as const,
+			hostStoreAccess: "none" as const,
+			network: "unshared" as const,
+		},
+		...overrides,
+	};
+	const signed = { ...base, resultDigest: strictAttestationDigest(base as never) };
+	if (typeof overrides.resultDigest === "string") signed.resultDigest = overrides.resultDigest;
+	return signed as StrictVerificationAttestation;
+}
+
+function strictProgress(
+	candidate: CandidateSnapshot,
+	options: {
+		identity?: string | null;
+		stop?: boolean;
+		escalate?: boolean;
+		openFinding?: boolean;
+		unknownUsage?: boolean;
+	} = {},
+) {
+	let now = 1000;
+	const controller = createStrictProgressController({
+		budget: {
+			authorizedBy: "user",
+			authorizationId: "auth-1",
+			softTargetTokens: 10_000,
+			timeBudgetMs: 60_000,
+			workerBudget: 4,
+			stallBudgetMs: 100,
+		},
+		now: () => now,
+		plannedWork: [{ id: "remaining", label: "remaining work" }],
+	});
+	const identity = options.identity === undefined ? candidate.id : options.identity;
+	if (identity) controller.pinCandidate({ identity, baseRevision: candidate.base, policyVersion: STRICT_POLICY_VERSION });
+	if (options.openFinding) {
+		controller.recordFinding({
+			id: "P2-PROGRESS",
+			severity: "P2",
+			event: "opened",
+			summary: "open progress finding",
+			evidence: "progress evidence",
+			revision: "rev-1",
+		});
+	}
+	if (options.escalate) {
+		now += 200;
+		controller.detectStall();
+	} else if (options.stop) {
+		controller.stop({ reason: "usage-unknown", detail: "synthetic stop", unrunWork: [{ id: "remaining", label: "remaining work" }] });
+	} else {
+		const reservation = controller.reserve({ workId: "w1", label: "work", tokens: 100, timeMs: 1000, workers: 1 });
+		if (reservation.ok) {
+			controller.commit(
+				reservation.reservation.id,
+				options.unknownUsage
+					? {
+						input: "unknown",
+						output: "unknown",
+						cacheRead: "unknown",
+						cacheWrite: "unknown",
+						totalTokens: "unknown",
+						cost: "unknown",
+						turns: "unknown",
+						workers: "unknown",
+						incomplete: true,
+						unknownReasons: ["usage-incomplete"],
+					}
+					: {
+						input: 10,
+						output: 5,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 15,
+						cost: 0.01,
+						turns: 1,
+						workers: 1,
+						incomplete: false,
+					},
+			);
+		}
+	}
+	return controller.progress();
+}
+
+function strictInput(candidate: CandidateSnapshot, overrides: Partial<StrictReadinessInput> = {}): StrictReadinessInput {
+	const { closure, reviewer } = strictClosure(candidate);
+	return {
+		candidate,
+		profile: { name: "strict", policyVersion: STRICT_POLICY_VERSION, policyDigest: candidate.policyDigest },
+		acceptance: { candidateId: candidate.id, status: "passed", summary: "acceptance passed" },
+		safety: { candidateId: candidate.id, status: "passed", summary: "safety and policy ceilings passed" },
+		reviewer,
+		closure,
+		evidence: strictEvidence(candidate),
+		attestations: [strictAttestation(candidate)],
+		progress: strictProgress(candidate),
+		expectedChecks: ["focused"],
+		expectedConfigDigest: "1".repeat(64),
+		...overrides,
+	};
+}
+
+function strictVetoCodes(report: StrictReadinessReport): string[] {
+	return report.vetoes.map((veto) => veto.code);
+}
+
+function benchCell(arm: string, task: string, cost: number, model = "fast-model") {
+	const identity = `fixture/${model}`;
+	const totalTokens = 100;
+	return {
+		schemaVersion: 1,
+		cell: { task, model, state: arm },
+		arm,
+		runner: "pi",
+		category: "typo",
+		wallMs: 1000,
+		protocol: {
+			version: 1,
+			category: "typo",
+			model,
+			arm,
+			runner: "pi",
+			snapshot: { treeHash: "a".repeat(40), clean: true },
+			promptSha256: "b".repeat(64),
+			checkSha256: "c".repeat(64),
+			hostLoad: null,
+		},
+		repoState: { head: "a".repeat(40), dirty: false },
+		metrics: {
+			toolCallCount: 1,
+			longestToolMs: 1,
+			tokens: totalTokens,
+			freshTokens: 60,
+			cachedTokens: 20,
+			outputTokens: 20,
+			cost,
+			errors: 0,
+			humanInterventions: 0,
+			rework: 0,
+			orchestration: { subagentSpawns: 0, subagentErrors: 0, delegationBlocks: 0 },
+		},
+		accounting: {
+			version: 1,
+			protocolModel: model,
+			captureComplete: true,
+			expectedWorkers: 0,
+			missingWorkers: 0,
+			workerCountMismatch: false,
+			parent: {
+				provider: "fixture",
+				model,
+				identity,
+				identities: [identity],
+				mixed: false,
+				tokens: {
+					totalTokens,
+					freshTokens: 60,
+					cachedTokens: 20,
+					outputTokens: 20,
+					cacheWriteTokens: 0,
+					cost,
+					known: true,
+				},
+				tokensKnown: true,
+				toolCalls: 1,
+				toolCallsByName: {},
+				errors: 0,
+			},
+			workers: [],
+			tokens: {
+				parent: totalTokens,
+				workers: 0,
+				total: totalTokens,
+				known: true,
+				parentKnown: true,
+				workersKnown: true,
+				unknownReasons: [],
+			},
+			toolCalls: { parent: 1, workers: 0, total: 1, known: true },
+			errors: { parent: 0, workers: 0, total: 0, known: true },
+		},
+		check: { passed: true },
+		overallPassed: true,
+	};
+}
+
+test("wave3 R5: passing strict readiness report is ordered, candidate-bound, P3-visible, and distinct from release/promotion", () => {
+	const candidate = strictCandidate();
+	const artifact = strictEvidence(candidate);
+	const { closure, reviewer } = strictClosure(candidate, [
+		{
+			id: "P3-1",
+			severity: "P3",
+			summary: "minor cleanup remains",
+			evidence: "src/strict.ts line 1",
+			revision: "rev-1",
+			disposition: "open",
+		},
+	]);
+	const report = evaluateStrictReadiness(strictInput(candidate, { evidence: artifact, closure, reviewer }));
+
+	assert.equal(report.ready, true);
+	assert.equal(report.status, "ready");
+	assert.equal(report.vetoed, false);
+	assert.deepEqual(report.vetoes, []);
+	assert.deepEqual(report.gates.map((gate) => gate.id), ["correctness", "safety", "review", "verification", "efficiency"]);
+	assert.deepEqual(report.gates.map((gate) => gate.order), [1, 2, 3, 4, 5]);
+	assert.ok(report.gates.every((gate) => gate.passed));
+	assert.equal(report.gates[4]?.id, "efficiency");
+	assert.equal(report.gates[4]?.advisory, true);
+
+	assert.equal(report.candidate.id, candidate.id);
+	assert.equal(report.candidate.base, candidate.base);
+	assert.equal(report.candidate.head, candidate.head);
+	assert.equal(report.candidate.policyDigest, candidate.policyDigest);
+	assert.equal(report.profile.policyVersion, STRICT_POLICY_VERSION);
+	assert.equal(report.profile.optInOnly, true);
+	assert.equal(report.artifactDigest, artifact.digest);
+	assert.equal(report.artifact.status, "ok");
+	assert.equal(report.artifact.digest, artifact.digest);
+	assert.equal(report.commands.length, 1);
+	assert.equal(report.commands[0]?.id, "focused");
+	assert.equal(report.commands[0]?.status, "passed");
+	assert.equal(report.commands[0]?.exitCode, 0);
+	assert.equal(report.commands[0]?.outputDigest, "d".repeat(64));
+	assert.equal(report.attestations.length, 1);
+	assert.equal(report.attestations[0]?.check, "focused");
+	assert.equal(report.attestations[0]?.status, "passed");
+	assert.equal(report.attestations[0]?.resultDigest, strictAttestation(candidate).resultDigest);
+	assert.equal(report.coverage.files, 1);
+	assert.equal(report.coverage.untrackedFiles, 1);
+	assert.equal(report.coverage.commands, 1);
+	assert.equal(report.coverage.checks, 1);
+
+	assert.equal(report.unresolvedP3.length, 1);
+	assert.equal(report.unresolvedP3[0]?.id, "P3-1");
+	assert.equal(report.unresolvedP3[0]?.severity, "P3");
+	assert.equal(report.unresolvedP3[0]?.evidence, "src/strict.ts line 1");
+	assert.equal(report.unresolvedP3[0]?.revision, "rev-1");
+	assert.equal(report.unresolvedP3[0]?.disposition, "open");
+
+	assert.equal(report.scope.strictProfile, "opt-in-only");
+	assert.equal(report.scope.readiness, "ready");
+	assert.equal(report.scope.release.approved, false);
+	assert.equal(report.scope.release.status, "not-approved");
+	assert.equal(report.scope.promotion.granted, false);
+	assert.equal(report.scope.promotion.status, "not-promoted");
+	assert.equal(report.scope.promotion.defaultMode, "warn");
+	assert.equal(report.scope.promotion.adaptiveGuidance, false);
+	assert.equal((report as { efficiency?: { eligible?: boolean; rankingsIncluded?: boolean } }).efficiency?.eligible, true);
+	assert.equal((report as { efficiency?: { rankingsIncluded?: boolean } }).efficiency?.rankingsIncluded, false);
+	assert.ok(report.limitations.some((line) => /opt-in/i.test(line)));
+	assert.ok(report.limitations.some((line) => /release approval|default promotion/i.test(line)));
+
+	const rendered = formatStrictReadinessReport(report);
+	assert.match(rendered, /Gate 1 correctness: PASSED/);
+	assert.match(rendered, /Gate 5 efficiency:/);
+	assert.ok(rendered.indexOf("Gate 4 verification: PASSED") < rendered.indexOf("Gate 5 efficiency:"));
+	assert.match(rendered, /Release approval: not approved/);
+	assert.match(rendered, /Default promotion: not granted/);
+	assert.match(rendered, /P3-1/);
+});
+
+test("wave3 R5: any missing, unbound, stale, or unverified proof vetoes and omits efficiency", () => {
+	const candidate = strictCandidate();
+	const otherCandidate = strictCandidate("other");
+	const passing = strictInput(candidate);
+
+	const assertVetoed = (overrides: Partial<StrictReadinessInput>, expectedCode: string, expectedGate: string) => {
+		const report = evaluateStrictReadiness(strictInput(candidate, overrides));
+		assert.equal(report.ready, false, `expected veto for ${expectedCode}`);
+		assert.equal(report.status, "not-ready");
+		assert.equal(report.vetoed, true);
+		assert.ok(strictVetoCodes(report).includes(expectedCode), `missing veto ${expectedCode}: ${strictVetoCodes(report).join(",")}`);
+		const gate = report.gates.find((entry) => entry.id === expectedGate);
+		assert.ok(gate, `missing gate ${expectedGate}`);
+		assert.equal(gate.passed, false);
+		assert.ok(gate.vetoes.some((veto) => veto.code === expectedCode));
+		assert.equal("efficiency" in report, false);
+		assert.equal(report.gates.some((entry) => entry.id === "efficiency"), false);
+		assert.match(formatStrictReadinessReport(report), /NOT READY/);
+		assert.doesNotMatch(formatStrictReadinessReport(report), /Gate 5 efficiency/);
+		return report;
+	};
+
+	// Gate 1: correctness/acceptance + progress controls.
+	assertVetoed({ acceptance: null }, "acceptance-missing", "correctness");
+	assertVetoed({ acceptance: { candidateId: candidate.id, status: "failed", summary: "tests fail" } }, "acceptance-failed", "correctness");
+	assertVetoed({ acceptance: { candidateId: otherCandidate.id, status: "passed" } }, "acceptance-unbound", "correctness");
+	assertVetoed({ progress: null }, "progress-missing", "correctness");
+	assertVetoed({ progress: strictProgress(candidate, { identity: otherCandidate.id }) }, "progress-unbound", "correctness");
+	const stopped = assertVetoed({ progress: strictProgress(candidate, { stop: true }) }, "progress-stopped", "correctness");
+	assert.equal(stopped.progress.stop?.reason, "usage-unknown");
+	assert.equal(stopped.progress.stop?.countsAsPassingReview, false);
+	assert.ok(stopped.progress.unrunWork.some((item) => item.id === "remaining"));
+	assert.equal(stopped.progress.stop?.unrunWorkTruncated, false);
+	assertVetoed({ progress: strictProgress(candidate, { escalate: true }) }, "progress-escalated", "correctness");
+	assertVetoed({ progress: strictProgress(candidate, { openFinding: true }) }, "progress-open-finding", "review");
+
+	// Gate 2: safety/security and policy ceilings.
+	assertVetoed({ safety: null }, "safety-missing", "safety");
+	assertVetoed({ safety: { candidateId: candidate.id, status: "unverified", summary: "unknown ceiling result" } }, "safety-unverified", "safety");
+	assertVetoed({ safety: { candidateId: otherCandidate.id, status: "passed" } }, "safety-unbound", "safety");
+	assertVetoed(
+		{ profile: { name: "strict", policyVersion: STRICT_POLICY_VERSION, policyDigest: "other-policy-digest" } },
+		"policy-digest-mismatch",
+		"safety",
+	);
+
+	// Gate 3: mandatory independent review and exact-candidate closure.
+	assertVetoed({ reviewer: null }, "independent-review-missing", "review");
+	assertVetoed({ reviewer: { ...passing.reviewer!, candidateId: otherCandidate.id } }, "independent-review-unbound", "review");
+	assertVetoed({ closure: null }, "closure-missing", "review");
+	const openP2 = strictClosure(candidate, [
+		{ id: "P2-OPEN", severity: "P2", summary: "open blocker", evidence: "ev", revision: "rev-1", disposition: "open" },
+	]);
+	const openP2Report = assertVetoed({ closure: openP2.closure, reviewer: openP2.reviewer }, "blocking-finding-open", "review");
+	assert.ok(openP2Report.vetoes.some((veto) => veto.findingId === "P2-OPEN"));
+
+	const fixed = strictClosure(
+		candidate,
+		[{ id: "P1-1", severity: "P1", summary: "fixed defect", evidence: "orig", revision: "rev-0", disposition: "fixed", supportingEvidence: "focused tests passed" }],
+	);
+	// A closure result claiming ready must still be checked field-by-field.
+	const staleFixed = structuredClone(fixed.closure);
+	const staleFinding = staleFixed.findings.find((finding) => finding.id === "P1-1");
+	if (!staleFinding) throw new Error("missing fixed finding");
+	staleFinding.candidateId = otherCandidate.id;
+	assertVetoed({ closure: { ...staleFixed, accepted: true, ready: true, blocking: false, openBlocking: [] }, reviewer: fixed.reviewer }, "closure-stale", "review");
+
+	const unboundFixed = structuredClone(fixed.closure);
+	const unboundFinding = unboundFixed.findings.find((finding) => finding.id === "P1-1");
+	if (!unboundFinding) throw new Error("missing fixed finding");
+	delete unboundFinding.closureProvenance;
+	assertVetoed({ closure: { ...unboundFixed, accepted: true, ready: true, blocking: false, openBlocking: [] }, reviewer: fixed.reviewer }, "closure-unbound", "review");
+
+	const missingSupport = structuredClone(fixed.closure);
+	const missingSupportFinding = missingSupport.findings.find((finding) => finding.id === "P1-1");
+	if (!missingSupportFinding) throw new Error("missing fixed finding");
+	delete missingSupportFinding.supportingEvidence;
+	assertVetoed({ closure: { ...missingSupport, accepted: true, ready: true, blocking: false, openBlocking: [] }, reviewer: fixed.reviewer }, "closure-missing-evidence", "review");
+
+	const untrustedDeferred = structuredClone(fixed.closure);
+	const deferredFinding = untrustedDeferred.findings.find((finding) => finding.id === "P1-1");
+	if (!deferredFinding) throw new Error("missing finding");
+	deferredFinding.disposition = "deferred";
+	delete deferredFinding.acceptanceProvenance;
+	assertVetoed({ closure: { ...untrustedDeferred, ready: true, blocking: false, openBlocking: [] }, reviewer: fixed.reviewer }, "untrusted-user-override", "review");
+
+	// Gate 4: reproducible evidence artifact + controlled verifier attestations.
+	assertVetoed({ evidence: null }, "evidence-missing", "verification");
+	assertVetoed(
+		{
+			evidence: {
+				status: "quarantined",
+				candidateId: candidate.id,
+				report: {
+					schema: "wave3-r3-strict-quarantine/v1",
+					candidateId: candidate.id,
+					expectedDigest: "f".repeat(64),
+					observedDigest: "0".repeat(64),
+					declaredDigest: "f".repeat(64),
+					reason: "corrupted",
+					message: "artifact bytes are corrupted",
+					repaired: false,
+					originalPreserved: true,
+				},
+				reportPath: "/tmp/quarantine.json",
+			},
+		},
+		"evidence-quarantined",
+		"verification",
+	);
+	const artifact = strictEvidence(candidate);
+	assertVetoed({ evidence: { ...artifact, digest: "0".repeat(64) } }, "evidence-invalid", "verification");
+	const otherArtifact = strictEvidence(otherCandidate);
+	assertVetoed({ evidence: { ...otherArtifact, schema: STRICT_EVIDENCE_ARTIFACT_SCHEMA } }, "evidence-unbound", "verification");
+	const stalePolicyArtifact = strictEvidence(candidate, { policyVersion: "policy-v0" });
+	assertVetoed({ evidence: stalePolicyArtifact }, "evidence-stale-policy", "verification");
+
+	const failedVerdict = strictEvidence(candidate, {
+		verdicts: [
+			{
+				candidateId: candidate.id,
+				subject: "focused tests",
+				commandId: "focused",
+				status: "failed",
+				exitCode: 1,
+				outputDigest: "d".repeat(64),
+				summary: "failed",
+			},
+		],
+	});
+	assertVetoed({ evidence: failedVerdict }, "command-unverified", "verification");
+
+	const missingVerdict = strictEvidence(candidate, { verdicts: [] });
+	assertVetoed({ evidence: missingVerdict }, "command-result-missing", "verification");
+
+	assertVetoed({ attestations: null }, "attestation-missing", "verification");
+	assertVetoed({ attestations: [] }, "attestation-missing", "verification");
+	assertVetoed({ attestations: [strictAttestation(candidate, { resultDigest: "0".repeat(64) })] }, "attestation-invalid", "verification");
+	assertVetoed(
+		{
+			attestations: [
+				strictAttestation(candidate, {
+					status: "unverified",
+					reason: "timed-out",
+					timedOut: true,
+					exitCode: null,
+				}),
+			],
+		},
+		"attestation-unverified",
+		"verification",
+	);
+	assertVetoed({ attestations: [strictAttestation(otherCandidate)] }, "attestation-unbound", "verification");
+	assertVetoed({ attestations: [strictAttestation(candidate, { candidateBase: "f".repeat(40) })] }, "attestation-unbound", "verification");
+	assertVetoed({ attestations: [strictAttestation(candidate, { envDigest: "f".repeat(64) })] }, "attestation-unverified", "verification");
+	assertVetoed(
+		{ expectedChecks: ["focused", "security"] },
+		"attestation-missing",
+		"verification",
+	);
+});
+
+test("wave3 R5: explicit user override preserves P3 visibility and rejects forged deferred labels", () => {
+	const candidate = strictCandidate();
+	const { closure, reviewer } = strictUserDeferredClosure(candidate);
+	const report = evaluateStrictReadiness(
+		strictInput(candidate, {
+			closure: {
+				...closure,
+				findings: [
+					...closure.findings,
+					strictFinding({
+						id: "P3-1",
+						severity: "P3",
+						summary: "visible nit",
+						evidence: "nit evidence",
+						revision: "rev-1",
+						disposition: "open",
+					}),
+				],
+				openNonBlocking: [
+					strictFinding({
+						id: "P3-1",
+						severity: "P3",
+						summary: "visible nit",
+						evidence: "nit evidence",
+						revision: "rev-1",
+						disposition: "open",
+					}),
+				],
+			},
+			reviewer,
+		}),
+	);
+	assert.equal(report.ready, true, `unexpected vetoes: ${strictVetoCodes(report).join(",")}`);
+	assert.equal(report.deferredFindings.length, 1);
+	assert.equal(report.deferredFindings[0]?.id, "P2-1");
+	assert.equal(report.deferredFindings[0]?.acceptedBy, "user");
+	assert.equal(report.unresolvedP3.length, 1);
+	assert.equal(report.unresolvedP3[0]?.id, "P3-1");
+	assert.ok(report.limitations.some((line) => /P3/i.test(line)));
+	assert.ok(report.limitations.some((line) => /deferred by explicit user acceptance/i.test(line)));
+});
+
+test("wave3 R5: efficiency rankings from BENCH-03 appear only after every absolute gate passes", () => {
+	const candidate = strictCandidate();
+	const cells = [
+		benchCell("vanilla", "task-1", 0.01),
+		benchCell("vanilla", "task-2", 0.03),
+		benchCell("candidate", "task-1", 0.02),
+		benchCell("candidate", "task-2", 0.04),
+	];
+	const passing = evaluateStrictReadiness(strictInput(candidate));
+	const ranked = summarizeVerifiedCost(cells, passing);
+	assert.equal(ranked.readiness.passed, true);
+	assert.ok(ranked.ranking, "passing readiness must permit same-model efficiency ranking");
+	assert.equal(ranked.ranking.performed, true);
+
+	const openP2 = strictClosure(candidate, [
+		{ id: "P2-EFF", severity: "P2", summary: "blocker", evidence: "ev", revision: "rev-1", disposition: "open" },
+	]);
+	const vetoed = evaluateStrictReadiness(strictInput(candidate, { closure: openP2.closure, reviewer: openP2.reviewer }));
+	assert.equal(vetoed.ready, false);
+	assert.equal("efficiency" in vetoed, false);
+	const suppressed = summarizeVerifiedCost(cells, vetoed);
+	assert.equal(suppressed.readiness.passed, false);
+	assert.equal(suppressed.ranking, null, "speed/cost must not offset a veto");
+	assert.ok(suppressed.rankingReasons.some((reason) => /readiness|veto/i.test(reason)));
+
+	const missingReview = evaluateStrictReadiness(strictInput(candidate, { reviewer: null }));
+	assert.equal(missingReview.ready, false);
+	assert.equal(summarizeVerifiedCost(cells, missingReview).ranking, null);
+});
+
+test("wave3 R5: unknown progress usage vetoes and stays unknown, never zero or hidden", () => {
+	const candidate = strictCandidate();
+	const report = evaluateStrictReadiness(
+		strictInput(candidate, { progress: strictProgress(candidate, { unknownUsage: true }) }),
+	);
+	assert.equal(report.ready, false);
+	assert.ok(strictVetoCodes(report).includes("progress-usage-unknown"));
+	assert.equal(report.progress.usage?.totalTokens, "unknown");
+	assert.equal(report.progress.usage?.cost, "unknown");
+	assert.ok(report.progress.unknownReasons.length > 0);
+	assert.ok(report.limitations.some((line) => /unknown/i.test(line)));
+	assert.equal("efficiency" in report, false);
 });
