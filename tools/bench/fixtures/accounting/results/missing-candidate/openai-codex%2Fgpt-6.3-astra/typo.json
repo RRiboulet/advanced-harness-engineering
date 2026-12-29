@@ -1,0 +1,223 @@
+{
+  "schemaVersion": 1,
+  "cell": {
+    "task": "typo",
+    "model": "openai-codex/gpt-6.3-astra",
+    "state": "missing-candidate"
+  },
+  "runner": "pi",
+  "arm": "candidate",
+  "repoState": {
+    "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "dirty": false
+  },
+  "startedAt": "2026-12-28T20:00:00.000Z",
+  "host": {
+    "before": {
+      "cpuCount": 2,
+      "loadavg1": 0.4,
+      "loadavg5": 0.4,
+      "loadavg15": 0.4,
+      "procLoadavg": "0.40 0.40 0.40 1/100 1"
+    },
+    "after": {
+      "cpuCount": 2,
+      "loadavg1": 0.41,
+      "loadavg5": 0.4,
+      "loadavg15": 0.4,
+      "procLoadavg": "0.41 0.40 0.40 1/100 1"
+    }
+  },
+  "protocol": {
+    "version": 1,
+    "category": "typo",
+    "model": "openai-codex/gpt-6.3-astra",
+    "arm": "candidate",
+    "runner": "pi",
+    "guidance": "adaptive",
+    "candidate": true,
+    "snapshot": {
+      "fixture": "typo",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "treeHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "clean": true,
+      "expectedTreeHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "promptSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "checkSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "permissions": {
+      "runner": "pi",
+      "arm": "harness",
+      "isolatedWorktree": true,
+      "worktree": true,
+      "approval": "--approve",
+      "allowDirty": false,
+      "envOverrideKeys": [
+        "PI_HARNESS_ADAPTIVE"
+      ]
+    },
+    "config": {
+      "PI_HARNESS_ADAPTIVE": "1"
+    },
+    "hostLoad": {
+      "before": {
+        "cpuCount": 2,
+        "loadavg1": 0.4,
+        "loadavg5": 0.4,
+        "loadavg15": 0.4,
+        "procLoadavg": "0.40 0.40 0.40 1/100 1"
+      },
+      "after": {
+        "cpuCount": 2,
+        "loadavg1": 0.41,
+        "loadavg5": 0.4,
+        "loadavg15": 0.4,
+        "procLoadavg": "0.41 0.40 0.40 1/100 1"
+      }
+    }
+  },
+  "wallMs": 1900,
+  "timedOut": false,
+  "metrics": {
+    "toolCallCount": 1,
+    "longestToolMs": 10,
+    "tokens": 70,
+    "freshTokens": 50,
+    "cachedTokens": 0,
+    "outputTokens": 20,
+    "cost": 0.007,
+    "errors": 0,
+    "humanInterventions": 0,
+    "rework": 0,
+    "orchestration": {
+      "subagentSpawns": 1,
+      "subagentErrors": 0,
+      "delegationBlocks": 0
+    },
+    "parentTokens": 70,
+    "subagentTokens": 0
+  },
+  "check": {
+    "passed": true
+  },
+  "overallPassed": true,
+  "accounting": {
+    "version": 1,
+    "protocolModel": "openai-codex/gpt-6.3-astra",
+    "captureComplete": true,
+    "expectedWorkers": 1,
+    "missingWorkers": 1,
+    "workerCountMismatch": false,
+    "parent": {
+      "provider": "openai-codex",
+      "model": "gpt-6.3-astra",
+      "identity": "openai-codex/gpt-6.3-astra",
+      "identities": [
+        "openai-codex/gpt-6.3-astra"
+      ],
+      "mixed": false,
+      "tokens": {
+        "totalTokens": 70,
+        "freshTokens": 50,
+        "cachedTokens": 0,
+        "outputTokens": 20,
+        "cacheWriteTokens": 0,
+        "cost": 0.007,
+        "known": true,
+        "observedTotalTokens": 70
+      },
+      "tokensKnown": true,
+      "toolCalls": 1,
+      "toolCallsByName": {
+        "subagent": 1
+      },
+      "errors": 0
+    },
+    "workers": [
+      {
+        "id": null,
+        "role": null,
+        "parentWorkerId": null,
+        "provider": null,
+        "model": null,
+        "identity": null,
+        "identities": [],
+        "mixed": false,
+        "tokens": {
+          "totalTokens": null,
+          "freshTokens": null,
+          "cachedTokens": null,
+          "outputTokens": null,
+          "cacheWriteTokens": null,
+          "cost": null,
+          "known": false,
+          "observedTotalTokens": 0
+        },
+        "tokensKnown": false,
+        "toolCalls": null,
+        "toolCallsByName": null,
+        "errors": null,
+        "malformed": false,
+        "truncated": false,
+        "missingSession": true,
+        "source": "missing",
+        "modelSource": null
+      }
+    ],
+    "tokens": {
+      "parent": 70,
+      "workers": null,
+      "total": null,
+      "known": false,
+      "parentKnown": true,
+      "workersKnown": false,
+      "observedParentTokens": 70,
+      "observedWorkerTokens": 0,
+      "unknownReasons": [
+        "worker-session-missing"
+      ]
+    },
+    "toolCalls": {
+      "parent": 1,
+      "workers": null,
+      "total": null,
+      "known": false
+    },
+    "errors": {
+      "parent": 0,
+      "workers": null,
+      "total": null,
+      "known": false,
+      "subagentSpawnErrors": 0,
+      "delegationBlocks": 0
+    },
+    "models": {
+      "status": "missing",
+      "verified": false,
+      "sameModelVerified": false,
+      "parentIdentity": "openai-codex/gpt-6.3-astra",
+      "workerIdentities": [
+        null
+      ],
+      "identities": [
+        "openai-codex/gpt-6.3-astra"
+      ],
+      "protocolModel": "openai-codex/gpt-6.3-astra",
+      "protocolMatch": true,
+      "expectedWorkers": 1,
+      "capturedWorkers": 1,
+      "missingWorkers": 1,
+      "unknownWorkers": 1,
+      "mismatchFlags": [
+        "worker-session-missing",
+        "worker-model-missing",
+        "usage-unknown"
+      ],
+      "reasons": [
+        "worker-session-missing",
+        "worker-model-missing",
+        "usage-unknown"
+      ]
+    }
+  }
+}

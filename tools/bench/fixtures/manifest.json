@@ -1,0 +1,107 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "bench-fixture": {
+      "path": ".worktrees/bench-fixture",
+      "source": "repo-archive",
+      "ref": "bd741a784c4a65e6e883884d7dc6aeeece7a4a42",
+      "treeHash": "206e459ea6ddd350ba13b9d0512634a5ff633913"
+    },
+    "bench-tdd-baseline": {
+      "path": ".worktrees/bench-tdd-baseline",
+      "source": "repo-archive",
+      "ref": "bd741a784c4a65e6e883884d7dc6aeeece7a4a42",
+      "treeHash": "206e459ea6ddd350ba13b9d0512634a5ff633913"
+    },
+    "large-repository": {
+      "path": ".worktrees/bench-fixtures/large-repository",
+      "source": "repo-archive",
+      "ref": "bd741a784c4a65e6e883884d7dc6aeeece7a4a42",
+      "treeHash": "206e459ea6ddd350ba13b9d0512634a5ff633913"
+    },
+    "explanation": {
+      "path": ".worktrees/bench-fixtures/explanation",
+      "source": "files",
+      "dir": "explanation",
+      "treeHash": "77239cc7d964fb7b33908b3a96bf8c190ba45d1c"
+    },
+    "typo": {
+      "path": ".worktrees/bench-fixtures/typo",
+      "source": "files",
+      "dir": "typo",
+      "treeHash": "4e3538d559a5c33a9deed08e32ad92b1605b55fb"
+    },
+    "single-file-bug": {
+      "path": ".worktrees/bench-fixtures/single-file-bug",
+      "source": "files",
+      "dir": "single-file-bug",
+      "treeHash": "df0c395f8e222e2df311110ea06d6c81cb3ecc57"
+    },
+    "regression-test": {
+      "path": ".worktrees/bench-fixtures/regression-test",
+      "source": "files",
+      "dir": "regression-test",
+      "treeHash": "6f63dd33bc94b053877f1ea0eaa7500a8bbce020"
+    },
+    "cross-file-change": {
+      "path": ".worktrees/bench-fixtures/cross-file-change",
+      "source": "files",
+      "dir": "cross-file-change",
+      "treeHash": "b70018c8a4f01db403edf734842338312a300fc6"
+    },
+    "refactor": {
+      "path": ".worktrees/bench-fixtures/refactor",
+      "source": "files",
+      "dir": "refactor",
+      "treeHash": "430f14adc054868e93c87e24db8667ece70cfda5"
+    },
+    "diagnosis": {
+      "path": ".worktrees/bench-fixtures/diagnosis",
+      "source": "files",
+      "dir": "diagnosis",
+      "treeHash": "60b7e6715b52260dca14246dee900aa7ca124c53"
+    },
+    "multi-ticket-feature": {
+      "path": ".worktrees/bench-fixtures/multi-ticket-feature",
+      "source": "files",
+      "dir": "multi-ticket-feature",
+      "treeHash": "12974ffa0df693d80b1b5084488cbc700fe02599"
+    },
+    "review": {
+      "path": ".worktrees/bench-fixtures/review",
+      "source": "files",
+      "dir": "review",
+      "treeHash": "1cc65909984a35e32dad7fe134d26d68942e367d"
+    },
+    "resume": {
+      "path": ".worktrees/bench-fixtures/resume",
+      "source": "files",
+      "dir": "resume",
+      "treeHash": "b69a63eaa77d85c37b7b73797b72ede81df9474a"
+    },
+    "onboarding": {
+      "path": ".worktrees/bench-fixtures/onboarding",
+      "source": "files",
+      "dir": "onboarding",
+      "treeHash": "6604fc218c44b1b63d6e965c83fa4a2009b63059"
+    },
+    "supplemental-retry-bug": {
+      "path": ".worktrees/bench-fixtures/supplemental-retry-bug",
+      "source": "files",
+      "dir": "supplemental-retry-bug",
+      "treeHash": "477e68477d49c19e56b834548f748d6c95e7a286"
+    },
+    "supplemental-feature-cache": {
+      "path": ".worktrees/bench-fixtures/supplemental-feature-cache",
+      "source": "files",
+      "dir": "supplemental-feature-cache",
+      "treeHash": "6cc0575c7cd2d372a97e1701462839ab6f515df0"
+    },
+    "supplemental-audit-redaction": {
+      "path": ".worktrees/bench-fixtures/supplemental-audit-redaction",
+      "source": "files",
+      "dir": "supplemental-audit-redaction",
+      "treeHash": "f25e20a285a63059505a41c869f8a5825cc276f6"
+    }
+  }
+}

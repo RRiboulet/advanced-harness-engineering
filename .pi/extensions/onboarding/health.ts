@@ -221,6 +221,7 @@ function sourceForPath(
 function preferenceRootKeys(): Map<string, typeof PREFERENCE_DEFINITIONS> {
 	const roots = new Map<string, typeof PREFERENCE_DEFINITIONS>();
 	for (const definition of PREFERENCE_DEFINITIONS) {
+		if (definition.owner !== "settings") continue;
 		const root = definition.path[0]!;
 		const list = [...(roots.get(root) ?? []), definition];
 		roots.set(root, list);

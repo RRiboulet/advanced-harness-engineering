@@ -45,6 +45,24 @@ export const PARENT_TAKEOVER_MESSAGE_TYPE = "subagent-parent-takeover";
 
 export type OrchestrationChannel = (typeof ORCHESTRATION_EVENTS)[keyof typeof ORCHESTRATION_EVENTS];
 
+/** Wave 2 opt-in candidate flag (exactly "1"); unset/other keeps defaults. */
+export function isAdaptiveContextOptIn(env: NodeJS.ProcessEnv = process.env): boolean {
+	return (env.PI_HARNESS_ADAPTIVE ?? "").trim() === "1";
+}
+
+/** Candidate on-demand discovery: hide non-essential direct tools only when a
+ *  discovery tool is active and the adaptive candidate is explicitly enabled. */
+export function hasAdaptiveToolDiscovery(pi: { getActiveTools?: () => string[] }): boolean {
+	if (!isAdaptiveContextOptIn()) return false;
+	try {
+		const active = pi.getActiveTools?.();
+		return Array.isArray(active) && (active.includes("codemode") || active.includes("tool_search"));
+	} catch {
+		return false;
+	}
+}
+
+
 /**
  * The session entry types this extension writes besides its `custom` records.
  * `compactSnapshot` is a `custom_message`, the only channel that enters the

@@ -52,7 +52,7 @@ bash -n scripts/install.sh && bash -n scripts/bootstrap.sh && bash -n scripts/te
 python3 scripts/validate.py                               # skill portability, links, package manifest
 bash scripts/test.sh                                      # installer + validator self-tests
 bash .pi/extensions/subagent/test/setup-deps.sh              # once: link pi's packages
-node --test --test-concurrency=8 .pi/extensions/subagent/test/*.test.ts
+node tools/run-subagent-tests.mjs .pi/extensions/subagent/test/*.test.ts
 node --test --test-concurrency=1 .pi/extensions/subagent/test/worker-startup-smoke.ts  # isolated real Pi worker startup smoke
 node --test skills/prevent-recurrence/scripts/test/*.test.mjs  # rule-table checker
 node skills/prevent-recurrence/scripts/rule-table.mjs check AGENTS.md  # the rule table; must exit 0
@@ -61,7 +61,8 @@ node --test tools/bench/skills.test.mjs                  # bench skill-load tele
 node --test tools/bench/run.test.mjs                     # bench runner tests
 node --test tools/branch-base.test.mjs                   # branch-base check tests
 node --test tools/quality-gate.test.mjs                  # quality-gate runner tests
+node --test tools/run-subagent-tests.test.mjs            # subagent test launcher safety tests
 node tools/branch-base.mjs                               # the branch-base rule; must exit 0
 ```
 
-Run `setup-deps.sh` with `bash` (never `./setup-deps.sh`). Node executes `.ts` directly with no build or typecheck step (`tsconfig.json`/`tsc` intentionally absent). Subagent-specific tests live under `.pi/extensions/subagent/test/<domain>/` with top-level in-process discovery entries so the Suite glob still finds them; layout and harness paths are in `.pi/extensions/subagent/test/README.md`. Keep `--test-concurrency=8` fixed; check `cat /proc/loadavg` and `ps` before timing anything, and re-run a failing file alone under host contention.
+Run `setup-deps.sh` with `bash` (never `./setup-deps.sh`). Node executes `.ts` directly with no build or typecheck step (`tsconfig.json`/`tsc` intentionally absent). Subagent-specific tests live under `.pi/extensions/subagent/test/<domain>/` with top-level in-process discovery entries so the Suite glob still finds them; layout and harness paths are in `.pi/extensions/subagent/test/README.md`. The suite launcher (`node tools/run-subagent-tests.mjs <glob>`) batches only its explicit verified compatibility-wrapper allowlist: each allowlisted group shares one Node process/module graph, while unlisted/new files and stateful suites each run in their own process; it still invokes Node with `--test --test-concurrency=8`; keep `--test-concurrency=8` fixed; check `cat /proc/loadavg` and `ps` before timing anything, and re-run a failing file alone under host contention.

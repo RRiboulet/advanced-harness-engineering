@@ -6,7 +6,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Type } from "typebox";
 
 import { renderLifecycleCall, renderLifecycleResult } from "../cards.ts";
-import { ALL_CAPABILITIES } from "../../orchestrator/events.ts";
+import { ALL_CAPABILITIES, isAdaptiveContextOptIn } from "../../orchestrator/events.ts";
 import type { SubagentLaunchParams, SubagentToolRuntime } from "./tool-runtime.ts";
 
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -34,9 +34,13 @@ export function createSubagentTool(runtime: SubagentToolRuntime, description: st
 		name: "subagent",
 		label: "Subagent",
 		description,
-		promptSnippet: "Start delegated, non-blocking, RPC-supervised Pi subagents (one or a dependency plan)",
+		promptSnippet: isAdaptiveContextOptIn()
+			? "Start delegated non-blocking RPC subagents (one or a plan)"
+			: "Start delegated, non-blocking, RPC-supervised Pi subagents (one or a dependency plan)",
 		promptGuidelines: [
-			"Wait once via subagent_wait({ id | ids | plan }); interrupt keeps slot, cancel stops.",
+			isAdaptiveContextOptIn()
+				? "Wait once via subagent_wait; interrupt keeps slot, cancel stops."
+				: "Wait once via subagent_wait({ id | ids | plan }); interrupt keeps slot, cancel stops.",
 		],
 		parameters: Type.Object({
 			// The standalone contract. Kept optional because a fan-out request
@@ -111,9 +115,12 @@ export function createSubagentTool(runtime: SubagentToolRuntime, description: st
 			if (loadout.getExposure("subagent_status") !== "codemode") return undefined;
 			const tool = loadout.declared.find((entry) => entry.name === "subagent");
 			const resolvedDescription = tool?.description ?? description;
+			const hiddenToolsNote = isAdaptiveContextOptIn()
+				? " Other subagent tools are hidden under codemode/tool_search: use tool_search or tools.<name>(...)."
+				: " The other subagent tools (subagent_wait, subagent_status, subagent_cancel, subagent_interrupt, subagent_resume, subagent_clean) are not declared while `codemode` or `tool_search` is active: reach them with tool_search, or tools.<name>(...) in a codemode script.";
 			return {
 				descriptions: {
-					subagent: `${resolvedDescription} The other subagent tools (subagent_wait, subagent_status, subagent_cancel, subagent_interrupt, subagent_resume, subagent_clean) are not declared while \`codemode\` or \`tool_search\` is active: reach them with tool_search, or tools.<name>(...) in a codemode script.`,
+					subagent: `${resolvedDescription}${hiddenToolsNote}`,
 				},
 			};
 		},

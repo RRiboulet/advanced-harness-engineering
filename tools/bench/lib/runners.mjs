@@ -112,6 +112,29 @@ function summarizeClaude(records) {
     }
   }
 
+  let freshTokens = null;
+  let cachedTokens = null;
+  let outputTokens = null;
+  if (resultRecord?.usage && typeof resultRecord.usage === "object") {
+    const u = resultRecord.usage;
+    freshTokens = Number(u.input_tokens) || 0;
+    cachedTokens = Number(u.cache_read_input_tokens) || 0;
+    outputTokens = Number(u.output_tokens) || 0;
+  } else if (resultRecord?.modelUsage && typeof resultRecord.modelUsage === "object") {
+    let fresh = 0;
+    let cached = 0;
+    let output = 0;
+    for (const u of Object.values(resultRecord.modelUsage)) {
+      if (!u || typeof u !== "object") continue;
+      fresh += Number(u.inputTokens ?? u.input_tokens) || 0;
+      cached += Number(u.cacheReadInputTokens ?? u.cache_read_input_tokens) || 0;
+      output += Number(u.outputTokens ?? u.output_tokens) || 0;
+    }
+    freshTokens = fresh;
+    cachedTokens = cached;
+    outputTokens = output;
+  }
+
   const cost =
     typeof resultRecord?.total_cost_usd === "number" && Number.isFinite(resultRecord.total_cost_usd)
       ? resultRecord.total_cost_usd
@@ -138,6 +161,9 @@ function summarizeClaude(records) {
     toolTimeMs,
     longestToolMs,
     tokens,
+    freshTokens,
+    cachedTokens,
+    outputTokens,
     cost,
     assistantMessages,
     turns,
@@ -328,6 +354,9 @@ function summarizeCopilot(records, options = {}) {
     toolTimeMs,
     longestToolMs,
     tokens: typeof tokens === "number" && Number.isFinite(tokens) ? tokens : 0,
+    freshTokens: null,
+    cachedTokens: null,
+    outputTokens: null,
     cost: 0,
     assistantMessages,
     turns,

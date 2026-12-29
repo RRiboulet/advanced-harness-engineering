@@ -24,6 +24,7 @@ import { createNotificationOwner } from "../notifications.ts";
 import { createPersistenceCoordinator } from "../persistence/coordinator.ts";
 import { createPlanExecution } from "../planning-execution.ts";
 import { createStatusWidgetController } from "../presentation/status-widget-controller.ts";
+import { isAdaptiveContextOptIn } from "../../orchestrator/events.ts";
 import { REPORT_SUMMARY_DIGEST_CHARS } from "../presentation/run-view.ts";
 import { createWaitAbortMessages } from "../presentation/wait-abort-messages.ts";
 import { createRunRegistry } from "../registry.ts";
@@ -60,6 +61,9 @@ export type { SubagentExtensionDeps, SubagentTestHooks } from "../composition/pa
 
 const SUBAGENT_DESCRIPTION =
 	"Start a non-blocking delegated RPC subagent (max 8, parent model by default). Pass task or tasks[] plan (dependsOn, failurePolicy: continue/stop, retryLimit), handoff (standalone|lineage|fork), role (explore|research|oracle|coder|reviewer|security-reviewer). Wait once via subagent_wait.";
+
+export const SUBAGENT_DESCRIPTION_COMPACT =
+	"Non-blocking delegated RPC subagent (max 8, parent model): task/tasks[], handoff, role (explore|research|oracle|coder|reviewer|security-reviewer), tools, skills, capabilities; wait once via subagent_wait.";
 
 export function registerParentExtension(
 	pi: ExtensionAPI,
@@ -452,7 +456,12 @@ export function registerParentExtension(
 		resume: (params, ctx) => resumeOperations.resume(params, ctx),
 		clean: (params, ctx) => cleanOperations.clean(params, ctx),
 	});
-	pi.registerTool(createSubagentTool(toolRuntime, SUBAGENT_DESCRIPTION));
+	pi.registerTool(
+		createSubagentTool(
+			toolRuntime,
+			isAdaptiveContextOptIn() ? SUBAGENT_DESCRIPTION_COMPACT : SUBAGENT_DESCRIPTION,
+		),
+	);
 	// The management tools, registered by `registerManagementTools` once the
 	// runtime is bound and their exposure is known. `subagent` above is not: it is
 	// the entry point, and it stays declared.

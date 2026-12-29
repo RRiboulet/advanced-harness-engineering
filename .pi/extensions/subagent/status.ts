@@ -56,6 +56,16 @@ export type SubagentStatusKind =
 	| "completed"
 	| "failed"
 	| "cancelled";
+export const ADAPTIVE_HUMAN_PROGRESS_ENV = "PI_HARNESS_ADAPTIVE";
+
+/**
+ * Opt-in switch for Wave 2 human progress and redacted expandable details.
+ * Legacy surfaces stay byte-identical unless the user explicitly sets it to 1.
+ */
+export function isAdaptiveHumanProgressEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env[ADAPTIVE_HUMAN_PROGRESS_ENV] === "1";
+}
+
 export type StatusSnapshotState = "unseen" | "present" | "missing" | "invalid" | "wrong-id";
 export type StatusActivityPhase = "starting" | "active" | "waiting" | "done";
 
@@ -411,6 +421,65 @@ export function describeSnapshotError(snapshot: StatusSnapshot): string | null {
 	return detail.length <= 40 ? `invalid snapshot: ${detail}` : `invalid snapshot: ${detail.slice(0, 39)}…`;
 }
 
+/** Plain-language status label for opt-in human progress surfaces. */
+export function humanStatusLabel(kind: SubagentStatusKind): string {
+	switch (kind) {
+		case "active":
+			return "working";
+		case "starting":
+			return "getting started";
+		case "waiting":
+			return "waiting";
+		case "stalled":
+			return "stalled";
+		case "queued":
+			return "waiting for a free slot";
+		case "interrupted":
+			return "paused";
+		case "question":
+			return "waiting for your answer";
+		case "completed":
+			return "completed";
+		case "failed":
+			return "failed";
+		case "cancelled":
+			return "cancelled";
+		default:
+			return kind;
+	}
+}
+
+function humanStallReason(snapshot: StatusSnapshot): string | null {
+	if (snapshot.statusLabel === "no activity") return "no recent activity";
+	if (snapshot.statusLabel === "wrong activity id") return "status mismatch";
+	if (describeSnapshotError(snapshot)) return "status unavailable";
+	return snapshot.statusLabel;
+}
+
+/** Human-language qualifier used when PI_HARNESS_ADAPTIVE=1. */
+export function humanStatusDetail(snapshot: StatusSnapshot): string {
+	switch (snapshot.kind) {
+		case "active": {
+			const duration = snapshot.activeDurationText ? ` ${snapshot.activeDurationText}` : "";
+			const label = snapshot.toolName ?? snapshot.activeScope;
+			return label ? `working${duration} (${label})` : `working${duration}`;
+		}
+		case "waiting": {
+			const duration = snapshot.waitingDurationText ? ` ${snapshot.waitingDurationText}` : "";
+			return snapshot.statusLabel === "done" ? `finishing${duration}` : `waiting${duration}`;
+		}
+		case "stalled": {
+			const duration = snapshot.quietDurationText ?? snapshot.snapshotProblemText;
+			const reason = humanStallReason(snapshot);
+			return `stalled${duration ? ` ${duration}` : ""}${reason ? ` (${reason})` : ""}`;
+		}
+		case "question":
+			return humanStatusLabel(snapshot.kind);
+		default:
+			return humanStatusLabel(snapshot.kind);
+	}
+}
+
 /**
  * The kind-specific qualifier on a widget row.
  *
@@ -420,6 +489,7 @@ export function describeSnapshotError(snapshot: StatusSnapshot): string | null {
  * implies the tool has been running for the whole phase.
  */
 export function statusDetail(snapshot: StatusSnapshot): string {
+	if (isAdaptiveHumanProgressEnabled()) return humanStatusDetail(snapshot);
 	switch (snapshot.kind) {
 		case "active": {
 			const duration = snapshot.activeDurationText ? ` ${snapshot.activeDurationText}` : "";

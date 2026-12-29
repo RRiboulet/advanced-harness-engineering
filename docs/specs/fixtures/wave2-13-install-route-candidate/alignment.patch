@@ -1,0 +1,148 @@
+diff --git a/README.md b/README.md
+index 6194bc9..b2b8089 100644
+--- a/README.md
++++ b/README.md
+@@ -8,23 +8,48 @@ Strategic direction is tracked in [`ROADMAP.md`](ROADMAP.md), with product princ
+ 
+ ---
+ 
+-## Quick Start
++## Start here: first five minutes
+ 
+-### Install the package in another repository
++Prerequisite: a working `pi` command (`pi --version`).
+ 
+-The package is git-installable; it is not published to npm. Install it globally for all repositories or project-locally for one trusted repository:
++Install the harness once for all repositories (recommended):
+ 
+ ```bash
+-# Global install:
+ pi install git:github.com/RRiboulet/advanced-harness-engineering
++```
++
++Then start Pi in the repository you want to work in:
++
++```bash
++cd /path/to/your/repository
++pi
++```
+ 
+-# OR project-local install (inside one target repository only):
+-pi install -l git:github.com/RRiboulet/advanced-harness-engineering
++Inside Pi, open the guided setup:
++
++```text
++/onboarding
++/onboarding doctor
+ ```
+ 
+-Do not mix user-level and project-local installs of this package: `pi` can load both copies and report duplicate tool registration.
++`/onboarding` opens the guided dashboard for model, thinking, delegation, preferences, and integrations; `/onboarding doctor` is the read-only check. The recommended global install does not create an automatic invitation marker, so open `/onboarding` manually. If you installed with `scripts/bootstrap.sh` from a local checkout, a verified fresh install creates the marker and may offer the invitation on first TUI startup.
++
++### Intentional variants (choose one, never mix)
+ 
+-### Run directly from a checkout
++- **One trusted repository only (project-local):** inside that repository run
++  `pi install -l git:github.com/RRiboulet/advanced-harness-engineering`.
++  Do not also install globally or from a checkout.
++- **Contributor / local checkout:** clone the repository, run
++  `pi install "$PWD"`, and for assisted setup run `bash scripts/bootstrap.sh --check`
++  then `bash scripts/bootstrap.sh` from the checkout. Never add a `git:` install
++  alongside a working checkout; Pi would load duplicate extensions. Linked
++  worktrees use `bin/pi-agent-dir`.
++
++Advanced setup, role routing, and contributor commands:
++[onboarding](docs/harness/onboarding.md), [local Pi setup](docs/harness/pi-local-setup.md),
++[testing](docs/harness/testing.md).
++
++### Contributor/local-checkout details
+ 
+ ```bash
+ git clone https://github.com/RRiboulet/advanced-harness-engineering.git
+@@ -39,9 +64,7 @@ Pi discovers project extensions from `.pi/extensions/` and skills from `.pi/skil
+ bash scripts/install.sh --instructions-only ~/.pi/agent/AGENTS.md
+ ```
+ 
+-### Assisted bootstrap and `/onboarding`
+-
+-For a fresh host, `scripts/bootstrap.sh` runs from a local checkout on Linux, macOS, WSL2 or devcontainers (there is no native Windows/PowerShell bootstrap and no remote installer pipeline). It inspects readiness without writing (`--check`, or `--json`), offers safe approved install actions with explicit confirmation, never downloads or executes a remote shell installer, and creates `<active-agent-dir>/onboarding.json` (mode `0600`, `status: "pending"`) only after a verified fresh harness install from this checkout. Missing prerequisite tools get manual guidance; linked-worktree or duplicate registrations are reported as conflicts rather than replaced. Existing installations without that file stay silent and are never backfilled. Inside Pi's TUI, `/onboarding [status|doctor|models|delegation|integrations|preferences]` opens the guided dashboard or targeted setup prompts; see [`docs/harness/onboarding.md`](docs/harness/onboarding.md) for scope/override rules, backups, integration consent, and startup behavior.
++`scripts/bootstrap.sh` is the contributor/local-checkout variant on Linux, macOS, WSL2 or devcontainers (there is no native Windows/PowerShell bootstrap and no remote installer pipeline). It inspects readiness without writing (`--check`, or `--json`), offers safe approved install actions with explicit confirmation, never downloads or executes a remote shell installer, and creates `<active-agent-dir>/onboarding.json` (mode `0600`, `status: "pending"`) only after a verified fresh harness install from this checkout. Missing prerequisite tools get manual guidance; linked-worktree or duplicate registrations are reported as conflicts rather than replaced. Existing installations without that file stay silent and are never backfilled. Inside Pi's TUI, `/onboarding [status|doctor|models|delegation|integrations|preferences]` opens the guided dashboard or targeted setup prompts; see [`docs/harness/onboarding.md`](docs/harness/onboarding.md) for scope/override rules, backups, integration consent, and startup behavior.
+ 
+ ```bash
+ bash scripts/bootstrap.sh --check
+diff --git a/docs/harness/onboarding.md b/docs/harness/onboarding.md
+index a5b4a8c..c5530ce 100644
+--- a/docs/harness/onboarding.md
++++ b/docs/harness/onboarding.md
+@@ -1,11 +1,25 @@
+ # Onboarding, Bootstrap, and `/onboarding`
+ 
+-The onboarding extension (`.pi/extensions/onboarding/`) provides a guided way to configure a fresh `pi` installation without overwriting unrelated settings or silently weakening security. It has two entry points:
++The onboarding extension (`.pi/extensions/onboarding/`) provides a guided way to configure a fresh `pi` installation without overwriting unrelated settings or silently weakening security. The recommended consumer route is the global package install followed by `/onboarding`; `scripts/bootstrap.sh` is the intentional local-checkout/contributor variant.
++
++## Recommended consumer route (global install)
++
++```bash
++pi install git:github.com/RRiboulet/advanced-harness-engineering
++cd /path/to/your/repository
++pi
++```
++
++Inside Pi, open the guided TUI dashboard (`/onboarding`) or the read-only check (`/onboarding status|doctor`). A global `git:` install does not create an onboarding marker, so open `/onboarding` manually; it works without a marker. For one trusted repository only, use the project-local variant `pi install -l git:github.com/RRiboulet/advanced-harness-engineering` instead of the global install, never both.
++
++## Contributor/local-checkout variant (`scripts/bootstrap.sh`)
+ 
+ 1. `scripts/bootstrap.sh` — an assisted, read-only-by-default host bootstrap (Linux, macOS, WSL2 and devcontainers; Bash and a local checkout required) that can install the harness from this local checkout after explicit confirmation and creates the fresh-install marker. There is no native Windows/PowerShell bootstrap and no remote installer pipeline.
+ 2. `/onboarding` inside Pi — a themed keyboard custom TUI dashboard plus targeted native-prompt commands.
+ 
+-## Prerequisites: Bash and a local checkout
++Use this variant when working from a local checkout; never combine a `git:` install with a working checkout of the same package.
++
++### Prerequisites: Bash and a local checkout
+ 
+ Supported hosts are Linux, macOS, WSL2 (use Bash inside the WSL2 distribution) and devcontainers (use the container shell). There is no native Windows/PowerShell bootstrap, and the bootstrap does not install or upgrade Bash itself; use Bash already supplied by the host.
+ 
+diff --git a/docs/harness/pi-local-setup.md b/docs/harness/pi-local-setup.md
+index 832c7a3..ae2cf5c 100644
+--- a/docs/harness/pi-local-setup.md
++++ b/docs/harness/pi-local-setup.md
+@@ -6,9 +6,11 @@ Keep machine-local provider config, personal routing overrides, and credentials
+ 
+ ---
+ 
+-## 0. Optional: guided onboarding (`/onboarding`)
++## 0. Guided onboarding (`/onboarding`)
+ 
+-On a fresh install, `bash scripts/bootstrap.sh` can create the pending onboarding marker and then the TUI `session_start` hook can start or resume `/onboarding`. The guided dashboard edits the same files described below (`settings.json`, `orchestrator-delegation.json`, or explicit trusted project overrides), previews changes, asks confirmation, backs up existing files, and explains `/reload`. Use `/onboarding status|doctor|models|delegation|integrations|preferences` for targeted checks or edits. Full contract: [`onboarding.md`](onboarding.md).
++The recommended consumer route is `pi install git:github.com/RRiboulet/advanced-harness-engineering`, then start `pi` in your repository and run `/onboarding` manually (a global install creates no automatic invitation marker). The guided dashboard edits the same files described below (`settings.json`, `orchestrator-delegation.json`, or explicit trusted project overrides), previews changes, asks confirmation, backs up existing files, and explains `/reload`. Use `/onboarding status|doctor|models|delegation|integrations|preferences` for targeted checks or edits. For project-local installs use `pi install -l git:github.com/RRiboulet/advanced-harness-engineering` instead, never both.
++
++The local-checkout/contributor variant may use `bash scripts/bootstrap.sh`; on a fresh local-checkout install it can create the pending onboarding marker and then the TUI `session_start` hook can start or resume `/onboarding`. Full contract: [`onboarding.md`](onboarding.md).
+ 
+ ## 1. Configure `codemode`-first defaults (`~/.pi/agent/settings.json`)
+ 
+diff --git a/scripts/bootstrap.sh b/scripts/bootstrap.sh
+index ac156ba..4da6d99 100755
+--- a/scripts/bootstrap.sh
++++ b/scripts/bootstrap.sh
+@@ -1,5 +1,7 @@
+ #!/usr/bin/env bash
+ # Assisted bootstrap for advanced-harness-engineering from this local checkout.
++# This is the intentional local-checkout/contributor variant; the recommended
++# consumer route is a global `pi install git:...` followed by manual /onboarding.
+ #
+ # Read-only unless the user explicitly confirms an install action (or passes
+ # --install <action>). Never runs sudo or another privileged command, never
+@@ -44,6 +46,13 @@ usage() {
+ 	cat <<EOF
+ Assisted bootstrap for $HARNESS_NAME from this local checkout ($REPO_ROOT).
+ 
++This is the intentional local-checkout/contributor variant. The recommended
++consumer route for new users is a global package install
++(pi install git:github.com/RRiboulet/advanced-harness-engineering), then start
++pi in the target repository and open /onboarding manually; a global git install
++does not create an onboarding marker. This script installs the harness only
++from this local checkout (never git: for this checkout).
++
+ This script inspects the host and offers only safe, non-privileged actions, one
+ at a time, with explicit confirmation. It never runs sudo or another privileged
+ command, and it never writes anything in --check or help mode.

@@ -14,6 +14,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 
 import { readDelegationConfig } from "../../orchestrator/delegation.ts";
+import { PREFERENCE_DEFINITIONS } from "../../onboarding/constants.ts";
 import {
 	OnboardingApplyError,
 	applyOnboardingPlan,
@@ -1040,6 +1041,105 @@ test("JSON parser diagnostics use a fixed category and never include input excer
 		assert.match(diagnostic, /Invalid JSON in /);
 		assert.ok(!diagnostic.includes(secret));
 		assert.doesNotMatch(diagnostic, /Unexpected token|is not valid JSON|position|line \d+ column/);
+	} finally {
+		ws.cleanup();
+	}
+});
+
+test("preference registry maps every supported key to its real owner through shared validation, atomic apply, no-op skip, and backup reversal", () => {
+	const ws = createTempWorkspace();
+	try {
+		const ids = PREFERENCE_DEFINITIONS.map((definition) => definition.id);
+		assert.equal(new Set(ids).size, ids.length, "preference ids are unique");
+		for (const definition of PREFERENCE_DEFINITIONS) {
+			assert.ok(definition.owner === "settings" || definition.owner === "delegation");
+			assert.ok(definition.path.length > 0);
+			assert.ok(definition.nativeControl.trim().length > 0);
+			assert.ok(definition.values.length > 0);
+		}
+		assert.ok(PREFERENCE_DEFINITIONS.some((definition) => definition.owner === "delegation"));
+
+		const settingsPath = path.join(ws.agentDir, "settings.json");
+		const delegationPath = path.join(ws.agentDir, "orchestrator-delegation.json");
+		writeJson(settingsPath, { theme: "dark", codemode: { mode: "on" }, keep: { nested: true } });
+		writeJson(delegationPath, { mode: "warn", keepDelegation: true });
+		chmodSync(settingsPath, 0o640);
+		const beforeSettings = readFileSync(settingsPath, "utf8");
+		const beforeDelegation = readFileSync(delegationPath, "utf8");
+		const opts = { cwd: ws.cwd, agentDir: ws.agentDir, trusted: true };
+
+		// Same value as the owner file is a byte-preserving no-op plan and apply.
+		const noopDraft = createDefaultDraft();
+		noopDraft.preferences = { "delegation.mode": "warn" };
+		const noopPlan = buildOnboardingPlan(noopDraft, opts);
+		assert.equal(noopPlan.ok, true, noopPlan.errors.join("\n"));
+		assert.equal(noopPlan.writes.length, 0);
+		assert.ok(noopPlan.lines.includes("No configuration changes."));
+		assert.deepEqual(applyOnboardingPlan(noopPlan, { agentDir: ws.agentDir }), { written: [], backups: [] });
+		assert.equal(readFileSync(settingsPath, "utf8"), beforeSettings);
+		assert.equal(readFileSync(delegationPath, "utf8"), beforeDelegation);
+
+		// A delegation-owned preference writes only the delegation file and real reader consumes it.
+		const draft = createDefaultDraft();
+		draft.preferences = { "delegation.mode": "enforce" };
+		const plan = buildOnboardingPlan(draft, opts);
+		assert.equal(plan.ok, true, plan.errors.join("\n"));
+		assert.deepEqual(plan.writes.map((write) => write.kind), ["delegation"]);
+		assert.ok(plan.lines.some((line) => /Delegation mode/.test(line)));
+		assert.equal(readFileSync(settingsPath, "utf8"), beforeSettings);
+		const applied = applyOnboardingPlan(plan, {
+			agentDir: ws.agentDir,
+			now: new Date("2026-01-02T03:04:05Z"),
+		});
+		assert.deepEqual(applied.written, [delegationPath]);
+		assert.equal(applied.backups.length, 1);
+		assert.equal(readJson(delegationPath).mode, "enforce");
+		assert.equal(readJson(delegationPath).keepDelegation, true);
+		assert.equal(readDelegationConfig(ws.cwd, { agentDir: ws.agentDir, env: {} }).config.mode, "enforce");
+		assert.equal(lstatSync(settingsPath).mode & 0o777, 0o640, "unrelated file permissions are preserved");
+
+		// Reversal through the existing backup restore recovers exact bytes.
+		restoreBackup(applied.backups[0]!, delegationPath, { root: ws.agentDir });
+		assert.equal(readFileSync(delegationPath, "utf8"), beforeDelegation);
+		assert.equal(readDelegationConfig(ws.cwd, { agentDir: ws.agentDir, env: {} }).config.mode, "warn");
+
+		// Unknown keys, unsupported values, wrong scope, and conflicting selections refuse without writes.
+		const unknownDraft = createDefaultDraft();
+		unknownDraft.preferences = { "trust.default": true } as any;
+		const unknownPlan = buildOnboardingPlan(unknownDraft, opts);
+		assert.equal(unknownPlan.ok, false);
+		assert.match(unknownPlan.errors.join("\n"), /Unknown preference/);
+		assert.equal(unknownPlan.writes.length, 0);
+
+		const wrongValueDraft = createDefaultDraft();
+		wrongValueDraft.preferences = { "delegation.mode": "sometimes" as any };
+		const wrongValuePlan = buildOnboardingPlan(wrongValueDraft, opts);
+		assert.equal(wrongValuePlan.ok, false);
+		assert.match(wrongValuePlan.errors.join("\n"), /Invalid value/);
+
+		const globalOnlyDraft = createDefaultDraft();
+		globalOnlyDraft.scope = "project";
+		globalOnlyDraft.preferences = { cacheWarming: "off" };
+		const scopePlan = buildOnboardingPlan(globalOnlyDraft, opts);
+		assert.equal(scopePlan.ok, false);
+		assert.match(scopePlan.errors.join("\n"), /global agent-directory settings/);
+
+		const conflictDraft = createDefaultDraft();
+		conflictDraft.delegationMode = "warn";
+		conflictDraft.preferences = { "delegation.mode": "enforce" };
+		const conflictPlan = buildOnboardingPlan(conflictDraft, opts);
+		assert.equal(conflictPlan.ok, false);
+		assert.match(conflictPlan.errors.join("\n"), /Conflicting delegation mode/);
+
+		// Config files are validated by the same validators before any shared plan can write.
+		writeJson(settingsPath, { codemode: { mode: "sometimes" }, keep: true });
+		const invalidBytes = readFileSync(settingsPath, "utf8");
+		const invalidPlan = buildOnboardingPlan(draft, opts);
+		assert.equal(invalidPlan.ok, false);
+		assert.match(invalidPlan.errors.join("\n"), /codemode\.mode/);
+		assert.equal(invalidPlan.writes.length, 0);
+		assert.equal(readFileSync(settingsPath, "utf8"), invalidBytes);
+		assert.equal(readFileSync(delegationPath, "utf8"), beforeDelegation);
 	} finally {
 		ws.cleanup();
 	}

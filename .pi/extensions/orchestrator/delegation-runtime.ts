@@ -88,6 +88,7 @@ import {
 	explainWorkerReadOnlyToolBlock,
 	extractEditInfo,
 	extractRequestedReviewEntries,
+	formatCompactSkillsForPrompt,
 	formatDelegationSection,
 	formatDelegationStatus,
 	formatLiveRunsSettlementMessage,
@@ -976,6 +977,20 @@ let pendingInputSource: "user" | "extension" | undefined;
 		registerRecordReviewTool();
 		reloadBaseConfig(ctx);
 		const config = effectiveConfig(ctx);
+
+		// Wave 2-08 opt-in candidate: compact model-invocable skill metadata into a
+		// cache-stable section. Default guidance leaves the prompt options
+		// byte-for-byte untouched, and locked skills remain excluded.
+		if (config.adaptiveGuidance === true) {
+			const options = (event as { systemPromptOptions?: { sections?: unknown; skills?: unknown } })
+				.systemPromptOptions;
+			if (isRecord(options) && isRecord(options.sections) && Array.isArray(options.skills)) {
+				const compactSkills = formatCompactSkillsForPrompt(
+					options.skills as Parameters<typeof formatCompactSkillsForPrompt>[0],
+				);
+				if (compactSkills) options.sections.skills = compactSkills;
+			}
+		}
 
 		const isPromptStart = typeof event.prompt === "string";
 		const verifiedUserTurn = pendingInputSource === "user";

@@ -6,6 +6,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { DEFAULT_MAX_BYTES, defineTool, type ExtensionAPI, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { c1References, namedReferences } from "../lib/html-entities.ts";
+import { hasAdaptiveToolDiscovery, isAdaptiveContextOptIn } from "./orchestrator/events.ts";
 
 type SearchItem = { title: string; url: string; content: string };
 const MAX_LINK_CHARS = 2_048;
@@ -1051,12 +1052,29 @@ const webFetch = defineTool({
 	},
 });
 
+const WEB_SEARCH_DESCRIPTION_COMPACT =
+	"Brave web search (titles/URLs/snippets ≤400 chars); needs BRAVE_API_KEY.";
+const WEB_FETCH_DESCRIPTION_COMPACT =
+	"Read an HTTP(S) page (256 KiB, ≤12k chars, 20 links). Invalid FETCH_PROVIDER blocks; explicit provider has no fallback; auto tries Jina then direct once; 30s shared timeout.";
+
 export default function webSearchExtension(pi: ExtensionAPI) {
 	// Pi rejects duplicate registrations at load time. A separately installed
 	// pi-webfetch has already claimed its tool names by session_start.
 	pi.on("session_start", () => {
 		const existing = new Set(pi.getAllTools().map((tool) => tool.name));
-		if (!existing.has(webSearch.name)) pi.registerTool(webSearch);
-		if (!existing.has(webFetch.name)) pi.registerTool(webFetch);
+		const adaptive = isAdaptiveContextOptIn();
+		const exposure = hasAdaptiveToolDiscovery(pi) ? "codemode" as const : undefined;
+		const searchTool = {
+			...webSearch,
+			...(adaptive ? { description: WEB_SEARCH_DESCRIPTION_COMPACT } : {}),
+			...(exposure ? { exposure } : {}),
+		};
+		const fetchTool = {
+			...webFetch,
+			...(adaptive ? { description: WEB_FETCH_DESCRIPTION_COMPACT } : {}),
+			...(exposure ? { exposure } : {}),
+		};
+		if (!existing.has(webSearch.name)) pi.registerTool(searchTool);
+		if (!existing.has(webFetch.name)) pi.registerTool(fetchTool);
 	});
 }

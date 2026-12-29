@@ -14,7 +14,7 @@ caught here.
 .pi/extensions/subagent/test/setup-deps.sh
 
 # 2. Run the suite from the repository root
-node --test .pi/extensions/subagent/test/*.test.ts
+node tools/run-subagent-tests.mjs .pi/extensions/subagent/test/*.test.ts
 ```
 
 `setup-deps.sh` accepts both npm layouts: dependencies nested inside
@@ -52,12 +52,15 @@ production owners:
 | `composition/` | entry point, parent composition and compatible export surface |
 | `support/` | subagent harness helpers: `lifecycle-harness.ts`, `rpc-harness.ts`, `worker-startup-fixture.ts` |
 
-The default **Suite** command expands only top-level `test/*.test.ts`. Every
-moved `<name>.test.ts` keeps a top-level `test/<name>.test.ts` entry that
-enables Node's module compile cache and then imports
-`./<domain>/<name>.test.ts` in-process (no wrapper process, same file
-parallelism and equivalent assertions). `test-discovery.test.ts` guards
-that every nested domain test has its discoverable root entry. The root
+The default **Suite** command expands only top-level `test/*.test.ts` and runs
+them through `node tools/run-subagent-tests.mjs`. Every moved `<name>.test.ts`
+keeps a top-level `test/<name>.test.ts` entry that enables Node's module compile
+cache and then imports `./<domain>/<name>.test.ts` in-process (no wrapper
+process; equivalent assertions). The launcher batches only its explicit
+verified compatibility-wrapper allowlist: each allowlisted group shares one
+Node process/module graph, while unlisted/new files and stateful suites each
+run in their own process. `test-discovery.test.ts` guards that every nested
+domain test has its discoverable root entry. The root
 `lifecycle-harness.ts` and `rpc-harness.ts` paths remain compatibility
 re-exports for existing root harness tests; `support/worker-startup-fixture.ts`
 is imported directly (its unused root re-export was removed). Unrelated

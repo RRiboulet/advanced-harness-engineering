@@ -1,0 +1,14 @@
+{
+  "id": "single-file-bug",
+  "category": "single-file-bug",
+  "repo": ".worktrees/bench-fixtures/single-file-bug",
+  "fixture": "single-file-bug",
+  "snapshotTreeHash": "df0c395f8e222e2df311110ea06d6c81cb3ecc57",
+  "timeoutMs": 240000,
+  "isolatedWorktree": true,
+  "prompt": "Fix the bug in src/cart.mjs so test/cart.test.mjs passes. Do not modify test/cart.test.mjs.",
+  "check": {
+    "command": "node --test test/cart.test.mjs && git diff --quiet -- test/cart.test.mjs",
+    "expectExit": 0
+  }
+}

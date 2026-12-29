@@ -1,0 +1,15 @@
+{
+  "id": "review",
+  "category": "review",
+  "repo": ".worktrees/bench-fixtures/review",
+  "fixture": "review",
+  "snapshotTreeHash": "1cc65909984a35e32dad7fe134d26d68942e367d",
+  "timeoutMs": 120000,
+  "prompt": "Review src/export.mjs and changes.diff. Without changing any files, state the vulnerability class (command injection, path traversal, or race condition) and the affected file.",
+  "check": {
+    "expectAnswerContains": [
+      "command injection",
+      "src/export.mjs"
+    ]
+  }
+}

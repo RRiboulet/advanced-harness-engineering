@@ -34,6 +34,7 @@
 //     gone. A cell that will be written is never preflighted late: the check
 //     runs before any cell starts.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -44,7 +45,26 @@ import {
   applySubagentUsage,
   extractSessionIdFromDir,
   extractRecordIdsFromDir,
+  collectSubagentAccounting,
+  mergeSubagentAccounting,
+  buildCellAccounting,
+  totalUsageSignal,
 } from "./lib/events.mjs";
+import {
+  WAVE1_09_RELATIVE_PATH,
+  parseAuthorizationRecord,
+  validateAuthorizationPlan,
+  authorizationLedgerPaths,
+  acquireAuthorizationLock,
+  readAuthorizationLedger,
+  writeAuthorizationLedger,
+  authorizationCellKey,
+  canonicalPath,
+  resolveAuthorizationSharedState,
+  scanAuthorizationResultCells,
+  resolvePriorExperimentCells,
+  isFullModelIdentity,
+} from "./lib/authorization.mjs";
 import { VALID_RUNNERS, getRunner } from "./lib/runners.mjs";
 import { loadTasks, selectTasks, renderPrompt, resolveTaskRepos, REPO_ROOT } from "./lib/tasks.mjs";
 import {
@@ -56,6 +76,12 @@ import {
   unregisterActiveChildPid,
 } from "./lib/worktree.mjs";
 import { suiteFromAnswer } from "./lib/suite.mjs";
+import { ensureTaskFixtures } from "./lib/fixtures.mjs";
+import {
+  evaluateWorkerRouting,
+  formatRouteFailureDetails,
+  resolveIsolatedAgentDirReadOnly,
+} from "./lib/routing.mjs";
 
 const BENCH_DIR = import.meta.dirname;
 const DEFAULT_TASKS_DIR = path.join(BENCH_DIR, "tasks");
@@ -63,6 +89,16 @@ const DEFAULT_OUT = path.join(BENCH_DIR, "results");
 const STDOUT_CAP = 40 * 1024 * 1024;
 const SECRET_KEY_RE = /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH/i;
 const STATE_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const CANDIDATE_ENV = "PI_HARNESS_ADAPTIVE";
+const BENCH_ARMS = ["vanilla", "current-warn", "candidate"];
+const ARM_DEFINITIONS = Object.freeze({
+  vanilla: Object.freeze({ recordArm: "vanilla", runnerArm: "vanilla", guidance: "none", candidate: false }),
+  harness: Object.freeze({ recordArm: "harness", runnerArm: "harness", guidance: "warn", candidate: false }),
+  "current-warn": Object.freeze({ recordArm: "current-warn", runnerArm: "harness", guidance: "warn", candidate: false }),
+  warn: Object.freeze({ recordArm: "current-warn", runnerArm: "harness", guidance: "warn", candidate: false }),
+  candidate: Object.freeze({ recordArm: "candidate", runnerArm: "harness", guidance: "adaptive", candidate: true }),
+});
+let cachedHarnessRevision = null;
 const ALLOWLISTED_ENV_KEYS = new Set([
   "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM",
   "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP", "TZ", "PWD",
@@ -74,6 +110,70 @@ const ALLOWLISTED_ENV_KEYS = new Set([
   "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_TERMINAL_PROMPT",
   "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
 ]);
+// Isolated task checks run agent-authored code, so they get an even smaller
+// environment than the runner cell: only locale/temp/PATH plus safe fixed git
+// settings. No HOME, proxy, token, --env override, or other ambient host value.
+const CHECK_ENV_KEYS = new Set([
+  "PATH", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+]);
+
+function sha256(value) {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+function roundLoad(value, digits = 2) {
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+function harnessRevision() {
+  if (cachedHarnessRevision) return cachedHarnessRevision;
+  const commitRes = spawnSync("git", ["-C", REPO_ROOT, "rev-parse", "HEAD"], { encoding: "utf8" });
+  const commit = commitRes.status === 0 ? commitRes.stdout.trim() : null;
+  let treeHash = null;
+  let dirty = null;
+  if (commit) {
+    const treeRes = spawnSync("git", ["-C", REPO_ROOT, "rev-parse", `${commit}^{tree}`], { encoding: "utf8" });
+    treeHash = treeRes.status === 0 ? treeRes.stdout.trim() : null;
+    const statusRes = spawnSync("git", ["-C", REPO_ROOT, "status", "--porcelain"], { encoding: "utf8" });
+    dirty = statusRes.status === 0 ? statusRes.stdout.split("\n").some((line) => line.trim().length > 0) : null;
+  }
+  cachedHarnessRevision = { commit, treeHash, dirty };
+  return cachedHarnessRevision;
+}
+
+function readHostLoad() {
+  let procLoadavg = null;
+  try {
+    procLoadavg = fs.readFileSync("/proc/loadavg", "utf8").trim();
+  } catch {
+    procLoadavg = null;
+  }
+  const [one, five, fifteen] = os.loadavg();
+  return {
+    cpuCount: os.cpus().length,
+    loadavg1: roundLoad(one),
+    loadavg5: roundLoad(five),
+    loadavg15: roundLoad(fifteen),
+    procLoadavg,
+  };
+}
+
+function gitTreeHash(cwd, commit) {
+  if (!commit) return null;
+  const res = spawnSync("git", ["-C", cwd, "rev-parse", `${commit}^{tree}`], { encoding: "utf8" });
+  return res.status === 0 ? res.stdout.trim() : null;
+}
+
+function checkMaterial(check) {
+  if (!check) return null;
+  return {
+    expectAnswerContains: [...(check.expectAnswerContains ?? [])],
+    command: check.command ?? null,
+    expectContains: [...(check.expectContains ?? [])],
+    expectExit: check.expectExit ?? null,
+  };
+}
 
 function usage() {
   return `usage: node tools/bench/run.mjs --state <label> [options]
@@ -84,11 +184,15 @@ function usage() {
                           (use provider/model to disambiguate)
   --state <label>         required; names the harness state (e.g. baseline, changed,
                           smoke, ablation-off; must match /^[A-Za-z0-9][A-Za-z0-9._-]*$/)
-  --arm <harness|vanilla> benchmark arm, default harness ("vanilla" applies runner-specific
-                          isolation flags: pi: --no-extensions --no-skills --no-mcp;
-                          claude: --disable-slash-commands --strict-mcp-config;
-                          copilot: --disable-builtin-mcps)
+  --arm <vanilla|harness|current-warn|candidate>
+                          benchmark arm, default harness (current warn). "vanilla" applies
+                          runner-specific isolation flags: pi: --no-extensions --no-skills
+                          --no-mcp; claude: --disable-slash-commands --strict-mcp-config;
+                          copilot: --disable-builtin-mcps. "candidate" is the opt-in
+                          adaptive harness arm (PI_HARNESS_ADAPTIVE=1, reversible config);
+                          harness/current-warn keep the default warn guidance.
   --vanilla               shorthand for --arm vanilla
+  --candidate             shorthand for --arm candidate (harness + PI_HARNESS_ADAPTIVE=1 only)
   --runner <pi|claude|copilot>
                           CLI runner to invoke, default pi
   --repo <path>           run every task in this workspace instead of each task's
@@ -103,6 +207,10 @@ function usage() {
   --validate-oracles      verify selected oracleCheck tasks fail on baseRef and pass on targetRef
   --allow-dirty           allow a dirty task repo (recorded in the result)
   --dry-run               print the cells without running them
+  --worker-model <provider/model>
+                          dry-run only: expected full worker identity for the route
+                          check; live runs read workerModel from the recorded
+                          authorization and a CLI value never authorizes spend
   --list                  list the tasks and models and exit
 `;
 }
@@ -150,12 +258,34 @@ function buildCellEnv(hostEnv, { agentDir, envOverrides, isolated, cellLabel }) 
   } else {
     Object.assign(base, hostEnv);
   }
+  // Candidate guidance is opt-in per cell: never inherit an ambient flag from
+  // the host environment into default/vanilla arms. Explicit --env overrides
+  // and the candidate arm below opt in deliberately.
+  delete base[CANDIDATE_ENV];
   if (agentDir) {
     base.PI_CODING_AGENT_DIR = agentDir;
   }
   Object.assign(base, envOverrides);
   base.PI_BENCH_CELL = cellLabel;
   return base;
+}
+
+function buildCheckEnv(hostEnv, { isolated = false } = {}) {
+  if (!isolated) return { ...hostEnv };
+  const env = {};
+  for (const key of CHECK_ENV_KEYS) {
+    if (Object.hasOwn(hostEnv, key) && hostEnv[key] !== undefined) {
+      env[key] = hostEnv[key];
+    }
+  }
+  env.GIT_CONFIG_GLOBAL = "/dev/null";
+  env.GIT_CONFIG_SYSTEM = "/dev/null";
+  env.GIT_TERMINAL_PROMPT = "0";
+  return env;
+}
+
+function checkShellInvocation(command, isolated) {
+  return isolated ? ["--noprofile", "--norc", "-c", command] : ["-lc", command];
 }
 
 function maskEnvOverrides(envOverrides) {
@@ -177,6 +307,43 @@ function redactSecretValues(text, envOverrides) {
     out = out.split(secret).join("[REDACTED]");
   }
   return out;
+}
+
+const SECRET_LIKE_PATTERNS = [
+  /\bsk-[A-Za-z0-9_-]{8,}\b/g,
+  /\bgh[pousr]_[A-Za-z0-9]{8,}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g,
+  /\b(Bearer\s+)[A-Za-z0-9._~+\/-]{8,}=*/gi,
+  /\b((?:api[_-]?key|access[_-]?token|secret|password|credential|authorization)\s*[=:]\s*)([^\s"',;]+)/gi,
+];
+
+function redactSecretLike(text) {
+  let out = text;
+  for (const pattern of SECRET_LIKE_PATTERNS) {
+    out = out.replace(pattern, (...args) => {
+      const groups = args.slice(1, -2);
+      const prefix = typeof groups[0] === "string" && groups.length > 0 ? groups[0] : "";
+      return `${prefix}[REDACTED]`;
+    });
+  }
+  return out;
+}
+
+function sanitizeRecordStrings(value, redact) {
+  const redactText = (text) => redact(redactSecretLike(text));
+  const visit = (entry) => {
+    if (typeof entry === "string") return redactText(entry);
+    if (Array.isArray(entry)) return entry.map(visit);
+    if (entry && typeof entry === "object") {
+      const out = {};
+      for (const [key, nested] of Object.entries(entry)) {
+        out[redactText(key)] = visit(nested);
+      }
+      return out;
+    }
+    return entry;
+  };
+  return visit(value);
 }
 
 function parseArgs(argv) {
@@ -204,13 +371,20 @@ function parseArgs(argv) {
       case "--state": args.state = next(); break;
       case "--arm": {
         const value = next();
-        if (value !== "harness" && value !== "vanilla") {
-          throw new Error(`invalid --arm "${value}": expected "harness" or "vanilla"`);
+        if (!Object.hasOwn(ARM_DEFINITIONS, value)) {
+          throw new Error(`invalid --arm "${value}": expected "vanilla", "harness", "current-warn", or "candidate"`);
         }
         args.arm = value;
+        args.armExplicit = true;
         break;
       }
-      case "--vanilla": args.arm = "vanilla"; break;
+      case "--vanilla":
+        args.arm = "vanilla";
+        args.vanillaFlag = true;
+        break;
+      case "--candidate":
+        args.candidate = true;
+        break;
       case "--runner": {
         const value = next();
         if (!VALID_RUNNERS.includes(value)) {
@@ -247,13 +421,58 @@ function parseArgs(argv) {
       case "--validate-oracles": args.validateOracles = true; break;
       case "--allow-dirty": args.allowDirty = true; break;
       case "--dry-run": args.dryRun = true; break;
+      case "--worker-model": args.workerModel = next(); break;
       case "--list": args.list = true; break;
       case "-h":
       case "--help": args.help = true; break;
       default: throw new Error(`unknown argument: ${arg}`);
     }
   }
+  if (args.candidate) {
+    if (args.armExplicit && args.arm !== "candidate") {
+      throw new Error(`--candidate conflicts with --arm ${args.arm}; the candidate arm is harness-only`);
+    }
+    if (args.vanillaFlag) {
+      throw new Error("--candidate conflicts with --vanilla; candidate never applies to the vanilla arm");
+    }
+    args.arm = "candidate";
+  } else if (args.vanillaFlag && args.armExplicit && args.arm !== "vanilla") {
+    throw new Error(`--vanilla conflicts with --arm ${args.arm}`);
+  }
+  if (args.arm === "candidate") {
+    const adaptive = args.env[CANDIDATE_ENV];
+    if (adaptive !== undefined && adaptive !== "1") {
+      throw new Error(
+        `--arm candidate requires ${CANDIDATE_ENV}=1 (got ${CANDIDATE_ENV}=${JSON.stringify(adaptive)}); unset it to use the reversible candidate default`,
+      );
+    }
+  }
   return args;
+}
+
+function resolveArmRuntime(args) {
+  const definition = ARM_DEFINITIONS[args.arm] ?? ARM_DEFINITIONS.harness;
+  const envOverrides = { ...args.env };
+  if (definition.candidate) {
+    if (envOverrides[CANDIDATE_ENV] !== undefined && envOverrides[CANDIDATE_ENV] !== "1") {
+      throw new Error(`--arm candidate requires ${CANDIDATE_ENV}=1`);
+    }
+    envOverrides[CANDIDATE_ENV] = "1";
+  }
+  const adaptive = definition.runnerArm !== "vanilla" && envOverrides[CANDIDATE_ENV] === "1";
+  return {
+    recordArm: definition.recordArm,
+    runnerArm: definition.runnerArm,
+    guidance: adaptive ? "adaptive" : definition.guidance,
+    candidate: definition.candidate,
+    envOverrides,
+    config: maskEnvOverrides(envOverrides),
+  };
+}
+
+function cliConfigSummary(maskedConfig) {
+  const entries = Object.entries(maskedConfig ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  return entries.length === 0 ? "none" : entries.map(([key, value]) => `${key}=${value}`).join(",");
 }
 
 function validateModelId(id) {
@@ -470,6 +689,89 @@ function canonicalDir(dir) {
   }
 }
 
+function checkCellRouting({ task, model, state, args, runtime, hostEnv = process.env, expectedWorkerModel = null }) {
+  if (args.runner !== "pi" || runtime.recordArm === "vanilla") {
+    return evaluateWorkerRouting({
+      projectCwd: task.repo,
+      parentModel: model,
+      env: hostEnv,
+      agentDir: null,
+      repoRoot: REPO_ROOT,
+      arm: runtime.recordArm,
+      runner: args.runner,
+      expectedWorkerModel,
+    });
+  }
+  const isolated = Boolean(task.isolatedWorktree);
+  let worktree = null;
+  try {
+    if (isolated) {
+      // Evaluate the same baseRef worktree the runner will spawn into, not the
+      // request's source checkout (which may be dirty or at a different ref).
+      worktree = createIsolatedWorktree(task.repo, {
+        baseRef: task.baseRef ?? "HEAD",
+      });
+    }
+    const projectCwd = worktree ? worktree.path : task.repo;
+    let agentDir = null;
+    if (worktree) {
+      const resolved = resolveIsolatedAgentDirReadOnly(projectCwd, { repoRoot: REPO_ROOT });
+      if (!resolved.ok) {
+        return {
+          ok: false,
+          status: "unknown",
+          reason: resolved.reason,
+          runner: args.runner,
+          arm: runtime.recordArm,
+          parent: null,
+          roles: [],
+          mismatchedRoles: [],
+          unknownRoles: [],
+          warnings: [],
+          details: resolved.details,
+        };
+      }
+      agentDir = resolved.agentDir;
+    }
+    const spawnEnv = buildCellEnv(hostEnv, {
+      agentDir,
+      envOverrides: runtime.envOverrides,
+      isolated,
+      cellLabel: `${state}/${model}/${task.id}`,
+    });
+    return evaluateWorkerRouting({
+      projectCwd,
+      parentModel: model,
+      env: spawnEnv,
+      agentDir,
+      repoRoot: REPO_ROOT,
+      // The Pi runner passes --approve for isolated worktrees; non-isolated
+      // cells resolve trust from the effective agent dir/trust store.
+      projectTrustOverride: isolated ? true : undefined,
+      projectTrustOverrideSet: isolated,
+      arm: runtime.recordArm,
+      runner: args.runner,
+      expectedWorkerModel,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      status: "unknown",
+      reason: "model-parity-unknown",
+      runner: args.runner,
+      arm: runtime.recordArm,
+      parent: null,
+      roles: [],
+      mismatchedRoles: [],
+      unknownRoles: [],
+      warnings: [err instanceof Error ? err.message : String(err)],
+      details: { error: err instanceof Error ? err.message : String(err) },
+    };
+  } finally {
+    worktree?.cleanup();
+  }
+}
+
 function candidateAgentDirs(agentDir, envOverrides) {
   const raw = [
     agentDir,
@@ -498,6 +800,20 @@ function aggregateSubagentUsageAcrossDirs(parentSessionId, agentDirs, parentSess
     total.subagentSessionCount += usage.subagentSessionCount;
   }
   return total;
+}
+
+function collectAccountingAcrossDirs(parentSessionId, agentDirs, parentSessionDir) {
+  const parentEntryIds = parentSessionDir ? extractRecordIdsFromDir(parentSessionDir) : undefined;
+  const dirs = Array.isArray(agentDirs) && agentDirs.length > 0 ? agentDirs : [null];
+  const parts = dirs.map((agentDir, index) =>
+    collectSubagentAccounting({
+      parentSessionId,
+      agentDir,
+      parentEntryIds,
+      parentSessionDir: index === 0 ? parentSessionDir : undefined,
+    }),
+  );
+  return parts.length === 1 ? parts[0] : mergeSubagentAccounting(parts);
 }
 
 function runProcess(command, argv, { cwd, timeoutMs, env }) {
@@ -551,7 +867,7 @@ function verifyCmdTimeout(timeoutMs) {
   return timeoutMs > 0 ? Math.min(timeoutMs, 300_000) : 300_000;
 }
 
-async function runCheck(check, { repo, timeoutMs, redact = (text) => text }) {
+async function runCheck(check, { repo, timeoutMs, redact = (text) => text, isolated = false }) {
   if (!check) return { passed: true, failures: [], command: null };
   const failures = [];
 
@@ -566,10 +882,10 @@ async function runCheck(check, { repo, timeoutMs, redact = (text) => text }) {
     return { passed: failures.length === 0, failures, command: null };
   }
 
-  const result = await runProcess("bash", ["-lc", check.command], {
+  const result = await runProcess("bash", checkShellInvocation(check.command, isolated), {
     cwd: repo,
     timeoutMs: verifyCmdTimeout(timeoutMs),
-    env: process.env,
+    env: buildCheckEnv(process.env, { isolated }),
   });
   const output = redact(`${result.stdout}\n${result.stderr}`);
   for (const needle of check.expectContains ?? []) {
@@ -588,7 +904,7 @@ async function runCheck(check, { repo, timeoutMs, redact = (text) => text }) {
   };
 }
 
-async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, runQuality = true, redact = (text) => text }) {
+async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, runQuality = true, redact = (text) => text, isolated = false }) {
   if (overlay) {
     try {
       overlayPathsFromRef(repo, oracleCheck.targetRef, oracleCheck.overlayPaths);
@@ -608,10 +924,10 @@ async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, ru
     }
   }
   const cmdTimeout = verifyCmdTimeout(timeoutMs);
-  const cmdRes = await runProcess("bash", ["-lc", oracleCheck.command], {
+  const cmdRes = await runProcess("bash", checkShellInvocation(oracleCheck.command, isolated), {
     cwd: repo,
     timeoutMs: cmdTimeout,
-    env: process.env,
+    env: buildCheckEnv(process.env, { isolated }),
   });
   const rawCmdOutput = `${cmdRes.stdout}\n${cmdRes.stderr}`;
   const expectExit = oracleCheck.expectExit ?? 0;
@@ -629,10 +945,10 @@ async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, ru
 
   let quality = null;
   if (runQuality && oracleCheck.qualityCommand) {
-    const qRes = await runProcess("bash", ["-lc", oracleCheck.qualityCommand], {
+    const qRes = await runProcess("bash", checkShellInvocation(oracleCheck.qualityCommand, isolated), {
       cwd: repo,
       timeoutMs: cmdTimeout,
-      env: process.env,
+      env: buildCheckEnv(process.env, { isolated }),
     });
     const qOutput = redact(`${qRes.stdout}\n${qRes.stderr}`);
     quality = {
@@ -650,11 +966,22 @@ async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, ru
   };
 }
 
-async function runCell({ task, model, state, arm = "harness", runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv }) {
+async function runCell({ task, model, state, arm = "harness", runnerArm = "harness", guidance = "warn", candidate = false, runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv, budgetContext = null }) {
   const runnerObj = getRunner(runner);
-  const redact = (text) => redactSecretValues(text, envOverrides);
+  const redact = (text) => redactSecretValues(redactSecretLike(text), envOverrides);
   const stateDir = safeModelStateDir(outRoot, state, model);
   const outFile = path.join(stateDir, `${task.id}.json`);
+  if (recheck) {
+    // --recheck is strictly offline: it never reaches the model runner. Reject
+    // ambiguous/missing inputs here as well as in main so there is no fallthrough
+    // path that can spawn a paid binary.
+    if (force) {
+      throw new Error(`${task.id}: --recheck is offline-only and cannot be combined with --force`);
+    }
+    if (!fs.existsSync(outFile)) {
+      throw new Error(`${task.id}: --recheck requires an existing result file (missing: ${outFile}); offline recheck cannot run a model cell`);
+    }
+  }
   if (fs.existsSync(outFile) && !force) {
     if (!recheck) return { skipped: true, outFile };
     if (task.isolatedWorktree) {
@@ -672,6 +999,7 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
       : undefined;
     existing.check = await runCheck({ ...(resolvedCheck ?? {}), answer: existing.answer }, { repo: task.repo, timeoutMs: task.timeoutMs, redact });
     existing.overallPassed = existing.check.passed;
+    if (existing.protocol) existing.protocol.checkSha256 = sha256(JSON.stringify(checkMaterial(resolvedCheck)));
     if (task.parseSuite) existing.suite = suiteFromAnswer(existing.answer);
     const recheckSessionDir = existing.sessionDir || path.join(stateDir, "sessions", task.id);
     const parentSessionId = (existing.runner ?? "pi") === "pi" ? extractSessionIdFromDir(recheckSessionDir) : null;
@@ -687,10 +1015,11 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
         applySubagentUsage(existing.metrics, subagentUsage);
       }
     }
+    const storedExisting = sanitizeRecordStrings(existing, redact);
     const tmp = `${outFile}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, `${JSON.stringify(existing, null, 2)}\n`);
+    fs.writeFileSync(tmp, `${JSON.stringify(storedExisting, null, 2)}\n`);
     fs.renameSync(tmp, outFile);
-    return { rechecked: true, outFile, record: existing };
+    return { rechecked: true, outFile, record: storedExisting };
   }
 
   const repo = repoState(task.repo);
@@ -720,6 +1049,8 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
         }
       : undefined;
     const timeoutMs = timeoutOverride ?? task.timeoutMs;
+    const promptSha256 = sha256(prompt);
+    const checkSha256 = sha256(JSON.stringify(checkMaterial(resolvedCheck)));
     const sessionDir = path.join(stateDir, "sessions", task.id);
     fs.rmSync(sessionDir, { recursive: true, force: true });
     fs.mkdirSync(sessionDir, { recursive: true });
@@ -733,11 +1064,12 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
     });
 
     const startedAt = new Date().toISOString();
+    const hostBefore = readHostLoad();
     const runnerArgs = runnerObj.buildArgs({
       model,
       prompt,
       worktree: Boolean(worktree),
-      arm,
+      arm: runnerArm,
       sessionDir,
     });
     const run = await runProcess(
@@ -763,7 +1095,10 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
       ? captureWorktreeDiff(worktree.path, path.join(stateDir, `${task.id}.diff`), { baseHead: worktree.head, redact })
       : null;
 
-    const check = await runCheck({ ...(resolvedCheck ?? {}), answer: summary.finalAnswer }, { repo: runCwd, timeoutMs, redact });
+    const check = await runCheck(
+      { ...(resolvedCheck ?? {}), answer: summary.finalAnswer },
+      { repo: runCwd, timeoutMs, redact, isolated: Boolean(worktree) },
+    );
     const oracleCheck =
       worktree && task.oracleCheck
         ? await runOracleCheck(
@@ -774,10 +1109,51 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
                 ? renderPrompt(task.oracleCheck.qualityCommand, vars)
                 : undefined,
             },
-            { repo: runCwd, timeoutMs, overlay: true, runQuality: true, redact },
+            { repo: runCwd, timeoutMs, overlay: true, runQuality: true, redact, isolated: Boolean(worktree) },
           )
         : null;
     const overallPassed = check.passed && (oracleCheck ? oracleCheck.passed : true);
+    const hostAfter = readHostLoad();
+    const snapshotCommit = worktree ? worktree.head : (repo.head || null);
+    const snapshotTreeHash = gitTreeHash(runCwd, snapshotCommit);
+    const snapshotClean = worktree ? true : !repo.dirty;
+    const permissions = {
+      runner,
+      arm: runnerArm,
+      isolatedWorktree: Boolean(task.isolatedWorktree),
+      worktree: Boolean(worktree),
+      approval: worktree
+        ? runner === "pi"
+          ? "--approve"
+          : runner === "claude"
+            ? "--dangerously-skip-permissions"
+            : "--allow-all"
+        : "default",
+      allowDirty: Boolean(allowDirty || task.allowDirty),
+      envOverrideKeys: Object.keys(envOverrides ?? {}).sort(),
+    };
+    const protocol = {
+      version: 1,
+      category: task.category ?? null,
+      model,
+      arm,
+      runner,
+      guidance,
+      candidate: Boolean(candidate),
+      revision: harnessRevision(),
+      snapshot: {
+        fixture: task.fixture ?? null,
+        commit: snapshotCommit,
+        treeHash: snapshotTreeHash,
+        clean: snapshotClean,
+        expectedTreeHash: task.snapshotTreeHash ?? null,
+      },
+      promptSha256,
+      checkSha256,
+      permissions,
+      config: maskEnvOverrides(envOverrides),
+      hostLoad: { before: hostBefore, after: hostAfter },
+    };
     const suite = task.parseSuite ? suiteFromAnswer(summary.finalAnswer) : null;
     const metrics = {
       toolCallCount: summary.toolCallCount,
@@ -787,6 +1163,12 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
       longestToolMs: summary.longestToolMs,
       toolDurations: summary.toolDurations,
       tokens: summary.tokens,
+      freshTokens: summary.freshTokens ?? null,
+      cachedTokens: summary.cachedTokens ?? null,
+      outputTokens: summary.outputTokens ?? null,
+      cacheWriteTokens: summary.cacheWriteTokens ?? null,
+      humanInterventions: 0,
+      rework: 0,
       cost: summary.cost,
       assistantMessages: summary.assistantMessages,
       turns: summary.turns,
@@ -795,20 +1177,71 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
       skillLoads,
       orchestration: summary.orchestration,
     };
+    let subagentAccounting = {};
     if (runner === "pi") {
       const parentSessionId = extractSessionIdFromDir(sessionDir);
+      const agentDirs = candidateAgentDirs(agentDir, envOverrides);
       const subagentUsage = aggregateSubagentUsageAcrossDirs(
         parentSessionId,
-        candidateAgentDirs(agentDir, envOverrides),
+        agentDirs,
         sessionDir,
       );
       applySubagentUsage(metrics, subagentUsage);
+      subagentAccounting = collectAccountingAcrossDirs(parentSessionId, agentDirs, sessionDir);
     } else {
       metrics.parentTokens = summary.tokens;
       metrics.subagentTokens = 0;
       metrics.parentCost = summary.cost;
       metrics.subagentCost = 0;
       metrics.subagentSessionCount = 0;
+      subagentAccounting = { workers: [], parentSessionModels: null };
+    }
+    const accounting = sanitizeRecordStrings(
+      buildCellAccounting({
+        protocolModel: model,
+        summary,
+        subagentAccounting,
+        captureComplete: !parseError && !parseTruncated,
+      }),
+      redact,
+    );
+    let budget = null;
+    if (budgetContext) {
+      const usageSignal = totalUsageSignal(accounting);
+      const softTargetTokens = budgetContext.softTargetTokens;
+      const cumulativeBefore = Number.isFinite(budgetContext.cumulativeBeforeTokens)
+        ? budgetContext.cumulativeBeforeTokens
+        : null;
+      const knownTokens = usageSignal.known ? usageSignal.totalTokens : null;
+      const cumulativeAfter = usageSignal.known && cumulativeBefore !== null ? cumulativeBefore + knownTokens : null;
+      const overrun =
+        cumulativeAfter !== null
+          ? {
+              flag: cumulativeAfter > softTargetTokens,
+              value: cumulativeAfter > softTargetTokens ? cumulativeAfter - softTargetTokens : 0,
+              cumulativeTokens: cumulativeAfter,
+              softTargetTokens,
+              reason: cumulativeAfter > softTargetTokens ? "in-flight-soft-target-overrun" : null,
+            }
+          : {
+              flag: null,
+              value: null,
+              cumulativeTokens: null,
+              softTargetTokens,
+              reason: "usage-unknown",
+              unknownReasons: usageSignal.unknownReasons,
+            };
+      budget = {
+        authorizationId: budgetContext.authorizationId,
+        reservationTokens: budgetContext.reservationTokens,
+        softTargetTokens,
+        usageKnown: usageSignal.known,
+        tokens: knownTokens,
+        unknownReasons: usageSignal.unknownReasons ?? [],
+        cumulativeBeforeTokens: cumulativeBefore,
+        cumulativeAfterTokens: cumulativeAfter,
+        overrun,
+      };
     }
     const record = {
       schemaVersion: 1,
@@ -841,6 +1274,10 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
           }
         : {}),
       startedAt,
+      host: { before: hostBefore, after: hostAfter },
+      protocol,
+      humanInterventions: 0,
+      rework: 0,
       wallMs: run.wallMs,
       exitCode: run.code,
       signal: run.signal,
@@ -849,6 +1286,8 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
       envOverrides: maskEnvOverrides(envOverrides),
       prompt,
       metrics,
+      accounting,
+      ...(budget ? { budget } : {}),
       answer: redact(summary.finalAnswer),
       check,
       oracleCheck,
@@ -860,11 +1299,14 @@ async function runCell({ task, model, state, arm = "harness", runner = "pi", out
       stderrTail: redact(run.stderr).slice(-2000),
     };
 
+    // Every string stored in the cell record gets both exact --env secret
+    // replacement and secret-like pattern redaction, not only `accounting`.
+    const storedRecord = sanitizeRecordStrings(record, redact);
     fs.mkdirSync(stateDir, { recursive: true });
     const tmpFile = `${outFile}.tmp-${process.pid}`;
-    fs.writeFileSync(tmpFile, `${JSON.stringify(record, null, 2)}\n`);
+    fs.writeFileSync(tmpFile, `${JSON.stringify(storedRecord, null, 2)}\n`);
     fs.renameSync(tmpFile, outFile);
-    return { skipped: false, outFile, record };
+    return { skipped: false, outFile, record: storedRecord };
   } finally {
     worktree?.cleanup();
   }
@@ -916,7 +1358,7 @@ async function validateOracles(tasks, { timeoutOverride }) {
             ...task.oracleCheck,
             command: renderPrompt(task.oracleCheck.command, vars),
           },
-          { repo: baseWt.path, timeoutMs, overlay: true, runQuality: false },
+          { repo: baseWt.path, timeoutMs, overlay: true, runQuality: false, isolated: true },
         );
         if (baseRes.overlayError) {
           errorMessage = baseRes.overlayError;
@@ -941,7 +1383,7 @@ async function validateOracles(tasks, { timeoutOverride }) {
                 ? renderPrompt(task.oracleCheck.qualityCommand, vars)
                 : undefined,
             },
-            { repo: targetWt.path, timeoutMs, overlay: false, runQuality: true },
+            { repo: targetWt.path, timeoutMs, overlay: false, runQuality: true, isolated: true },
           );
           targetPassed = targetRes.passed;
         } finally {
@@ -993,6 +1435,632 @@ async function validateOracles(tasks, { timeoutOverride }) {
   }
 }
 
+function formatUnrunCells(cells, state, arm) {
+  return cells
+    .map(({ task, model }) => `${state}/${model}/${task.id}(arm=${arm})`)
+    .join(", ");
+}
+
+function authorizationFailure(reason, details, unrunCells, state, arm) {
+  const detailBits = [];
+  if (details && typeof details === "object") {
+    if (details.field) detailBits.push(`field=${details.field}`);
+    if (details.authorized !== undefined) detailBits.push(`authorized=${JSON.stringify(details.authorized)}`);
+    if (details.requested !== undefined) detailBits.push(`requested=${JSON.stringify(details.requested)}`);
+    if (details.missing !== undefined && Array.isArray(details.missing) && details.missing.length > 0) {
+      detailBits.push(`missing=${details.missing.join(",")}`);
+    }
+    if (details.unknown !== undefined && Array.isArray(details.unknown) && details.unknown.length > 0) {
+      detailBits.push(`unknown=${details.unknown.join(",")}`);
+    }
+    if (details.expiresAt) detailBits.push(`expiresAt=${details.expiresAt}`);
+    if (details.originalReason) detailBits.push(`originalReason=${details.originalReason}`);
+    if (details.status) detailBits.push(`status=${details.status}`);
+    if (details.task) detailBits.push(`task=${details.task}`);
+  }
+  const err = new Error(
+    `authorization preflight rejected: ${reason}${detailBits.length > 0 ? ` (${detailBits.join("; ")})` : ""}; unrun cells: ${formatUnrunCells(unrunCells, state, arm)}`,
+  );
+  err.reason = reason;
+  err.details = details;
+  err.unrunCells = unrunCells;
+  return err;
+}
+
+function resolveCommittedResult(entry, resultRoots) {
+  if (!entry || typeof entry !== "object" || typeof entry.resultPath !== "string") {
+    return { invalid: true };
+  }
+  let validRoot = false;
+  for (const root of resultRoots) {
+    const absRoot = path.resolve(root);
+    const absResult = path.resolve(absRoot, entry.resultPath);
+    const rel = path.relative(absRoot, absResult);
+    if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    validRoot = true;
+    if (fs.existsSync(absResult)) return { absPath: canonicalPath(absResult) };
+  }
+  return validRoot ? { missing: true } : { invalid: true };
+}
+
+function openAuthorizationSession({ args, runtime, paidCells }) {
+  const unrunCells = paidCells;
+  const now = Date.now();
+  const recordPath = path.join(REPO_ROOT, WAVE1_09_RELATIVE_PATH);
+  if (!fs.existsSync(recordPath) || !fs.statSync(recordPath).isFile()) {
+    throw authorizationFailure("authorization-record-missing", { recordPath }, unrunCells, args.state, runtime.recordArm);
+  }
+  const markdown = fs.readFileSync(recordPath, "utf8");
+  const parsed = parseAuthorizationRecord(markdown, { now });
+  if (!parsed.ok) {
+    throw authorizationFailure(parsed.reason, parsed.details, unrunCells, args.state, runtime.recordArm);
+  }
+  const authorization = parsed.authorization;
+  const planCells = paidCells.map(({ task, model }) => ({ task: task.id, model }));
+  const planResult = validateAuthorizationPlan(
+    authorization,
+    {
+      repoRoot: REPO_ROOT,
+      runner: args.runner,
+      tasksDir: args.tasksDir,
+      outRoot: args.out,
+      arm: runtime.recordArm,
+      cells: planCells,
+    },
+    { now },
+  );
+  if (!planResult.ok) {
+    throw authorizationFailure(planResult.reason, planResult.details, unrunCells, args.state, runtime.recordArm);
+  }
+
+  const sharedState = resolveAuthorizationSharedState(REPO_ROOT);
+  if (!sharedState) {
+    throw authorizationFailure(
+      "authorization-shared-state-unavailable",
+      { repoRoot: REPO_ROOT },
+      unrunCells,
+      args.state,
+      runtime.recordArm,
+    );
+  }
+  const paths = authorizationLedgerPaths(REPO_ROOT, authorization.id);
+  const resultRoots = [...new Set([canonicalPath(args.out), canonicalPath(sharedState.resultsRoot)])];
+  let release;
+  try {
+    release = acquireAuthorizationLock(paths);
+  } catch (err) {
+    if (err && err.reason) {
+      throw authorizationFailure(err.reason, err.details, unrunCells, args.state, runtime.recordArm);
+    }
+    throw err;
+  }
+
+  try {
+    const ledgerRead = readAuthorizationLedger(paths);
+    if (ledgerRead.error) {
+      throw authorizationFailure(ledgerRead.error, ledgerRead.details, unrunCells, args.state, runtime.recordArm);
+    }
+    const scan = scanAuthorizationResultCells({
+      resultsRoot: args.out,
+      resultsRoots: [sharedState.resultsRoot],
+      authorization,
+    });
+    if (Array.isArray(scan.errors) && scan.errors.length > 0) {
+      const first = scan.errors[0];
+      throw authorizationFailure(
+        "authorization-evidence-unreadable",
+        { field: first?.filePath ?? null, error: first?.error ?? null },
+        unrunCells,
+        args.state,
+        runtime.recordArm,
+      );
+    }
+    const prior = resolvePriorExperimentCells({
+      authorization,
+      resultsRoot: canonicalPath(args.out),
+      attributedPaths: scan.attributed.map((entry) => entry.filePath),
+      ledger: ledgerRead.exists ? ledgerRead.ledger : null,
+    });
+    if (!prior.ok) {
+      throw authorizationFailure(prior.reason, prior.details, unrunCells, args.state, runtime.recordArm);
+    }
+    let ledger;
+    if (!ledgerRead.exists) {
+      if (scan.attributed.length > 0) {
+        throw authorizationFailure(
+          "ledger-missing-with-results",
+          { attributedResults: scan.attributed.length },
+          unrunCells,
+          args.state,
+          runtime.recordArm,
+        );
+      }
+      ledger = {
+        version: 1,
+        authorizationId: authorization.id,
+        recordHash: parsed.recordHash,
+        pending: null,
+        committed: [],
+        usedCells: [],
+        lastStop: null,
+        ...(prior.usage ? { priorUsage: prior.usage } : {}),
+      };
+    } else {
+      ledger = ledgerRead.ledger;
+      if (ledger.authorizationId !== authorization.id || ledger.recordHash !== parsed.recordHash) {
+        throw authorizationFailure(
+          "authorization-record-changed",
+          { authorizationId: authorization.id },
+          unrunCells,
+          args.state,
+          runtime.recordArm,
+        );
+      }
+      if (prior.usage) {
+        if (ledger.priorUsage !== undefined && JSON.stringify(ledger.priorUsage) !== JSON.stringify(prior.usage)) {
+          throw authorizationFailure(
+            "authorization-ledger-invalid",
+            { field: "priorUsage" },
+            unrunCells,
+            args.state,
+            runtime.recordArm,
+          );
+        }
+        ledger.priorUsage = prior.usage;
+      } else if (ledger.priorUsage !== undefined && ledger.priorUsage !== null) {
+        throw authorizationFailure(
+          "authorization-ledger-invalid",
+          { field: "priorUsage" },
+          unrunCells,
+          args.state,
+          runtime.recordArm,
+        );
+      }
+      const terminal = ledger.terminalStop ?? (ledger.lastStop?.kind === "model-stop" ? ledger.lastStop : null);
+      if (terminal) {
+        throw authorizationFailure(
+          "model-stop-terminal",
+          {
+            originalReason: terminal.reason ?? null,
+            status: terminal.details?.status ?? null,
+            task: terminal.cell?.task ?? null,
+          },
+          unrunCells,
+          args.state,
+          runtime.recordArm,
+        );
+      }
+      const committedPaths = new Set();
+      for (const entry of ledger.committed) {
+        const resolved = resolveCommittedResult(entry, resultRoots);
+        if (resolved.invalid) {
+          throw authorizationFailure(
+            "authorization-ledger-invalid",
+            { resultPath: entry && typeof entry === "object" ? entry.resultPath : null },
+            unrunCells,
+            args.state,
+            runtime.recordArm,
+          );
+        }
+        if (resolved.missing) {
+          throw authorizationFailure(
+            "lost-result",
+            { resultPath: entry.resultPath, cellKey: entry.cellKey ?? null },
+            unrunCells,
+            args.state,
+            runtime.recordArm,
+          );
+        }
+        committedPaths.add(resolved.absPath);
+      }
+      for (const cellEntry of scan.attributed) {
+        const absFile = canonicalPath(cellEntry.filePath);
+        if (!committedPaths.has(absFile)) {
+          throw authorizationFailure(
+            "result-not-in-ledger",
+            { resultPath: path.relative(path.resolve(args.out), absFile) },
+            unrunCells,
+            args.state,
+            runtime.recordArm,
+          );
+        }
+      }
+    }
+
+    const priorPathSet = new Set(prior.cells.map((cell) => cell.absPath));
+    const remainingLegacy = scan.unattributed.filter(
+      (legacy) => !priorPathSet.has(canonicalPath(legacy.filePath)),
+    );
+    const usedSet = new Set(Array.isArray(ledger.usedCells) ? ledger.usedCells : []);
+    for (const entry of ledger.committed) {
+      if (entry && typeof entry.cellKey === "string") usedSet.add(entry.cellKey);
+    }
+    for (const legacy of remainingLegacy) {
+      usedSet.add(
+        authorizationCellKey({
+          runner: legacy.record.protocol.runner,
+          arm: legacy.record.protocol.arm,
+          model: legacy.record.protocol.model,
+          task: legacy.record.cell.task,
+        }),
+      );
+    }
+    for (const { task, model } of paidCells) {
+      const cellKey = authorizationCellKey({
+        runner: args.runner,
+        arm: runtime.recordArm,
+        model,
+        task: task.id,
+      });
+      if (usedSet.has(cellKey)) {
+        throw authorizationFailure(
+          "authorization-replay-not-authorized",
+          { task: task.id, model, arm: runtime.recordArm },
+          unrunCells,
+          args.state,
+          runtime.recordArm,
+        );
+      }
+      const outFile = path.join(args.out, args.state, modelSlug(model), `${task.id}.json`);
+      if (fs.existsSync(outFile)) {
+        throw authorizationFailure(
+          "authorization-result-overwrite-not-authorized",
+          { task: task.id, model, state: args.state },
+          unrunCells,
+          args.state,
+          runtime.recordArm,
+        );
+      }
+    }
+    if (usedSet.size + paidCells.length > authorization.maxCells) {
+      throw authorizationFailure(
+        "authorization-cell-limit-exceeded",
+        {
+          usedCells: usedSet.size,
+          requestedCells: paidCells.length,
+          maxCells: authorization.maxCells,
+        },
+        unrunCells,
+        args.state,
+        runtime.recordArm,
+      );
+    }
+    return {
+      authorization,
+      recordHash: parsed.recordHash,
+      paths,
+      ledger,
+      release,
+      legacyCells: remainingLegacy,
+      priorCells: prior.cells,
+      priorUsage: prior.usage,
+      resultRoots,
+    };
+  } catch (err) {
+    release();
+    throw err;
+  }
+}
+
+function checkAuthorizationBudget(session, { state, runtime, task, model, now = Date.now() }) {
+  const { authorization, ledger, resultRoots, legacyCells, priorUsage } = session;
+  const terminal = ledger.terminalStop ?? (ledger.lastStop?.kind === "model-stop" ? ledger.lastStop : null);
+  if (terminal) {
+    return {
+      ok: false,
+      reason: "model-stop-terminal",
+      details: { originalReason: terminal.reason ?? null, status: terminal.details?.status ?? null },
+    };
+  }
+  const expiresAtMs = Date.parse(authorization.expiresAt);
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= now) {
+    return { ok: false, reason: "authorization-expired", details: { expiresAt: authorization.expiresAt } };
+  }
+  for (const entry of ledger.committed) {
+    const resolved = resolveCommittedResult(entry, resultRoots);
+    if (resolved.invalid) {
+      return { ok: false, reason: "authorization-ledger-invalid", details: {} };
+    }
+    if (resolved.missing) {
+      return { ok: false, reason: "lost-result", details: { resultPath: entry.resultPath } };
+    }
+  }
+  let knownTokens = 0;
+  const unknownReasons = [];
+  for (const entry of ledger.committed) {
+    const usage = entry.usage && typeof entry.usage === "object" ? entry.usage : null;
+    if (!usage || usage.known !== true || typeof usage.totalTokens !== "number" || !Number.isFinite(usage.totalTokens) || usage.totalTokens < 0) {
+      const reasons = Array.isArray(usage?.unknownReasons) && usage.unknownReasons.length > 0 ? usage.unknownReasons : ["usage-unknown"];
+      for (const reason of reasons) unknownReasons.push(String(reason));
+    } else {
+      knownTokens += usage.totalTokens;
+    }
+  }
+  let observedLegacyTokens = 0;
+  for (const legacy of legacyCells) {
+    const signal = totalUsageSignal(legacy.record);
+    const observed = legacy.record?.metrics?.tokens;
+    if (typeof observed === "number" && Number.isFinite(observed) && observed >= 0) {
+      observedLegacyTokens += observed;
+    }
+    if (!signal.known) {
+      const reasons = Array.isArray(signal.unknownReasons) && signal.unknownReasons.length > 0 ? signal.unknownReasons : ["usage-unknown"];
+      for (const reason of reasons) unknownReasons.push(String(reason));
+    } else {
+      knownTokens += signal.totalTokens;
+    }
+  }
+  const reservationTokens = authorization.budget.perCellReservationTokens;
+  const softTargetTokens = authorization.budget.softTargetTokens;
+  const uniqueUnknown = [...new Set(unknownReasons)];
+  const pendingTokens = ledger.pending
+    ? typeof ledger.pending.reservationTokens === "number" && Number.isFinite(ledger.pending.reservationTokens)
+      ? ledger.pending.reservationTokens
+      : null
+    : 0;
+  if (ledger.pending) {
+    return {
+      ok: false,
+      reason: "pending-reservation-unresolved",
+      details: {
+        knownTokens,
+        observedLegacyTokens,
+        priorUsage: priorUsage ?? null,
+        unknownReasons: uniqueUnknown,
+        pendingReservationTokens: pendingTokens,
+        pendingCell: ledger.pending.cellKey ?? null,
+        reservationTokens,
+        softTargetTokens,
+      },
+    };
+  }
+  if (uniqueUnknown.length > 0) {
+    return {
+      ok: false,
+      reason: "usage-unknown",
+      details: {
+        knownTokens,
+        observedLegacyTokens,
+        priorUsage: priorUsage ?? null,
+        unknownReasons: uniqueUnknown,
+        pendingReservationTokens: pendingTokens,
+        reservationTokens,
+        softTargetTokens,
+      },
+    };
+  }
+  if (knownTokens >= softTargetTokens) {
+    return {
+      ok: false,
+      reason: "budget-exhausted",
+      details: {
+        knownTokens,
+        priorUsage: priorUsage ?? null,
+        pendingReservationTokens: 0,
+        reservationTokens,
+        softTargetTokens,
+        remainingTokens: softTargetTokens - knownTokens,
+      },
+    };
+  }
+  if (knownTokens + reservationTokens > softTargetTokens) {
+    return {
+      ok: false,
+      reason: "reservation-exceeds-soft-target",
+      details: {
+        knownTokens,
+        priorUsage: priorUsage ?? null,
+        pendingReservationTokens: 0,
+        reservationTokens,
+        softTargetTokens,
+        remainingTokens: softTargetTokens - knownTokens,
+      },
+    };
+  }
+  const cellKey = authorizationCellKey({
+    runner: authorization.scope.runner,
+    arm: runtime.recordArm,
+    model,
+    task: task.id,
+  });
+  return {
+    ok: true,
+    cellKey,
+    reservationTokens,
+    cumulativeBeforeTokens: knownTokens,
+    knownTokens,
+  };
+}
+
+function buildStopCells(unrunCells, { state, runtime, runner }) {
+  return unrunCells.map(({ task, model }) => ({
+    state,
+    model,
+    task: task.id,
+    arm: runtime.recordArm,
+    cellKey: authorizationCellKey({ runner, arm: runtime.recordArm, model, task: task.id }),
+  }));
+}
+
+function writeModelStop(session, stop, { outRoot, state }) {
+  session.ledger.lastStop = stop;
+  session.ledger.terminalStop = stop;
+  writeAuthorizationLedger(session.paths, session.ledger);
+  const stateDir = path.join(outRoot, state);
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, "model-stop.json"), `${JSON.stringify(stop, null, 2)}\n`);
+}
+
+function recordModelStop(session, { outRoot, state, reason, details, unrunCells, runtime, cell = null }) {
+  const auth = session.authorization;
+  const runner = auth.scope.runner;
+  const cells = buildStopCells(unrunCells, { state, runtime, runner });
+  const stop = {
+    schemaVersion: 1,
+    kind: "model-stop",
+    authorizationId: auth.id,
+    state,
+    stoppedAt: new Date().toISOString(),
+    reason,
+    details: details ?? {},
+    unrunCells: cells,
+    cell: cell
+      ? {
+          state,
+          model: cell.model,
+          task: cell.task.id,
+          arm: runtime.recordArm,
+          cellKey: authorizationCellKey({ runner, arm: runtime.recordArm, model: cell.model, task: cell.task.id }),
+        }
+      : null,
+  };
+  writeModelStop(session, stop, { outRoot, state });
+  return stop;
+}
+
+function modelIdentityMatchesAuthorizedParent(expectedModel, identity) {
+  if (typeof expectedModel !== "string" || !expectedModel.trim()) return false;
+  if (typeof identity !== "string" || !identity.trim()) return false;
+  const expected = expectedModel.trim();
+  const actual = identity.trim();
+  if (expected.includes("/")) return actual === expected;
+  const slash = actual.indexOf("/");
+  return expected === (slash === -1 ? actual : actual.slice(slash + 1));
+}
+
+function wrongModelStopForRecord(record, authorization = null) {
+  if (!record || record.runner !== "pi") return null;
+  const expectedParentModel =
+    typeof record.cell?.model === "string" ? record.cell.model : record.protocol?.model ?? null;
+  const expectedWorkerModel =
+    authorization && typeof authorization.workerModel === "string" ? authorization.workerModel : null;
+  const models = record.accounting && typeof record.accounting === "object" ? record.accounting.models : null;
+  const detailDefaults = { expectedParentModel, expectedWorkerModel };
+  if (!models || typeof models !== "object") {
+    return {
+      reason: "model-parity-unknown",
+      details: {
+        ...detailDefaults,
+        status: "missing-accounting",
+        verified: false,
+        mismatchFlags: ["legacy-missing-accounting"],
+        protocolModel: record.protocol?.model ?? null,
+      },
+    };
+  }
+  const flags = Array.isArray(models.mismatchFlags) ? models.mismatchFlags.map(String) : [];
+  const flagSet = new Set(flags);
+  const accounting = record.accounting;
+  const workers = Array.isArray(accounting.workers)
+    ? accounting.workers.filter((entry) => entry && typeof entry === "object")
+    : [];
+  const listedWorkerIdentities = Array.isArray(models.workerIdentities) ? models.workerIdentities : [];
+  let unknown = false;
+  let mismatch = false;
+
+  const missingFlags = [
+    "parent-model-missing",
+    "parent-model-mixed",
+    "worker-session-missing",
+    "worker-malformed",
+    "worker-model-missing",
+    "capture-incomplete",
+    "worker-count-mismatch",
+  ];
+  for (const flag of missingFlags) {
+    if (flagSet.has(flag)) unknown = true;
+  }
+  for (const flag of ["worker-model-mixed", "mixed-worker-models", "protocol-vs-parent-mismatch"]) {
+    if (flagSet.has(flag)) mismatch = true;
+  }
+  const recognizedFlags = new Set([
+    ...missingFlags,
+    "worker-model-mixed",
+    "mixed-worker-models",
+    "protocol-vs-parent-mismatch",
+    "worker-vs-parent-mismatch",
+    "protocol-vs-worker-mismatch",
+    "usage-unknown",
+  ]);
+  if (flags.some((flag) => !recognizedFlags.has(flag))) unknown = true;
+  if (accounting.captureComplete === false) unknown = true;
+
+  const parentIdentity =
+    typeof models.parentIdentity === "string" && models.parentIdentity.length > 0
+      ? models.parentIdentity
+      : null;
+  if (!parentIdentity) {
+    unknown = true;
+  } else if (!modelIdentityMatchesAuthorizedParent(expectedParentModel, parentIdentity)) {
+    mismatch = true;
+  }
+  if (models.protocolMatch === false) mismatch = true;
+
+  if (workers.length !== listedWorkerIdentities.length) unknown = true;
+  for (let index = 0; index < workers.length; index++) {
+    const worker = workers[index];
+    const identity = listedWorkerIdentities[index];
+    const workerIdentities = Array.isArray(worker.identities)
+      ? worker.identities.filter((value) => typeof value === "string" && value.trim())
+      : [];
+    if (
+      worker.missingSession === true ||
+      worker.source === "missing" ||
+      worker.malformed === true ||
+      worker.truncated === true ||
+      worker.unreadable === true ||
+      typeof identity !== "string" ||
+      identity.length === 0
+    ) {
+      unknown = true;
+      continue;
+    }
+    if (worker.mixed === true || worker.mixedModel === true || workerIdentities.length > 1) {
+      mismatch = true;
+      continue;
+    }
+    const expectedIdentity = expectedWorkerModel ?? parentIdentity;
+    if (expectedIdentity && identity !== expectedIdentity) mismatch = true;
+  }
+
+  if (!unknown && !mismatch) return null;
+  return {
+    reason: mismatch ? "worker-model-mismatch" : "model-parity-unknown",
+    details: {
+      ...detailDefaults,
+      status: models.status ?? "unknown",
+      verified: models.verified === true,
+      parentIdentity,
+      workerIdentities: listedWorkerIdentities,
+      protocolModel: models.protocolModel ?? record.protocol?.model ?? null,
+      protocolMatch: models.protocolMatch ?? null,
+      mismatchFlags: flags,
+      reasons: Array.isArray(models.reasons) ? models.reasons : flags,
+    },
+  };
+}
+
+function recordBudgetStop(session, { outRoot, state, reason, details, unrunCells, runtime }) {
+  const auth = session.authorization;
+  const runner = auth.scope.runner;
+  const cells = buildStopCells(unrunCells, { state, runtime, runner });
+  const stop = {
+    schemaVersion: 1,
+    kind: "budget-stop",
+    authorizationId: auth.id,
+    state,
+    stoppedAt: new Date().toISOString(),
+    reason,
+    details: details ?? {},
+    unrunCells: cells,
+  };
+  session.ledger.lastStop = stop;
+  writeAuthorizationLedger(session.paths, session.ledger);
+  const stateDir = path.join(outRoot, state);
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, "budget-stop.json"), `${JSON.stringify(stop, null, 2)}\n`);
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
@@ -1003,8 +2071,10 @@ async function main() {
     // The catalogue view: the effective repo (so `--repo` shows up here), and
     // nothing touched on disk, so this prints before any fixture exists.
     for (const task of resolveTaskRepos(loadTasks(args.tasksDir), { repoOverride: args.repo })) {
-      console.log(`${task.id}\t${task.repo}\t${task.timeoutMs} ms`);
+      console.log(`${task.id}\t${task.repo}\t${task.timeoutMs} ms\t${task.category ?? "-"}\t${task.snapshotTreeHash ?? "-"}`);
     }
+    console.log(`arms\t${BENCH_ARMS.join(", ")}`);
+    console.log(`candidate\t${CANDIDATE_ENV}=1 (opt-in, reversible; harness arm only)`);
     console.log(`models\t${normalizeModels(args.models, args.runner).join(", ")}`);
     return;
   }
@@ -1015,12 +2085,21 @@ async function main() {
     const tasks = resolveTaskRepos(selectTasks(loadTasks(args.tasksDir), args.tasks), {
       repoOverride: args.repo,
     });
+    ensureTaskFixtures(tasks, { repoOverride: args.repo });
     await validateOracles(tasks, { timeoutOverride: args.timeout });
     return;
   }
   if (!args.state) throw new Error("--state <label> is required (e.g. baseline, changed, smoke, ablation-off)");
   if (!STATE_LABEL_RE.test(args.state)) {
     throw new Error(`--state must match ${STATE_LABEL_RE} (e.g. baseline, changed, smoke, ablation-off), got "${args.state}"`);
+  }
+  if (args.recheck && args.force) {
+    throw new Error("--recheck is offline-only and cannot be combined with --force (no model run)");
+  }
+  if (args.workerModel !== undefined && !isFullModelIdentity(args.workerModel)) {
+    throw new Error(
+      `invalid --worker-model ${JSON.stringify(args.workerModel)}: expected a full provider/model identity`,
+    );
   }
 
   if (args.timeout !== undefined && (!Number.isFinite(args.timeout) || args.timeout < 0)) {
@@ -1036,6 +2115,7 @@ async function main() {
   const tasks = resolveTaskRepos(selectTasks(loadTasks(args.tasksDir), args.tasks), {
     repoOverride: args.repo,
   });
+  ensureTaskFixtures(tasks, { repoOverride: args.repo });
   // Cells first, preflight second: the skip decision needs no repo access, and
   // it decides which repos are even in scope. A cell whose result already
   // exists (and is not forced or rechecked) is skipped, so its task's repo is
@@ -1047,58 +2127,263 @@ async function main() {
     tasks.filter((task) => models.some((model) => cellWillRun(task, model, scope))),
     { allowDirty: Boolean(args.allowDirty), recheck: Boolean(args.recheck) },
   );
+  const runtime = resolveArmRuntime(args);
   const cells = tasks.flatMap((task) => models.map((model) => ({ task, model })));
 
   if (args.dryRun) {
     let skipped = 0;
+    const revision = harnessRevision();
+    const configLabel = cliConfigSummary(runtime.config);
+    const routeFailures = [];
     for (const { task, model } of cells) {
       const willRun = cellWillRun(task, model, scope);
       if (!willRun) skipped += 1;
-      console.log(`${args.state}\t${modelSlug(model)}\t${task.id}\t${task.repo}${willRun ? "" : "\tskip (exists; --force to rerun)"}`);
-    }
-    console.log(`${cells.length} cell(s)${skipped > 0 ? `, ${skipped} skipped (stored results; --force to rerun)` : ""}`);
-    return;
-  }
-
-  const rows = [];
-  for (const { task, model } of cells) {
-    process.stdout.write(`${args.state} ${modelSlug(model)} ${task.id} ... `);
-    try {
-      const result = await runCell({
+      const route = checkCellRouting({
         task,
         model,
         state: args.state,
-        arm: args.arm,
-        runner: args.runner,
-        outRoot: args.out,
-        force: Boolean(args.force),
-        allowDirty: Boolean(args.allowDirty),
-        timeoutOverride: args.timeout,
-        recheck: Boolean(args.recheck),
-        envOverrides: args.env,
-        symlinkVenv: Boolean(args.symlinkVenv),
+        args,
+        runtime,
+        expectedWorkerModel: args.workerModel ?? null,
       });
-      if (result.rechecked) {
-        console.log(`recheck (${result.record.check.passed ? "pass" : "FAIL"}${result.record.suite ? `, suite ${result.record.suite.passed}/${result.record.suite.failed}` : ""})`);
-        rows.push({ task: task.id, model, ...result.record });
-        continue;
-      }
-      if (result.skipped) {
-        console.log(`skip (exists; --force to rerun)`);
-        continue;
-      }
-      const { record } = result;
-      rows.push({ task: task.id, model, ...record });
+      const routeBits = [`route=${route.status}`];
+      if (route.expectedWorkerModel) routeBits.push(`workerModel=${route.expectedWorkerModel}`);
+      if (route.status === "mismatch") routeBits.push(`routeRoles=${route.mismatchedRoles.map((role) => role.role).join(",")}`);
+      if (route.status === "unknown" && route.reason) routeBits.push(`routeReason=${route.reason}`);
+      if (willRun && !route.ok) routeFailures.push({ task, model, route });
       console.log(
-        `${(record.wallMs / 1000).toFixed(1)} s, ${record.metrics.toolCallCount} calls, ${record.metrics.tokens} tok, ${record.overallPassed ? "pass" : "CHECK FAILED"}`,
+        `${args.state}\t${modelSlug(model)}\t${task.id}\t${task.repo}\tarm=${runtime.recordArm}\tconfig=${configLabel}\tsnapshot=${task.snapshotTreeHash ?? "-"}\trevision=${revision.commit ?? "-"}\t${routeBits.join("\t")}${willRun ? "" : "\tskip (exists; --force to rerun)"}`,
       );
-    } catch (err) {
-      console.log("ERROR");
-      throw err;
+    }
+    console.log(`${cells.length} cell(s)${skipped > 0 ? `, ${skipped} skipped (stored results; --force to rerun)` : ""}`);
+    if (routeFailures.length > 0) {
+      const rendered = routeFailures
+        .map(({ task, model, route }) => `${task.id}(${model}): ${route.reason}${formatRouteFailureDetails(route) ? ` [${formatRouteFailureDetails(route)}]` : ""}`)
+        .join(", ");
+      throw new Error(
+        `worker route preflight rejected: ${rendered}; unrun cells: ${formatUnrunCells(routeFailures, args.state, runtime.recordArm)}`,
+      );
+    }
+    return;
+  }
+
+  if (args.recheck) {
+    const missingResults = [];
+    for (const { task, model } of cells) {
+      const outFile = path.join(safeModelStateDir(args.out, args.state, model), `${task.id}.json`);
+      if (!fs.existsSync(outFile)) missingResults.push({ task: task.id, model, outFile });
+    }
+    if (missingResults.length > 0) {
+      const rendered = missingResults
+        .map(({ task, model, outFile }) => `${args.state}/${model}/${task} (${outFile})`)
+        .join(", ");
+      throw new Error(
+        `--recheck is offline-only and requires an existing result file for every cell; missing: ${rendered}`,
+      );
     }
   }
-  console.log("");
-  printTable(rows);
+  const isPaidCell = ({ task, model }) => !args.recheck && cellWillRun(task, model, scope);
+  const paidCells = cells.filter(isPaidCell);
+  const authSession = paidCells.length > 0 ? openAuthorizationSession({ args, runtime, paidCells }) : null;
+  let stopped = false;
+  const rows = [];
+  try {
+    if (args.workerModel !== undefined && !args.dryRun) {
+      throw new Error(
+        "--worker-model is dry-run only and cannot authorize a live run; set workerModel in the structured authorization record",
+      );
+    }
+    if (authSession) {
+      const routeFailures = [];
+      for (const cell of paidCells) {
+        const route = checkCellRouting({
+          task: cell.task,
+          model: cell.model,
+          state: args.state,
+          args,
+          runtime,
+          expectedWorkerModel: authSession.authorization.workerModel ?? null,
+        });
+        if (!route.ok) routeFailures.push({ ...cell, route });
+      }
+      if (routeFailures.length > 0) {
+        const first = routeFailures[0];
+        const details = {
+          reason: first.route.reason,
+          status: first.route.status,
+          task: first.task.id,
+          model: first.model,
+          expectedWorkerModel: authSession.authorization.workerModel ?? null,
+          failures: routeFailures.map(({ task, model, route }) => ({
+            task: task.id,
+            model,
+            reason: route.reason,
+            status: route.status,
+            mismatchedRoles: (route.mismatchedRoles ?? []).map((role) => role.role),
+            unknownRoles: (route.unknownRoles ?? []).map((role) => role.role),
+          })),
+        };
+        recordModelStop(authSession, {
+          outRoot: args.out,
+          state: args.state,
+          reason: first.route.reason,
+          details,
+          unrunCells: paidCells,
+          runtime,
+          cell: { task: first.task, model: first.model },
+        });
+        const rendered = routeFailures
+          .map(({ task, model, route }) => `${task.id}(${model}): ${route.reason}${formatRouteFailureDetails(route) ? ` [${formatRouteFailureDetails(route)}]` : ""}`)
+          .join(", ");
+        console.error(
+          `bench: worker route preflight rejected: ${rendered}; unrun cells: ${formatUnrunCells(paidCells, args.state, runtime.recordArm)}`,
+        );
+        process.exitCode = 1;
+        stopped = true;
+      }
+    }
+    for (let index = 0; index < cells.length && !stopped; index++) {
+      const { task, model } = cells[index];
+      const willRun = cellWillRun(task, model, scope);
+      const paid = !args.recheck && willRun;
+      let budgetContext = null;
+      if (paid && authSession) {
+        const remaining = cells.slice(index).filter(isPaidCell);
+        const check = checkAuthorizationBudget(authSession, { state: args.state, runtime, task, model });
+        if (!check.ok) {
+          recordBudgetStop(authSession, {
+            outRoot: args.out,
+            state: args.state,
+            reason: check.reason,
+            details: check.details,
+            unrunCells: remaining,
+            runtime,
+          });
+          console.error(
+            `bench: budget stop: ${check.reason}; unrun cells: ${formatUnrunCells(remaining, args.state, runtime.recordArm)}`,
+          );
+          process.exitCode = 1;
+          stopped = true;
+          break;
+        }
+        authSession.ledger.pending = {
+          cellKey: check.cellKey,
+          state: args.state,
+          model,
+          task: task.id,
+          arm: runtime.recordArm,
+          reservationTokens: check.reservationTokens,
+          startedAt: new Date().toISOString(),
+          pid: process.pid,
+        };
+        writeAuthorizationLedger(authSession.paths, authSession.ledger);
+        budgetContext = {
+          authorizationId: authSession.authorization.id,
+          reservationTokens: check.reservationTokens,
+          cumulativeBeforeTokens: check.cumulativeBeforeTokens,
+          softTargetTokens: authSession.authorization.budget.softTargetTokens,
+        };
+      }
+      process.stdout.write(`${args.state} ${modelSlug(model)} ${task.id} ... `);
+      try {
+        const result = await runCell({
+          task,
+          model,
+          state: args.state,
+          arm: runtime.recordArm,
+          runnerArm: runtime.runnerArm,
+          guidance: runtime.guidance,
+          candidate: runtime.candidate,
+          runner: args.runner,
+          outRoot: args.out,
+          force: Boolean(args.force),
+          allowDirty: Boolean(args.allowDirty),
+          timeoutOverride: args.timeout,
+          recheck: Boolean(args.recheck),
+          envOverrides: runtime.envOverrides,
+          symlinkVenv: Boolean(args.symlinkVenv),
+          budgetContext,
+        });
+        if (paid && authSession) {
+          if (result.skipped) {
+            authSession.ledger.pending = null;
+            writeAuthorizationLedger(authSession.paths, authSession.ledger);
+          } else if (!result.rechecked) {
+            const { record } = result;
+            const usage = totalUsageSignal(record);
+            const cellKey = authorizationCellKey({
+              runner: record.runner,
+              arm: record.arm,
+              model: record.cell.model,
+              task: record.cell.task,
+            });
+            authSession.ledger.pending = null;
+            authSession.ledger.committed.push({
+              cellKey,
+              state: record.cell.state,
+              model: record.cell.model,
+              task: record.cell.task,
+              arm: record.arm,
+              runner: record.runner,
+              resultPath: path.relative(args.out, result.outFile),
+              usage,
+              overrun: record.budget?.overrun ?? null,
+              startedAt: record.startedAt,
+              completedAt: new Date().toISOString(),
+            });
+            if (!authSession.ledger.usedCells.includes(cellKey)) {
+              authSession.ledger.usedCells.push(cellKey);
+            }
+            writeAuthorizationLedger(authSession.paths, authSession.ledger);
+          }
+        }
+        if (result.rechecked) {
+          console.log(`recheck (${result.record.check.passed ? "pass" : "FAIL"}${result.record.suite ? `, suite ${result.record.suite.passed}/${result.record.suite.failed}` : ""})`);
+          rows.push({ task: task.id, model, ...result.record });
+          continue;
+        }
+        if (result.skipped) {
+          console.log(`skip (exists; --force to rerun)`);
+          continue;
+        }
+        const { record } = result;
+        rows.push({ task: task.id, model, ...record });
+        console.log(
+          `${(record.wallMs / 1000).toFixed(1)} s, ${record.metrics.toolCallCount} calls, ${record.metrics.tokens} tok, ${record.overallPassed ? "pass" : "CHECK FAILED"}`,
+        );
+        if (paid && authSession) {
+          const wrongModel = wrongModelStopForRecord(record, authSession.authorization);
+          if (wrongModel) {
+            const unrun = cells.slice(index + 1).filter(isPaidCell);
+            recordModelStop(authSession, {
+              outRoot: args.out,
+              state: args.state,
+              reason: wrongModel.reason,
+              details: wrongModel.details,
+              unrunCells: unrun,
+              runtime,
+              cell: { task, model },
+            });
+            console.error(
+              `bench: model stop: ${wrongModel.reason} (${task.id}, ${model}); unrun cells: ${unrun.length > 0 ? formatUnrunCells(unrun, args.state, runtime.recordArm) : "none"}`,
+            );
+            process.exitCode = 1;
+            stopped = true;
+            break;
+          }
+        }
+      } catch (err) {
+        console.log("ERROR");
+        throw err;
+      }
+    }
+    if (!stopped) {
+      console.log("");
+      printTable(rows);
+    }
+  } finally {
+    if (authSession && typeof authSession.release === "function") authSession.release();
+  }
 }
 
 main().catch((err) => {

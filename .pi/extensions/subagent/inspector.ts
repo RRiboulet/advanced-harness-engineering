@@ -22,8 +22,15 @@ import {
 	type TranscriptEntry,
 } from "./attach-cli.ts";
 import type { RpcStreamEvent } from "./contracts/rpc.ts";
-import type { SubagentStatusKind } from "./status.ts";
+import { humanProgressForRun } from "./presentation/human-progress.ts";
+import { redactDisplayText } from "./presentation/redaction.ts";
+import { humanStatusLabel, isAdaptiveHumanProgressEnabled, type SubagentStatusKind } from "./status.ts";
 import { formatRunLabel, sanitizeAnsiForTui, SPINNER_FRAMES, statusGlyph } from "./tui-format.ts";
+
+function inspectorText(text: string): string {
+	const safe = sanitizeAnsiForTui(text);
+	return isAdaptiveHumanProgressEnabled() ? redactDisplayText(safe) : safe;
+}
 
 export {
 	loadInitialTranscript,
@@ -188,7 +195,7 @@ function resolveStatusKind(run: InspectorRunView | undefined): SubagentStatusKin
 function formatStatusBadge(theme: Theme, run: InspectorRunView | undefined, spinnerTick: number): string {
 	const kind = resolveStatusKind(run);
 	const glyph = statusGlyph(kind, spinnerTick);
-	const label = run?.status ?? "unknown";
+	const label = isAdaptiveHumanProgressEnabled() ? humanStatusLabel(kind) : run?.status ?? "unknown";
 	return safeFg(theme, glyph.color, `${glyph.icon} ${label}`);
 }
 
@@ -227,7 +234,7 @@ function renderTranscriptEntry(
 			const header = entry.isSteer
 				? safeFg(theme, "accent", safeBold(theme, "↳ Steer:"))
 				: safeFg(theme, "accent", safeBold(theme, "❯ User:"));
-			const cleanText = sanitizeAnsiForTui(entry.text);
+			const cleanText = inspectorText(entry.text);
 			const bodyWidth = Math.max(10, safeWidth - 2);
 			let renderedBody: string[];
 			if (!cleanText.trim()) {
@@ -235,7 +242,7 @@ function renderTranscriptEntry(
 			} else {
 				try {
 					const md = new Markdown(cleanText, 0, 0, mdTheme);
-					renderedBody = md.render(bodyWidth).map((l) => `  ${sanitizeAnsiForTui(l)}`);
+					renderedBody = md.render(bodyWidth).map((l) => `  ${inspectorText(l)}`);
 				} catch {
 					renderedBody = wrapTextWithAnsi(cleanText, bodyWidth).map((l) => `  ${l}`);
 				}
@@ -244,7 +251,7 @@ function renderTranscriptEntry(
 		}
 
 		case "thinking": {
-			const cleanText = sanitizeAnsiForTui(entry.text);
+			const cleanText = inspectorText(entry.text);
 			if (!cleanText.trim()) return [];
 			const bodyWidth = Math.max(10, safeWidth - 2);
 			if (!opts.showThinking) {
@@ -262,7 +269,7 @@ function renderTranscriptEntry(
 				});
 				const rendered = md.render(bodyWidth);
 				if (rendered.length > 0) {
-					return rendered.map((line) => `${rail} ${sanitizeAnsiForTui(line)}`);
+					return rendered.map((line) => `${rail} ${inspectorText(line)}`);
 				}
 			} catch {
 				// Fall back to plain wrapped thinking text below.
@@ -272,19 +279,19 @@ function renderTranscriptEntry(
 		}
 
 		case "assistant": {
-			const cleanText = sanitizeAnsiForTui(entry.text);
+			const cleanText = inspectorText(entry.text);
 			if (!cleanText.trim()) return [];
 			try {
 				const md = new Markdown(cleanText, 0, 0, mdTheme);
-				return md.render(safeWidth).map((l) => sanitizeAnsiForTui(l));
+				return md.render(safeWidth).map((l) => inspectorText(l));
 			} catch {
 				return wrapTextWithAnsi(cleanText, safeWidth);
 			}
 		}
 
 		case "tool": {
-			const toolName = sanitizeAnsiForTui(entry.toolName);
-			const cleanArgs = entry.argsSummary ? sanitizeAnsiForTui(entry.argsSummary) : "";
+			const toolName = inspectorText(entry.toolName);
+			const cleanArgs = entry.argsSummary ? inspectorText(entry.argsSummary) : "";
 			const argsPart = cleanArgs ? ` ${safeFg(theme, "muted", cleanArgs)}` : "";
 			if (entry.status === "running") {
 				const durPart =
@@ -292,7 +299,7 @@ function renderTranscriptEntry(
 				const header = `${safeFg(theme, "accent", "⟳")} ${safeBold(theme, toolName)}${argsPart}${durPart}`;
 				const cardLines: string[] = [header];
 				if (entry.partialOutput) {
-					const rawLines = sanitizeAnsiForTui(entry.partialOutput).split("\n");
+					const rawLines = inspectorText(entry.partialOutput).split("\n");
 					const limit = opts.expandTools ? 500 : 6;
 					const shown = rawLines.slice(-limit);
 					const totalLines = entry.totalPartialLines ?? rawLines.length;
@@ -318,7 +325,7 @@ function renderTranscriptEntry(
 			const header = `${icon} ${safeBold(theme, toolName)}${argsPart}`;
 			const cardLines: string[] = [header];
 			if (entry.output) {
-				const rawLines = sanitizeAnsiForTui(entry.output).split("\n");
+				const rawLines = inspectorText(entry.output).split("\n");
 				const limit = opts.expandTools ? 500 : 6;
 				const shown = rawLines.slice(0, limit);
 				for (const raw of shown) {
@@ -340,8 +347,8 @@ function renderTranscriptEntry(
 		}
 
 		case "ui": {
-			const method = sanitizeAnsiForTui(entry.method);
-			const title = entry.title ? sanitizeAnsiForTui(entry.title) : "";
+			const method = inspectorText(entry.method);
+			const title = entry.title ? inspectorText(entry.title) : "";
 			return [
 				`${safeFg(theme, "accent", `[ui:${method}]`)}${title ? ` ${safeFg(theme, "muted", title)}` : ""}`,
 			];
@@ -356,7 +363,7 @@ function renderTranscriptEntry(
 						: entry.tone === "success"
 							? "success"
 							: "muted";
-			return wrapTextWithAnsi(sanitizeAnsiForTui(entry.text), safeWidth).map((l) => safeFg(theme, color, l));
+			return wrapTextWithAnsi(inspectorText(entry.text), safeWidth).map((l) => safeFg(theme, color, l));
 		}
 	}
 }
@@ -385,6 +392,7 @@ export function createInspectorComponent(options: {
 	let showThinking = true;
 	let expandTools = false;
 	let showFullTask = false;
+	let showDetails = false;
 	let steerMode = false;
 	let steerBuffer = "";
 	let statusBanner: string | undefined;
@@ -527,23 +535,44 @@ export function createInspectorComponent(options: {
 		getRunId: () => currentRunId,
 	});
 
-	const subHeaderLinesFor = (run: InspectorRunView | undefined, innerWidth: number): string[] => {
-		const rawTask = sanitizeAnsiForTui(run?.task ?? "");
-		if (!showFullTask) {
-			return [rawTask.replace(/\s+/g, " ").trim()];
-		}
-		if (!rawTask.trim()) return [""];
+	const detailLinesFor = (run: InspectorRunView | undefined, innerWidth: number): string[] => {
+		if (!isAdaptiveHumanProgressEnabled()) return [];
 		const width = Math.max(10, innerWidth);
-		try {
-			const md = new Markdown(rawTask, 0, 0, mdTheme, {
-				color: (t) => safeFg(theme, "muted", t),
-			});
-			const rendered = md.render(width).map((l) => sanitizeAnsiForTui(l));
-			return rendered.length > 0 ? rendered : [""];
-		} catch {
-			const wrapped = wrapTextWithAnsi(rawTask, width).map((l) => safeFg(theme, "muted", l));
-			return wrapped.length > 0 ? wrapped : [""];
+		const progress = run ? humanProgressForRun(run as never) : undefined;
+		if (!showDetails) {
+			// Short work stays brief: `d details` in the footer still opens the same
+			// bounded panel, without spending a subheader row on a hint.
+			if (progress?.short) return [];
+			return [safeFg(theme, "muted", "▸ details (press d to expand)")];
 		}
+		const details = progress?.details ?? ["status: unknown"];
+		const wrapped: string[] = [];
+		for (const line of details) {
+			for (const chunk of wrapTextWithAnsi(line, width)) wrapped.push(safeFg(theme, "muted", chunk));
+		}
+		return [safeFg(theme, "accent", "▾ details (press d to collapse)"), ...wrapped];
+	};
+
+	const subHeaderLinesFor = (run: InspectorRunView | undefined, innerWidth: number): string[] => {
+		const rawTask = inspectorText(run?.task ?? "");
+		const taskLines = (() => {
+			if (!showFullTask) {
+				return [rawTask.replace(/\s+/g, " ").trim()];
+			}
+			if (!rawTask.trim()) return [""];
+			const width = Math.max(10, innerWidth);
+			try {
+				const md = new Markdown(rawTask, 0, 0, mdTheme, {
+					color: (t) => safeFg(theme, "muted", t),
+				});
+				const rendered = md.render(width).map((l) => inspectorText(l));
+				return rendered.length > 0 ? rendered : [""];
+			} catch {
+				const wrapped = wrapTextWithAnsi(rawTask, width).map((l) => safeFg(theme, "muted", l));
+				return wrapped.length > 0 ? wrapped : [""];
+			}
+		})();
+		return [...taskLines, ...detailLinesFor(run, innerWidth)];
 	};
 
 	const terminalTotalInnerRows = (): number => {
@@ -590,7 +619,7 @@ export function createInspectorComponent(options: {
 					wrapped.push("");
 					continue;
 				}
-				const chunks = wrapTextWithAnsi(sanitizeAnsiForTui(line), Math.max(10, contentWidth));
+				const chunks = wrapTextWithAnsi(inspectorText(line), Math.max(10, contentWidth));
 				if (chunks.length === 0) wrapped.push("");
 				else wrapped.push(...chunks);
 			}
@@ -637,27 +666,35 @@ export function createInspectorComponent(options: {
 			const orderedIds = getOrderedRunIds();
 			const runIndex = orderedIds.indexOf(currentRunId);
 			const indexBadge = orderedIds.length > 1 ? ` [${(runIndex >= 0 ? runIndex : 0) + 1}/${orderedIds.length}]` : "";
-			const runLabel = formatRunLabel(currentRunId, run?.role);
-			const model = sanitizeAnsiForTui(run?.model ?? "default");
-			const turns = run?.usage?.turns ?? 0;
+			const adaptive = isAdaptiveHumanProgressEnabled();
+			const runLabel = formatRunLabel(currentRunId, run?.role ? inspectorText(run.role) : undefined);
+			const model = inspectorText(run?.model ?? (adaptive ? "unknown" : "default"));
+			const turns = adaptive
+				? run?.usage && Number.isFinite(run.usage.turns)
+					? String(run.usage.turns)
+					: "unknown"
+				: String(run?.usage?.turns ?? 0);
+			const turnsText = adaptive ? `turns ${turns}` : `t${turns}`;
 			const startMs = run?.startedAt ?? run?.createdAt ?? now;
 			const endMs = run?.finishedAt ?? now;
 			const elapsed = formatDurationMs(endMs - startMs);
 			const cost = run?.usage?.cost;
-			const costText = run?.usage
-				? cost === null || cost === undefined
-					? " · cost unknown"
-					: ` · $${cost.toFixed(4)}`
-				: "";
+			const costText = adaptive
+				? ` · cost ${run?.usage && cost !== null && cost !== undefined && Number.isFinite(cost) ? `$${cost.toFixed(4)}` : "unknown"}`
+				: run?.usage
+					? cost === null || cost === undefined
+						? " · cost unknown"
+						: ` · $${cost.toFixed(4)}`
+					: "";
 			const phaseText = run?.activity?.toolName
-				? ` · ${sanitizeAnsiForTui(run.activity.phase ?? "tool")}(${sanitizeAnsiForTui(run.activity.toolName)})`
+				? ` · ${inspectorText(run.activity.phase ?? "tool")}(${inspectorText(run.activity.toolName)})`
 				: run?.activity?.phase
-					? ` · ${sanitizeAnsiForTui(run.activity.phase)}`
+					? ` · ${inspectorText(run.activity.phase)}`
 					: "";
 			const followBadge = autoFollow ? safeFg(theme, "success", "[FOLLOW]") : safeFg(theme, "warning", "[PAUSED]");
 			const statusBadge = formatStatusBadge(theme, run, spinnerTick);
 
-			const headerText = `${safeBold(theme, runLabel)}${indexBadge} (${model}) · ${statusBadge}${phaseText} · t${turns} · ${elapsed}${costText} · ${followBadge}`;
+			const headerText = `${safeBold(theme, runLabel)}${indexBadge} (${model}) · ${statusBadge}${phaseText} · ${turnsText} · ${elapsed}${costText} · ${followBadge}`;
 			const subHeaderLines = subHeaderLinesFor(run, innerWidth);
 
 			const { lines: bodyLines } = buildWrappedBody(innerWidth, now);
@@ -675,13 +712,14 @@ export function createInspectorComponent(options: {
 			const isLive = run ? LIVE_STATUSES.has(run.status) : false;
 			const rangeText = `[${bodyLines.length === 0 ? 0 : scrollOffset + 1}-${Math.min(bodyLines.length, scrollOffset + bodyHeight)}/${bodyLines.length}]`;
 			const switchHint = orderedIds.length > 1 ? " · Tab/[] run" : "";
+			const detailsHint = adaptive ? ` · d ${showDetails ? "hide" : "details"}` : "";
 			const footerText = steerMode
-				? `Steer> ${sanitizeAnsiForTui(steerBuffer)}█  (Enter send · Esc cancel)`
+				? `Steer> ${inspectorText(steerBuffer)}█  (Enter send · Esc cancel)`
 				: statusBanner
-					? sanitizeAnsiForTui(statusBanner)
+					? inspectorText(statusBanner)
 					: isLive
-						? `↑/↓${switchHint} · p task · t think · o tools · e err · n tool · s steer · K abort · Esc  ${rangeText}`
-						: `↑/↓${switchHint} · p task · t think · o tools · e err · n tool · Esc  ${rangeText}`;
+						? `↑/↓${switchHint} · p task · t think · o tools · e err · n tool${detailsHint} · s steer · K abort · Esc  ${rangeText}`
+						: `↑/↓${switchHint} · p task · t think · o tools · e err · n tool${detailsHint} · Esc  ${rangeText}`;
 
 			const borderColor = (text: string): string => safeFg(theme, "borderAccent", text);
 			const mutedBorder = (text: string): string => safeFg(theme, "borderMuted", text);
@@ -840,6 +878,13 @@ export function createInspectorComponent(options: {
 
 			if (data === "p") {
 				showFullTask = !showFullTask;
+				invalidate();
+				tui.requestRender();
+				return;
+			}
+
+			if (isAdaptiveHumanProgressEnabled() && data === "d") {
+				showDetails = !showDetails;
 				invalidate();
 				tui.requestRender();
 				return;

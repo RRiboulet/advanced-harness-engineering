@@ -15,6 +15,11 @@ local.properties
 
 # Bench sessions are local transcripts, not results.
 tools/bench/results/**/sessions/
+# Private raw local bench runs and authorization state (ignored, but still read
+# by authorization scans; never delete these to reset authorization).
+tools/bench/results/pilot-*/
+tools/bench/results/wave21-*/
+tools/bench/results/.authorization/
 
 # --- Python and local artifacts ---
 *.py[cod]

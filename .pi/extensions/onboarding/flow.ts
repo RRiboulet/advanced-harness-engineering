@@ -87,6 +87,11 @@ import {
 } from "./state.ts";
 import { inspectHealth } from "./health.ts";
 import {
+	ADAPTIVE_PREFERENCES_ENV,
+	isAdaptivePreferencesEnabled,
+	proposePreferences,
+} from "./preferences.ts";
+import {
 	createOnboardingDashboardComponent,
 	type DashboardEnvironment,
 	type DashboardResult,
@@ -165,20 +170,44 @@ function formatPreferenceCurrent(value: unknown): string {
 
 function currentPreferenceValues(
 	settings: Record<string, unknown>,
-	fallback?: Record<string, unknown>,
+	delegation: Record<string, unknown> | undefined,
+	fallbackSettings?: Record<string, unknown>,
+	fallbackDelegation?: Record<string, unknown>,
 ): Record<string, { saved?: PreferenceValue; display: string }> {
 	const out: Record<string, { saved?: PreferenceValue; display: string }> = {};
 	for (const definition of PREFERENCE_DEFINITIONS) {
-		const own = valueAtPath(settings, definition.path);
+		const primary = definition.owner === "settings" ? settings : (delegation ?? {});
+		const fallback = definition.owner === "settings" ? fallbackSettings : fallbackDelegation;
+		const own = valueAtPath(primary, definition.path);
 		const inherited = own === undefined && fallback ? valueAtPath(fallback, definition.path) : undefined;
 		const raw = own !== undefined ? own : inherited;
 		const saved = definition.values.find((allowed) => Object.is(allowed, raw)) as PreferenceValue | undefined;
+		const displayRaw =
+			raw === undefined && definition.id === "delegation.mode"
+				? "warn (default)"
+				: formatPreferenceCurrent(raw);
 		out[definition.id] = {
 			...(saved !== undefined ? { saved } : {}),
-			display: formatPreferenceCurrent(raw) + (own === undefined && inherited !== undefined ? " (inherited from global)" : ""),
+			display: displayRaw + (own === undefined && inherited !== undefined ? " (inherited from global)" : ""),
 		};
 	}
 	return out;
+}
+
+function globalDelegationForTarget(
+	scope: OnboardingScope,
+	cwd: string,
+	agentDir: string,
+	env: NodeJS.ProcessEnv,
+	trusted: boolean,
+): Record<string, unknown> | undefined {
+	if (scope !== "project") return undefined;
+	try {
+		const globalTarget = resolveConfigTarget({ scope: "global", cwd, agentDir, env, trusted });
+		return (readTargetDelegationBase(globalTarget) as Record<string, unknown> | undefined) ?? {};
+	} catch {
+		return undefined;
+	}
 }
 
 function globalSettingsForTarget(
@@ -208,6 +237,7 @@ function buildScopeBaselines(
 	const settingsBase = readTargetSettingsBase(target) ?? {};
 	const globalSettingsBase = globalSettingsForTarget(scope, ctx.cwd, agentDir, env, trusted);
 	const delegationBase = readTargetDelegationBase(target);
+	const globalDelegationBase = globalDelegationForTarget(scope, ctx.cwd, agentDir, env, trusted);
 	const envNotice = delegationEnvNotice(env);
 	const effectiveDelegationMode = envNotice
 		? `${delegationBase?.mode ?? "warn"} saved; ${env[DELEGATION_ENV]?.trim()} from environment`
@@ -232,7 +262,12 @@ function buildScopeBaselines(
 		currentDelegationMode: delegationBase?.mode,
 		effectiveDelegationMode,
 		delegationPrecedenceLines: envNotice ? [envNotice] : [],
-		currentPreferences: currentPreferenceValues(settingsBase, globalSettingsBase),
+		currentPreferences: currentPreferenceValues(
+			settingsBase,
+			(delegationBase as Record<string, unknown> | undefined) ?? {},
+			globalSettingsBase,
+			globalDelegationBase,
+		),
 	};
 }
 
@@ -1333,8 +1368,15 @@ async function runPreferencesCommand(ctx: ExtensionContext, deps: OnboardingDeps
 	if (!scope || scope === "cancel") return;
 	const target = resolveConfigTarget({ scope, cwd: ctx.cwd, agentDir, trusted, env });
 	const settings = readTargetSettingsBase(target) ?? {};
+	const delegationBase = readTargetDelegationBase(target) ?? {};
 	const globalSettings = globalSettingsForTarget(scope, ctx.cwd, agentDir, env, trusted);
-	const current = currentPreferenceValues(settings, globalSettings);
+	const globalDelegation = globalDelegationForTarget(scope, ctx.cwd, agentDir, env, trusted);
+	const current = currentPreferenceValues(
+		settings,
+		delegationBase as Record<string, unknown>,
+		globalSettings,
+		globalDelegation,
+	);
 	const draft = createDefaultDraft();
 	draft.scope = scope;
 	const definitions = PREFERENCE_DEFINITIONS.filter(
@@ -1386,6 +1428,91 @@ async function runPreferencesCommand(ctx: ExtensionContext, deps: OnboardingDeps
 		}
 	}
 	const plan = planForDraft(draft, ctx, agentDir, availableModelGroups(ctx.modelRegistry), env);
+	await confirmAndApplyNative(ctx, plan, deps, { draft });
+}
+
+async function runNaturalLanguagePreferencesCommand(
+	ctx: ExtensionContext,
+	request: string,
+	deps: OnboardingDeps,
+): Promise<void> {
+	const env = resolveEnv(deps);
+	if (!isAdaptivePreferencesEnabled(env)) {
+		notify(
+			ctx,
+			[
+				`Natural-language preference proposals are opt-in; set ${ADAPTIVE_PREFERENCES_ENV}=1 to enable them.`,
+				"Use /onboarding preferences interactively for the same validated path.",
+				"No changes were written.",
+			].join("\n"),
+			"warning",
+		);
+		return;
+	}
+	const proposal = proposePreferences(request);
+	if (proposal.status === "empty") {
+		notify(ctx, "Usage: /onboarding preferences <natural-language preference request>", "info");
+		return;
+	}
+	if (proposal.status === "ambiguous" || proposal.status === "unsupported") {
+		notify(
+			ctx,
+			[
+				proposal.status === "ambiguous"
+					? `Preference request is ambiguous: ${proposal.reason}`
+					: `Preference request is unsupported: ${proposal.reason}`,
+				...(proposal.status === "ambiguous" && proposal.candidates.length > 0
+					? [`Candidates: ${proposal.candidates.join(", ")}`]
+					: []),
+				`Native control: ${proposal.nativeControl}`,
+				"No changes were written.",
+			].join("\n"),
+			"warning",
+		);
+		return;
+	}
+	if (!isTui(ctx) || !hasTuiSelect(ctx) || !hasTuiConfirm(ctx)) {
+		notify(
+			ctx,
+			[
+				"Validated preference proposal preview (no changes were written):",
+				...proposal.lines,
+				"Interactive TUI confirmation is required to apply through the shared backup/atomic path.",
+				"Native control: /onboarding preferences",
+			].join("\n"),
+			"info",
+		);
+		return;
+	}
+	const agentDir = resolveAgentDir(deps);
+	const trusted = isTrusted(ctx);
+	const scope = await promptScope(ctx, agentDir, ctx.cwd, trusted);
+	if (!scope || scope === "cancel") {
+		notify(ctx, "Preference request cancelled; nothing was written.", "info");
+		return;
+	}
+	const draft = createDefaultDraft();
+	draft.scope = scope;
+	for (const assignment of proposal.assignments) {
+		draft.preferences[assignment.id] = assignment.value;
+	}
+	const plan = planForDraft(draft, ctx, agentDir, availableModelGroups(ctx.modelRegistry), env);
+	if (!plan.ok) {
+		notify(
+			ctx,
+			[
+				"Cannot apply preference request:",
+				...plan.errors.map((error) => `  - ${error}`),
+				"No changes were written.",
+			].join("\n"),
+			"error",
+		);
+		return;
+	}
+	if (plan.writes.length === 0) {
+		notify(ctx, "No configuration changes; nothing was written.", "info");
+		return;
+	}
 	await confirmAndApplyNative(ctx, plan, deps, { draft });
 }
 
@@ -1479,7 +1606,9 @@ export async function runOnboardingCommand(
 	deps: OnboardingDeps = {},
 ): Promise<void> {
 	const raw = String(args ?? "").trim();
-	const command = raw.split(/\s+/)[0]?.toLowerCase() ?? "";
+	const match = raw.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+	const command = match?.[1]?.toLowerCase() ?? "";
+	const rest = (match?.[2] ?? "").trim();
 	if (!command) {
 		if (ctx.mode !== "tui") {
 			notify(ctx, usageText(), "info");
@@ -1515,7 +1644,8 @@ export async function runOnboardingCommand(
 			await runDelegationCommand(pi, ctx, deps);
 			return;
 		case "preferences":
-			await runPreferencesCommand(ctx, deps);
+			if (rest) await runNaturalLanguagePreferencesCommand(ctx, rest, deps);
+			else await runPreferencesCommand(ctx, deps);
 			return;
 		case "integrations":
 			await runIntegrationsCommand(pi, ctx, deps);

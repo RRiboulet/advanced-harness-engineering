@@ -16,11 +16,11 @@ tickets:
 ## Model runs
 
 ```bash
-# what is defined
+# what is defined (id, repo, timeout, category, snapshot tree hash)
 node tools/bench/run.mjs --list
 
-# the cells, without spending a token (resolves and validates the repos, so the
-# fixture worktrees have to exist; --list is the view that does not need them)
+# the cells, without spending a token (resolves, materializes missing committed
+# fixtures, and validates every repo; --list is the filesystem-free view)
 node tools/bench/run.mjs --state baseline --tasks head-hash,devc-ls --models fast-model --dry-run
 
 # the same recorded task set, pointed at another clean checkout
@@ -40,10 +40,32 @@ node tools/bench/run.mjs --tasks-dir /path/to/tasks --state changed --models fas
 node tools/bench/run.mjs --state vanilla --vanilla --tasks head-hash --models fast-model
 node tools/bench/run.mjs --state vanilla --arm vanilla --tasks head-hash --models fast-model
 
-# summarize one state or compare two states side-by-side
+# current warn arm (default harness) and opt-in adaptive candidate arm
+node tools/bench/run.mjs --state current-warn --tasks typo --models offline-model --dry-run
+node tools/bench/run.mjs --state candidate --arm candidate --tasks typo --models offline-model --dry-run
+node tools/bench/run.mjs --state candidate --candidate --tasks typo --models offline-model --dry-run
+
+# summarize one state or compare two states side-by-side (including two arm states)
 node tools/bench/summarize.mjs --state baseline
 node tools/bench/summarize.mjs --compare baseline changed [--results-dir <dir>] [--out <file.json>]
+node tools/bench/summarize.mjs --compare current-warn candidate [--results-dir <dir>]
 ```
+
+`summarize.mjs --compare` is acceptance-first. It reports acceptance pass rates
+before any efficiency view; failed, timeout, and blocked cells are retained in
+the report and in the accepted-cell denominator; efficiency medians/p95 (wall
+time, fresh/cached/output/total tokens, cost, worker launches, tool calls,
+human interventions, rework) and deltas are computed only from accepted
+outcomes. Missing cells in either direction, regressions, and paired-protocol
+mismatches (model, arm, runner, clean snapshot, prompt/check hashes,
+permissions, or missing/incomparable host load) fail the comparison. When the
+two compared state labels are distinct benchmark arms (`vanilla`,
+`current-warn`, `candidate`), the expected arm/config difference is recorded as
+`armComparison` instead of being flagged, while model, snapshot, prompt, check,
+non-arm permissions, and host load still must match. Proposed assessment
+thresholds are directional only and are not enforced as commitments. No live
+cells are created without the explicit live-spend authorization recorded as
+blocked in wave1-09.
 
 A cell is (task, model, state) and writes one JSON file to
 `tools/bench/results/<state>/<encoded-model>/<task>.json (`encodeURIComponent`, so a `:` and a `/` cannot collide)`. An existing cell is
@@ -54,13 +76,26 @@ skipped unless `--force`, so a long grid can be resumed.
 git ref: record the commit in the result file (`repoState.head`) and keep the
 two states on the same base when comparing.
 
-Pass `--arm <harness|vanilla>` (default `harness`) or `--vanilla` (shorthand
-for `--arm vanilla`) to compare the full harness against stock behavior. In
-`vanilla` mode, `run.mjs` keeps repository `AGENTS.md`/`CLAUDE.md` context
-files and disables extensions/skills/MCP using each runner's closest flags:
-- `pi`: `--no-extensions --no-skills --no-mcp`
-- `claude`: `--disable-slash-commands --strict-mcp-config` (without `--bare`, which breaks `apiKeyHelper` auth)
-- `copilot`: `--disable-builtin-mcps` (`copilot` has no `--no-extensions`/`--no-skills`/`--no-mcp` flags; `--no-custom-instructions` is intentionally omitted because it disables `AGENTS.md`)
+Pass `--arm <vanilla|harness|current-warn|candidate>` (default `harness`) or
+`--vanilla` / `--candidate` as shorthands:
+- `vanilla` disables extensions/skills/MCP with each runner's closest flags,
+  keeping repository `AGENTS.md`/`CLAUDE.md` context files:
+  `pi`: `--no-extensions --no-skills --no-mcp`;
+  `claude`: `--disable-slash-commands --strict-mcp-config` (without `--bare`,
+  which breaks `apiKeyHelper` auth);
+  `copilot`: `--disable-builtin-mcps` (`copilot` has no
+  `--no-extensions`/`--no-skills`/`--no-mcp` flags; `--no-custom-instructions`
+  is intentionally omitted because it disables `AGENTS.md`).
+- `harness` and `current-warn` are the current harness with default `warn`
+  guidance (recorded as `harness` when selected with the default/alias, or as
+  `current-warn` when selected by that name).
+- `candidate` is the opt-in adaptive harness arm: the same harness runner with
+  the reversible `PI_HARNESS_ADAPTIVE=1` configuration delivered only to that
+  arm. It never applies to `vanilla`, `harness`, or `current-warn`, and an
+  ambient host `PI_HARNESS_ADAPTIVE` is not inherited into a cell unless it is
+  the explicit candidate arm or an explicit `--env` override. Conflicting
+  `--candidate`/`--vanilla`/`--arm` combinations and a non-`1` candidate value
+  fail cleanly.
 
 Pass `--runner <pi|claude|copilot>` (default `pi`) to run cells against Pi,
 Claude Code CLI (`claude`), or GitHub Copilot CLI (`copilot`), recording
@@ -68,17 +103,40 @@ Claude Code CLI (`claude`), or GitHub Copilot CLI (`copilot`), recording
 
 ### Tasks
 
-`tasks/*.json`, one task per file:
+`tasks/*.json`, one task per file, covering the 14 legacy tasks plus one
+committed task for each of the 12 `BENCH-02` categories (explanation, typo,
+single-file bug, regression test, cross-file change, refactor, diagnosis,
+multi-ticket feature, review, resume, onboarding, and large-repository work).
+[`catalog.json`](catalog.json) explicitly maps each category to its task,
+fixture, snapshot tree hash, prompt, and acceptance check, and records the
+offline protocol, versions/limitations, and the blocked live-spend gate.
+
+A category task carries `category`, `fixture`, and `snapshotTreeHash` metadata
+in addition to the core fields:
 
 ```json
 {
-  "id": "head-hash",
-  "repo": ".worktrees/bench-fixture",
+  "id": "typo",
+  "category": "typo",
+  "repo": ".worktrees/bench-fixtures/typo",
+  "fixture": "typo",
+  "snapshotTreeHash": "4e3538d559a5c33a9deed08e32ad92b1605b55fb",
   "timeoutMs": 120000,
-  "prompt": "Run `git log -1 --format=%H` and reply with only the hash.",
-  "check": { "expectAnswerContains": ["{{gitHead}}"] }
+  "isolatedWorktree": true,
+  "prompt": "Fix the spelling typo in docs/guide.md without changing any other text.",
+  "check": { "command": "grep -qx 'You will receive a confirmation email after setup.' docs/guide.md", "expectExit": 0 }
 }
 ```
+
+Committed fixtures live under `tools/bench/fixtures/<name>/` (or are clean
+archives of a pinned repository commit) and are described by
+[`fixtures/manifest.json`](fixtures/manifest.json). The first time a selected
+task needs one — including `--dry-run` — `run.mjs` materializes it as a clean
+standalone Git repository at the manifest path under `.worktrees/`, with fixed
+commit metadata, and verifies its Git tree hash against `snapshotTreeHash`. An
+existing fixture that is dirty or whose tree hash drifted is refused with a fix,
+not reset silently. `--list` remains filesystem-free, and `--dry-run` never
+spends a model token.
 
 The prompt may use `{{gitHead}}`, `{{extensionsCount}}`, `{{docsCount}}`,
 `{{repo}}` and `{{date}}`; the runner resolves them against the task's repo at
@@ -126,7 +184,295 @@ task dropped from a run would silently drop out of the comparison.
 
 `--tasks-dir <dir>` loads task JSON files from an external directory instead of `tools/bench/tasks/`. Repeatable `--env KEY=VAL` injects environment variables into the spawned `pi` process and records them in cell results with secret-like keys masked.
 
-For mutating tasks, a task may set `"isolatedWorktree": true` (with optional `"baseRef"`, defaulting to `HEAD`) to run in a temporary detached Git worktree, symlink `.venv` if present, capture `<task>.diff`, and clean up unconditionally. Tasks with `isolatedWorktree: true` may also declare `oracleCheck` (`targetRef`, `overlayPaths`, `command`, optional `expectExit`, `expectContains`, `qualityCommand`) for two-stage grading; `run.mjs --validate-oracles` verifies without LLM calls that every oracle fails on `baseRef` and passes on `targetRef`.
+**Adaptive guidance candidate arm (wave2-06/wave2-14):** the three benchmark
+arms are `vanilla`, `current-warn` (default harness guidance), and `candidate`.
+The candidate is opt-in through `--arm candidate` (or `--candidate`), which
+delivers the reversible `PI_HARNESS_ADAPTIVE=1` configuration only to that arm;
+the older explicit form `--env PI_HARNESS_ADAPTIVE=1` on `--arm harness`
+remains accepted and recorded. The flag changes only advisory injected guidance
+and the opt-in candidate context compaction; it never changes routing,
+authority, modes, gates, caps, or safety behavior. When the variable is unset
+or has any value other than exactly `1`, current `warn` guidance is unchanged.
+`--list` prints the three arms and candidate config, and `--dry-run` prints
+`arm=`, `config=`, `snapshot=`, and `revision=` for each cell.
+
+Every cell result also records a `protocol` block for paired scoring: model,
+arm, guidance, runner, harness `revision` (commit/tree/dirty), clean snapshot
+tree hash/commit/cleanliness, resolved prompt and acceptance-check SHA-256
+hashes, permission flags, configuration (including the delivered candidate env
+when selected), and host load before/after (`host` and `protocol.hostLoad`).
+Metrics include total tokens plus the `freshTokens`/`cachedTokens`/`outputTokens`
+breakdown, wall time, cost, worker launches, tool calls, and explicit
+`humanInterventions`/`rework` fields (0 for unattended automated cells unless
+supplied by a result producer).
+
+### Actual model and parent/worker accounting metadata (wave21-03/wave21-04)
+
+New cells add an optional, additive top-level `accounting` block (`version: 1`).
+It is derived only from captured traces, never from `protocol.model` standing in
+for a worker:
+
+- `parent`: captured actual `provider`/`model`/`identity`, token breakdown
+  (`totalTokens`, `freshTokens`, `cachedTokens`, `outputTokens`,
+  `cacheWriteTokens`, `cost`, `known`) plus observed total when unknown,
+  `toolCalls`, and `errors` (`null` when unavailable/incomplete).
+- `workers[]`: one entry per captured child session path or parent-session
+  `type: "usage", kind: "subagent"` fallback, with `id`, `role`, `provider`,
+  `model`, `identity`, token breakdown, `toolCalls`, `errors`, `malformed`,
+  `truncated`, `incomplete`, `missingSession`, and `source` (`child-session`,
+  `parent-usage`, or `missing`). Missing worker sessions become explicit missing
+  placeholders; they never inherit the protocol model. A present child
+  transcript whose assistant turn has missing usage, or is an aborted/errored
+  turn with absent or all-zero usage, stays `incomplete` with unknown usage and
+  capture incomplete; a complete parent-session usage record never masks it.
+- Same-transcript `subagent_resume` continuations are proven only from a unique
+  successful `subagent_resume` assistant call/result pair whose structured
+  `details` carry a new run id, matching `resumeOf`, `mode: "resume"`, an
+  incremented `attempt`, and a canonical `sessionFile` resolving inside the
+  ancestor run's non-empty transcript. Every resume link must carry a valid
+  integer `usageFromLine`; missing, malformed (non-integer or `< 1`), or
+  non-monotonic boundaries across chained resumes fail closed and record
+  `worker-resume-unproven` rather than collapsing. Each segment boundary must
+  agree with its parent-session usage record (including totals and breakdown);
+  run dirs, roles, models, and usage records must be consistent, the
+  continuation run dir must exist with an empty/absent `session/` (no
+  conflicting own transcript), and the chain must be unambiguous with no
+  branching or duplicate run ids. Proven continuations collapse once into the
+  ancestor transcript's lineage (`resumeContinuations` records `rootId`,
+  `contextId`, `continuationIds`, and `attempts`), so no empty worker
+  placeholder and no duplicate `parent-usage` worker/tokens are created.
+  Unverified or inconsistent resumes never discard continuation spend or report
+  a known total: continuation workers/parent-usage records stay accounted and
+  usage remains unknown. Missing, malformed/truncated, ambiguous, mismatched,
+  symlinked-outside, or conflicting-transcript evidence fails closed, and a
+  proven continuation killed mid-attempt still collapses while remaining
+  incomplete/unknown. Historical cells and stored results are never rewritten.
+- `preDispatchRejections`: count of proven pre-dispatch rejections excluded
+  from `expectedWorkers` (also reported with `orchestration.subagentPreDispatchRejections`
+  and `orchestration.subagentDispatchedSpawns`; raw `subagentSpawns`, tool-call,
+  and error counts stay intact). Only a single-run `subagent` call with
+  `handoff: "fork"` is eligible, and only when its unique `toolCallId` matches a
+  unique assistant tool call and result with `isError: true`, no launched-run
+  details/handle, and the exact authoritative inheritance-justification refusal
+  message (never substring matching). An empty run directory is excluded from
+  the missing-worker list only when unambiguously tied to the proof (unique
+  candidate, or an explicit structured `runId`); ambiguous multiple empty
+  directories, `tasks[]` plans, post-dispatch errors with worker handles,
+  malformed/session-bearing directories, missing IDs, near-miss text, and
+  continuations keep their missing workers, unknown usage, and terminal stops.
+- `tokens`: `{ known, parent, workers, total, parentKnown, workersKnown,
+  observedParentTokens, observedWorkerTokens, unknownReasons }`. Unknown is
+  never `0`: `total` is `null` when any required participant usage is unknown.
+  `totalUsageSignal(cellOrAccounting)` in `tools/bench/lib/events.mjs` is the
+  reusable `{ known, totalTokens, unknownReasons }` signal for budget/reservation
+  accounting (wave21-06); it reports `known: false` for legacy cells without
+  accounting rather than guessing from aggregate metrics.
+- `toolCalls` and `errors`: parent, workers, total, and `known` counts (unknown
+  when a participant is missing/malformed), plus subagent spawn errors where
+  available.
+- `models`: `{ status, verified, sameModelVerified, parentIdentity,
+  workerIdentities, identities, protocolModel, protocolMatch, expectedWorkers,
+  capturedWorkers, missingWorkers, unknownWorkers, mismatchFlags, reasons }`.
+  `mismatchFlags` includes `worker-vs-parent-mismatch`,
+  `protocol-vs-parent-mismatch`, `protocol-vs-worker-mismatch`,
+  `worker-session-missing`, `worker-model-missing`, `worker-model-mixed`,
+  `worker-malformed`, `capture-incomplete`, `usage-unknown`, and
+  `worker-count-mismatch` as applicable.
+
+Every string stored in a cell record is sanitized before writing, not only the
+`accounting` block: known `--env` secret values are replaced and secret-like
+tokens (`sk-…`, `ghp_…`, bearer tokens, `key=value` patterns) are redacted from
+`answer`, `prompt`, `stderrTail`, check/oracle/quality output, and metadata.
+Historical cells and v1 results without `accounting` still load and summarize;
+they are marked `legacy-missing`.
+
+`summarize.mjs --state` shows the model verification status and parent/worker
+token split per cell. `summarize.mjs --compare` reports acceptance first, then
+captured model verification, then protocol mismatches and efficiency. Efficiency
+deltas and aggregates include only accepted cells whose captured parent/worker
+identities are verified matching and identical across the compared cells;
+mixed, missing, unknown, legacy-missing, or cross-cell identity-mismatched cells
+are marked and excluded from same-model claims (a verified worker/parent
+identity mismatch across compared cells also fails the paired comparison as a
+`capturedModel` protocol mismatch). Acceptance, failed/timeout/blocked cells,
+and missing-cell reporting are always retained. Offline, token-free fixtures for
+verified match, mixed worker, missing worker, legacy v1, and cross-cell mismatch
+live under `tools/bench/fixtures/accounting/results/`.
+
+### Recorded authorization preflight and truthful budget stops (wave21-05/wave21-06)
+
+A real model run (anything that would spawn a cell, including `--force`) now
+requires an explicit structured live-spend authorization in the existing
+[wave1-09 ticket](../../docs/specs/tickets/2026-12-28-wave-1-foundations-09-record-authorized-vanilla-bench.md)
+Evidence. Prose and older unstructured evidence are **not** treated as
+approval: `--list`, `--dry-run`, `--validate-oracles`, and `--recheck` remain
+token-free and authorization-free, while absent/malformed/incomplete/expired/
+wrong-scope/exhausted records fail closed before any runner is spawned.
+`--recheck` is strictly offline for every cell: it requires an existing stored
+result file, rejects `--force`, and fails closed before any spawn when a result
+is missing. There is no CLI flag or environment variable to claim a
+stub/offline bypass.
+
+The ticket Evidence must contain exactly one fenced block whose info string
+includes `bench-authorization`, for example:
+
+````markdown
+```json bench-authorization
+{
+  "version": 1,
+  "id": "wave1-09-pilot-2026-12-28",
+  "status": "active",
+  "scope": {
+    "runner": "pi",
+    "tasksDir": "tools/bench/tasks",
+    "resultsRoot": "tools/bench/results"
+  },
+  "recordedAt": "2026-12-28T19:44:57.000Z",
+  "expiresAt": "2026-12-29T19:44:57.000Z",
+  "arms": ["vanilla", "current-warn", "candidate"],
+  "models": ["openai-codex/gpt-6.3-astra"],
+  "workerModel": "opencode-go/deepseek-v4.1-flash",
+  "tasks": ["typo", "single-file-bug", "cross-file-change"],
+  "maxCells": 9,
+  "conditions": {
+    "acceptanceFirst": true,
+    "allArmsPerTaskBeforeNext": true,
+    "noDefaultPromotion": true,
+    "noRetries": true,
+    "noSubstitutions": true,
+    "oneRunPerCell": true,
+    "stopOnUnknownUsage": true,
+    "stopOnWrongModel": true
+  },
+  "budget": {
+    "unit": "tokens",
+    "softTargetTokens": 150000,
+    "perCellReservationTokens": 1000
+  }
+}
+```
+````
+
+The example shows the schema only; no new live authorization is recorded by
+this repository change, and the existing wave1-09 Evidence remains
+unstructured/historical so paid runs fail closed. All fields are required
+exactly: `scope.runner`, `tasksDir`, and `resultsRoot` must match the
+invocation (canonical paths), arms/models/tasks must contain each selected cell
+exactly, all eight `conditions` must be exactly `true`, and `expiresAt` must be
+in the future. `maxCells` caps total cells for the authorization;
+`oneRunPerCell`, `noRetries`, and `noSubstitutions` are enforced by rejecting
+replayed logical cells and exact model/task/arm/scope mismatches.
+
+Two optional top-level fields extend the same version-1 schema:
+
+- `workerModel`: full `provider/model` identity (non-empty provider and model
+  segments, no whitespace/control/path-traversal segments). It defaults to the
+  same identity as the parent when omitted. When present it becomes the
+  expected worker identity for the pre-spawn route preflight and the post-cell
+  model stop, while `models` remains the authorized parent model list. When
+  omitted, hosts keep the existing same-model default. A
+  `--dry-run --worker-model <provider/model>` flag checks a specified worker
+  identity without requiring an active authorization record; `--worker-model`
+  has no effect on live runs except to fail closed and never authorizes live
+  spend.
+- `priorExperiment`: `{ "id": "<non-empty string>", "cells": [ { "path":
+  "<exact canonical results-root-relative .json path>", "sha256":
+  "<64 lowercase hex>", "totalTokens": <positive finite number> } ] }` (exact
+  keys, non-empty `cells`, unique paths and unique in-scope cell identities).
+  Every declared file must exist as a regular non-symlink file under the
+  canonical authorized results root, match the exact relative path and file
+  digest, be a legacy cell record whose positive `metrics.tokens` equals
+  `totalTokens`, be in authorization scope (`runner`, `arm`, `model`, `task`),
+  and have no `budget.authorizationId` (neither current-auth nor any already
+  attributed result may be listed). Missing, invalid, attributed, out-of-scope,
+  digest/total-mismatched, or duplicate entries fail closed before any spawn.
+  Only those exact separately attributed historical cell files are exempt from
+  current replay and current spend; all other unattributed historical cells keep
+  the default replay/unknown/budget handling and lock/replay/budget stops still
+  apply. The ledger records `priorUsage` (`id`, declared cells, summed
+  `totalTokens`) separately from current `committed` usage for audit, and budget
+  stop details retain `priorUsage` separately.
+
+Cumulative accounting lives in the shared main checkout's
+`tools/bench/results/.authorization/<authorization-id>.json` (resolved through
+the Git common dir so every linked worktree shares the same ledger and
+exclusive lock beside it, independent of `--out`, `--state`, and `--force`).
+Each paid cell writes a pending reservation before starting and commits its
+captured `accounting.tokens` via `totalUsageSignal()` after the result is
+written. A known cumulative total plus the next reservation that cannot fit
+under `softTargetTokens`, unknown committed/legacy usage (`unknown` is never
+zero), an unresolved pending reservation, a missing result/ledger mismatch, a
+held lock, or a replay/overwrite attempt refuses the whole start and records
+the reason and unrun cells in stderr, the ledger `lastStop`, and
+`<out>/<state>/budget-stop.json`. Scanning covers both `--out` and the main
+checkout's results tree; every in-scope unattributed historical cell is
+included regardless of `recordedAt` (a freshly typed timestamp is not a reset
+boundary) and treated as unknown when legacy accounting is absent, so the
+exhausted 150,000 pilot cannot be reset from a fresh checkout or worktree.
+Missing ledger/result evidence that cannot be seen fails closed instead of
+being treated as zero usage.
+
+Soft targets remain soft stops, not invented hard caps: a cell already in
+flight when the target is crossed finishes and records its own result with
+`budget.overrun = { flag: true, value: <tokens over>, reason:
+"in-flight-soft-target-overrun", ... }` (or `flag: null, value: null` when
+usage is unknown). No additional cell starts after a stop. Each new result also
+records `budget` metadata (`authorizationId`, reservation, usage known/unknown,
+cumulative before/after, and overrun). Tests use temporary checkout clones with
+offline fixture authorization records and stub runners; they make no live
+provider calls or credentials.
+
+### Matched worker routing and `stopOnWrongModel` preflight
+
+Paid Pi harness cells (`harness`, `current-warn`, `candidate`) perform a
+read-only route preflight before any cell is spawned. For `isolatedWorktree`
+mutating tasks it creates and cleans up the same detached `baseRef` worktree the
+runner will use, and evaluates that worktree's project config, effective agent
+dir (`bin/pi-agent-dir --print`, never seeding or writing config), environment,
+and trust instead of the dirty source checkout. It reads delegation config
+through the real `readDelegationConfig` reader and resolves every enabled role
+(including global/project overrides, disabled roles, and
+`PI_SUBAGENT_PROVIDER`/`PI_SUBAGENT_MODEL`) through the real `resolveModel`
+semantics. Expected worker identity comes from the authorization's optional
+`workerModel` (disabled roles and zero enabled roles are allowed; inherited
+roles match only when the expected worker is the parent, while explicit role
+pins must resolve to the expected worker identity). Slash-containing explicit
+model pins whose provider-prefix or exact-id resolution depends on Pi's model
+registry — which this offline preflight does not read — fail closed as
+ambiguous/unknown. Inherited/matched explicit pins under the expected identity
+are allowed; any enabled role mismatch, ambiguous registry-dependent pin,
+malformed/unreadable config or trust store, or unresolvable identity fails
+closed before spawn with the offending cell/role, records a `model-stop`, and
+leaves all cells unrun. `vanilla` and non-Pi runners skip the worker-routing
+check. The preflight never writes config; a host with mismatched role pins must
+set matching pins, disable the role, or clear the pin with `inheritModel: true`
+in its own config before harness cells can run.
+
+`--dry-run` exposes the same check token-free and authorization-free: each line
+includes `route=matched|mismatch|unknown|unaffected`, and a cell that would run
+with a non-ok route fails the invocation without writing config or spawning a
+runner. `--dry-run --worker-model <provider/model>` checks a specified full
+worker identity without active authorization; the flag is rejected before live
+spend and the CLI never authorizes a live run.
+
+After each paid Pi cell, `stopOnWrongModel` is enforced from captured
+`accounting.models`: the captured parent identity must match the authorized
+parent model and every captured worker (including missing/unknown/mixed/
+malformed capture) must match the expected worker identity (`workerModel` when
+present, otherwise the captured/authorized parent identity); zero workers is
+allowed, and vanilla cells have no workers to check. A mismatch or
+unverifiable/missing capture stops the run even on the first or last cell. The
+recorded `accounting.models` metadata stays truthful: a legitimate split
+parent/worker still reports mixed/unverified and the same-model summary filters
+are not weakened. The cell's result, usage ledger commit, and overrun metadata
+are retained first; remaining cells stay unrun and are recorded in
+`<out>/<state>/model-stop.json` and the shared ledger `lastStop` plus terminal
+`terminalStop`. That terminal refusal persists across later
+invocations/arms sharing the authorization even if `lastStop` is overwritten.
+Unknown usage alone remains owned by the existing budget stop
+(`usage-unknown`), not mislabeled as a wrong model.
+
+For mutating tasks, a task may set `"isolatedWorktree": true` (with optional `"baseRef"`, defaulting to `HEAD`) to run in a temporary detached Git worktree, symlink `.venv` if present, capture `<task>.diff`, and clean up unconditionally. Tasks with `isolatedWorktree: true` may also declare `oracleCheck` (`targetRef`, `overlayPaths`, `command`, optional `expectExit`, `expectContains`, `qualityCommand`) for two-stage grading; `run.mjs --validate-oracles` verifies without LLM calls that every oracle fails on `baseRef` and passes on `targetRef`. Isolated-worktree check, oracle, and quality commands run with a minimal clean environment (`PATH`, `TMPDIR`/`TMP`/`TEMP`, locale, `TZ`, and fixed null git config with `GIT_TERMINAL_PROMPT=0`) under `bash --noprofile --norc`, so ambient host variables, `--env` overrides, and login profiles are not exposed to agent-authored check code. This is environment hygiene, not an OS sandbox; the check process still runs with the runner user's filesystem and network reach.
 
 ### Isolation
 
@@ -218,8 +564,11 @@ the same fixture path string for both arms;
 `offline-placeholder`, sets `PI_OFFLINE=1`, and passes
 `--mode json --offline --approve --no-session --thinking off` with prompt
 `Reply with only OK.`;
-- runs `vanilla` with `--no-extensions --no-skills --no-mcp` and `harness` with
-the repository's `.pi`, skills, extensions and `AGENTS.md`;
+- runs `vanilla` with `--no-extensions --no-skills --no-mcp` and
+`current-warn` (aliased as `harness` in the output) with the repository's
+`.pi`, skills, extensions and `AGENTS.md`; pass `--candidate` to add the third
+arm, `candidate` (`PI_HARNESS_ADAPTIVE=1` delivered only to candidate; vanilla
+and current-warn stay isolated and unmodified, with no host env inherited);
 - records the first request body, system prompt, tool definitions, injected
 `<context-delta>`, `chars/4` estimate and `chars/4` breakdown, plus fixture
 cleanliness before/after each run, exit status/timeout, and host load before and
@@ -229,10 +578,13 @@ after every run;
 under the recorded concurrent host load and are not deterministic overhead;
 request sizes and hashes are the deterministic comparison;
 - repeats each arm, checks deterministic sizes and system-prompt/tool/prompt
-hashes for stability, and writes the JSON artifact (`failures` non-empty exits
-1). `--work-dir` must not already exist and is removed afterward; reusing the
-same path and `--ref` reproduces the fixture path and hashes on the same Pi
-version. Without `--out` the result prints to stdout.
+hashes for stability, records each arm's guidance/config/flags and paired deltas
+(`current-warn` vs `vanilla`, and with `--candidate` also `candidate` vs both),
+and writes the JSON artifact (`failures` non-empty exits 1). `--work-dir` must
+not already exist and is removed afterward; reusing the same path and `--ref`
+reproduces the fixture path and hashes on the same Pi version. Without `--out`
+the result prints to stdout. Every run is token-free: only the loopback
+`127.0.0.1` OpenAI-completions stub is contacted.
 
 Limitations: `chars/4` is a heuristic, not a tokenizer count or real model
 usage; the localhost `openai-completions` request shape may differ from real
@@ -251,6 +603,7 @@ node --test tools/bench/run.test.mjs
 node --test .pi/extensions/subagent/test/bench.test.ts
 ```
 
-The first covers workspace resolution and the refusal cases through the CLI with
-`--list` and `--dry-run`, so it spends no tokens and needs no fixture worktree;
+The first covers workspace resolution, the 12-category catalog/fixture
+preflight, dirty-fixture refusal, protocol recording, and paired comparison
+scoring through the CLI with `--list` and `--dry-run`, so it spends no tokens;
 the second covers the task loader, the event summariser and the suite parser.

@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "cell": {
+    "task": "typo",
+    "model": "openai-codex/gpt-6.3-astra",
+    "state": "legacy-current-warn"
+  },
+  "runner": "pi",
+  "arm": "current-warn",
+  "repoState": {
+    "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "dirty": false
+  },
+  "startedAt": "2026-12-28T20:00:00.000Z",
+  "host": {
+    "before": {
+      "cpuCount": 2,
+      "loadavg1": 0.4,
+      "loadavg5": 0.4,
+      "loadavg15": 0.4,
+      "procLoadavg": "0.40 0.40 0.40 1/100 1"
+    },
+    "after": {
+      "cpuCount": 2,
+      "loadavg1": 0.41,
+      "loadavg5": 0.4,
+      "loadavg15": 0.4,
+      "procLoadavg": "0.41 0.40 0.40 1/100 1"
+    }
+  },
+  "protocol": {
+    "version": 1,
+    "category": "typo",
+    "model": "openai-codex/gpt-6.3-astra",
+    "arm": "current-warn",
+    "runner": "pi",
+    "guidance": "warn",
+    "candidate": false,
+    "snapshot": {
+      "fixture": "typo",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "treeHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "clean": true,
+      "expectedTreeHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "promptSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "checkSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "permissions": {
+      "runner": "pi",
+      "arm": "harness",
+      "isolatedWorktree": true,
+      "worktree": true,
+      "approval": "--approve",
+      "allowDirty": false,
+      "envOverrideKeys": []
+    },
+    "config": {},
+    "hostLoad": {
+      "before": {
+        "cpuCount": 2,
+        "loadavg1": 0.4,
+        "loadavg5": 0.4,
+        "loadavg15": 0.4,
+        "procLoadavg": "0.40 0.40 0.40 1/100 1"
+      },
+      "after": {
+        "cpuCount": 2,
+        "loadavg1": 0.41,
+        "loadavg5": 0.4,
+        "loadavg15": 0.4,
+        "procLoadavg": "0.41 0.40 0.40 1/100 1"
+      }
+    }
+  },
+  "wallMs": 2000,
+  "timedOut": false,
+  "metrics": {
+    "toolCallCount": 2,
+    "longestToolMs": 10,
+    "tokens": 100,
+    "freshTokens": 50,
+    "cachedTokens": 0,
+    "outputTokens": 20,
+    "cost": 0.01,
+    "errors": 0,
+    "humanInterventions": 0,
+    "rework": 0,
+    "orchestration": {
+      "subagentSpawns": 1,
+      "subagentErrors": 0,
+      "delegationBlocks": 0
+    }
+  },
+  "check": {
+    "passed": true
+  },
+  "overallPassed": true
+}

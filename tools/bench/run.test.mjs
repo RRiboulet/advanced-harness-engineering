@@ -19,14 +19,16 @@
 // own git config cannot change the answer.
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { resolveRepo } from "./lib/tasks.mjs";
+import { loadTasks, resolveRepo, REQUIRED_CATEGORIES } from "./lib/tasks.mjs";
+import { authorizationLedgerPaths } from "./lib/authorization.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
@@ -47,11 +49,23 @@ function scratchDir(prefix) {
 // identity, and no inherited GIT_* variable pointing at the wrong repository.
 function isolatedEnv() {
 	const env = {};
+	const blocked = new Set([
+		"PI_CODING_AGENT_DIR",
+		"PI_ORCHESTRATOR_DELEGATION_CONFIG",
+		"PI_ORCHESTRATOR_DELEGATION",
+		"PI_SUBAGENT_PROVIDER",
+		"PI_SUBAGENT_MODEL",
+		"PI_MODEL",
+		"PI_HARNESS_ADAPTIVE",
+		"PI_AGENT_ROOT",
+		"PI_AGENT_BASE",
+	]);
 	for (const [key, value] of Object.entries(process.env)) {
-		if (!key.startsWith("GIT_")) env[key] = value;
+		if (!key.startsWith("GIT_") && !blocked.has(key)) env[key] = value;
 	}
 	return {
 		...env,
+		PI_CODING_AGENT_DIR: scratchDir("default-agent"),
 		GIT_CONFIG_GLOBAL: "/dev/null",
 		GIT_CONFIG_SYSTEM: "/dev/null",
 		GIT_TERMINAL_PROMPT: "0",
@@ -80,9 +94,194 @@ function cleanRepo() {
 	return dir;
 }
 
-function run(args, env = ENV) {
-	const result = spawnSync(process.execPath, [CLI, ...args], { cwd: REPO_ROOT, encoding: "utf8", env });
+let checkoutCounter = 0;
+
+function argValue(args, flag) {
+	const idx = args.indexOf(flag);
+	return idx !== -1 && idx + 1 < args.length ? args[idx + 1] : undefined;
+}
+
+function armFromArgs(args) {
+	let arm = "harness";
+	if (args.includes("--vanilla")) arm = "vanilla";
+	if (args.includes("--candidate")) arm = "candidate";
+	const explicit = argValue(args, "--arm");
+	if (explicit !== undefined) arm = explicit;
+	return arm === "warn" ? "current-warn" : arm;
+}
+
+function authMarkdown(record) {
+	return `# wave1-09 fixture authorization\n\n## Evidence\n\n\`\`\`json bench-authorization\n${JSON.stringify(record, null, 2)}\n\`\`\`\n`;
+}
+
+function baseAuthRecord(overrides = {}) {
+	return {
+		version: 1,
+		id: overrides.id ?? `fixture-auth-${Date.now()}-${++checkoutCounter}`,
+		status: "active",
+		scope: overrides.scope ?? {
+			runner: overrides.runner ?? "pi",
+			tasksDir: overrides.tasksDir,
+			resultsRoot: overrides.resultsRoot,
+		},
+		recordedAt: overrides.recordedAt ?? new Date(Date.now() - 60_000).toISOString(),
+		expiresAt: overrides.expiresAt ?? new Date(Date.now() + 3_600_000).toISOString(),
+		arms: overrides.arms ?? ["harness"],
+		models: overrides.models ?? ["fast-model"],
+		tasks: overrides.tasks ?? ["auth-probe"],
+		maxCells: overrides.maxCells ?? 100,
+		conditions: {
+			acceptanceFirst: true,
+			allArmsPerTaskBeforeNext: true,
+			noDefaultPromotion: true,
+			noRetries: true,
+			noSubstitutions: true,
+			oneRunPerCell: true,
+			stopOnUnknownUsage: true,
+			stopOnWrongModel: true,
+			...(overrides.conditions ?? {}),
+		},
+		...(overrides.workerModel !== undefined ? { workerModel: overrides.workerModel } : {}),
+		...(overrides.priorExperiment !== undefined ? { priorExperiment: overrides.priorExperiment } : {}),
+		budget: {
+			unit: "tokens",
+			softTargetTokens: overrides.softTargetTokens ?? 1_000_000_000,
+			perCellReservationTokens: overrides.perCellReservationTokens ?? 1,
+		},
+	};
+}
+
+function createTempCheckout({ markdown, keepResults = false } = {}) {
+	const root = scratchDir("checkout");
+	const clone = spawnSync("git", ["clone", "-q", "--no-checkout", "--shared", REPO_ROOT, root], { encoding: "utf8", env: ENV });
+	assert.equal(clone.status, 0, `temp checkout clone failed: ${clone.stderr}`);
+	cpSync(path.join(REPO_ROOT, "tools", "bench"), path.join(root, "tools", "bench"), { recursive: true });
+	mkdirSync(path.join(root, "bin"), { recursive: true });
+	cpSync(path.join(REPO_ROOT, "bin", "pi-agent-dir"), path.join(root, "bin", "pi-agent-dir"));
+	mkdirSync(path.join(root, ".pi"), { recursive: true });
+	cpSync(path.join(REPO_ROOT, ".pi", "extensions"), path.join(root, ".pi", "extensions"), { recursive: true });
+	if (!keepResults) rmSync(path.join(root, "tools", "bench", "results"), { recursive: true, force: true });
+	if (markdown !== undefined) writeAuthRecord(root, markdown);
+	return { root, cli: path.join(root, "tools", "bench", "run.mjs") };
+}
+
+function seedHistoricalPilotResults(root) {
+	const cells = [
+		["pilot-vanilla", "typo", 3692],
+		["pilot-current-warn", "typo", 35319],
+		["pilot-candidate", "typo", 36332],
+		["pilot-vanilla", "single-file-bug", 5723],
+		["pilot-current-warn", "single-file-bug", 85090],
+	];
+	const model = "openai-codex/gpt-6.3-astra";
+	for (const [state, task, tokens] of cells) {
+		const dir = path.join(root, "tools", "bench", "results", state, encodeURIComponent(model));
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(
+			path.join(dir, `${task}.json`),
+			`${JSON.stringify({
+				schemaVersion: 1,
+				cell: { task, model, state },
+				protocol: { version: 1, model, arm: state.replace(/^pilot-/, ""), runner: "pi" },
+				answer: "stub-ok",
+				metrics: { tokens, toolCallCount: 0, errors: 0 },
+				check: { passed: true },
+			}, null, 2)}\n`,
+		);
+	}
+}
+
+function priorHistoricalEntries(root, cells = null) {
+	const listed = cells ?? [
+		["pilot-vanilla", "typo", 3692],
+		["pilot-current-warn", "typo", 35319],
+		["pilot-candidate", "typo", 36332],
+		["pilot-vanilla", "single-file-bug", 5723],
+		["pilot-current-warn", "single-file-bug", 85090],
+	];
+	const model = "openai-codex/gpt-6.3-astra";
+	const resultsRoot = path.join(root, "tools", "bench", "results");
+	return listed.map(([state, task]) => {
+		const rel = path.posix.join(state, encodeURIComponent(model), `${task}.json`);
+		const abs = path.join(resultsRoot, ...rel.split("/"));
+		const sha256 = crypto.createHash("sha256").update(readFileSync(abs)).digest("hex");
+		const totalTokens = JSON.parse(readFileSync(abs, "utf8")).metrics.tokens;
+		return { path: rel, sha256, totalTokens };
+	});
+}
+
+function copyCurrentBenchInto(root) {
+	rmSync(path.join(root, "tools", "bench"), { recursive: true, force: true });
+	mkdirSync(path.join(root, "tools"), { recursive: true });
+	cpSync(path.join(REPO_ROOT, "tools", "bench"), path.join(root, "tools", "bench"), { recursive: true });
+	mkdirSync(path.join(root, "bin"), { recursive: true });
+	cpSync(path.join(REPO_ROOT, "bin", "pi-agent-dir"), path.join(root, "bin", "pi-agent-dir"));
+	mkdirSync(path.join(root, ".pi"), { recursive: true });
+	cpSync(path.join(REPO_ROOT, ".pi", "extensions"), path.join(root, ".pi", "extensions"), { recursive: true });
+}
+
+function createLinkedWorktreeCheckout(parentCheckout, { markdown } = {}) {
+	const parentDir = scratchDir("worktree-parent");
+	const root = path.join(parentDir, "linked");
+	git(parentCheckout.root, "worktree", "add", "--detach", root, "HEAD");
+	copyCurrentBenchInto(root);
+	rmSync(path.join(root, "tools", "bench", "results"), { recursive: true, force: true });
+	if (markdown !== undefined) writeAuthRecord(root, markdown);
+	return { root, cli: path.join(root, "tools", "bench", "run.mjs") };
+}
+
+function writeAuthRecord(root, markdown) {
+	const ticketPath = path.join(root, "docs", "specs", "tickets", "2026-12-28-wave-1-foundations-09-record-authorized-vanilla-bench.md");
+	mkdirSync(path.dirname(ticketPath), { recursive: true });
+	writeFileSync(ticketPath, markdown);
+}
+
+function runInCheckout(checkout, args, env = ENV) {
+	const result = spawnSync(process.execPath, [checkout.cli, ...args], { cwd: checkout.root, encoding: "utf8", env });
 	return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+function tasksIdsIn(dir) {
+	return readdirSync(dir)
+		.filter((name) => name.endsWith(".json"))
+		.map((name) => JSON.parse(readFileSync(path.join(dir, name), "utf8")).id);
+}
+
+function authorizedCheckoutForArgs(args) {
+	const checkout = createTempCheckout();
+	const tasksDirArg = argValue(args, "--tasks-dir");
+	const outArg = argValue(args, "--out");
+	const tasksDir = tasksDirArg ? path.resolve(checkout.root, tasksDirArg) : path.join(checkout.root, "tools", "bench", "tasks");
+	const outRoot = outArg ? path.resolve(checkout.root, outArg) : path.join(checkout.root, "tools", "bench", "results");
+	const tasksSpec = argValue(args, "--tasks") ?? "all";
+	const tasks = tasksSpec === "all" ? tasksIdsIn(tasksDir) : tasksSpec.split(",").map((id) => id.trim()).filter(Boolean);
+	const models = (argValue(args, "--models") ?? "fast-model").split(",").map((id) => id.trim()).filter(Boolean);
+	const record = baseAuthRecord({
+		scope: { runner: argValue(args, "--runner") ?? "pi", tasksDir, resultsRoot: outRoot },
+		arms: [armFromArgs(args)],
+		models,
+		tasks,
+		maxCells: Math.max(100, tasks.length * models.length + 10),
+	});
+	writeAuthRecord(checkout.root, authMarkdown(record));
+	return checkout;
+}
+
+function run(args, env = ENV) {
+	const offlineOnly =
+		args.includes("--list") ||
+		args.includes("--dry-run") ||
+		args.includes("--validate-oracles");
+	if (offlineOnly) {
+		const result = spawnSync(process.execPath, [CLI, ...args], { cwd: REPO_ROOT, encoding: "utf8", env });
+		return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+	}
+	const checkout = authorizedCheckoutForArgs(args);
+	try {
+		return runInCheckout(checkout, args, env);
+	} finally {
+		rmSync(checkout.root, { recursive: true, force: true });
+	}
 }
 
 /**
@@ -92,15 +291,42 @@ function run(args, env = ENV) {
  */
 function stubPiEnv(handlerBody = "") {
 	const binDir = scratchDir("stub-pi-bin");
+	const agentDir = scratchDir("stub-pi-agent");
 	writeFileSync(path.join(binDir, "package.json"), '{"type":"commonjs"}\n');
 	const piPath = path.join(binDir, "pi");
 	const script = `#!/usr/bin/env node
+const __fs = require("node:fs");
+const __path = require("node:path");
 ${handlerBody}
+const __sidx = process.argv.indexOf("--session-dir");
+const __sessionDir = __sidx !== -1 ? process.argv[__sidx + 1] : null;
+const __midx = process.argv.indexOf("--model");
+const __rawModel = __midx !== -1 ? process.argv[__midx + 1] : "fast-model";
+const __slash = __rawModel.indexOf("/");
+const __provider = __slash > 0 ? __rawModel.slice(0, __slash) : "stub";
+const __modelId = __slash > 0 ? __rawModel.slice(__slash + 1) : __rawModel;
+if (__sessionDir) {
+  __fs.mkdirSync(__sessionDir, { recursive: true });
+  const __existing = __fs.readdirSync(__sessionDir).filter((name) => name.endsWith(".jsonl") && name !== "stream.jsonl");
+  if (__existing.length === 0) {
+    const __parentId = "stub-parent-1";
+    __fs.writeFileSync(
+      __path.join(__sessionDir, "2026-01-01T00-00-00-000Z_" + __parentId + ".jsonl"),
+      [
+        JSON.stringify({ type: "session", id: __parentId }),
+        JSON.stringify({ type: "model_change", id: "stub-mc-1", provider: __provider, modelId: __modelId }),
+        JSON.stringify({ type: "message", id: "stub-assistant-1", message: { role: "assistant", provider: __provider, model: __modelId, content: [], usage: { input: 40, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 42, cost: { total: 0.001 } } } })
+      ].join("\\n") + "\\n"
+    );
+  }
+}
 console.log(JSON.stringify({ type: "agent_start" }));
 console.log(JSON.stringify({
   type: "message_end",
   message: {
     role: "assistant",
+    provider: __provider,
+    model: __modelId,
     content: [{ type: "text", text: "stub-ok" }],
     usage: { totalTokens: 42, cost: { total: 0.001 } },
   },
@@ -110,7 +336,7 @@ console.log(JSON.stringify({ type: "agent_settled", aborted: false }));
 `;
 	writeFileSync(piPath, script);
 	chmodSync(piPath, 0o755);
-	return { ...ENV, PATH: `${binDir}${path.delimiter}${ENV.PATH}` };
+	return { ...ENV, PI_CODING_AGENT_DIR: agentDir, PATH: `${binDir}${path.delimiter}${ENV.PATH}` };
 }
 
 /** `--list` prints `id\trepo\ttimeout ms` per task, then one `models\t...` line. */
@@ -134,7 +360,7 @@ test("every recorded task repo resolves inside this repository, not one machine'
 	const { status, stdout, stderr } = run(["--list"]);
 	assert.equal(status, 0, stderr);
 	const rows = listRows(stdout);
-	assert.equal(rows.size, 14, "expected all 14 task definitions");
+	assert.equal(rows.size, 26, "expected all 26 task definitions (14 legacy + 12 BENCH-02 category tasks)");
 
 	for (const [id, row] of rows) {
 		assert.ok(path.isAbsolute(row.repo), `${id}: ${row.repo} is not absolute`);
@@ -155,7 +381,7 @@ test("--list shows the effective repo, and --repo wins over every task's own fie
 	const { status, stdout, stderr } = run(["--list", "--repo", override]);
 	assert.equal(status, 0, stderr);
 	const rows = listRows(stdout);
-	assert.equal(rows.size, 14);
+	assert.equal(rows.size, 26);
 	for (const [id, row] of rows) assert.equal(row.repo, override, `${id} did not take the --repo override`);
 });
 
@@ -588,7 +814,7 @@ test("isolatedWorktree sets PI_CODING_AGENT_DIR via bin/pi-agent-dir only when .
 	const captureNoExt = path.join(scratchDir("wt-agentdir-cap1"), "env.json");
 	const captureWithExt = path.join(scratchDir("wt-agentdir-cap2"), "env.json");
 	const fakeAgentRoot = scratchDir("wt-agent-root");
-	const inheritedDir = "/tmp/inherited-agent-dir-sentinel";
+	const inheritedDir = scratchDir("inherited-agent-dir");
 
 	const env1 = {
 		...stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(captureNoExt)}, JSON.stringify({ dir: process.env.PI_CODING_AGENT_DIR }));`),
@@ -967,17 +1193,18 @@ require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)
 setInterval(() => {}, 1000);
 `);
 
+	const sigargs = [
+		"--tasks-dir", extDir,
+		"--state", "baseline",
+		"--tasks", "wt-sigterm",
+		"--models", "fast-model",
+		"--out", out,
+	];
+	const sigcheckout = authorizedCheckoutForArgs(sigargs);
 	const child = spawn(
 		process.execPath,
-		[
-			CLI,
-			"--tasks-dir", extDir,
-			"--state", "baseline",
-			"--tasks", "wt-sigterm",
-			"--models", "fast-model",
-			"--out", out,
-		],
-		{ cwd: REPO_ROOT, env, stdio: ["ignore", "pipe", "pipe"] },
+		[sigcheckout.cli, ...sigargs],
+		{ cwd: sigcheckout.root, env, stdio: ["ignore", "pipe", "pipe"] },
 	);
 
 	// Wait until stub pi writes its PID file
@@ -1080,9 +1307,11 @@ if (sessionDir) {
   fs.mkdirSync(sessionDir, { recursive: true });
   fs.writeFileSync(
     path.join(sessionDir, "2026-01-01T00-00-00-000Z_" + parentId + ".jsonl"),
-    JSON.stringify({ type: "session", id: parentId }) + "\\n"
+    JSON.stringify({ type: "session", id: parentId }) + "\\n" +
+    JSON.stringify({ type: "model_change", id: "agg-mc-parent", provider: "stub", modelId: "fast-model" }) + "\\n"
   );
 }
+console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", provider: "stub", model: "fast-model", content: [{ type: "toolCall", name: "subagent", arguments: { role: "coder" } }], usage: { totalTokens: 0 } } }));
 const agentDir = process.env.PI_CODING_AGENT_DIR;
 if (agentDir) {
   const c1 = path.join(agentDir, "subagents", parentId, "run-1", "session");
@@ -1090,7 +1319,8 @@ if (agentDir) {
   fs.writeFileSync(
     path.join(c1, "2026-01-01T00-00-01-000Z_child-1.jsonl"),
     JSON.stringify({ type: "session", id: "child-1" }) + "\\n" +
-    JSON.stringify({ type: "message", message: { role: "assistant", content: [], usage: { totalTokens: 100, cost: { total: 0.01 } } } }) + "\\n"
+    JSON.stringify({ type: "model_change", id: "agg-mc-child", provider: "stub", modelId: "fast-model" }) + "\\n" +
+    JSON.stringify({ type: "message", message: { role: "assistant", provider: "stub", model: "fast-model", content: [], usage: { totalTokens: 100, cost: { total: 0.01 } } } }) + "\\n"
   );
   fs.writeFileSync(
     path.join(c1, "stream.jsonl"),
@@ -1101,7 +1331,8 @@ if (agentDir) {
   fs.writeFileSync(
     path.join(g1, "2026-01-01T00-00-02-000Z_grand-1.jsonl"),
     JSON.stringify({ type: "session", id: "grand-1" }) + "\\n" +
-    JSON.stringify({ type: "message", message: { role: "assistant", content: [], usage: { totalTokens: 58, cost: { total: 0.005 } } } }) + "\\n"
+    JSON.stringify({ type: "model_change", id: "agg-mc-grand", provider: "stub", modelId: "fast-model" }) + "\\n" +
+    JSON.stringify({ type: "message", message: { role: "assistant", provider: "stub", model: "fast-model", content: [], usage: { totalTokens: 58, cost: { total: 0.005 } } } }) + "\\n"
   );
 }
 `;
@@ -1278,7 +1509,19 @@ test("run.mjs redacts secret --env values from stderrTail and answer, passes --a
 			process.exit(2);
 		}
 		const secret = process.env.MY_API_KEY || "";
-		console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done " + secret }] } }));
+		const sidx = process.argv.indexOf("--session-dir");
+		const sdir = sidx !== -1 ? process.argv[sidx + 1] : null;
+		if (sdir) {
+			fs.mkdirSync(sdir, { recursive: true });
+			fs.writeFileSync(
+				require("node:path").join(sdir, "2026-01-01T00-00-00-000Z_redact-parent.jsonl"),
+				[
+					JSON.stringify({ type: "session", id: "redact-parent" }),
+					JSON.stringify({ type: "model_change", id: "redact-mc", provider: "stub", modelId: "fast-model" }),
+				].join("\\n") + "\\n"
+			);
+		}
+		console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", provider: "stub", model: "fast-model", content: [{ type: "text", text: "done " + secret }] } }));
 		process.exit(0);
 	`);
 	const res = run(
@@ -1310,13 +1553,29 @@ test("summarize.mjs --state respects overallPassed for two-stage oracle failures
 	mkdirSync(baseDir, { recursive: true });
 	mkdirSync(chgDir, { recursive: true });
 
+	const protocol = {
+		version: 1,
+		category: "single-file-bug",
+		model: "fast-model",
+		arm: "harness",
+		runner: "pi",
+		snapshot: { treeHash: "a".repeat(40), clean: true },
+		promptSha256: "b".repeat(64),
+		checkSha256: "c".repeat(64),
+		permissions: { runner: "pi", arm: "harness", isolatedWorktree: true, worktree: true, approval: "--approve", allowDirty: false, envOverrideKeys: [] },
+		hostLoad: { before: { cpuCount: 2, loadavg1: 0.4, procLoadavg: "0.40 0.40 0.40 1/100 1" }, after: { cpuCount: 2, loadavg1: 0.4, procLoadavg: "0.40 0.40 0.40 1/100 1" } },
+	};
 	const mkCell = (state, oraclePassed) => ({
 		cell: { task: "t1", model: "fast-model", state },
+		arm: "harness",
+		runner: "pi",
 		startedAt: "2026-12-15T00:00:00Z",
 		wallMs: 1000,
 		timedOut: false,
-		repoState: { head: "1234567890" },
-		metrics: { toolCallCount: 1, longestToolMs: 100, tokens: 500, cost: 0.01, errors: 0, orchestration: { subagentSpawns: 0, subagentErrors: 0, delegationBlocks: 0 } },
+		repoState: { head: "a".repeat(40), dirty: false },
+		host: protocol.hostLoad,
+		protocol,
+		metrics: { toolCallCount: 1, longestToolMs: 100, tokens: 500, freshTokens: 300, cachedTokens: 150, outputTokens: 50, cost: 0.01, errors: 0, humanInterventions: 0, rework: 0, orchestration: { subagentSpawns: 0, subagentErrors: 0, delegationBlocks: 0 } },
 		check: { passed: true },
 		oracleCheck: { passed: oraclePassed },
 		overallPassed: oraclePassed,
@@ -1378,6 +1637,49 @@ test("isolatedWorktree cells receive allowlisted env and do not forward ambient 
 	assert.equal(captured.EXPLICIT_KEY, "explicit-val");
 	assert.equal(captured.HAS_PATH, true);
 	assert.match(res.stderr, /warning:.*--env-file/i);
+});
+
+test("isolatedWorktree task checks receive a minimal clean env with no ambient sentinel or login profile", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("check-env-tasks");
+	const out = scratchDir("check-env-out");
+	const captureFile = path.join(scratchDir("check-env-capture"), "check-env.json");
+	const profileHome = scratchDir("check-env-home");
+	writeFileSync(
+		path.join(profileHome, ".bash_profile"),
+		"export PI_CHECK_PROFILE_SENTINEL=dummy-profile-sentinel-not-a-credential\n",
+	);
+	writeIsolatedTask(tasksDir, "check-env", repo, {
+		check: {
+			command: `node -e 'require("node:fs").writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ ambient: process.env.PI_CHECK_DUMMY_SENTINEL ?? null, profile: process.env.PI_CHECK_PROFILE_SENTINEL ?? null, explicit: process.env.PI_CHECK_EXPLICIT_DUMMY ?? null, path: Boolean(process.env.PATH) }))' && test -z "$PI_CHECK_DUMMY_SENTINEL" && test -z "$PI_CHECK_PROFILE_SENTINEL" && test -z "$PI_CHECK_EXPLICIT_DUMMY" && echo CHECK_ENV_OK`,
+			expectContains: ["CHECK_ENV_OK"],
+			expectExit: 0,
+		},
+	});
+	const env = {
+		...stubPiEnv(`require("node:fs").writeFileSync("README.md", "edited\\n");`),
+		HOME: profileHome,
+		PI_CHECK_DUMMY_SENTINEL: "dummy-ambient-sentinel-not-a-credential",
+	};
+	const res = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "check-env",
+			"--models", "fast-model",
+			"--out", out,
+			"--env", "PI_CHECK_EXPLICIT_DUMMY=dummy-explicit-sentinel-not-a-credential",
+		],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr || res.stdout);
+	const captured = JSON.parse(readFileSync(captureFile, "utf8"));
+	assert.equal(captured.ambient, null, "ambient sentinel must not reach isolated task checks");
+	assert.equal(captured.profile, null, "login profile sentinel must not reach isolated task checks");
+	assert.equal(captured.explicit, null, "explicit cell env overrides must not reach isolated task checks");
+	assert.equal(captured.path, true, "isolated task checks must retain PATH to run node");
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "check-env.json"), "utf8"));
+	assert.equal(record.check.passed, true, JSON.stringify(record.check, null, 2));
 });
 
 test("run.mjs redacts split secrets across tail boundaries and in check, oracle, quality, and diff outputs", () => {
@@ -1525,7 +1827,10 @@ test("run.mjs preserves telemetry when pi emits a stray non-JSON line mid-stream
 		],
 		env,
 	);
-	assert.equal(res.status, 0, res.stderr);
+	// A stray non-JSON line marks capture incomplete, so stopOnWrongModel refuses
+	// after the cell while keeping its parsed telemetry.
+	assert.equal(res.status, 1, res.stderr);
+	assert.match(res.stderr, /model-parity-unknown/);
 	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "midstream-jsonl.json"), "utf8"));
 	assert.equal(record.metrics.tokens, 42);
 	assert.equal(record.answer, "stub-ok");
@@ -1566,9 +1871,11 @@ if (sessionDir) {
   fs.mkdirSync(sessionDir, { recursive: true });
   fs.writeFileSync(
     path.join(sessionDir, "2026-01-01T00-00-00-000Z_" + parentId + ".jsonl"),
-    JSON.stringify({ type: "session", id: parentId }) + "\\n"
+    JSON.stringify({ type: "session", id: parentId }) + "\\n" +
+    JSON.stringify({ type: "model_change", id: "vanilla-mc-parent", provider: "stub", modelId: "fast-model" }) + "\\n"
   );
 }
+console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", provider: "stub", model: "fast-model", content: [{ type: "toolCall", name: "subagent", arguments: { role: "coder" } }], usage: { totalTokens: 0 } } }));
 const agentDir = process.env.PI_CODING_AGENT_DIR;
 if (agentDir) {
   const c1 = path.join(agentDir, "subagents", parentId, "run-1", "session");
@@ -1576,7 +1883,8 @@ if (agentDir) {
   fs.writeFileSync(
     path.join(c1, "2026-01-01T00-00-01-000Z_child-1.jsonl"),
     JSON.stringify({ type: "session", id: "child-1" }) + "\\n" +
-    JSON.stringify({ type: "message", message: { role: "assistant", content: [], usage: { totalTokens: 100, cost: { total: 0.01 } } } }) + "\\n"
+    JSON.stringify({ type: "model_change", id: "vanilla-mc-child", provider: "stub", modelId: "fast-model" }) + "\\n" +
+    JSON.stringify({ type: "message", message: { role: "assistant", provider: "stub", model: "fast-model", content: [], usage: { totalTokens: 100, cost: { total: 0.01 } } } }) + "\\n"
   );
 }
 `;
@@ -2119,4 +2427,2699 @@ test("invalid --runner values and missing --runner value fail cleanly", () => {
 		assert.equal(res.status, 1, `expected failure for ${JSON.stringify(badArgs)}`);
 		assert.match(res.stderr, /--runner/);
 	}
+});
+
+// --- wave2-03: 12-category benchmark catalog and reproducible fixtures ---
+
+test("BENCH-02 catalog maps all 12 categories to committed tasks, checks, fixtures, and tree hashes", () => {
+	const catalogPath = path.join(HERE, "catalog.json");
+	const manifestPath = path.join(HERE, "fixtures", "manifest.json");
+	const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
+	const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+	const tasks = loadTasks(path.join(HERE, "tasks"));
+	const byId = new Map(tasks.map((task) => [task.id, task]));
+
+	assert.deepEqual(Object.keys(catalog.categories).sort(), [...REQUIRED_CATEGORIES].sort());
+	const prompts = new Set();
+	for (const category of REQUIRED_CATEGORIES) {
+		const mapping = catalog.categories[category];
+		assert.ok(mapping, `catalog missing category ${category}`);
+		const task = byId.get(mapping.task);
+		assert.ok(task, `${category} maps to missing task ${mapping.task}`);
+		assert.equal(task.category, category);
+		assert.ok(task.prompt && task.prompt.length > 0, `${task.id} has no prompt`);
+		assert.ok(task.check && (typeof task.check.command === "string" || (task.check.expectAnswerContains ?? []).length > 0), `${task.id} has no acceptance check`);
+		assert.equal(task.fixture, mapping.fixture);
+		assert.match(task.snapshotTreeHash ?? "", /^[0-9a-f]{40}$/);
+		const fixture = manifest.fixtures[task.fixture];
+		assert.ok(fixture, `${task.id} references unknown fixture ${task.fixture}`);
+		assert.equal(task.snapshotTreeHash, fixture.treeHash, `${task.id} snapshotTreeHash must match manifest`);
+		assert.equal(task.repo, fixture.path, `${task.id} repo must match manifest path`);
+		prompts.add(task.prompt);
+	}
+	assert.equal(prompts.size, 12, "each category task must have its own task-specific prompt");
+	assert.equal(catalog.protocol.offlineOnly, true);
+	assert.equal(catalog.protocol.acceptanceFirst, true);
+	assert.match(catalog.protocol.liveSpendGate, /blocked/i);
+	assert.ok(catalog.limitations.length >= 2);
+});
+
+test("repo-archive fixture refs are ancestors of HEAD", () => {
+	const manifest = JSON.parse(readFileSync(path.join(HERE, "fixtures", "manifest.json"), "utf8"));
+	const refs = [
+		...new Set(
+			Object.values(manifest.fixtures)
+				.filter((fixture) => fixture.source === "repo-archive")
+				.map((fixture) => fixture.ref),
+		),
+	];
+	assert.ok(refs.length > 0, "manifest must include repo-archive fixtures");
+	for (const ref of refs) {
+		assert.match(ref, /^[0-9a-f]{40}$/, `repo-archive ref must be a full commit SHA: ${ref}`);
+		const ancestor = spawnSync("git", ["merge-base", "--is-ancestor", ref, "HEAD"], {
+			cwd: REPO_ROOT,
+			encoding: "utf8",
+			env: ENV,
+		});
+		assert.equal(
+			ancestor.status,
+			0,
+			`repo-archive ref ${ref} must be an ancestor of HEAD, not merely reachable from another local ref: ${ancestor.stderr}`,
+		);
+	}
+});
+
+test("--list shows category and snapshot metadata for every task", () => {
+	const { status, stdout, stderr } = run(["--list"]);
+	assert.equal(status, 0, stderr);
+	for (const category of REQUIRED_CATEGORIES) {
+		assert.match(stdout, new RegExp(`\\t${category}\\t[0-9a-f]{40}\\b`), `--list did not expose ${category} metadata`);
+	}
+});
+
+test("fixture-backed dry-run materializes committed fixtures, resolves every task, and refuses dirty fixtures without spend", () => {
+	const typoFixture = path.join(REPO_ROOT, ".worktrees", "bench-fixtures", "typo");
+	rmSync(typoFixture, { recursive: true, force: true });
+	const out = scratchDir("fixture-dry-run");
+	const first = run(["--state", "offline", "--tasks", "typo", "--models", "fast-model", "--dry-run", "--out", out]);
+	assert.equal(first.status, 0, first.stderr);
+	assert.ok(readFileSync(path.join(typoFixture, "docs", "guide.md"), "utf8").includes("recieve"));
+
+	const dirtyFile = path.join(typoFixture, "dirty.tmp");
+	writeFileSync(dirtyFile, "uncommitted\n");
+	try {
+		const refused = run(["--state", "offline", "--tasks", "typo", "--models", "fast-model", "--dry-run", "--out", out]);
+		assert.equal(refused.status, 1, "a dirty fixture must be refused");
+		assert.match(refused.stderr, /dirty/i);
+		assert.ok(refused.stderr.includes("typo"), refused.stderr);
+	} finally {
+		rmSync(dirtyFile, { force: true });
+	}
+
+	const all = run(["--state", "offline", "--tasks", "all", "--models", "fast-model", "--dry-run", "--out", out]);
+	assert.equal(all.status, 0, all.stderr);
+	assert.match(all.stdout, /26 cell\(s\)/);
+});
+
+test("run.mjs records paired-protocol metadata, host load, and token breakdown in each cell", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("protocol-tasks");
+	const out = scratchDir("protocol-out");
+	writeExternalTask(tasksDir, "protocol-probe", repo);
+	const env = stubBinaryEnv(
+		"pi",
+		`
+const fs = require("node:fs");
+const path = require("node:path");
+const sidx = process.argv.indexOf("--session-dir");
+const sdir = sidx !== -1 ? process.argv[sidx + 1] : null;
+if (sdir) {
+  fs.mkdirSync(sdir, { recursive: true });
+  fs.writeFileSync(
+    path.join(sdir, "2026-01-01T00-00-00-000Z_protocol-parent.jsonl"),
+    [
+      JSON.stringify({ type: "session", id: "protocol-parent" }),
+      JSON.stringify({ type: "model_change", id: "protocol-mc", provider: "stub", modelId: "fast-model" }),
+    ].join("\\n") + "\\n"
+  );
+}
+console.log(JSON.stringify({ type: "agent_start" }));
+console.log(JSON.stringify({
+  type: "message_end",
+  message: {
+    role: "assistant",
+    provider: "stub",
+    model: "fast-model",
+    content: [{ type: "text", text: "stub-ok" }],
+    usage: { input: 10, output: 4, cacheRead: 5, cacheWrite: 1, totalTokens: 20, cost: { total: 0.002 } },
+  },
+}));
+console.log(JSON.stringify({ type: "agent_settled", aborted: false }));
+`,
+	);
+	const res = run(
+		["--tasks-dir", tasksDir, "--state", "baseline", "--tasks", "protocol-probe", "--models", "fast-model", "--out", out],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr);
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "protocol-probe.json"), "utf8"));
+	assert.equal(record.protocol.model, "fast-model");
+	assert.equal(record.protocol.arm, "harness");
+	assert.equal(record.protocol.runner, "pi");
+	assert.equal(record.protocol.snapshot.clean, true);
+	assert.equal(record.protocol.snapshot.treeHash, git(repo, "rev-parse", "HEAD^{tree}"));
+	assert.match(record.protocol.promptSha256, /^[0-9a-f]{64}$/);
+	assert.match(record.protocol.checkSha256, /^[0-9a-f]{64}$/);
+	assert.equal(record.protocol.permissions.runner, "pi");
+	assert.equal(record.protocol.permissions.arm, "harness");
+	assert.equal(record.host.before.cpuCount, os.cpus().length);
+	assert.equal(record.protocol.hostLoad.before.cpuCount, os.cpus().length);
+	assert.equal(record.metrics.freshTokens, 10);
+	assert.equal(record.metrics.cachedTokens, 5);
+	assert.equal(record.metrics.outputTokens, 4);
+	assert.equal(record.metrics.humanInterventions, 0);
+	assert.equal(record.metrics.rework, 0);
+});
+
+// --- wave2-04: paired acceptance-first scoring, retained failed cells, mismatch flags ---
+
+function compareHost(load = 0.5) {
+	return {
+		before: { cpuCount: 2, loadavg1: load, loadavg5: load, loadavg15: load, procLoadavg: `${load} ${load} ${load} 1/100 1` },
+		after: { cpuCount: 2, loadavg1: load, loadavg5: load, loadavg15: load, procLoadavg: `${load} ${load} ${load} 1/100 1` },
+	};
+}
+
+function compareCell({
+	state,
+	task,
+	model = "fast-model",
+	category = "typo",
+	passed = true,
+	timedOut = false,
+	blocked = false,
+	wallMs = 1000,
+	freshTokens = 60,
+	cachedTokens = 20,
+	outputTokens = 20,
+	cost = 0.01,
+	workers = 0,
+	tools = 2,
+	humanInterventions = 0,
+	rework = 0,
+	protocolOverrides = {},
+	host = compareHost(),
+	accounting = "verified",
+}) {
+	const totalTokens = freshTokens + cachedTokens + outputTokens;
+	const actualIdentity = model.includes("/") ? model : `fixture/${model}`;
+	const actualParts = actualIdentity.split("/");
+	const actualProvider = actualParts[0];
+	const actualModel = actualParts.slice(1).join("/");
+	const generatedAccounting = {
+		version: 1,
+		protocolModel: model,
+		captureComplete: true,
+		expectedWorkers: workers,
+		missingWorkers: 0,
+		workerCountMismatch: false,
+		parent: {
+			provider: actualProvider,
+			model: actualModel,
+			identity: actualIdentity,
+			identities: [actualIdentity],
+			mixed: false,
+			tokens: { totalTokens, freshTokens, cachedTokens, outputTokens, cacheWriteTokens: 0, cost, known: true },
+			tokensKnown: true,
+			toolCalls: tools,
+			toolCallsByName: {},
+			errors: 0,
+		},
+		workers: Array.from({ length: workers }, (_, index) => ({
+			id: `fixture-worker-${index + 1}`,
+			role: "coder",
+			parentWorkerId: null,
+			provider: actualProvider,
+			model: actualModel,
+			identity: actualIdentity,
+			identities: [actualIdentity],
+			mixed: false,
+			tokens: { totalTokens: 0, freshTokens: 0, cachedTokens: 0, outputTokens: 0, cacheWriteTokens: 0, cost: 0, known: true },
+			tokensKnown: true,
+			toolCalls: 0,
+			toolCallsByName: {},
+			errors: 0,
+			malformed: false,
+			truncated: false,
+			missingSession: false,
+			source: "child-session",
+		})),
+		tokens: { parent: totalTokens, workers: 0, total: totalTokens, known: true, parentKnown: true, workersKnown: true, unknownReasons: [] },
+		toolCalls: { parent: tools, workers: workers, total: tools + workers, known: true },
+		errors: { parent: 0, workers: 0, total: 0, known: true },
+	};
+	const resolvedAccounting = accounting === "verified" ? generatedAccounting : accounting === false ? null : accounting;
+	const protocol = {
+		version: 1,
+		category,
+		model,
+		arm: "harness",
+		runner: "pi",
+		snapshot: { treeHash: "a".repeat(40), clean: true },
+		promptSha256: "b".repeat(64),
+		checkSha256: "c".repeat(64),
+		permissions: { runner: "pi", arm: "harness", isolatedWorktree: true, worktree: true, approval: "--approve", allowDirty: false, envOverrideKeys: [] },
+		hostLoad: host,
+		...protocolOverrides,
+	};
+	const effectivePassed = passed && !timedOut && !blocked;
+	return {
+		schemaVersion: 1,
+		cell: { task, model, state },
+		arm: protocol.arm,
+		runner: protocol.runner,
+		category,
+		startedAt: "2026-12-28T00:00:00Z",
+		wallMs,
+		timedOut,
+		blocked,
+		host,
+		protocol,
+		repoState: { head: protocol.snapshot?.treeHash ?? "a".repeat(40), dirty: false },
+		metrics: {
+			toolCallCount: tools,
+			longestToolMs: 10,
+			tokens: totalTokens,
+			freshTokens,
+			cachedTokens,
+			outputTokens,
+			cost,
+			errors: 0,
+			humanInterventions,
+			rework,
+			orchestration: { subagentSpawns: workers, subagentErrors: 0, delegationBlocks: 0 },
+		},
+		humanInterventions,
+		rework,
+		...(resolvedAccounting ? { accounting: resolvedAccounting } : {}),
+		check: { passed: effectivePassed },
+		overallPassed: effectivePassed,
+	};
+}
+
+function writeCompareCell(resultsDir, state, task, cell) {
+	const dir = path.join(resultsDir, state, encodeURIComponent(cell.cell.model));
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(path.join(dir, `${task}.json`), JSON.stringify(cell));
+}
+
+function compareCli(resultsDir) {
+	const cli = path.join(REPO_ROOT, "tools", "bench", "summarize.mjs");
+	return spawnSync(process.execPath, [cli, "--compare", "baseline", "changed", "--results-dir", resultsDir], {
+		encoding: "utf8",
+		env: ENV,
+	});
+}
+
+test("summarize --compare reports acceptance first, retains pass/fail/timeout/blocked cells, and limits efficiency to accepted outcomes", () => {
+	const resultsDir = scratchDir("compare-acceptance");
+	writeCompareCell(resultsDir, "baseline", "task-pass", compareCell({ state: "baseline", task: "task-pass", wallMs: 1000, freshTokens: 60, cachedTokens: 20, outputTokens: 20, cost: 0.01, workers: 0, tools: 2, humanInterventions: 0, rework: 0 }));
+	writeCompareCell(resultsDir, "changed", "task-pass", compareCell({ state: "changed", task: "task-pass", wallMs: 2000, freshTokens: 80, cachedTokens: 30, outputTokens: 25, cost: 0.02, workers: 2, tools: 5, humanInterventions: 1, rework: 1 }));
+	for (const [task, extra] of [
+		["task-fail", { passed: false }],
+		["task-timeout", { timedOut: true, passed: false }],
+		["task-blocked", { blocked: true, passed: false }],
+	]) {
+		writeCompareCell(resultsDir, "baseline", task, compareCell({ state: "baseline", task, ...extra }));
+		writeCompareCell(resultsDir, "changed", task, compareCell({ state: "changed", task, ...extra }));
+	}
+
+	const res = compareCli(resultsDir);
+	assert.equal(res.status, 0, res.stderr || res.stdout);
+	const report = JSON.parse(readFileSync(path.join(resultsDir, "compare-baseline-vs-changed.json"), "utf8"));
+	assert.equal(report.zeroRegressionGate, true);
+	assert.equal(report.summary.totalCells, 4);
+	assert.equal(report.summary.matchedCells, 4);
+	assert.equal(report.acceptance.baseline.acceptedCells, 1);
+	assert.equal(report.acceptance.baseline.totalCells, 4);
+	assert.equal(report.acceptance.baseline.passRate, 0.25);
+	assert.equal(report.acceptance.changed.acceptedCells, 1);
+	assert.equal(report.acceptance.changed.totalCells, 4);
+	assert.equal(report.efficiency.scope, "accepted cells only");
+	assert.equal(report.efficiency.matchedAcceptedCells, 1);
+	assert.equal(report.efficiency.excludedNotAcceptedCells, 3);
+	assert.equal(report.efficiency.baseline.metrics.wallS.median, 1);
+	assert.equal(report.efficiency.baseline.metrics.wallS.p95, 1);
+	assert.equal(report.efficiency.changed.metrics.wallS.median, 2);
+	assert.equal(report.efficiency.matchedAcceptedDeltas.wallS.median, 1);
+	assert.equal(report.efficiency.baseline.metrics.freshTokens.median, 60);
+	assert.equal(report.efficiency.baseline.metrics.cachedTokens.median, 20);
+	assert.equal(report.efficiency.baseline.metrics.outputTokens.median, 20);
+	assert.equal(report.efficiency.baseline.metrics.cost.median, 0.01);
+	assert.equal(report.efficiency.baseline.metrics.workerLaunches.median, 0);
+	assert.equal(report.efficiency.baseline.metrics.toolCalls.median, 2);
+	assert.equal(report.efficiency.baseline.metrics.humanInterventions.median, 0);
+	assert.equal(report.efficiency.baseline.metrics.rework.median, 0);
+
+	const byTask = new Map(report.cells.map((row) => [row.task, row]));
+	assert.equal(byTask.get("task-pass").efficiencyComparable, true);
+	assert.equal(byTask.get("task-pass").delta.wallS, 1);
+	assert.equal(byTask.get("task-pass").delta.freshTokens, 20);
+	assert.equal(byTask.get("task-pass").delta.cachedTokens, 10);
+	assert.equal(byTask.get("task-pass").delta.outputTokens, 5);
+	assert.equal(byTask.get("task-pass").delta.workerLaunches, 2);
+	assert.equal(byTask.get("task-fail").acceptance.changedStatus, "failed");
+	assert.equal(byTask.get("task-timeout").acceptance.changedStatus, "timeout");
+	assert.equal(byTask.get("task-blocked").acceptance.changedStatus, "blocked");
+	for (const task of ["task-fail", "task-timeout", "task-blocked"]) {
+		assert.equal(byTask.get(task).efficiencyComparable, false);
+		assert.equal(byTask.get(task).delta, null);
+		assert.ok(byTask.get(task).baseline.hostLoad);
+	}
+	assert.ok(byTask.get("task-pass").baseline.freshTokens === 60);
+	assert.ok(res.stdout.indexOf("## Acceptance") < res.stdout.indexOf("## Efficiency"));
+	assert.match(res.stdout, /Acceptance pass rate/);
+	assert.match(res.stdout, /task-blocked/);
+	assert.match(res.stdout, /task-timeout/);
+	const md = readFileSync(path.join(resultsDir, "compare-baseline-vs-changed.md"), "utf8");
+	assert.ok(md.indexOf("## Acceptance") < md.indexOf("## Efficiency"));
+});
+
+test("summarize --compare fails on missing cells, regressions, and paired-protocol mismatches while retaining every cell", () => {
+	const resultsDir = scratchDir("compare-failures");
+	writeCompareCell(resultsDir, "baseline", "task-ok", compareCell({ state: "baseline", task: "task-ok" }));
+	writeCompareCell(resultsDir, "changed", "task-ok", compareCell({ state: "changed", task: "task-ok" }));
+
+	writeCompareCell(resultsDir, "baseline", "task-missing", compareCell({ state: "baseline", task: "task-missing" }));
+	writeCompareCell(resultsDir, "baseline", "task-missing-failed", compareCell({ state: "baseline", task: "task-missing-failed", passed: false }));
+	writeCompareCell(resultsDir, "changed", "task-extra", compareCell({ state: "changed", task: "task-extra" }));
+
+	writeCompareCell(resultsDir, "baseline", "task-regression", compareCell({ state: "baseline", task: "task-regression", passed: true }));
+	writeCompareCell(resultsDir, "changed", "task-regression", compareCell({ state: "changed", task: "task-regression", passed: false }));
+
+	const mismatchBaseline = compareCell({ state: "baseline", task: "task-mismatch" });
+	const mismatchChanged = compareCell({
+		state: "changed",
+		task: "task-mismatch",
+		host: null,
+		protocolOverrides: {
+			arm: "vanilla",
+			runner: "claude",
+			snapshot: { treeHash: "d".repeat(40), clean: true },
+			promptSha256: "e".repeat(64),
+			checkSha256: "f".repeat(64),
+			permissions: { runner: "claude", arm: "vanilla", isolatedWorktree: false },
+			hostLoad: null,
+		},
+	});
+	writeCompareCell(resultsDir, "baseline", "task-mismatch", mismatchBaseline);
+	writeCompareCell(resultsDir, "changed", "task-mismatch", mismatchChanged);
+
+	const res = compareCli(resultsDir);
+	assert.equal(res.status, 1, "missing cells, regressions, or protocol mismatches must fail the comparison");
+	const report = JSON.parse(readFileSync(path.join(resultsDir, "compare-baseline-vs-changed.json"), "utf8"));
+	assert.equal(report.zeroRegressionGate, false);
+	assert.equal(report.summary.baselineOnlyCells, 2);
+	assert.equal(report.summary.changedOnlyCells, 1);
+	assert.equal(report.summary.regressions, 1);
+	assert.ok(report.regressions.some((entry) => entry.task === "task-regression"));
+	assert.ok(report.missingChanged.some((entry) => entry.task === "task-missing"));
+	assert.ok(report.missingBaseline.some((entry) => entry.task === "task-extra"));
+	assert.ok(report.missingCells.some((entry) => entry.task === "task-missing-failed" && entry.direction === "changed"));
+	const mismatch = report.protocolMismatches.find((entry) => entry.task === "task-mismatch");
+	assert.ok(mismatch, "protocol mismatch entry missing");
+	const fields = new Set(mismatch.fields.map((field) => `${field.field}:${field.kind}`));
+	for (const expected of ["arm:mismatch", "runner:mismatch", "snapshot.treeHash:mismatch", "promptSha256:mismatch", "checkSha256:mismatch", "permissions:mismatch", "hostLoad:missing"]) {
+		assert.ok(fields.has(expected), `expected protocol mismatch ${expected}, got ${[...fields].join(", ")}`);
+	}
+	assert.equal(report.cells.length, 6);
+	assert.ok(report.cells.some((row) => row.task === "task-missing-failed" && row.presence === "baseline-only"));
+	const md = readFileSync(path.join(resultsDir, "compare-baseline-vs-changed.md"), "utf8");
+	assert.match(md, /Protocol mismatches/);
+	assert.match(md, /Missing cells \(all directions\)/);
+});
+
+// --- wave2-14: three-arm benchmark wiring (vanilla / current warn / candidate) ---
+
+function repairHead() {
+	return spawnSync("git", ["-C", REPO_ROOT, "rev-parse", "HEAD"], { encoding: "utf8", env: ENV }).stdout.trim();
+}
+
+test("wave2-14: candidate arm is opt-in, delivered only to candidate, and records arm/config/revision", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("three-arm-tasks");
+	writeExternalTask(tasksDir, "three-arm-probe", repo);
+
+	const plans = [
+		{ label: "vanilla", flags: ["--vanilla"], arm: "vanilla", guidance: "none", adaptive: undefined, runnerArm: "vanilla" },
+		{ label: "current", flags: ["--arm", "harness"], arm: "harness", guidance: "warn", adaptive: undefined, runnerArm: "harness" },
+		{ label: "current-warn", flags: ["--arm", "current-warn"], arm: "current-warn", guidance: "warn", adaptive: undefined, runnerArm: "harness" },
+		{ label: "candidate", flags: ["--arm", "candidate"], arm: "candidate", guidance: "adaptive", adaptive: "1", runnerArm: "harness" },
+		{ label: "candidate-flag", flags: ["--candidate"], arm: "candidate", guidance: "adaptive", adaptive: "1", runnerArm: "harness" },
+	];
+
+	for (const plan of plans) {
+		const out = scratchDir(`three-arm-out-${plan.label}`);
+		const capture = path.join(out, "env.json");
+		const argvFile = path.join(out, "argv.json");
+		const env = stubPiEnv(`
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ adaptive: process.env.PI_HARNESS_ADAPTIVE ?? null }));
+fs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));
+`);
+		env.PI_HARNESS_ADAPTIVE = "1";
+		const res = run(
+			[
+				...plan.flags,
+				"--tasks-dir", tasksDir,
+				"--state", plan.label,
+				"--tasks", "three-arm-probe",
+				"--models", "fast-model",
+				"--out", out,
+			],
+			env,
+		);
+		assert.equal(res.status, 0, `${plan.label} failed: ${res.stderr}`);
+
+		const captured = JSON.parse(readFileSync(capture, "utf8"));
+		assert.equal(captured.adaptive, plan.adaptive ?? null, `${plan.label}: spawned env PI_HARNESS_ADAPTIVE`);
+		const argv = JSON.parse(readFileSync(argvFile, "utf8"));
+		if (plan.runnerArm === "vanilla") {
+			assert.ok(argv.includes("--no-extensions") && argv.includes("--no-skills") && argv.includes("--no-mcp"));
+		} else {
+			assert.ok(!argv.includes("--no-extensions") && !argv.includes("--no-skills") && !argv.includes("--no-mcp"));
+		}
+
+		const record = JSON.parse(readFileSync(path.join(out, plan.label, MODEL_DIR, "three-arm-probe.json"), "utf8"));
+		assert.equal(record.arm, plan.arm, `${plan.label}: record.arm`);
+		assert.equal(record.protocol.arm, plan.arm, `${plan.label}: protocol.arm`);
+		assert.equal(record.protocol.guidance, plan.guidance, `${plan.label}: protocol.guidance`);
+		assert.equal(record.protocol.permissions.arm, plan.runnerArm, `${plan.label}: permissions.arm`);
+		assert.equal(record.protocol.config.PI_HARNESS_ADAPTIVE, plan.adaptive, `${plan.label}: protocol.config`);
+		assert.equal(record.protocol.candidate, plan.arm === "candidate", `${plan.label}: protocol.candidate`);
+		assert.equal(record.protocol.revision.commit, repairHead(), `${plan.label}: protocol.revision.commit`);
+		if (plan.adaptive) {
+			assert.equal(record.envOverrides.PI_HARNESS_ADAPTIVE, "1");
+		} else {
+			assert.equal(Object.hasOwn(record.envOverrides, "PI_HARNESS_ADAPTIVE"), false);
+		}
+	}
+});
+
+test("wave2-14: conflicting or contradictory candidate configuration fails cleanly", () => {
+	for (const badArgs of [
+		["--state", "candidate", "--arm", "candidate", "--env", "PI_HARNESS_ADAPTIVE=0", "--list"],
+		["--state", "candidate", "--arm", "candidate", "--env", "PI_HARNESS_ADAPTIVE=yes", "--list"],
+		["--state", "candidate", "--vanilla", "--candidate", "--list"],
+		["--state", "candidate", "--arm", "vanilla", "--candidate", "--list"],
+	]) {
+		const res = run(badArgs);
+		assert.equal(res.status, 1, `expected failure for ${JSON.stringify(badArgs)}`);
+		assert.match(res.stderr, /candidate|PI_HARNESS_ADAPTIVE/);
+	}
+});
+
+test("wave2-14: --list exposes all three arms and the reversible candidate config", () => {
+	const { status, stdout, stderr } = run(["--list"]);
+	assert.equal(status, 0, stderr);
+	assert.match(stdout, /^arms\t.*vanilla.*current-warn.*candidate/m);
+	assert.match(stdout, /^candidate\tPI_HARNESS_ADAPTIVE=1/m);
+});
+
+test("wave2-14: dry-run covers all 12 categories for all three arms with arm/config recorded", () => {
+	const repo = cleanRepo();
+	const taskIds = [...REQUIRED_CATEGORIES].join(",");
+	for (const plan of [
+		{ state: "vanilla", flags: ["--vanilla"], arm: "vanilla", adaptive: false },
+		{ state: "current-warn", flags: ["--arm", "harness"], arm: "harness", adaptive: false },
+		{ state: "candidate", flags: ["--arm", "candidate"], arm: "candidate", adaptive: true },
+	]) {
+		const out = scratchDir(`three-arm-dry-${plan.state}`);
+		const res = run([
+			...plan.flags,
+			"--state", plan.state,
+			"--tasks", taskIds,
+			"--models", "offline-model",
+			"--dry-run",
+			"--out", out,
+			"--repo", repo,
+		]);
+		assert.equal(res.status, 0, `${plan.state}: ${res.stderr}`);
+		assert.match(res.stdout, new RegExp(`${REQUIRED_CATEGORIES.length} cell\\(s\\)`), res.stdout);
+		for (const id of REQUIRED_CATEGORIES) {
+			assert.ok(res.stdout.includes(`\t${id}\t${repo}`), `${plan.state}: dry-run missing ${id}:\n${res.stdout}`);
+		}
+		assert.ok(res.stdout.includes(`arm=${plan.arm}`), `${plan.state}: dry-run missing arm metadata:\n${res.stdout}`);
+		if (plan.adaptive) {
+			assert.ok(res.stdout.includes("PI_HARNESS_ADAPTIVE=1"), `${plan.state}: missing candidate config:\n${res.stdout}`);
+		} else {
+			assert.ok(!res.stdout.includes("PI_HARNESS_ADAPTIVE=1"), `${plan.state}: candidate config leaked:\n${res.stdout}`);
+		}
+	}
+});
+
+test("wave2-14: summarize compares current-warn and candidate matched cells and still fails missing cells", () => {
+	const resultsDir = scratchDir("compare-three-arm");
+	const warnCell = (task, extra = {}) =>
+		compareCell({ state: "current-warn", task, category: "typo", ...extra });
+	const candidateCell = (task, extra = {}) =>
+		compareCell({
+			state: "candidate",
+			task,
+			category: "typo",
+			protocolOverrides: {
+				arm: "candidate",
+				config: { PI_HARNESS_ADAPTIVE: "1" },
+				permissions: {
+					runner: "pi",
+					arm: "harness",
+					isolatedWorktree: true,
+					worktree: true,
+					approval: "--approve",
+					allowDirty: false,
+					envOverrideKeys: ["PI_HARNESS_ADAPTIVE"],
+				},
+			},
+			...extra,
+		});
+
+	writeCompareCell(resultsDir, "current-warn", "task-ok", warnCell("task-ok"));
+	writeCompareCell(resultsDir, "candidate", "task-ok", candidateCell("task-ok"));
+	writeCompareCell(resultsDir, "current-warn", "task-fail", warnCell("task-fail", { passed: false }));
+	writeCompareCell(resultsDir, "candidate", "task-fail", candidateCell("task-fail", { passed: false }));
+
+	const ok = spawnSync(
+		process.execPath,
+		[path.join(REPO_ROOT, "tools", "bench", "summarize.mjs"), "--compare", "current-warn", "candidate", "--results-dir", resultsDir],
+		{ encoding: "utf8", env: ENV },
+	);
+	assert.equal(ok.status, 0, ok.stderr || ok.stdout);
+	const report = JSON.parse(readFileSync(path.join(resultsDir, "compare-current-warn-vs-candidate.json"), "utf8"));
+	assert.equal(report.zeroRegressionGate, true);
+	assert.equal(report.summary.matchedCells, 2);
+	assert.equal(report.summary.missingCells, 0);
+	assert.equal(report.protocolMismatches.length, 0);
+	assert.equal(report.acceptance.changed.totalCells, 2);
+	assert.equal(report.acceptance.changed.acceptedCells, 1);
+	assert.equal(report.cells.find((cell) => cell.task === "task-fail").changed.status, "failed");
+
+	rmSync(path.join(resultsDir, "candidate", MODEL_DIR, "task-ok.json"));
+	const missing = spawnSync(
+		process.execPath,
+		[path.join(REPO_ROOT, "tools", "bench", "summarize.mjs"), "--compare", "current-warn", "candidate", "--results-dir", resultsDir],
+		{ encoding: "utf8", env: ENV },
+	);
+	assert.equal(missing.status, 1, "a missing changed cell must fail the comparison");
+	const missingReport = JSON.parse(readFileSync(path.join(resultsDir, "compare-current-warn-vs-candidate.json"), "utf8"));
+	assert.equal(missingReport.zeroRegressionGate, false);
+	assert.ok(missingReport.summary.missingCells >= 1);
+});
+
+
+// --- wave21-03/04: actual model/accounting metadata and same-model comparison gating ---
+
+function accountingStubBody({ parentProvider, parentModel, workerProvider, workerModel, writeWorker = true, truncate = false, secretRole = false }) {
+	return `
+const fs = require("node:fs");
+const path = require("node:path");
+const idx = process.argv.indexOf("--session-dir");
+const sessionDir = idx !== -1 ? process.argv[idx + 1] : null;
+const parentId = "acct-parent-1";
+if (sessionDir) {
+  fs.mkdirSync(sessionDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(sessionDir, "2026-01-01T00-00-00-000Z_" + parentId + ".jsonl"),
+    [
+      JSON.stringify({ type: "session", id: parentId }),
+      JSON.stringify({ type: "model_change", id: "mc-parent", provider: ${JSON.stringify(parentProvider)}, modelId: ${JSON.stringify(parentModel)} }),
+      JSON.stringify({ type: "message", id: "p-assistant", message: { role: "assistant", provider: ${JSON.stringify(parentProvider)}, model: ${JSON.stringify(parentModel)}, content: [], usage: { input: 40, output: 10, cacheRead: 50, cacheWrite: 0, totalTokens: 100, cost: { total: 0.01 } } } })
+    ].join("\\n") + "\\n"
+  );
+}
+const agentDir = process.env.PI_CODING_AGENT_DIR;
+${writeWorker ? `
+if (agentDir) {
+  const runDir = path.join(agentDir, "subagents", parentId, "run-1");
+  const workerDir = path.join(runDir, "session");
+  fs.mkdirSync(workerDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(runDir, "brief.json"),
+    JSON.stringify({ roleId: ${secretRole ? '("coder-" + (process.env.METADATA_SECRET || ""))' : '"coder"'} })
+  );
+  const lines = [
+    JSON.stringify({ type: "session", id: "worker-1" }),
+    JSON.stringify({ type: "model_change", id: "mc-worker", provider: ${JSON.stringify(workerProvider)}, modelId: ${JSON.stringify(workerModel)} }),
+    JSON.stringify({
+      type: "message",
+      id: "w-assistant",
+      message: {
+        role: "assistant",
+        provider: ${JSON.stringify(workerProvider)},
+        model: ${JSON.stringify(workerModel)},
+        content: [{ type: "toolCall", name: "read", arguments: { path: "x" } }],
+        usage: { input: 10, output: 5, cacheRead: 10, cacheWrite: 0, totalTokens: 25, cost: { total: 0.003 } }
+      }
+    }),
+    JSON.stringify({ type: "message", id: "w-result-1", message: { role: "toolResult", toolName: "read", durationMs: 2, isError: true, content: [] } })
+  ];
+  ${truncate ? 'lines.push(\'{"type":"message","id":"cut-off"\');' : ''}
+  fs.writeFileSync(path.join(workerDir, "2026-01-01T00-00-01-000Z_worker-1.jsonl"), lines.join("\\n") + "\\n");
+}
+` : ""}
+console.log(JSON.stringify({ type: "agent_start" }));
+console.log(JSON.stringify({
+  type: "message_end",
+  message: {
+    role: "assistant",
+    provider: ${JSON.stringify(parentProvider)},
+    model: ${JSON.stringify(parentModel)},
+    content: [
+      { type: "toolCall", name: "subagent", arguments: { role: "coder", task: "edit" } },
+      { type: "text", text: "done stub-ok" }
+    ],
+    usage: { input: 40, output: 10, cacheRead: 50, cacheWrite: 0, totalTokens: 100, cost: { total: 0.01 } }
+  }
+}));
+console.log(JSON.stringify({ type: "agent_settled", aborted: false }));
+`;
+}
+
+test("wave21-03: run.mjs records captured parent/worker accounting for matched, mixed, missing, and malformed workers", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("accounting-tasks");
+	writeExternalTask(tasksDir, "accounting-probe", repo);
+	const scenarios = [
+		{ name: "match", workerProvider: "parent-co", workerModel: "parent-model", writeWorker: true, status: "verified-match", verified: true, exitStatus: 0, stopReason: null },
+		{ name: "mixed", workerProvider: "other-co", workerModel: "other-model", writeWorker: true, status: "mixed", verified: false, exitStatus: 1, stopReason: "worker-model-mismatch" },
+		{ name: "missing", writeWorker: false, status: "missing", verified: false, exitStatus: 1, stopReason: "model-parity-unknown" },
+		{ name: "malformed", workerProvider: "parent-co", workerModel: "parent-model", writeWorker: true, truncate: true, status: "unknown", verified: false, exitStatus: 1, stopReason: "model-parity-unknown" },
+	];
+	for (const scenario of scenarios) {
+		const out = scratchDir(`accounting-out-${scenario.name}`);
+		const agentDir = scratchDir(`accounting-agent-${scenario.name}`);
+		const env = {
+			...stubBinaryEnv("pi", accountingStubBody({
+				parentProvider: "parent-co",
+				parentModel: "parent-model",
+				workerProvider: scenario.workerProvider,
+				workerModel: scenario.workerModel,
+				writeWorker: scenario.writeWorker,
+				truncate: scenario.truncate,
+			})),
+			PI_CODING_AGENT_DIR: agentDir,
+		};
+		const res = run(
+			[
+				"--tasks-dir", tasksDir,
+				"--state", "baseline",
+				"--tasks", "accounting-probe",
+				"--models", "parent-co/parent-model",
+				"--out", out,
+			],
+			env,
+		);
+		assert.equal(res.status, scenario.exitStatus, `${scenario.name}: ${res.stderr}`);
+		if (scenario.stopReason) {
+			const stop = JSON.parse(readFileSync(path.join(out, "baseline", "model-stop.json"), "utf8"));
+			assert.equal(stop.reason, scenario.stopReason, `${scenario.name}: model stop reason`);
+		}
+		const record = JSON.parse(readFileSync(path.join(out, "baseline", encodeURIComponent("parent-co/parent-model"), "accounting-probe.json"), "utf8"));
+		assert.ok(record.accounting, `${scenario.name}: missing accounting metadata`);
+		assert.equal(record.accounting.version, 1);
+		assert.equal(record.accounting.parent.provider, "parent-co");
+		assert.equal(record.accounting.parent.model, "parent-model");
+		assert.equal(record.accounting.protocolModel, "parent-co/parent-model");
+		assert.equal(record.accounting.models.verified, scenario.verified, scenario.name);
+		assert.equal(record.accounting.models.status, scenario.status, scenario.name);
+		assert.equal(record.metrics.parentTokens, 100);
+		if (scenario.writeWorker && scenario.name !== "malformed") {
+			assert.equal(record.metrics.subagentTokens, 25);
+			assert.equal(record.accounting.workers.length, 1);
+			assert.equal(record.accounting.workers[0].provider, scenario.workerProvider);
+			assert.equal(record.accounting.workers[0].model, scenario.workerModel);
+			assert.equal(record.accounting.workers[0].toolCalls, 1);
+			assert.equal(record.accounting.workers[0].errors, 1);
+			assert.equal(record.accounting.tokens.known, true);
+			assert.equal(record.accounting.tokens.total, 125);
+			assert.equal(record.accounting.errors.workers, 1);
+			if (scenario.name === "mixed") {
+				assert.ok(record.accounting.models.mismatchFlags.includes("worker-vs-parent-mismatch"));
+				assert.notEqual(record.accounting.workers[0].model, record.accounting.protocolModel);
+			}
+		} else if (scenario.name === "missing") {
+			assert.equal(record.accounting.workers.length, 1);
+			assert.equal(record.accounting.workers[0].missingSession, true);
+			assert.equal(record.accounting.workers[0].provider, null);
+			assert.equal(record.accounting.workers[0].model, null, "missing worker must not inherit the protocol model");
+			assert.equal(record.accounting.tokens.known, false);
+			assert.equal(record.accounting.tokens.total, null);
+			assert.ok(record.accounting.models.mismatchFlags.includes("worker-session-missing"));
+		} else if (scenario.name === "malformed") {
+			assert.equal(record.accounting.tokens.known, false);
+			assert.equal(record.accounting.tokens.total, null);
+			assert.ok(record.accounting.models.mismatchFlags.includes("worker-malformed"));
+			assert.equal(record.accounting.workers[0].toolCalls, null);
+			assert.equal(record.accounting.workers[0].errors, null);
+		}
+	}
+});
+
+test("wave21-03: accounting metadata redacts env secrets and secret-like captured strings", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("accounting-redact-tasks");
+	writeExternalTask(tasksDir, "accounting-redact", repo);
+	const out = scratchDir("accounting-redact-out");
+	const agentDir = scratchDir("accounting-redact-agent");
+	const env = {
+		...stubBinaryEnv("pi", accountingStubBody({
+			parentProvider: "parent-co",
+			parentModel: "parent-model",
+			workerProvider: "example",
+			workerModel: "sk-live-abcdefghijklmnop",
+			writeWorker: true,
+			secretRole: true,
+		})),
+		PI_CODING_AGENT_DIR: agentDir,
+	};
+	const res = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "accounting-redact",
+			"--models", "parent-co/parent-model",
+			"--env", "METADATA_SECRET=super-secret-meta-value",
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(res.status, 1, res.stderr);
+	assert.match(res.stderr, /worker-model-mismatch/);
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", encodeURIComponent("parent-co/parent-model"), "accounting-redact.json"), "utf8"));
+	const serialized = JSON.stringify(record.accounting);
+	assert.ok(!serialized.includes("super-secret-meta-value"), `accounting leaked env secret: ${serialized}`);
+	assert.ok(!serialized.includes("sk-live-abcdefghijklmnop"), `accounting leaked secret-like string: ${serialized}`);
+	assert.ok(serialized.includes("[REDACTED]"), `accounting did not show redaction marker: ${serialized}`);
+});
+
+test("wave21-04: summarize loads legacy v1 cells and compares only verified captured identities across arms", () => {
+	const fixtureResults = path.join(REPO_ROOT, "tools", "bench", "fixtures", "accounting", "results");
+	const outDir = scratchDir("accounting-summary");
+	const summarizeCli = path.join(REPO_ROOT, "tools", "bench", "summarize.mjs");
+	const runSummarize = (...args) => spawnSync(process.execPath, [summarizeCli, ...args], { encoding: "utf8", env: ENV });
+
+	const legacySingle = runSummarize("--state", "legacy-current-warn", "--results-dir", fixtureResults, "--out", path.join(outDir, "legacy-state.json"));
+	assert.equal(legacySingle.status, 0, legacySingle.stderr);
+	const legacySummary = JSON.parse(readFileSync(path.join(outDir, "legacy-state.json"), "utf8"));
+	assert.equal(legacySummary.cells.length, 1);
+	assert.equal(legacySummary.cells[0].modelVerification.status, "legacy-missing");
+	assert.equal(legacySummary.cells[0].passed, true);
+
+	const verified = runSummarize("--compare", "verified-current-warn", "verified-candidate", "--results-dir", fixtureResults, "--out", path.join(outDir, "verified.json"));
+	assert.equal(verified.status, 0, verified.stderr || verified.stdout);
+	const verifiedReport = JSON.parse(readFileSync(path.join(outDir, "verified.json"), "utf8"));
+	assert.equal(verifiedReport.zeroRegressionGate, true);
+	assert.equal(verifiedReport.cells[0].sameModelVerified, true);
+	assert.equal(verifiedReport.cells[0].efficiencyComparable, true);
+	assert.ok(verifiedReport.cells[0].delta.tokens > 0);
+	assert.equal(verifiedReport.summary.modelExcludedCells, 0);
+	assert.ok(verified.stdout.indexOf("## Acceptance") < verified.stdout.indexOf("## Efficiency"));
+
+	for (const [stateBase, stateChg, expectedStatus] of [
+		["mixed-current-warn", "mixed-candidate", "mixed"],
+		["missing-current-warn", "missing-candidate", "missing"],
+		["legacy-current-warn", "legacy-candidate", "legacy-missing"],
+	]) {
+		const outPath = path.join(outDir, `${expectedStatus}.json`);
+		const res = runSummarize("--compare", stateBase, stateChg, "--results-dir", fixtureResults, "--out", outPath);
+		assert.equal(res.status, 0, `${expectedStatus}: ${res.stderr || res.stdout}`);
+		const report = JSON.parse(readFileSync(outPath, "utf8"));
+		assert.equal(report.cells[0].sameModelVerified, false, expectedStatus);
+		assert.equal(report.cells[0].modelComparison.status, expectedStatus, expectedStatus);
+		assert.equal(report.cells[0].efficiencyComparable, false, expectedStatus);
+		assert.equal(report.cells[0].delta, null, expectedStatus);
+		assert.equal(report.efficiency.matchedAcceptedCells, 0, expectedStatus);
+		assert.equal(report.summary.modelExcludedCells, 1, expectedStatus);
+		assert.equal(report.cells[0].acceptance.changed, true, `${expectedStatus}: failed/accepted cells retained`);
+		assert.ok(res.stdout.indexOf("## Acceptance") < res.stdout.indexOf("## Efficiency"), expectedStatus);
+		assert.match(res.stdout, new RegExp(expectedStatus), expectedStatus);
+	}
+
+	const cross = runSummarize("--compare", "crossmismatch-current-warn", "crossmismatch-candidate", "--results-dir", fixtureResults, "--out", path.join(outDir, "cross.json"));
+	assert.equal(cross.status, 1, "verified captured identities differing across arms must fail the paired comparison");
+	const crossReport = JSON.parse(readFileSync(path.join(outDir, "cross.json"), "utf8"));
+	assert.equal(crossReport.zeroRegressionGate, false);
+	assert.equal(crossReport.cells[0].sameModelVerified, false);
+	assert.equal(crossReport.cells[0].efficiencyComparable, false);
+	assert.equal(crossReport.cells[0].delta, null);
+	const crossMismatch = crossReport.protocolMismatches.find((entry) => entry.task === "typo");
+	assert.ok(crossMismatch, "expected captured-model mismatch in protocolMismatches");
+	assert.ok(crossMismatch.fields.some((field) => field.field === "capturedModel" && field.kind === "mismatch"));
+});
+
+
+// --- wave21 route/stop guardrails: pre-spawn matched worker routing and terminal wrong-model stops ---
+
+function writeAgentDelegationConfig(agentDir, config) {
+	mkdirSync(agentDir, { recursive: true });
+	writeFileSync(path.join(agentDir, "orchestrator-delegation.json"), `${JSON.stringify(config, null, 2)}\n`);
+}
+
+test("wave21 route: paid Pi harness refuses mismatched enabled worker roles before spawn without config writes", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("route-mismatch-tasks");
+	const out = scratchDir("route-mismatch-out");
+	const agentDir = scratchDir("route-mismatch-agent");
+	writeAgentDelegationConfig(agentDir, {
+		roles: { coder: { provider: "other-co", model: "other-model" } },
+	});
+	writeExternalTask(tasksDir, "route-probe", repo);
+	const marker = path.join(scratchDir("route-mismatch-marker"), "spawned");
+	const env = {
+		...stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`),
+		PI_CODING_AGENT_DIR: agentDir,
+	};
+	const res = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "route-probe",
+			"--models", "parent-co/parent-model",
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(res.status, 1, `mismatched worker route must fail closed:\n${res.stderr}`);
+	assert.match(res.stderr, /worker-model-mismatch|model-parity|route/i);
+	assert.ok(res.stderr.includes("route-probe"), `stderr must name unrun cell:\n${res.stderr}`);
+	assert.ok(res.stderr.includes("coder"), `stderr must name mismatched role:\n${res.stderr}`);
+	assert.equal(existsSync(marker), false, "mismatched route must not spawn pi");
+	assert.equal(
+		existsSync(path.join(out, "baseline", encodeURIComponent("parent-co/parent-model"), "route-probe.json")),
+		false,
+		"mismatched route must not write a result cell",
+	);
+	assert.deepEqual(readdirSync(agentDir).sort(), ["orchestrator-delegation.json"], "route preflight must not write config");
+});
+
+test("wave21 route: inherit/matched/disabled roles and trusted project resets are allowed; subagent env overrides fail closed", () => {
+	const repo = cleanRepo();
+	mkdirSync(path.join(repo, ".pi"), { recursive: true });
+	writeFileSync(
+		path.join(repo, ".pi", "orchestrator.json"),
+		`${JSON.stringify({ delegation: { roles: { coder: { inheritModel: true } } } }, null, 2)}\n`,
+	);
+	git(repo, "add", ".pi/orchestrator.json");
+	git(repo, "commit", "-q", "-m", "project role reset");
+	const tasksDir = scratchDir("route-allowed-tasks");
+	writeExternalTask(tasksDir, "route-allowed", repo);
+	const agentDir = scratchDir("route-allowed-agent");
+	writeAgentDelegationConfig(agentDir, {
+		roles: {
+			explore: { inheritModel: true },
+			coder: { provider: "other-co", model: "other-model" },
+			reviewer: { enabled: false, provider: "other-co", model: "other-model" },
+			"security-reviewer": { provider: "parent-co", model: "parent-model" },
+		},
+	});
+	const marker = path.join(scratchDir("route-allowed-marker"), "spawned");
+	const baseEnv = stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`);
+	const allowedEnv = { ...baseEnv, PI_CODING_AGENT_DIR: agentDir };
+	const args = [
+		"--tasks-dir", tasksDir,
+		"--state", "baseline",
+		"--tasks", "route-allowed",
+		"--models", "parent-co/parent-model",
+		"--out", scratchDir("route-allowed-out"),
+	];
+	const allowed = run(args, allowedEnv);
+	assert.equal(allowed.status, 0, `trusted project inheritModel reset and disabled/matched roles must pass:\n${allowed.stderr}`);
+	assert.equal(existsSync(marker), true, "matched/inherit route must spawn pi");
+
+	rmSync(marker, { force: true });
+	const explicitMismatch = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "route-allowed",
+			"--models", "parent-co/parent-model",
+			"--out", scratchDir("route-env-out"),
+			"--env", "PI_SUBAGENT_MODEL=other-model",
+		],
+		allowedEnv,
+	);
+	assert.equal(explicitMismatch.status, 1, explicitMismatch.stderr);
+	assert.match(explicitMismatch.stderr, /worker-model-mismatch|model-parity/i);
+	assert.equal(existsSync(marker), false, "PI_SUBAGENT_MODEL override mismatch must not spawn pi");
+});
+
+test("wave21 route: isolated cells use the effective read-only agent dir/env and malformed config fails closed", () => {
+	const repo = cleanRepo();
+	mkdirSync(path.join(repo, ".pi", "extensions"), { recursive: true });
+	writeFileSync(path.join(repo, ".pi", "extensions", "dummy.ts"), "export default function() {}\n");
+	git(repo, "add", ".pi/extensions/dummy.ts");
+	git(repo, "commit", "-q", "-m", "add extension");
+	const tasksDir = scratchDir("route-isolated-tasks");
+	writeIsolatedTask(tasksDir, "route-isolated", repo);
+	const out = scratchDir("route-isolated-out");
+	const fakeAgentRoot = scratchDir("route-isolated-agent-root");
+	const isolatedAgentDir = path.join(fakeAgentRoot, `agent-${path.basename(repo)}`);
+	writeAgentDelegationConfig(isolatedAgentDir, {
+		roles: { coder: { provider: "other-co", model: "other-model" } },
+	});
+	const marker = path.join(scratchDir("route-isolated-marker"), "spawned");
+	const env = {
+		...stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`),
+		PI_CODING_AGENT_DIR: scratchDir("route-isolated-host-agent"),
+		PI_AGENT_ROOT: fakeAgentRoot,
+	};
+	const res = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "route-isolated",
+			"--models", "parent-co/parent-model",
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(res.status, 1, `isolated effective agent dir mismatch must fail closed:\n${res.stderr}`);
+	assert.match(res.stderr, /worker-model-mismatch/i);
+	assert.equal(existsSync(marker), false);
+	assert.deepEqual(
+		readdirSync(isolatedAgentDir).sort(),
+		["orchestrator-delegation.json"],
+		"route preflight must not seed settings/trust into the isolated agent dir",
+	);
+
+	writeFileSync(path.join(isolatedAgentDir, "orchestrator-delegation.json"), "{not json\n");
+	const malformed = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "route-isolated",
+			"--models", "parent-co/parent-model",
+			"--out", scratchDir("route-malformed-out"),
+		],
+		env,
+	);
+	assert.equal(malformed.status, 1, malformed.stderr);
+	assert.match(malformed.stderr, /model-parity-unknown|delegation-config-invalid|route/i);
+	assert.equal(existsSync(marker), false);
+	assert.deepEqual(
+		readdirSync(isolatedAgentDir).sort(),
+		["orchestrator-delegation.json"],
+		"malformed isolated config must fail closed without seeding settings/trust",
+	);
+});
+
+test("wave21 route: isolated preflight evaluates the baseRef worktree config, not the dirty source or HEAD", () => {
+	const mismatchConfig = { delegation: { roles: { coder: { provider: "other-co", model: "other-model" } } } };
+	const matchConfig = { delegation: { roles: { coder: { provider: "parent-co", model: "parent-model" } } } };
+
+	// Scenario 1: dirty source has a matching project pin while the committed HEAD/baseRef pin mismatches.
+	const dirtyRepo = cleanRepo();
+	mkdirSync(path.join(dirtyRepo, ".pi", "extensions"), { recursive: true });
+	writeFileSync(path.join(dirtyRepo, ".pi", "extensions", "dummy.ts"), "export default function() {}\n");
+	writeFileSync(path.join(dirtyRepo, ".pi", "orchestrator.json"), `${JSON.stringify(mismatchConfig, null, 2)}\n`);
+	git(dirtyRepo, "add", ".pi/extensions/dummy.ts", ".pi/orchestrator.json");
+	git(dirtyRepo, "commit", "-q", "-m", "committed mismatch config");
+	writeFileSync(path.join(dirtyRepo, ".pi", "orchestrator.json"), `${JSON.stringify(matchConfig, null, 2)}\n`);
+	const matchText = readFileSync(path.join(dirtyRepo, ".pi", "orchestrator.json"), "utf8");
+
+	// Scenario 2: clean source at HEAD matches, while the task's baseRef commit mismatches.
+	const refRepo = cleanRepo();
+	mkdirSync(path.join(refRepo, ".pi", "extensions"), { recursive: true });
+	writeFileSync(path.join(refRepo, ".pi", "extensions", "dummy.ts"), "export default function() {}\n");
+	writeFileSync(path.join(refRepo, ".pi", "orchestrator.json"), `${JSON.stringify(mismatchConfig, null, 2)}\n`);
+	git(refRepo, "add", ".pi/extensions/dummy.ts", ".pi/orchestrator.json");
+	git(refRepo, "commit", "-q", "-m", "base mismatch config");
+	const baseSha = git(refRepo, "rev-parse", "HEAD");
+	writeFileSync(path.join(refRepo, ".pi", "orchestrator.json"), `${JSON.stringify(matchConfig, null, 2)}\n`);
+	git(refRepo, "add", ".pi/orchestrator.json");
+	git(refRepo, "commit", "-q", "-m", "head matching config");
+
+	const tasksDir = scratchDir("route-wt-config-tasks");
+	writeIsolatedTask(tasksDir, "route-wt-dirty", dirtyRepo);
+	writeIsolatedTask(tasksDir, "route-wt-base", refRepo, { baseRef: baseSha });
+	const marker = path.join(scratchDir("route-wt-config-marker"), "spawned");
+	const hostAgentDir = scratchDir("route-wt-config-host-agent");
+	const fakeAgentRoot = scratchDir("route-wt-config-agent-root");
+	const env = {
+		...stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`),
+		PI_CODING_AGENT_DIR: hostAgentDir,
+		PI_AGENT_ROOT: fakeAgentRoot,
+	};
+
+	for (const [taskId, repo] of [["route-wt-dirty", dirtyRepo], ["route-wt-base", refRepo]]) {
+		const out = scratchDir(`route-wt-config-out-${taskId}`);
+		const args = [
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", taskId,
+			"--models", "parent-co/parent-model",
+			"--out", out,
+		];
+		const dry = run([...args, "--dry-run"], env);
+		assert.equal(dry.status, 1, `${taskId}: isolated baseRef worktree mismatch must reject dry-run:\n${dry.stdout}\n${dry.stderr}`);
+		assert.match(dry.stdout, /route=mismatch/);
+		assert.match(dry.stderr, /worker-model-mismatch|route/i);
+
+		const paid = run(args, env);
+		assert.equal(paid.status, 1, `${taskId}: isolated baseRef worktree mismatch must reject paid preflight:\n${paid.stderr}`);
+		assert.match(paid.stderr, /worker-model-mismatch|route/i);
+		assert.ok(paid.stderr.includes("coder"), paid.stderr);
+		assert.equal(existsSync(marker), false, `${taskId}: mismatched baseRef worktree must not spawn pi`);
+		assert.equal(
+			existsSync(path.join(out, "baseline", MODEL_DIR, `${taskId}.json`)),
+			false,
+			`${taskId}: rejected cell must not write a result`,
+		);
+		const worktrees = git(repo, "worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree "));
+		assert.equal(worktrees.length, 1, `${taskId}: route preflight must clean up its probe worktree`);
+	}
+
+	assert.equal(
+		readFileSync(path.join(dirtyRepo, ".pi", "orchestrator.json"), "utf8"),
+		matchText,
+		"dirty source config must remain untouched",
+	);
+	assert.ok(
+		git(dirtyRepo, "status", "--porcelain").split("\n").some((line) => line.includes(".pi/orchestrator.json")),
+		"dirty source change must remain preserved",
+	);
+});
+
+test("wave21 route: isolated preflight resolves the effective agent dir from the baseRef worktree extensions", () => {
+	const repo = cleanRepo();
+	mkdirSync(path.join(repo, ".pi", "extensions"), { recursive: true });
+	writeFileSync(path.join(repo, ".pi", "extensions", "dummy.ts"), "export default function() {}\n");
+	git(repo, "add", ".pi/extensions/dummy.ts");
+	git(repo, "commit", "-q", "-m", "add extension");
+	// Dirty source removes extensions; the baseRef worktree still has them.
+	rmSync(path.join(repo, ".pi", "extensions"), { recursive: true, force: true });
+	const tasksDir = scratchDir("route-wt-agent-tasks");
+	writeIsolatedTask(tasksDir, "route-wt-agent", repo);
+	const out = scratchDir("route-wt-agent-out");
+	const fakeAgentRoot = scratchDir("route-wt-agent-root");
+	const isolatedAgentDir = path.join(fakeAgentRoot, `agent-${path.basename(repo)}`);
+	writeAgentDelegationConfig(isolatedAgentDir, {
+		roles: { coder: { provider: "other-co", model: "other-model" } },
+	});
+	const hostAgentDir = scratchDir("route-wt-agent-host");
+	const marker = path.join(scratchDir("route-wt-agent-marker"), "spawned");
+	const env = {
+		...stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`),
+		PI_CODING_AGENT_DIR: hostAgentDir,
+		PI_AGENT_ROOT: fakeAgentRoot,
+	};
+	const args = [
+		"--tasks-dir", tasksDir,
+		"--state", "baseline",
+		"--tasks", "route-wt-agent",
+		"--models", "parent-co/parent-model",
+		"--out", out,
+	];
+	const dry = run([...args, "--dry-run"], env);
+	assert.equal(dry.status, 1, `worktree extension agent-dir mismatch must reject dry-run:\n${dry.stdout}\n${dry.stderr}`);
+	assert.match(dry.stdout, /route=mismatch/);
+
+	const paid = run(args, env);
+	assert.equal(paid.status, 1, `worktree extension agent-dir mismatch must reject paid preflight:\n${paid.stderr}`);
+	assert.match(paid.stderr, /worker-model-mismatch/i);
+	assert.equal(existsSync(marker), false, "mismatched worktree agent dir must not spawn pi");
+	assert.equal(existsSync(path.join(repo, ".pi", "extensions")), false, "dirty source deletion must remain untouched");
+	assert.deepEqual(
+		readdirSync(isolatedAgentDir).sort(),
+		["orchestrator-delegation.json"],
+		"route preflight must not seed settings/trust into the isolated agent dir",
+	);
+	const worktrees = git(repo, "worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree "));
+	assert.equal(worktrees.length, 1, "route preflight must clean up its probe worktree");
+});
+
+test("wave21 route: ambiguous registry-dependent slash model pins fail closed before spawn", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("route-slash-tasks");
+	writeExternalTask(tasksDir, "route-slash", repo);
+	const agentDir = scratchDir("route-slash-agent");
+	writeAgentDelegationConfig(agentDir, {
+		roles: { coder: { model: "anthropic/claude-sonnet" } },
+	});
+	const marker = path.join(scratchDir("route-slash-marker"), "spawned");
+	const env = {
+		...stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`),
+		PI_CODING_AGENT_DIR: agentDir,
+	};
+	const baseArgs = [
+		"--tasks-dir", tasksDir,
+		"--state", "baseline",
+		"--tasks", "route-slash",
+		"--models", "openrouter/anthropic/claude-sonnet",
+	];
+	const dry = run([...baseArgs, "--dry-run", "--out", scratchDir("route-slash-dry-out")], env);
+	assert.equal(dry.status, 1, `ambiguous slash pin dry-run must fail closed:\n${dry.stdout}\n${dry.stderr}`);
+	assert.match(dry.stdout, /route=unknown/);
+	assert.match(dry.stderr, /model-parity-unknown|registry|route/i);
+
+	const out = scratchDir("route-slash-out");
+	const paid = run([...baseArgs, "--out", out], env);
+	assert.equal(paid.status, 1, `ambiguous slash pin must fail closed before spawn:\n${paid.stderr}`);
+	assert.match(paid.stderr, /model-parity-unknown|registry|route/i);
+	assert.ok(paid.stderr.includes("coder"), paid.stderr);
+	assert.equal(existsSync(marker), false, "ambiguous slash pin must not spawn pi");
+	assert.equal(
+		existsSync(path.join(out, "baseline", encodeURIComponent("openrouter/anthropic/claude-sonnet"), "route-slash.json")),
+		false,
+		"ambiguous slash pin must not write a result",
+	);
+
+	// An explicit provider disambiguates a slash model id that is not prefixed with it.
+	writeAgentDelegationConfig(agentDir, {
+		roles: { coder: { provider: "openrouter", model: "anthropic/claude-sonnet" } },
+	});
+	const explicit = run([...baseArgs, "--dry-run", "--out", scratchDir("route-slash-explicit-out")], env);
+	assert.equal(explicit.status, 0, `explicit provider pin must stay deterministic:\n${explicit.stdout}\n${explicit.stderr}`);
+	assert.match(explicit.stdout, /route=matched/);
+
+	// A provider-prefixed model pin also depends on registry exact-id lookup, so it fails closed too.
+	writeAgentDelegationConfig(agentDir, {
+		roles: { coder: { provider: "openrouter", model: "openrouter/anthropic/claude-sonnet" } },
+	});
+	const prefixed = run([...baseArgs, "--dry-run", "--out", scratchDir("route-slash-prefixed-out")], env);
+	assert.equal(prefixed.status, 1, `provider-prefixed slash pin must fail closed:\n${prefixed.stdout}\n${prefixed.stderr}`);
+	assert.match(prefixed.stdout, /route=unknown/);
+});
+
+test("wave21 route: vanilla is unaffected and --dry-run exposes the safe offline route check", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("route-dry-tasks");
+	writeExternalTask(tasksDir, "route-dry", repo);
+	const agentDir = scratchDir("route-dry-agent");
+	writeAgentDelegationConfig(agentDir, {
+		roles: { coder: { provider: "other-co", model: "other-model" } },
+	});
+	const env = { ...stubPiEnv(), PI_CODING_AGENT_DIR: agentDir };
+	const before = readdirSync(agentDir).sort();
+	const dryMismatch = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "route-dry",
+			"--models", "parent-co/parent-model",
+			"--dry-run",
+			"--out", scratchDir("route-dry-out"),
+		],
+		env,
+	);
+	assert.equal(dryMismatch.status, 1, `mismatched dry-run route must fail closed:\n${dryMismatch.stdout}\n${dryMismatch.stderr}`);
+	assert.match(dryMismatch.stdout, /route=mismatch/);
+	assert.match(dryMismatch.stderr, /route-dry/);
+	assert.match(dryMismatch.stderr, /worker-model-mismatch/);
+	assert.deepEqual(readdirSync(agentDir).sort(), before, "dry-run route check must not write config");
+
+	const dryVanilla = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "route-dry",
+			"--models", "parent-co/parent-model",
+			"--vanilla",
+			"--dry-run",
+			"--out", scratchDir("route-dry-vanilla-out"),
+		],
+		env,
+	);
+	assert.equal(dryVanilla.status, 0, dryVanilla.stderr);
+	assert.match(dryVanilla.stdout, /route=unaffected/);
+
+	const dryMatched = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "route-dry",
+			"--models", "parent-co/parent-model",
+			"--dry-run",
+			"--out", scratchDir("route-dry-matched-out"),
+		],
+		{ ...env, PI_CODING_AGENT_DIR: scratchDir("route-dry-empty-agent") },
+	);
+	assert.equal(dryMatched.status, 0, dryMatched.stderr);
+	assert.match(dryMatched.stdout, /route=matched/);
+});
+
+test("wave21 stop: wrong model on first/last cell retains result, usage/overrun and unrun cells, and persists terminal refusal across arms", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("model-stop-tasks");
+	const out = scratchDir("model-stop-out");
+	writeExternalTask(tasksDir, "stop-1", repo);
+	writeExternalTask(tasksDir, "stop-2", repo);
+	const countFile = path.join(scratchDir("model-stop-count"), "count");
+	const env = {
+		...stubBinaryEnv(
+			"pi",
+			accountingStubBody({
+				parentProvider: "parent-co",
+				parentModel: "parent-model",
+				workerProvider: "other-co",
+				workerModel: "other-model",
+				writeWorker: true,
+			}).replace(
+				'console.log(JSON.stringify({ type: "agent_start" }));',
+				`require("node:fs").appendFileSync(${JSON.stringify(countFile)}, "x");\nconsole.log(JSON.stringify({ type: "agent_start" }));`,
+			),
+		),
+		PI_CODING_AGENT_DIR: scratchDir("model-stop-agent"),
+	};
+	const spawnCount = () => (existsSync(countFile) ? readFileSync(countFile, "utf8").length : 0);
+	const checkout = createTempCheckout();
+	const record = baseAuthRecord({
+		id: "model-stop-auth",
+		tasksDir,
+		resultsRoot: out,
+		arms: ["current-warn", "candidate"],
+		models: ["parent-co/parent-model"],
+		tasks: ["stop-1", "stop-2"],
+		maxCells: 4,
+		softTargetTokens: 10000,
+		perCellReservationTokens: 100,
+	});
+	writeAuthRecord(checkout.root, authMarkdown(record));
+	const args = ["--tasks-dir", tasksDir, "--state", "baseline", "--models", "parent-co/parent-model", "--out", out];
+	const first = runInCheckout(checkout, [...args, "--tasks", "stop-1,stop-2", "--arm", "current-warn"], env);
+	assert.equal(first.status, 1, first.stderr || first.stdout);
+	assert.equal(spawnCount(), 1, "wrong model on first cell must prevent the next cell");
+	const firstPath = path.join(out, "baseline", encodeURIComponent("parent-co/parent-model"), "stop-1.json");
+	const secondPath = path.join(out, "baseline", encodeURIComponent("parent-co/parent-model"), "stop-2.json");
+	assert.equal(existsSync(firstPath), true, "mismatched cell result must be retained");
+	assert.equal(existsSync(secondPath), false, "next cell must stay unrun");
+	const firstRecord = JSON.parse(readFileSync(firstPath, "utf8"));
+	assert.equal(firstRecord.budget.usageKnown, true);
+	assert.equal(firstRecord.budget.tokens, 125);
+	assert.equal(firstRecord.budget.cumulativeAfterTokens, 125);
+	assert.equal(firstRecord.budget.overrun.flag, false);
+	assert.equal(firstRecord.accounting.models.status, "mixed");
+	const stop = JSON.parse(readFileSync(path.join(out, "baseline", "model-stop.json"), "utf8"));
+	assert.equal(stop.kind, "model-stop");
+	assert.equal(stop.reason, "worker-model-mismatch");
+	assert.deepEqual(stop.unrunCells.map((cell) => cell.task), ["stop-2"]);
+	assert.equal(stop.cell.task, "stop-1");
+	const paths = authorizationLedgerPaths(checkout.root, "model-stop-auth");
+	const ledger = JSON.parse(readFileSync(paths.ledgerPath, "utf8"));
+	assert.equal(ledger.lastStop.kind, "model-stop");
+	assert.ok(ledger.terminalStop && ledger.terminalStop.kind === "model-stop", "terminal model stop must be persisted");
+	ledger.lastStop = { schemaVersion: 1, kind: "budget-stop", reason: "manual-overwrite" };
+	writeFileSync(paths.ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`);
+
+	const second = runInCheckout(
+		checkout,
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "other-state",
+			"--models", "parent-co/parent-model",
+			"--out", out,
+			"--tasks", "stop-2",
+			"--arm", "candidate",
+		],
+		env,
+	);
+	assert.equal(second.status, 1, second.stderr || second.stdout);
+	assert.match(second.stderr, /model-stop-terminal|model-stop/i);
+	assert.match(second.stderr, /worker-model-mismatch/);
+	assert.ok(second.stderr.includes("stop-2"), second.stderr);
+	assert.equal(spawnCount(), 1, "terminal model stop must persist across arm invocations even if lastStop was overwritten");
+	assert.equal(existsSync(path.join(out, "other-state")), false, "terminal refusal must not write a new state");
+
+	// A mismatch on the last/only cell still records the terminal stop with no unrun cells.
+	const lastName = "model-stop-last";
+	const lastOut = scratchDir("model-stop-last-out");
+	const lastCheckout = createTempCheckout();
+	writeAuthRecord(
+		lastCheckout.root,
+		authMarkdown(
+			baseAuthRecord({
+				id: lastName,
+				tasksDir,
+				resultsRoot: lastOut,
+				arms: ["harness"],
+				models: ["parent-co/parent-model"],
+				tasks: ["stop-1"],
+				maxCells: 1,
+				softTargetTokens: 10000,
+				perCellReservationTokens: 100,
+			}),
+		),
+	);
+	const last = runInCheckout(
+		lastCheckout,
+		["--tasks-dir", tasksDir, "--state", "last", "--models", "parent-co/parent-model", "--out", lastOut, "--tasks", "stop-1", "--arm", "harness"],
+		env,
+	);
+	assert.equal(last.status, 1, last.stderr || last.stdout);
+	assert.equal(existsSync(path.join(lastOut, "last", encodeURIComponent("parent-co/parent-model"), "stop-1.json")), true);
+	const lastStop = JSON.parse(readFileSync(path.join(lastOut, "last", "model-stop.json"), "utf8"));
+	assert.equal(lastStop.reason, "worker-model-mismatch");
+	assert.deepEqual(lastStop.unrunCells, []);
+	const lastLedger = JSON.parse(readFileSync(authorizationLedgerPaths(lastCheckout.root, lastName).ledgerPath, "utf8"));
+	assert.ok(lastLedger.terminalStop && lastLedger.lastStop.kind === "model-stop");
+});
+
+test("wave21 stop: unverifiable captured identity stops without hiding the result", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("model-unknown-tasks");
+	const out = scratchDir("model-unknown-out");
+	writeExternalTask(tasksDir, "unknown-1", repo);
+	writeExternalTask(tasksDir, "unknown-2", repo);
+	const countFile = path.join(scratchDir("model-unknown-count"), "count");
+	const env = {
+		...stubBinaryEnv(
+			"pi",
+			`const fs = require("node:fs");
+const path = require("node:path");
+const idx = process.argv.indexOf("--session-dir");
+const sessionDir = idx !== -1 ? process.argv[idx + 1] : null;
+if (sessionDir) {
+  fs.mkdirSync(sessionDir, { recursive: true });
+  fs.writeFileSync(path.join(sessionDir, "2026-01-01T00-00-00-000Z_unknown-parent.jsonl"), JSON.stringify({ type: "session", id: "unknown-parent" }) + "\\n");
+}
+fs.appendFileSync(${JSON.stringify(countFile)}, "x");
+console.log(JSON.stringify({ type: "agent_start" }));
+console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "stub-ok" }], usage: { totalTokens: 42, cost: { total: 0.001 } } } }));
+console.log(JSON.stringify({ type: "agent_settled", aborted: false }));`,
+		),
+		PI_CODING_AGENT_DIR: scratchDir("model-unknown-agent"),
+	};
+	// Custom stub emits no provider/model, so captured parent identity is unverifiable.
+	const spawnCount = () => (existsSync(countFile) ? readFileSync(countFile, "utf8").length : 0);
+	const checkout = createTempCheckout();
+	writeAuthRecord(
+		checkout.root,
+		authMarkdown(
+			baseAuthRecord({
+				id: "model-unknown-auth",
+				tasksDir,
+				resultsRoot: out,
+				arms: ["harness"],
+				models: ["parent-co/parent-model"],
+				tasks: ["unknown-1", "unknown-2"],
+				maxCells: 2,
+				softTargetTokens: 10000,
+				perCellReservationTokens: 100,
+			}),
+		),
+	);
+	const res = runInCheckout(
+		checkout,
+		["--tasks-dir", tasksDir, "--state", "baseline", "--models", "parent-co/parent-model", "--out", out, "--tasks", "unknown-1,unknown-2", "--arm", "harness"],
+		env,
+	);
+	assert.equal(res.status, 1, res.stderr || res.stdout);
+	assert.equal(spawnCount(), 1, "unverifiable identity must stop before the next cell");
+	assert.equal(existsSync(path.join(out, "baseline", encodeURIComponent("parent-co/parent-model"), "unknown-1.json")), true);
+	assert.equal(existsSync(path.join(out, "baseline", encodeURIComponent("parent-co/parent-model"), "unknown-2.json")), false);
+	const stop = JSON.parse(readFileSync(path.join(out, "baseline", "model-stop.json"), "utf8"));
+	assert.equal(stop.reason, "model-parity-unknown");
+	assert.ok(stop.details.mismatchFlags.includes("parent-model-missing"), JSON.stringify(stop.details));
+	assert.deepEqual(stop.unrunCells.map((cell) => cell.task), ["unknown-2"]);
+});
+
+// --- wave21-05/wave21-06: recorded authorization preflight and truthful budget stops ---
+
+test("wave21-05: paid runs fail closed without structured authorization and env/CLI stub claims do not bypass it", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("auth-absent-tasks");
+	const out = scratchDir("auth-absent-out");
+	writeExternalTask(tasksDir, "auth-probe", repo);
+	const marker = path.join(scratchDir("auth-absent-marker"), "spawned");
+	const env = {
+		...stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`),
+		PI_OFFLINE: "1",
+		PI_BENCH_STUB: "1",
+		PI_BENCH_AUTHORIZATION: "approved",
+	};
+	const args = ["--tasks-dir", tasksDir, "--state", "baseline", "--tasks", "auth-probe", "--models", "model-a", "--out", out];
+
+	// The checked-in wave1-09 ticket only has prose/old evidence, no structured block. Fresh checkout has no ticket.
+	const actual = runInCheckout({ root: REPO_ROOT, cli: CLI }, args, env);
+	assert.equal(actual.status, 1, "paid run without structured authorization must fail");
+	assert.match(actual.stderr, /authorization-structured-evidence-missing/);
+	assert.ok(actual.stderr.includes("auth-probe"), `stderr must name unrun cell:\n${actual.stderr}`);
+	assert.equal(existsSync(marker), false, "stub runner must not be spawned");
+	assert.equal(existsSync(path.join(out, "baseline", encodeURIComponent("model-a"), "auth-probe.json")), false);
+
+	const missingCheckout = createTempCheckout();
+	const missing = runInCheckout(missingCheckout, args, env);
+	assert.equal(missing.status, 1);
+	assert.match(missing.stderr, /authorization-record-missing/);
+	assert.ok(missing.stderr.includes("auth-probe"), missing.stderr);
+	assert.equal(existsSync(marker), false);
+
+	// --list and --dry-run remain token-free and authorization-free.
+	const listed = run(["--list"]);
+	assert.equal(listed.status, 0, listed.stderr);
+	const dry = run([...args, "--dry-run", "--repo", repo]);
+	assert.equal(dry.status, 0, dry.stderr);
+	assert.equal(existsSync(marker), false);
+});
+
+test("wave21-05: preflight rejects expired, incomplete, wrong-scope/arm/model/task, invalid-condition, and malformed records before any cell", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("auth-reject-tasks");
+	const out = scratchDir("auth-reject-out");
+	writeExternalTask(tasksDir, "auth-task", repo);
+	const marker = path.join(scratchDir("auth-reject-marker"), "spawned");
+	const env = stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`);
+	const checkout = createTempCheckout();
+	const args = ["--tasks-dir", tasksDir, "--state", "baseline", "--tasks", "auth-task", "--models", "model-a", "--out", out];
+	const makeRecord = (extra = {}) =>
+		baseAuthRecord({
+			id: "reject-auth",
+			tasksDir,
+			resultsRoot: out,
+			arms: ["harness"],
+			models: ["model-a"],
+			tasks: ["auth-task"],
+			maxCells: 1,
+			softTargetTokens: 1000,
+			perCellReservationTokens: 100,
+			...extra,
+		});
+
+	const cases = [
+		["expired", makeRecord({ expiresAt: new Date(Date.now() - 60_000).toISOString() }), /authorization-expired/],
+		["incomplete", (() => { const r = makeRecord(); delete r.budget; return r; })(), /authorization-incomplete/],
+		["wrong-scope", makeRecord({ resultsRoot: scratchDir("other-results") }), /authorization-scope-mismatch/],
+		["wrong-arm", makeRecord({ arms: ["vanilla"] }), /authorization-arm-not-authorized/],
+		["wrong-model", makeRecord({ models: ["model-b"] }), /authorization-model-not-authorized/],
+		["wrong-task", makeRecord({ tasks: ["other-task"] }), /authorization-task-not-authorized/],
+		["bad-condition", makeRecord({ conditions: { stopOnUnknownUsage: false } }), /authorization-conditions-invalid/],
+	];
+
+	for (const [label, record, reason] of cases) {
+		rmSync(marker, { force: true });
+		writeAuthRecord(checkout.root, authMarkdown(record));
+		const res = runInCheckout(checkout, args, env);
+		assert.equal(res.status, 1, `${label}: expected rejection\n${res.stderr}`);
+		assert.match(res.stderr, reason, `${label}: ${res.stderr}`);
+		assert.ok(res.stderr.includes("auth-task"), `${label}: stderr must include unrun cell: ${res.stderr}`);
+		assert.equal(existsSync(marker), false, `${label}: runner must not be spawned`);
+		assert.equal(existsSync(path.join(out, "baseline", encodeURIComponent("model-a"), "auth-task.json")), false, label);
+	}
+
+	for (const [label, markdown, reason] of [
+		["no-block", "# wave1-09\n\nOnly prose, no structured block.\n", /authorization-structured-evidence-missing/],
+		["invalid-json", "# wave1-09\n\n```json bench-authorization\n{not json\n```\n", /authorization-structured-evidence-invalid/],
+		["multi-block", `${authMarkdown(makeRecord())}\n${authMarkdown(makeRecord({ id: "second-auth" }))}`, /authorization-structured-evidence-ambiguous/],
+	]) {
+		rmSync(marker, { force: true });
+		writeAuthRecord(checkout.root, markdown);
+		const res = runInCheckout(checkout, args, env);
+		assert.equal(res.status, 1, `${label}: expected rejection\n${res.stderr}`);
+		assert.match(res.stderr, reason, `${label}: ${res.stderr}`);
+		assert.equal(existsSync(marker), false, `${label}: runner must not be spawned`);
+	}
+});
+
+test("wave21-05: exhausted historical 150,000 pilot authorization refuses before starting any cell", () => {
+	const repo = cleanRepo();
+	const checkout = createTempCheckout();
+	seedHistoricalPilotResults(checkout.root);
+	const resultsRoot = path.join(checkout.root, "tools", "bench", "results");
+	const tasksDir = path.join(checkout.root, "tools", "bench", "tasks");
+	const record = baseAuthRecord({
+		id: "pilot-exhausted-auth",
+		recordedAt: "2026-12-28T19:44:57.000Z",
+		expiresAt: "2099-01-01T00:00:00.000Z",
+		tasksDir,
+		resultsRoot,
+		arms: ["vanilla", "current-warn", "candidate"],
+		models: ["openai-codex/gpt-6.3-astra"],
+		tasks: ["typo", "single-file-bug", "cross-file-change"],
+		maxCells: 9,
+		softTargetTokens: 150000,
+		perCellReservationTokens: 1000,
+	});
+	writeAuthRecord(checkout.root, authMarkdown(record));
+	const marker = path.join(scratchDir("pilot-exhausted-marker"), "spawned");
+	const env = stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`);
+	const res = runInCheckout(
+		checkout,
+		[
+			"--state", "pilot-cross",
+			"--tasks", "cross-file-change",
+			"--models", "openai-codex/gpt-6.3-astra",
+			"--arm", "current-warn",
+			"--out", resultsRoot,
+			"--repo", repo,
+		],
+		env,
+	);
+	assert.equal(res.status, 1, res.stderr || res.stdout);
+	assert.match(res.stderr, /usage-unknown|budget-exhausted/);
+	assert.ok(res.stderr.includes("cross-file-change"), res.stderr);
+	assert.equal(existsSync(marker), false, "exhausted authorization must not start a cell");
+	assert.equal(
+		existsSync(path.join(resultsRoot, "pilot-cross", encodeURIComponent("openai-codex/gpt-6.3-astra"), "cross-file-change.json")),
+		false,
+		"no new result cell under exhausted authorization",
+	);
+	const stop = JSON.parse(readFileSync(path.join(resultsRoot, "pilot-cross", "budget-stop.json"), "utf8"));
+	assert.equal(stop.reason, "usage-unknown");
+	assert.ok(stop.details.observedLegacyTokens > 150000, `expected historical observed tokens in stop details: ${JSON.stringify(stop.details)}`);
+	assert.deepEqual(stop.unrunCells.map((cell) => cell.task), ["cross-file-change"]);
+});
+
+test("wave21-05/wave21-06: cumulative usage persists across invocations; replay, --force, alternate state/out and maxCells cannot reset it", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("cum-auth-tasks");
+	const outA = scratchDir("cum-auth-out-a");
+	const outB = scratchDir("cum-auth-out-b");
+	writeExternalTask(tasksDir, "auth-1", repo);
+	writeExternalTask(tasksDir, "auth-2", repo);
+	const countFile = path.join(scratchDir("cum-auth-count"), "count");
+	const env = stubPiEnv(`require("node:fs").appendFileSync(${JSON.stringify(countFile)}, "x");`);
+	const spawnCount = () => (existsSync(countFile) ? readFileSync(countFile, "utf8").length : 0);
+	const checkout = createTempCheckout();
+	const baseRecord = baseAuthRecord({
+		id: "cum-auth",
+		tasksDir,
+		resultsRoot: outA,
+		arms: ["harness"],
+		models: ["model-a"],
+		tasks: ["auth-1", "auth-2"],
+		maxCells: 2,
+		softTargetTokens: 1000,
+		perCellReservationTokens: 100,
+	});
+	writeAuthRecord(checkout.root, authMarkdown(baseRecord));
+	const baseArgs = ["--tasks-dir", tasksDir, "--state", "baseline", "--models", "model-a", "--out", outA];
+
+	const first = runInCheckout(checkout, [...baseArgs, "--tasks", "auth-1"], env);
+	assert.equal(first.status, 0, first.stderr);
+	const rec1 = JSON.parse(readFileSync(path.join(outA, "baseline", encodeURIComponent("model-a"), "auth-1.json"), "utf8"));
+	assert.equal(rec1.budget.authorizationId, "cum-auth");
+	assert.equal(rec1.budget.usageKnown, true);
+	assert.equal(rec1.budget.tokens, 42);
+	assert.equal(rec1.budget.cumulativeBeforeTokens, 0);
+	assert.equal(rec1.budget.cumulativeAfterTokens, 42);
+	assert.equal(rec1.budget.overrun.flag, false);
+	assert.equal(rec1.budget.overrun.value, 0);
+
+	const second = runInCheckout(checkout, [...baseArgs, "--tasks", "auth-2"], env);
+	assert.equal(second.status, 0, second.stderr);
+	const rec2 = JSON.parse(readFileSync(path.join(outA, "baseline", encodeURIComponent("model-a"), "auth-2.json"), "utf8"));
+	assert.equal(rec2.budget.cumulativeBeforeTokens, 42);
+	assert.equal(rec2.budget.cumulativeAfterTokens, 84);
+	assert.equal(spawnCount(), 2);
+
+	const replayForce = runInCheckout(checkout, [...baseArgs, "--tasks", "auth-1", "--force"], env);
+	assert.equal(replayForce.status, 1, replayForce.stderr);
+	assert.match(replayForce.stderr, /authorization-replay-not-authorized/);
+	assert.equal(spawnCount(), 2, "--force must not replay a consumed cell");
+
+	const replayState = runInCheckout(checkout, [...baseArgs, "--state", "other-state", "--tasks", "auth-1"], env);
+	assert.equal(replayState.status, 1, replayState.stderr);
+	assert.match(replayState.stderr, /authorization-replay-not-authorized/);
+	assert.equal(spawnCount(), 2, "alternate state must not reset the ledger");
+
+	const alternateOut = runInCheckout(checkout, ["--tasks-dir", tasksDir, "--state", "other-out", "--models", "model-a", "--out", outB, "--tasks", "auth-1"], env);
+	assert.equal(alternateOut.status, 1, alternateOut.stderr);
+	assert.match(alternateOut.stderr, /authorization-scope-mismatch/);
+	assert.equal(spawnCount(), 2, "alternate out must not reset the budget");
+	assert.equal(existsSync(path.join(outB, "other-out")), false);
+
+	const outC = scratchDir("cum-auth-out-c");
+	const limitedRecord = baseAuthRecord({
+		id: "max-cells-auth",
+		tasksDir,
+		resultsRoot: outC,
+		arms: ["harness"],
+		models: ["model-a"],
+		tasks: ["auth-1", "auth-2"],
+		maxCells: 1,
+		softTargetTokens: 1000,
+		perCellReservationTokens: 100,
+	});
+	writeAuthRecord(checkout.root, authMarkdown(limitedRecord));
+	const limited = runInCheckout(checkout, ["--tasks-dir", tasksDir, "--state", "baseline", "--models", "model-a", "--out", outC, "--tasks", "auth-1,auth-2"], env);
+	assert.equal(limited.status, 1, limited.stderr);
+	assert.match(limited.stderr, /authorization-cell-limit-exceeded/);
+	assert.ok(limited.stderr.includes("auth-1") && limited.stderr.includes("auth-2"), limited.stderr);
+	assert.equal(spawnCount(), 2, "over-limit plan must not start any cell");
+});
+
+test("wave21-06: reservation overflow refuses before start with recorded reason and unrun cells", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("resv-auth-tasks");
+	const out = scratchDir("resv-auth-out");
+	writeExternalTask(tasksDir, "auth-1", repo);
+	writeExternalTask(tasksDir, "auth-2", repo);
+	const countFile = path.join(scratchDir("resv-auth-count"), "count");
+	const env = stubPiEnv(`require("node:fs").appendFileSync(${JSON.stringify(countFile)}, "x");`);
+	const checkout = createTempCheckout();
+	writeAuthRecord(
+		checkout.root,
+		authMarkdown(
+			baseAuthRecord({
+				id: "resv-auth",
+				tasksDir,
+				resultsRoot: out,
+				arms: ["harness"],
+				models: ["model-a"],
+				tasks: ["auth-1", "auth-2"],
+				maxCells: 2,
+				softTargetTokens: 20,
+				perCellReservationTokens: 25,
+			}),
+		),
+	);
+	const res = runInCheckout(checkout, ["--tasks-dir", tasksDir, "--state", "baseline", "--models", "model-a", "--out", out, "--tasks", "auth-1,auth-2"], env);
+	assert.equal(res.status, 1, res.stderr);
+	assert.match(res.stderr, /reservation-exceeds-soft-target/);
+	assert.ok(res.stderr.includes("auth-1") && res.stderr.includes("auth-2"), res.stderr);
+	assert.equal(existsSync(countFile), false, "runner must not start when reservation cannot fit");
+	const stopPath = path.join(out, "baseline", "budget-stop.json");
+	assert.equal(existsSync(stopPath), true, "budget stop reason and unrun cells must be recorded");
+	const stop = JSON.parse(readFileSync(stopPath, "utf8"));
+	assert.equal(stop.reason, "reservation-exceeds-soft-target");
+	assert.deepEqual(stop.unrunCells.map((cell) => cell.task).sort(), ["auth-1", "auth-2"]);
+	assert.equal(stop.details.softTargetTokens, 20);
+	assert.equal(stop.details.reservationTokens, 25);
+});
+
+test("wave21-06: in-flight soft-target overrun is recorded truthfully while additional cells are not started", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("over-auth-tasks");
+	const out = scratchDir("over-auth-out");
+	writeExternalTask(tasksDir, "auth-1", repo);
+	writeExternalTask(tasksDir, "auth-2", repo);
+	const countFile = path.join(scratchDir("over-auth-count"), "count");
+	const env = stubPiEnv(`require("node:fs").appendFileSync(${JSON.stringify(countFile)}, "x");`);
+	const spawnCount = () => (existsSync(countFile) ? readFileSync(countFile, "utf8").length : 0);
+	const checkout = createTempCheckout();
+	const record = baseAuthRecord({
+		id: "over-auth",
+		tasksDir,
+		resultsRoot: out,
+		arms: ["harness"],
+		models: ["model-a"],
+		tasks: ["auth-1", "auth-2"],
+		maxCells: 2,
+		softTargetTokens: 20,
+		perCellReservationTokens: 10,
+	});
+	writeAuthRecord(checkout.root, authMarkdown(record));
+	const args = ["--tasks-dir", tasksDir, "--state", "baseline", "--models", "model-a", "--out", out, "--tasks", "auth-1,auth-2"];
+
+	const res = runInCheckout(checkout, args, env);
+	assert.equal(res.status, 1, res.stderr);
+	assert.equal(spawnCount(), 1, "only the in-flight cell may start; no additional cell after the soft stop");
+	const firstPath = path.join(out, "baseline", encodeURIComponent("model-a"), "auth-1.json");
+	const secondPath = path.join(out, "baseline", encodeURIComponent("model-a"), "auth-2.json");
+	assert.equal(existsSync(firstPath), true, "in-flight cell result must be recorded");
+	assert.equal(existsSync(secondPath), false, "additional cell must stay unrun");
+	const first = JSON.parse(readFileSync(firstPath, "utf8"));
+	assert.equal(first.budget.usageKnown, true);
+	assert.equal(first.budget.tokens, 42);
+	assert.equal(first.budget.cumulativeAfterTokens, 42);
+	assert.equal(first.budget.overrun.flag, true);
+	assert.equal(first.budget.overrun.value, 22);
+	assert.equal(first.budget.overrun.reason, "in-flight-soft-target-overrun");
+
+	const stop = JSON.parse(readFileSync(path.join(out, "baseline", "budget-stop.json"), "utf8"));
+	assert.match(stop.reason, /budget-exhausted|soft-target/);
+	assert.deepEqual(stop.unrunCells.map((cell) => cell.task), ["auth-2"]);
+	assert.equal(stop.details.knownTokens, 42);
+
+	const postStop = runInCheckout(checkout, ["--tasks-dir", tasksDir, "--state", "baseline", "--models", "model-a", "--out", out, "--tasks", "auth-2"], env);
+	assert.equal(postStop.status, 1, postStop.stderr);
+	assert.match(postStop.stderr, /budget-exhausted|soft-target/);
+	assert.equal(spawnCount(), 1, "post-stop invocation must not start another cell");
+});
+
+test("wave21-06: unknown usage is not zero and stops further starts; pending reservations and lost results fail closed", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("unknown-auth-tasks");
+	const out = scratchDir("unknown-auth-out");
+	writeExternalTask(tasksDir, "auth-1", repo);
+	writeExternalTask(tasksDir, "auth-2", repo);
+	const agentDir = scratchDir("unknown-auth-agent");
+	const env = {
+		...stubBinaryEnv(
+			"pi",
+			accountingStubBody({
+				parentProvider: "parent-co",
+				parentModel: "parent-model",
+				workerProvider: "parent-co",
+				workerModel: "parent-model",
+				writeWorker: true,
+			}).replace("totalTokens: 25, ", ""),
+		),
+		PI_CODING_AGENT_DIR: agentDir,
+	};
+	const checkout = createTempCheckout();
+	const record = baseAuthRecord({
+		id: "unknown-auth",
+		tasksDir,
+		resultsRoot: out,
+		arms: ["harness"],
+		models: ["parent-co/parent-model"],
+		tasks: ["auth-1", "auth-2"],
+		maxCells: 2,
+		softTargetTokens: 10000,
+		perCellReservationTokens: 100,
+	});
+	writeAuthRecord(checkout.root, authMarkdown(record));
+	const args = ["--tasks-dir", tasksDir, "--state", "baseline", "--models", "parent-co/parent-model", "--out", out];
+
+	const res = runInCheckout(checkout, [...args, "--tasks", "auth-1,auth-2"], env);
+	assert.equal(res.status, 1, res.stderr || res.stdout);
+	const firstPath = path.join(out, "baseline", encodeURIComponent("parent-co/parent-model"), "auth-1.json");
+	const secondPath = path.join(out, "baseline", encodeURIComponent("parent-co/parent-model"), "auth-2.json");
+	assert.equal(existsSync(firstPath), true);
+	assert.equal(existsSync(secondPath), false);
+	const first = JSON.parse(readFileSync(firstPath, "utf8"));
+	assert.equal(first.budget.usageKnown, false);
+	assert.equal(first.budget.tokens, null, "unknown usage must not be reported as zero");
+	assert.equal(first.budget.cumulativeAfterTokens, null);
+	assert.equal(first.budget.overrun.flag, null);
+	assert.equal(first.budget.overrun.value, null);
+	assert.ok(first.budget.unknownReasons.length > 0);
+	const stop = JSON.parse(readFileSync(path.join(out, "baseline", "budget-stop.json"), "utf8"));
+	assert.equal(stop.reason, "usage-unknown");
+	assert.deepEqual(stop.unrunCells.map((cell) => cell.task), ["auth-2"]);
+
+	const retryUnknown = runInCheckout(checkout, [...args, "--tasks", "auth-2"], env);
+	assert.equal(retryUnknown.status, 1, retryUnknown.stderr);
+	assert.match(retryUnknown.stderr, /usage-unknown/);
+	assert.equal(existsSync(secondPath), false, "unknown prior usage must refuse later starts");
+
+	// Pending reservation and a concurrency lock both fail closed before spawning.
+	const paths = authorizationLedgerPaths(checkout.root, "unknown-auth");
+	const ledger = JSON.parse(readFileSync(paths.ledgerPath, "utf8"));
+	ledger.pending = {
+		cellKey: "pending-cell",
+		state: "baseline",
+		model: "parent-co/parent-model",
+		task: "auth-2",
+		arm: "harness",
+		reservationTokens: 99950,
+		startedAt: new Date().toISOString(),
+		pid: 999999,
+	};
+	writeFileSync(paths.ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`);
+	const pendingRes = runInCheckout(checkout, [...args, "--tasks", "auth-2"], env);
+	assert.equal(pendingRes.status, 1, pendingRes.stderr);
+	assert.match(pendingRes.stderr, /pending-reservation-unresolved/);
+	assert.equal(existsSync(secondPath), false);
+
+	rmSync(paths.ledgerPath, { force: true });
+	rmSync(paths.lockPath, { force: true });
+	const lockFd = (() => {
+		mkdirSync(paths.dir, { recursive: true });
+		// Node's fs import lacks openSync; create the lock atomically via writeFileSync with wx flag.
+		writeFileSync(paths.lockPath, "other-process", { flag: "wx" });
+		return null;
+	})();
+	assert.equal(lockFd, null);
+	const busy = runInCheckout(checkout, [...args, "--tasks", "auth-2"], env);
+	assert.equal(busy.status, 1, busy.stderr);
+	assert.match(busy.stderr, /authorization-busy/);
+	assert.equal(existsSync(secondPath), false);
+	rmSync(paths.lockPath, { force: true });
+});
+
+test("wave21-06: missing ledger with existing authorized results fails closed as lost accounting", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("lost-ledger-tasks");
+	const out = scratchDir("lost-ledger-out");
+	writeExternalTask(tasksDir, "auth-1", repo);
+	writeExternalTask(tasksDir, "auth-2", repo);
+	const checkout = createTempCheckout();
+	writeAuthRecord(
+		checkout.root,
+		authMarkdown(
+			baseAuthRecord({
+				id: "lost-ledger-auth",
+				tasksDir,
+				resultsRoot: out,
+				arms: ["harness"],
+				models: ["model-a"],
+				tasks: ["auth-1", "auth-2"],
+				maxCells: 2,
+				softTargetTokens: 1000,
+				perCellReservationTokens: 100,
+			}),
+		),
+	);
+	const env = stubPiEnv();
+	const args = ["--tasks-dir", tasksDir, "--state", "baseline", "--models", "model-a", "--out", out];
+	const first = runInCheckout(checkout, [...args, "--tasks", "auth-1"], env);
+	assert.equal(first.status, 0, first.stderr);
+	const paths = authorizationLedgerPaths(checkout.root, "lost-ledger-auth");
+	rmSync(paths.ledgerPath, { force: true });
+	const second = runInCheckout(checkout, [...args, "--tasks", "auth-2"], env);
+	assert.equal(second.status, 1, second.stderr);
+	assert.match(second.stderr, /ledger-missing-with-results/);
+	assert.equal(existsSync(path.join(out, "baseline", encodeURIComponent("model-a"), "auth-2.json")), false);
+});
+
+test("wave21 review: --recheck is strictly offline, rejects missing results and --force with no spawn", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("recheck-offline-tasks");
+	const out = scratchDir("recheck-offline-out");
+	writeExternalTask(tasksDir, "recheck-probe", repo);
+	writeExternalTask(tasksDir, "recheck-missing", repo);
+	const marker = path.join(scratchDir("recheck-offline-marker"), "spawned");
+	const env = stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`);
+	const checkout = createTempCheckout();
+	const record = baseAuthRecord({
+		id: "recheck-offline-auth",
+		tasksDir,
+		resultsRoot: out,
+		arms: ["harness"],
+		models: ["model-a"],
+		tasks: ["recheck-probe", "recheck-missing"],
+		maxCells: 10,
+		softTargetTokens: 100000,
+		perCellReservationTokens: 10,
+	});
+	writeAuthRecord(checkout.root, authMarkdown(record));
+	const baseArgs = ["--tasks-dir", tasksDir, "--state", "baseline", "--models", "model-a", "--out", out];
+
+	// Seed one real stored result (one spawn), then remove the marker.
+	const seeded = runInCheckout(checkout, [...baseArgs, "--tasks", "recheck-probe"], env);
+	assert.equal(seeded.status, 0, seeded.stderr);
+	assert.equal(existsSync(marker), true, "seed run should have spawned once");
+	rmSync(marker, { force: true });
+	const storedPath = path.join(out, "baseline", encodeURIComponent("model-a"), "recheck-probe.json");
+	const storedBefore = readFileSync(storedPath, "utf8");
+
+	const forced = runInCheckout(checkout, [...baseArgs, "--tasks", "recheck-probe", "--recheck", "--force"], env);
+	assert.equal(forced.status, 1, forced.stderr || forced.stdout);
+	assert.match(forced.stderr, /recheck.*offline|recheck.*--force/i);
+	assert.equal(existsSync(marker), false, "--recheck --force must not spawn the model runner");
+	assert.equal(readFileSync(storedPath, "utf8"), storedBefore, "--recheck --force must not overwrite the stored cell");
+
+	const missing = runInCheckout(checkout, [...baseArgs, "--tasks", "recheck-missing", "--recheck"], env);
+	assert.equal(missing.status, 1, missing.stderr || missing.stdout);
+	assert.match(missing.stderr, /recheck.*missing|no stored result|existing result/i);
+	assert.ok(missing.stderr.includes("recheck-missing"), missing.stderr);
+	assert.equal(existsSync(marker), false, "missing-file --recheck must fail closed without spawning");
+	assert.equal(
+		existsSync(path.join(out, "baseline", encodeURIComponent("model-a"), "recheck-missing.json")),
+		false,
+		"missing-file --recheck must not create a result cell",
+	);
+
+	// Existing-result recheck remains usable without any authorization record.
+	const offlineCheckout = createTempCheckout({ keepResults: false });
+	writeExternalTask(tasksDir, "recheck-probe", repo);
+	const offlineOut = scratchDir("recheck-offline-unauth-out");
+	const offlineTaskDir = scratchDir("recheck-offline-unauth-tasks");
+	writeExternalTask(offlineTaskDir, "recheck-probe", repo);
+	mkdirSync(path.join(offlineOut, "baseline", encodeURIComponent("model-a")), { recursive: true });
+	writeFileSync(path.join(offlineOut, "baseline", encodeURIComponent("model-a"), "recheck-probe.json"), JSON.stringify({
+		schemaVersion: 1,
+		cell: { task: "recheck-probe", model: "model-a", state: "baseline" },
+		runner: "pi",
+		arm: "harness",
+		answer: "stub-ok",
+		metrics: {},
+		check: { passed: false },
+	}, null, 2));
+	const offlineRecheck = runInCheckout(offlineCheckout, [
+		"--tasks-dir", offlineTaskDir,
+		"--state", "baseline",
+		"--tasks", "recheck-probe",
+		"--models", "model-a",
+		"--out", offlineOut,
+		"--recheck",
+	], env);
+	assert.equal(offlineRecheck.status, 0, offlineRecheck.stderr || offlineRecheck.stdout);
+	assert.equal(existsSync(marker), false, "offline existing-result recheck must not spawn");
+	const rechecked = JSON.parse(readFileSync(path.join(offlineOut, "baseline", encodeURIComponent("model-a"), "recheck-probe.json"), "utf8"));
+	assert.equal(rechecked.check.passed, true);
+});
+
+test("wave21 review: freshly typed recordedAt after the exhausted pilot still counts historical pilot cells", () => {
+	const repo = cleanRepo();
+	const checkout = createTempCheckout();
+	seedHistoricalPilotResults(checkout.root);
+	const resultsRoot = path.join(checkout.root, "tools", "bench", "results");
+	const tasksDir = path.join(checkout.root, "tools", "bench", "tasks");
+	const record = baseAuthRecord({
+		id: "pilot-fresh-recorded-at",
+		recordedAt: "2026-12-29T00:00:00.000Z",
+		expiresAt: "2099-01-01T00:00:00.000Z",
+		tasksDir,
+		resultsRoot,
+		arms: ["vanilla", "current-warn", "candidate"],
+		models: ["openai-codex/gpt-6.3-astra"],
+		tasks: ["typo", "single-file-bug", "cross-file-change"],
+		maxCells: 9,
+		softTargetTokens: 150000,
+		perCellReservationTokens: 1000,
+	});
+	writeAuthRecord(checkout.root, authMarkdown(record));
+	const marker = path.join(scratchDir("pilot-fresh-marker"), "spawned");
+	const env = stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`);
+	const res = runInCheckout(
+		checkout,
+		[
+			"--state", "pilot-cross",
+			"--tasks", "cross-file-change",
+			"--models", "openai-codex/gpt-6.3-astra",
+			"--arm", "current-warn",
+			"--out", resultsRoot,
+			"--repo", repo,
+		],
+		env,
+	);
+	assert.equal(res.status, 1, res.stderr || res.stdout);
+	assert.match(res.stderr, /usage-unknown|budget-exhausted/);
+	assert.equal(existsSync(marker), false, "post-pilot recordedAt must not reset exhausted pilot history");
+	const stop = JSON.parse(readFileSync(path.join(resultsRoot, "pilot-cross", "budget-stop.json"), "utf8"));
+	assert.equal(stop.reason, "usage-unknown");
+	assert.ok(stop.details.observedLegacyTokens > 150000, JSON.stringify(stop.details));
+});
+
+test("wave21 review: linked worktree shares authorization ledger/lock and sees root historical evidence", () => {
+	// The main checkout has the exhausted pilot results; the linked worktree does not.
+	const main = createTempCheckout();
+	seedHistoricalPilotResults(main.root);
+	const tasksDir = scratchDir("worktree-root-evidence-tasks");
+	const repo = cleanRepo();
+	writeExternalTask(tasksDir, "cross-file-change", repo);
+	const record = baseAuthRecord({
+		id: "worktree-root-evidence-auth",
+		recordedAt: "2026-12-29T00:00:00.000Z",
+		expiresAt: "2099-01-01T00:00:00.000Z",
+		scope: { runner: "pi", tasksDir, resultsRoot: "tools/bench/results" },
+		arms: ["vanilla", "current-warn", "candidate"],
+		models: ["openai-codex/gpt-6.3-astra"],
+		tasks: ["typo", "single-file-bug", "cross-file-change"],
+		maxCells: 9,
+		softTargetTokens: 150000,
+		perCellReservationTokens: 1000,
+	});
+	const markdown = authMarkdown(record);
+	writeAuthRecord(main.root, markdown);
+	const wt = createLinkedWorktreeCheckout(main, { markdown });
+	assert.equal(existsSync(path.join(wt.root, "tools", "bench", "results")), false, "worktree starts without copied pilot results");
+	const marker = path.join(scratchDir("worktree-root-evidence-marker"), "spawned");
+	const env = stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`);
+	const res = runInCheckout(
+		wt,
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "pilot-wt",
+			"--tasks", "cross-file-change",
+			"--models", "openai-codex/gpt-6.3-astra",
+			"--arm", "current-warn",
+			"--repo", repo,
+		],
+		env,
+	);
+	assert.equal(res.status, 1, res.stderr || res.stdout);
+	assert.match(res.stderr, /usage-unknown|budget-exhausted/);
+	assert.equal(existsSync(marker), false, "worktree must not replay an exhausted root pilot");
+	const stop = JSON.parse(readFileSync(path.join(wt.root, "tools", "bench", "results", "pilot-wt", "budget-stop.json"), "utf8"));
+	assert.equal(stop.reason, "usage-unknown");
+	assert.ok(stop.details.observedLegacyTokens > 150000, JSON.stringify(stop.details));
+});
+
+test("wave21 review: linked worktree shares the authorization ledger/lock and cannot replay a consumed cell", () => {
+	const main = createTempCheckout({ keepResults: false });
+	const wt = createLinkedWorktreeCheckout(main);
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("shared-ledger-tasks");
+	writeExternalTask(tasksDir, "auth-probe", repo);
+	writeExternalTask(tasksDir, "auth-probe-2", repo);
+	const countFile = path.join(scratchDir("shared-ledger-count"), "count");
+	const env = stubPiEnv(`require("node:fs").appendFileSync(${JSON.stringify(countFile)}, "x");`);
+	const spawnCount = () => (existsSync(countFile) ? readFileSync(countFile, "utf8").length : 0);
+	const record = baseAuthRecord({
+		id: "shared-ledger-auth",
+		scope: { runner: "pi", tasksDir, resultsRoot: "tools/bench/results" },
+		arms: ["harness"],
+		models: ["model-a"],
+		tasks: ["auth-probe", "auth-probe-2"],
+		maxCells: 2,
+		softTargetTokens: 100000,
+		perCellReservationTokens: 10,
+	});
+	const markdown = authMarkdown(record);
+	writeAuthRecord(main.root, markdown);
+	writeAuthRecord(wt.root, markdown);
+	const args = ["--tasks-dir", tasksDir, "--state", "baseline", "--models", "model-a"];
+
+	const first = runInCheckout(main, [...args, "--tasks", "auth-probe"], env);
+	assert.equal(first.status, 0, first.stderr || first.stdout);
+	assert.equal(spawnCount(), 1);
+	const mainPaths = authorizationLedgerPaths(main.root, "shared-ledger-auth");
+	const wtPaths = authorizationLedgerPaths(wt.root, "shared-ledger-auth");
+	assert.equal(wtPaths.ledgerPath, mainPaths.ledgerPath, "worktrees must resolve the same shared ledger path");
+	assert.equal(wtPaths.lockPath, mainPaths.lockPath, "worktrees must resolve the same shared lock path");
+	assert.equal(existsSync(mainPaths.ledgerPath), true);
+
+	const replay = runInCheckout(wt, [...args, "--tasks", "auth-probe"], env);
+	assert.equal(replay.status, 1, replay.stderr || replay.stdout);
+	assert.match(replay.stderr, /authorization-replay-not-authorized|lost-result/);
+	assert.equal(spawnCount(), 1, "shared ledger must prevent replay from a linked worktree");
+	assert.equal(
+		existsSync(path.join(wt.root, "tools", "bench", "results", "baseline", encodeURIComponent("model-a"), "auth-probe.json")),
+		false,
+		"replayed worktree cell must not be written",
+	);
+
+	// A pending reservation written through the shared ledger blocks a worktree start.
+	const ledger = JSON.parse(readFileSync(mainPaths.ledgerPath, "utf8"));
+	ledger.pending = {
+		cellKey: "pending-shared-cell",
+		state: "baseline",
+		model: "model-a",
+		task: "auth-probe-2",
+		arm: "harness",
+		reservationTokens: 10,
+		startedAt: new Date().toISOString(),
+		pid: 999999,
+	};
+	writeFileSync(mainPaths.ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`);
+	const pending = runInCheckout(wt, [...args, "--tasks", "auth-probe-2"], env);
+	assert.equal(pending.status, 1, pending.stderr || pending.stdout);
+	assert.match(pending.stderr, /pending-reservation-unresolved/);
+	assert.equal(spawnCount(), 1, "pending shared reservation must block worktree spawn");
+});
+
+test("wave21 review: secret-like tokens are redacted from every stored cell string, not only accounting", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("secret-like-tasks");
+	const out = scratchDir("secret-like-out");
+	const answerSecret = "sk-answerSecret1234567890";
+	const promptSecret = "sk-promptSecret1234567890";
+	const stderrSecret = "Bearer stderrSecretToken123456";
+	const checkSecret = "ghp_checkSecret1234567890";
+	writeFileSync(
+		path.join(tasksDir, "secret-like-probe.json"),
+		JSON.stringify({
+			id: "secret-like-probe",
+			repo,
+			timeoutMs: 10000,
+			prompt: `Say stub-ok, echoing ${promptSecret}`,
+			check: {
+				command: `echo "check-token=${checkSecret}"`,
+				expectExit: 0,
+				expectAnswerContains: ["stub-ok"],
+			},
+		}, null, 2),
+	);
+	const env = stubPiEnv(`
+		console.error(${JSON.stringify(stderrSecret)});
+		console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "stub-ok ${answerSecret}" }] } }));
+	`);
+	const res = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "secret-like-probe",
+			"--models", "fast-model",
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr || res.stdout);
+	const serialized = readFileSync(path.join(out, "baseline", MODEL_DIR, "secret-like-probe.json"), "utf8");
+	for (const secret of [answerSecret, promptSecret, "stderrSecretToken123456", checkSecret]) {
+		assert.ok(!serialized.includes(secret), `cell record leaked secret-like string ${secret}:\n${serialized}`);
+	}
+	assert.ok(serialized.includes("[REDACTED]"), `cell record did not include redaction markers:\n${serialized}`);
+	const record = JSON.parse(serialized);
+	assert.ok(!record.answer.includes(answerSecret));
+	assert.ok(!record.prompt.includes(promptSecret));
+	assert.ok(!record.stderrTail.includes("stderrSecretToken123456"));
+	assert.ok(!record.check.outputTail.includes(checkSecret));
+});
+
+// --- wave21 split-pilot workerModel and priorExperiment attribution ---
+
+test("wave21 split: dry-run checks specified workerModel without auth; CLI workerModel never authorizes live", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("split-dry-tasks");
+	const out = scratchDir("split-dry-out");
+	writeExternalTask(tasksDir, "split-dry", repo);
+	const split = "opencode-go/deepseek-v4.1-flash";
+	const agentDir = scratchDir("split-dry-agent");
+	writeAgentDelegationConfig(agentDir, {
+		roles: { coder: { provider: "opencode-go", model: "deepseek-v4.1-flash" } },
+	});
+	const env = {
+		...stubPiEnv(),
+		PI_CODING_AGENT_DIR: agentDir,
+		PI_SUBAGENT_PROVIDER: "opencode-go",
+		PI_SUBAGENT_MODEL: "deepseek-v4.1-flash",
+	};
+	const checkoutNoAuth = createTempCheckout();
+	const dryArgs = [
+		"--tasks-dir", tasksDir,
+		"--state", "baseline",
+		"--tasks", "split-dry",
+		"--models", "openai-codex/gpt-6.3-astra",
+		"--out", out,
+		"--dry-run",
+	];
+	const matched = runInCheckout(checkoutNoAuth, [...dryArgs, "--worker-model", split], env);
+	assert.equal(matched.status, 0, `dry-run split route must be checkable without auth:\n${matched.stdout}\n${matched.stderr}`);
+	assert.match(matched.stdout, /route=matched/);
+	assert.ok(matched.stdout.includes(`workerModel=${split}`), matched.stdout);
+
+	const mismatched = runInCheckout(
+		checkoutNoAuth,
+		[...dryArgs, "--worker-model", "other-co/other-model"],
+		env,
+	);
+	assert.equal(mismatched.status, 1, mismatched.stdout);
+	assert.match(mismatched.stdout, /route=mismatch/);
+	assert.match(mismatched.stderr, /worker-model-mismatch|route/i);
+
+	const invalid = runInCheckout(
+		checkoutNoAuth,
+		["--state", "baseline", "--models", "openai-codex/gpt-6.3-astra", "--worker-model", "not-a-full-identity", "--dry-run"],
+		env,
+	);
+	assert.equal(invalid.status, 1, invalid.stderr);
+	assert.match(invalid.stderr, /invalid --worker-model/);
+
+	const marker = path.join(scratchDir("split-dry-marker"), "spawned");
+	const liveEnv = {
+		...stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`),
+		PI_CODING_AGENT_DIR: agentDir,
+		PI_SUBAGENT_PROVIDER: "opencode-go",
+		PI_SUBAGENT_MODEL: "deepseek-v4.1-flash",
+	};
+	const liveNoAuth = runInCheckout(
+		checkoutNoAuth,
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "split-dry",
+			"--models", "openai-codex/gpt-6.3-astra",
+			"--out", out,
+			"--worker-model", split,
+		],
+		liveEnv,
+	);
+	assert.equal(liveNoAuth.status, 1, liveNoAuth.stderr);
+	assert.match(liveNoAuth.stderr, /authorization-record-missing/);
+	assert.equal(existsSync(marker), false);
+
+	const checkoutAuth = createTempCheckout();
+	writeAuthRecord(
+		checkoutAuth.root,
+		authMarkdown(
+			baseAuthRecord({
+				id: "split-cli-deny-auth",
+				tasksDir,
+				resultsRoot: out,
+				arms: ["harness"],
+				models: ["openai-codex/gpt-6.3-astra"],
+				workerModel: split,
+				tasks: ["split-dry"],
+				maxCells: 1,
+				softTargetTokens: 1000,
+				perCellReservationTokens: 10,
+			}),
+		),
+	);
+	const liveWithFlag = runInCheckout(
+		checkoutAuth,
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "split-dry",
+			"--models", "openai-codex/gpt-6.3-astra",
+			"--out", out,
+			"--worker-model", split,
+		],
+		liveEnv,
+	);
+	assert.equal(liveWithFlag.status, 1, liveWithFlag.stderr);
+	assert.match(liveWithFlag.stderr, /worker-model.*dry-run|cannot authorize/i);
+	assert.equal(existsSync(marker), false, "CLI --worker-model must never authorize or spawn live");
+
+	rmSync(marker, { force: true });
+	writeAuthRecord(
+		checkoutAuth.root,
+		authMarkdown(
+			baseAuthRecord({
+				id: "split-bad-record-auth",
+				tasksDir,
+				resultsRoot: out,
+				arms: ["harness"],
+				models: ["openai-codex/gpt-6.3-astra"],
+				workerModel: "not-a-full-identity",
+				tasks: ["split-dry"],
+				maxCells: 1,
+				softTargetTokens: 1000,
+				perCellReservationTokens: 10,
+			}),
+		),
+	);
+	const badRecord = runInCheckout(
+		checkoutAuth,
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "split-dry",
+			"--models", "openai-codex/gpt-6.3-astra",
+			"--out", out,
+		],
+		liveEnv,
+	);
+	assert.equal(badRecord.status, 1, badRecord.stderr);
+	assert.match(badRecord.stderr, /authorization-worker-model-invalid/);
+	assert.equal(existsSync(marker), false, "invalid workerModel must not spawn live");
+});
+
+test("wave21 split: matched workerModel route passes, metadata stays truthful mixed, and same-model summary filters still exclude it", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("split-run-tasks");
+	const out = scratchDir("split-run-out");
+	writeExternalTask(tasksDir, "split-probe", repo);
+	const agentDir = scratchDir("split-run-agent");
+	writeAgentDelegationConfig(agentDir, {
+		roles: { coder: { provider: "opencode-go", model: "deepseek-v4.1-flash" } },
+	});
+	const model = "openai-codex/gpt-6.3-astra";
+	const split = "opencode-go/deepseek-v4.1-flash";
+	const env = {
+		...stubBinaryEnv(
+			"pi",
+			accountingStubBody({
+				parentProvider: "openai-codex",
+				parentModel: "gpt-6.3-astra",
+				workerProvider: "opencode-go",
+				workerModel: "deepseek-v4.1-flash",
+				writeWorker: true,
+			}),
+		),
+		PI_CODING_AGENT_DIR: agentDir,
+		PI_SUBAGENT_PROVIDER: "opencode-go",
+		PI_SUBAGENT_MODEL: "deepseek-v4.1-flash",
+	};
+	const checkout = createTempCheckout();
+	writeAuthRecord(
+		checkout.root,
+		authMarkdown(
+			baseAuthRecord({
+				id: "split-run-auth",
+				tasksDir,
+				resultsRoot: out,
+				arms: ["harness"],
+				models: [model],
+				workerModel: split,
+				tasks: ["split-probe"],
+				maxCells: 1,
+				softTargetTokens: 10000,
+				perCellReservationTokens: 100,
+			}),
+		),
+	);
+	const res = runInCheckout(
+		checkout,
+		["--tasks-dir", tasksDir, "--state", "baseline", "--models", model, "--out", out, "--tasks", "split-probe", "--arm", "harness"],
+		env,
+	);
+	assert.equal(res.status, 0, `${res.stderr}\n${res.stdout}`);
+	const resultPath = path.join(out, "baseline", encodeURIComponent(model), "split-probe.json");
+	assert.equal(existsSync(resultPath), true);
+	assert.equal(existsSync(path.join(out, "baseline", "model-stop.json")), false);
+	const record = JSON.parse(readFileSync(resultPath, "utf8"));
+	assert.equal(record.accounting.models.status, "mixed");
+	assert.equal(record.accounting.models.verified, false);
+	assert.equal(record.accounting.models.sameModelVerified, false);
+	assert.equal(record.accounting.models.parentIdentity, model);
+	assert.deepEqual(record.accounting.models.workerIdentities, [split]);
+	assert.ok(record.accounting.models.mismatchFlags.includes("worker-vs-parent-mismatch"));
+	assert.ok(record.accounting.models.mismatchFlags.includes("protocol-vs-worker-mismatch"));
+
+	// Same-model summary filters must keep excluding a legitimate split cell.
+	const changedDir = path.join(out, "changed", encodeURIComponent(model));
+	mkdirSync(changedDir, { recursive: true });
+	cpSync(resultPath, path.join(changedDir, "split-probe.json"));
+	const summaryOut = path.join(scratchDir("split-summary"), "compare.json");
+	const summarizeCli = path.join(REPO_ROOT, "tools", "bench", "summarize.mjs");
+	const summarized = spawnSync(
+		process.execPath,
+		[summarizeCli, "--compare", "baseline", "changed", "--results-dir", out, "--out", summaryOut],
+		{ encoding: "utf8", env: ENV },
+	);
+	assert.equal(summarized.status, 0, `${summarized.stderr}\n${summarized.stdout}`);
+	const report = JSON.parse(readFileSync(summaryOut, "utf8"));
+	assert.equal(report.cells[0].sameModelVerified, false);
+	assert.equal(report.cells[0].modelComparison.status, "mixed");
+	assert.equal(report.cells[0].efficiencyComparable, false);
+	assert.equal(report.cells[0].delta, null);
+	assert.equal(report.summary.modelExcludedCells, 1);
+});
+
+test("wave21 split: pre-spawn route rejects parent/inherit pins when workerModel differs; post-cell verifies parent/each worker, allows zero workers and vanilla", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("split-stop-tasks");
+	writeExternalTask(tasksDir, "split-stop", repo);
+	const model = "openai-codex/gpt-6.3-astra";
+	const split = "opencode-go/deepseek-v4.1-flash";
+	const checkout = createTempCheckout();
+	const makeRecord = (id, out, { arms = ["harness"], workerModel = split } = {}) =>
+		baseAuthRecord({
+			id,
+			tasksDir,
+			resultsRoot: out,
+			arms,
+			models: [model],
+			...(workerModel ? { workerModel } : {}),
+			tasks: ["split-stop"],
+			maxCells: 1,
+			softTargetTokens: 10000,
+			perCellReservationTokens: 100,
+		});
+
+	// Route preflight: inherit fails when expected worker differs from parent.
+	const routeOut = scratchDir("split-route-out");
+	const routeAgent = scratchDir("split-route-agent");
+	writeAgentDelegationConfig(routeAgent, { roles: { coder: { inheritModel: true } } });
+	const routeMarker = path.join(scratchDir("split-route-marker"), "spawned");
+	writeAuthRecord(checkout.root, authMarkdown(makeRecord("split-route-auth", routeOut)));
+	const routeRes = runInCheckout(
+		checkout,
+		["--tasks-dir", tasksDir, "--state", "baseline", "--models", model, "--out", routeOut, "--tasks", "split-stop"],
+		{
+			...stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(routeMarker)}, "spawned");`),
+			PI_CODING_AGENT_DIR: routeAgent,
+		},
+	);
+	assert.equal(routeRes.status, 1, routeRes.stderr);
+	assert.match(routeRes.stderr, /worker-model-mismatch/i);
+	assert.equal(existsSync(routeMarker), false);
+
+	const scenarios = [
+		{
+			name: "wrong-parent",
+			parentProvider: "other-co",
+			parentModel: "other-model",
+			workerProvider: "opencode-go",
+			workerModel: "deepseek-v4.1-flash",
+			writeWorker: true,
+			reason: /worker-model-mismatch/,
+			stopReason: "worker-model-mismatch",
+		},
+		{
+			name: "wrong-worker",
+			parentProvider: "openai-codex",
+			parentModel: "gpt-6.3-astra",
+			workerProvider: "parent-co",
+			workerModel: "parent-model",
+			writeWorker: true,
+			reason: /worker-model-mismatch/,
+			stopReason: "worker-model-mismatch",
+		},
+		{
+			name: "missing-worker",
+			parentProvider: "openai-codex",
+			parentModel: "gpt-6.3-astra",
+			workerProvider: "opencode-go",
+			workerModel: "deepseek-v4.1-flash",
+			writeWorker: false,
+			reason: /model-parity-unknown/,
+			stopReason: "model-parity-unknown",
+		},
+	];
+	for (const scenario of scenarios) {
+		const out = scratchDir(`split-stop-${scenario.name}-out`);
+		const agentDir = scratchDir(`split-stop-${scenario.name}-agent`);
+		writeAuthRecord(checkout.root, authMarkdown(makeRecord(`split-stop-${scenario.name}`, out)));
+		const env = {
+			...stubBinaryEnv(
+				"pi",
+				accountingStubBody({
+					parentProvider: scenario.parentProvider,
+					parentModel: scenario.parentModel,
+					workerProvider: scenario.workerProvider,
+					workerModel: scenario.workerModel,
+					writeWorker: scenario.writeWorker,
+				}),
+			),
+			PI_CODING_AGENT_DIR: agentDir,
+			PI_SUBAGENT_PROVIDER: "opencode-go",
+			PI_SUBAGENT_MODEL: "deepseek-v4.1-flash",
+		};
+		const res = runInCheckout(
+			checkout,
+			["--tasks-dir", tasksDir, "--state", "baseline", "--models", model, "--out", out, "--tasks", "split-stop", "--arm", "harness"],
+			env,
+		);
+		assert.equal(res.status, 1, `${scenario.name}: ${res.stderr || res.stdout}`);
+		assert.match(res.stderr, scenario.reason, `${scenario.name}: ${res.stderr}`);
+		const stop = JSON.parse(readFileSync(path.join(out, "baseline", "model-stop.json"), "utf8"));
+		assert.equal(stop.reason, scenario.stopReason, scenario.name);
+		assert.equal(stop.details.expectedParentModel, model, scenario.name);
+		assert.equal(stop.details.expectedWorkerModel, split, scenario.name);
+	}
+
+	// Zero-worker harness cell is allowed even with a split workerModel configured.
+	const zeroOut = scratchDir("split-zero-out");
+	writeAuthRecord(checkout.root, authMarkdown(makeRecord("split-zero-auth", zeroOut)));
+	const zeroRes = runInCheckout(
+		checkout,
+		["--tasks-dir", tasksDir, "--state", "baseline", "--models", model, "--out", zeroOut, "--tasks", "split-stop", "--arm", "harness"],
+		{
+			...stubPiEnv(),
+			PI_CODING_AGENT_DIR: scratchDir("split-zero-agent"),
+			PI_SUBAGENT_PROVIDER: "opencode-go",
+			PI_SUBAGENT_MODEL: "deepseek-v4.1-flash",
+		},
+	);
+	assert.equal(zeroRes.status, 0, `${zeroRes.stderr}\n${zeroRes.stdout}`);
+	assert.equal(existsSync(path.join(zeroOut, "baseline", encodeURIComponent(model), "split-stop.json")), true);
+
+	// Vanilla has no workers and is route-unaffected/post-cell-allowed even with split workerModel.
+	const vanillaOut = scratchDir("split-vanilla-out");
+	writeAuthRecord(checkout.root, authMarkdown(makeRecord("split-vanilla-auth", vanillaOut, { arms: ["vanilla"] })));
+	const vanillaRes = runInCheckout(
+		checkout,
+		["--tasks-dir", tasksDir, "--state", "vanilla", "--models", model, "--out", vanillaOut, "--tasks", "split-stop", "--arm", "vanilla"],
+		{ ...stubPiEnv(), PI_CODING_AGENT_DIR: scratchDir("split-vanilla-agent") },
+	);
+	assert.equal(vanillaRes.status, 0, `${vanillaRes.stderr}\n${vanillaRes.stdout}`);
+	const vanillaRecord = JSON.parse(
+		readFileSync(path.join(vanillaOut, "vanilla", encodeURIComponent(model), "split-stop.json"), "utf8"),
+	);
+	assert.equal(vanillaRecord.accounting.workers.length, 0);
+	assert.equal(vanillaRecord.arm, "vanilla");
+});
+
+test("wave21 prior: exact priorExperiment cells are exempt from current replay/spend, recorded separately, and current replay still stops", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("prior-attr-tasks");
+	writeExternalTask(tasksDir, "typo", repo);
+	const checkout = createTempCheckout();
+	seedHistoricalPilotResults(checkout.root);
+	const resultsRoot = path.join(checkout.root, "tools", "bench", "results");
+	const model = "openai-codex/gpt-6.3-astra";
+	const priorCells = priorHistoricalEntries(checkout.root);
+	const record = baseAuthRecord({
+		id: "prior-attr-auth",
+		tasksDir,
+		resultsRoot,
+		arms: ["vanilla", "current-warn", "candidate"],
+		models: [model],
+		tasks: ["typo", "single-file-bug", "cross-file-change"],
+		maxCells: 1,
+		softTargetTokens: 1000,
+		perCellReservationTokens: 10,
+		priorExperiment: { id: "pilot-2026-12-28", cells: priorCells },
+	});
+	writeAuthRecord(checkout.root, authMarkdown(record));
+	const marker = path.join(scratchDir("prior-attr-marker"), "spawned");
+	const env = stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`);
+	const args = ["--tasks-dir", tasksDir, "--state", "new-pilot", "--models", model, "--out", resultsRoot];
+	const first = runInCheckout(checkout, [...args, "--tasks", "typo", "--arm", "current-warn"], env);
+	assert.equal(first.status, 0, `${first.stderr}\n${first.stdout}`);
+	assert.equal(existsSync(marker), true, "exact attributed prior cell must not block replay and current spend must fit soft target");
+	const resultPath = path.join(resultsRoot, "new-pilot", encodeURIComponent(model), "typo.json");
+	const result = JSON.parse(readFileSync(resultPath, "utf8"));
+	assert.equal(result.budget.cumulativeBeforeTokens, 0, "prior experiment usage must not count as current spend");
+	assert.ok(result.budget.tokens > 0);
+	assert.equal(result.budget.authorizationId, "prior-attr-auth");
+
+	const ledgerPath = authorizationLedgerPaths(checkout.root, "prior-attr-auth").ledgerPath;
+	const ledger = JSON.parse(readFileSync(ledgerPath, "utf8"));
+	assert.equal(ledger.priorUsage.id, "pilot-2026-12-28");
+	assert.equal(ledger.priorUsage.totalTokens, 166156);
+	assert.equal(ledger.priorUsage.cells.length, 5);
+	assert.deepEqual(ledger.priorUsage.cells, priorCells);
+	assert.equal(ledger.committed.length, 1);
+	assert.equal(ledger.usedCells.length, 1);
+	assert.deepEqual(priorHistoricalEntries(checkout.root), priorCells, "prior historical files must remain unchanged");
+
+	const replay = runInCheckout(checkout, [...args, "--state", "new-pilot-2", "--tasks", "typo", "--arm", "current-warn"], env);
+	assert.equal(replay.status, 1, replay.stderr);
+	assert.match(replay.stderr, /authorization-replay-not-authorized/);
+	assert.equal(existsSync(path.join(resultsRoot, "new-pilot-2")), false, "current committed cell replay must still stop");
+});
+
+test("wave21 prior: priorExperiment fails closed on digest/total/missing/path/duplicate/scope/attribution negatives", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("prior-neg-tasks");
+	writeExternalTask(tasksDir, "typo", repo);
+	const checkout = createTempCheckout();
+	seedHistoricalPilotResults(checkout.root);
+	const resultsRoot = path.join(checkout.root, "tools", "bench", "results");
+	const model = "openai-codex/gpt-6.3-astra";
+	const entries = priorHistoricalEntries(checkout.root);
+	const makeRecord = (id, cells) =>
+		baseAuthRecord({
+			id,
+			tasksDir,
+			resultsRoot,
+			arms: ["vanilla", "current-warn", "candidate"],
+			models: [model],
+			tasks: ["typo", "single-file-bug", "cross-file-change"],
+			maxCells: 1,
+			softTargetTokens: 10000,
+			perCellReservationTokens: 10,
+			priorExperiment: { id: "prior-neg", cells },
+		});
+	const marker = path.join(scratchDir("prior-neg-marker"), "spawned");
+	const env = stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`);
+	const writeExtraCell = (rel, payload) => {
+		const abs = path.join(resultsRoot, ...rel.split("/"));
+		mkdirSync(path.dirname(abs), { recursive: true });
+		writeFileSync(abs, `${JSON.stringify(payload, null, 2)}\n`);
+		return {
+			path: rel,
+			sha256: crypto.createHash("sha256").update(readFileSync(abs)).digest("hex"),
+			totalTokens: payload.metrics.tokens,
+		};
+	};
+	const baseCell = (overrides = {}) => ({
+		schemaVersion: 1,
+		cell: { task: "typo", model, state: "extra" },
+		protocol: { version: 1, model, arm: "current-warn", runner: "pi" },
+		answer: "stub-ok",
+		metrics: { tokens: 3692, toolCallCount: 0, errors: 0 },
+		check: { passed: true },
+		...overrides,
+	});
+	const modelDir = encodeURIComponent(model);
+
+	const digestBad = structuredClone(entries);
+	digestBad[0].sha256 = "0".repeat(64);
+	const totalBad = structuredClone(entries);
+	totalBad[0].totalTokens += 1;
+	const duplicatePath = [...entries, entries[0]];
+	const traversalCell = { path: "../outside.json", sha256: "0".repeat(64), totalTokens: 1 };
+	const duplicateLogicalPath = `pilot-extra/${modelDir}/typo.json`;
+	const duplicateLogical = writeExtraCell(duplicateLogicalPath, baseCell());
+	const attributedCurrentPath = `neg-current-auth/${modelDir}/typo.json`;
+	const attributedCurrent = writeExtraCell(
+		attributedCurrentPath,
+		baseCell({ budget: { authorizationId: "prior-neg-attributed-current" } }),
+	);
+	const attributedOtherPath = `neg-other-auth/${modelDir}/typo.json`;
+	const attributedOther = writeExtraCell(
+		attributedOtherPath,
+		baseCell({ budget: { authorizationId: "some-other-auth" } }),
+	);
+	const scopePath = `neg-scope/${modelDir}/typo.json`;
+	const scopeBad = writeExtraCell(
+		scopePath,
+		baseCell({ protocol: { version: 1, model, arm: "other-arm", runner: "pi" }, metrics: { tokens: 10 } }),
+	);
+	const zeroPath = `neg-zero/${modelDir}/single-file-bug.json`;
+	const zeroBad = {
+		...writeExtraCell(
+			zeroPath,
+			baseCell({
+				cell: { task: "single-file-bug", model, state: "extra" },
+				protocol: { version: 1, model, arm: "candidate", runner: "pi" },
+				metrics: { tokens: 0 },
+			}),
+		),
+		totalTokens: 1,
+	};
+
+	const cases = [
+		["digest-mismatch", "prior-neg-digest", digestBad, /prior-experiment-digest-mismatch/],
+		["total-mismatch", "prior-neg-total", totalBad, /prior-experiment-total-mismatch/],
+		[
+			"missing-file",
+			"prior-neg-missing",
+			[
+				...entries,
+				{ path: `pilot-vanilla/${modelDir}/missing.json`, sha256: "0".repeat(64), totalTokens: 1 },
+			],
+			/prior-experiment-cell-missing/,
+		],
+		["path-traversal", "prior-neg-path", [traversalCell], /authorization-prior-experiment-invalid/],
+		["duplicate-path", "prior-neg-dup-path", duplicatePath, /authorization-prior-experiment-duplicate/],
+		[
+			"duplicate-logical-cell",
+			"prior-neg-dup-cell",
+			[entries.find((entry) => entry.path.includes("pilot-current-warn") && entry.path.endsWith("/typo.json")), duplicateLogical],
+			/authorization-prior-experiment-duplicate/,
+		],
+		["current-auth-attributed", "prior-neg-attributed-current", [attributedCurrent], /prior-experiment-cell-attributed/],
+		["other-auth-attributed", "prior-neg-attributed-other", [attributedOther], /prior-experiment-cell-attributed/],
+		["out-of-scope", "prior-neg-scope", [scopeBad], /prior-experiment-scope-mismatch/],
+		["nonpositive-total", "prior-neg-zero", [zeroBad], /prior-experiment-total-mismatch/],
+	];
+	for (const [label, id, cells, reason] of cases) {
+		rmSync(marker, { force: true });
+		writeAuthRecord(checkout.root, authMarkdown(makeRecord(id, cells)));
+		const res = runInCheckout(
+			checkout,
+			["--tasks-dir", tasksDir, "--state", "neg", "--models", model, "--out", resultsRoot, "--tasks", "typo", "--arm", "current-warn"],
+			env,
+		);
+		assert.equal(res.status, 1, `${label}: expected rejection\n${res.stderr}`);
+		assert.match(res.stderr, reason, `${label}: ${res.stderr}`);
+		assert.equal(existsSync(marker), false, `${label}: must not spawn`);
+	}
+});
+
+test("wave21 prior: only exact attributed cells are exempt; other unattributed cells keep replay and budget stops", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("prior-partial-tasks");
+	writeExternalTask(tasksDir, "typo", repo);
+	writeExternalTask(tasksDir, "cross-file-change", repo);
+	const checkout = createTempCheckout();
+	seedHistoricalPilotResults(checkout.root);
+	const resultsRoot = path.join(checkout.root, "tools", "bench", "results");
+	const model = "openai-codex/gpt-6.3-astra";
+	const listed = priorHistoricalEntries(checkout.root).filter(
+		(entry) => entry.path.includes("pilot-current-warn") && entry.path.endsWith("/typo.json"),
+	);
+	assert.equal(listed.length, 1);
+	const makeRecord = (id) =>
+		baseAuthRecord({
+			id,
+			tasksDir,
+			resultsRoot,
+			arms: ["vanilla", "current-warn", "candidate"],
+			models: [model],
+			tasks: ["typo", "single-file-bug", "cross-file-change"],
+			maxCells: 10,
+			softTargetTokens: 10000,
+			perCellReservationTokens: 10,
+			priorExperiment: { id: "prior-partial", cells: listed },
+		});
+	const marker = path.join(scratchDir("prior-partial-marker"), "spawned");
+	const env = stubPiEnv(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`);
+
+	// Unlisted typo/vanilla historical cell still blocks replay of that logical cell.
+	writeAuthRecord(checkout.root, authMarkdown(makeRecord("prior-partial-replay")));
+	const replay = runInCheckout(
+		checkout,
+		["--tasks-dir", tasksDir, "--state", "partial-replay", "--models", model, "--out", resultsRoot, "--tasks", "typo", "--arm", "vanilla"],
+		env,
+	);
+	assert.equal(replay.status, 1, replay.stderr);
+	assert.match(replay.stderr, /authorization-replay-not-authorized/);
+	assert.equal(existsSync(marker), false);
+
+	// Unlisted historical cells still produce a budget/unknown-usage stop for a different cell.
+	writeAuthRecord(checkout.root, authMarkdown(makeRecord("prior-partial-budget")));
+	const budgetStop = runInCheckout(
+		checkout,
+		["--tasks-dir", tasksDir, "--state", "partial-budget", "--models", model, "--out", resultsRoot, "--tasks", "cross-file-change", "--arm", "current-warn"],
+		env,
+	);
+	assert.equal(budgetStop.status, 1, budgetStop.stderr);
+	assert.match(budgetStop.stderr, /usage-unknown/);
+	assert.equal(existsSync(marker), false);
+	const stop = JSON.parse(readFileSync(path.join(resultsRoot, "partial-budget", "budget-stop.json"), "utf8"));
+	assert.equal(stop.reason, "usage-unknown");
+	assert.equal(stop.details.priorUsage.id, "prior-partial");
+	assert.equal(stop.details.priorUsage.totalTokens, 35319);
+	assert.ok(stop.details.observedLegacyTokens > 0, "other unattributed cells must still be observed");
 });

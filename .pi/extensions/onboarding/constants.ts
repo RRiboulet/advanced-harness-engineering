@@ -157,13 +157,21 @@ export interface IntegrationCheckResult {
 	checkedAt?: string;
 }
 
+export type PreferenceOwner = "settings" | "delegation";
+
 export interface PreferenceDefinition {
 	id: string;
 	label: string;
 	description: string;
+	/** The real owning consumer/document for this preference. */
+	owner: PreferenceOwner;
 	path: readonly string[];
 	values: readonly (string | boolean | number)[];
 	scope: "global" | "project" | "both";
+	/** Named native control for unsupported/ambiguous/natural-language guidance. */
+	nativeControl: string;
+	/** Lowercase phrases used by the opt-in natural-language proposal path. */
+	aliases: readonly string[];
 }
 
 export interface PreferenceInfoItem {
@@ -287,81 +295,130 @@ export const PREFERENCE_DEFINITIONS: readonly PreferenceDefinition[] = [
 		label: "Codemode mode",
 		description:
 			"on keeps normal tool calls and adds codemode for batching; only routes declared tools through codemode scripts.",
+		owner: "settings",
 		path: ["codemode", "mode"],
 		values: ["on", "only"],
 		scope: "both",
+		nativeControl: "/onboarding preferences or .pi/settings.json codemode.mode",
+		aliases: ["codemode mode", "codemode", "code mode"],
 	},
 	{
 		id: "notices.cacheMisses",
 		label: "Cache miss notices",
 		description: "Show a notice when a response re-bills a significant part of the prompt cache.",
+		owner: "settings",
 		path: ["notices", "cacheMisses"],
 		values: [true, false],
 		scope: "both",
+		nativeControl: "/onboarding preferences (Cache miss notices) or .pi/settings.json notices.cacheMisses",
+		aliases: ["cache miss notices", "cache miss notice", "cache misses", "cache miss", "notices", "notice"],
 	},
 	{
 		id: "notices.compactionCosts",
 		label: "Compaction cost notices",
 		description: "Show the cost of compactions and branch summaries.",
+		owner: "settings",
 		path: ["notices", "compactionCosts"],
 		values: [true, false],
 		scope: "both",
+		nativeControl: "/onboarding preferences (Compaction cost notices) or .pi/settings.json notices.compactionCosts",
+		aliases: [
+			"compaction cost notices",
+			"compaction cost notice",
+			"compaction costs",
+			"compaction cost",
+			"notices",
+			"notice",
+		],
 	},
 	{
 		id: "hideThinkingBlock",
 		label: "Hide thinking blocks",
 		description: "Hide model thinking blocks in the transcript.",
+		owner: "settings",
 		path: ["hideThinkingBlock"],
 		values: [true, false],
 		scope: "both",
+		nativeControl: "/onboarding preferences (Hide thinking blocks) or .pi/settings.json hideThinkingBlock",
+		aliases: ["hide thinking blocks", "hide thinking block", "thinking blocks", "thinking block"],
 	},
 	{
 		id: "quietStartup",
 		label: "Quiet startup",
 		description: "Hide the startup header and loaded-resource listing, or only the resource listing.",
+		owner: "settings",
 		path: ["quietStartup"],
 		values: [false, true, "header"],
 		scope: "both",
+		nativeControl: "/onboarding preferences (Quiet startup) or .pi/settings.json quietStartup",
+		aliases: ["quiet startup", "startup header", "startup listing"],
 	},
 	{
 		id: "tuiMode",
 		label: "TUI mode",
 		description: "Run the interactive UI in fullscreen or regular scrollback mode.",
+		owner: "settings",
 		path: ["tuiMode"],
 		values: ["fullscreen", "regular"],
 		scope: "both",
+		nativeControl: "/onboarding preferences (TUI mode) or .pi/settings.json tuiMode",
+		aliases: ["tui mode", "fullscreen mode", "scrollback mode", "regular mode"],
 	},
 	{
 		id: "enableSkillCommands",
 		label: "Skill commands",
 		description: "Expose loaded skills as /skill:<name> commands.",
+		owner: "settings",
 		path: ["enableSkillCommands"],
 		values: [true, false],
 		scope: "both",
+		nativeControl: "/onboarding preferences (Skill commands) or .pi/settings.json enableSkillCommands",
+		aliases: ["skill commands", "skill command", "skill slash commands"],
 	},
 	{
 		id: "outputPad",
 		label: "Output padding",
 		description: "Horizontal transcript padding for messages and tool output.",
+		owner: "settings",
 		path: ["outputPad"],
 		values: [1, 0],
 		scope: "both",
+		nativeControl: "/onboarding preferences (Output padding) or .pi/settings.json outputPad",
+		aliases: ["output padding", "output pad", "transcript padding"],
 	},
 	{
 		id: "markdown.showLinkUrls",
 		label: "Show link URLs",
 		description: "Print link targets after link text in Markdown.",
+		owner: "settings",
 		path: ["markdown", "showLinkUrls"],
 		values: [true, false],
 		scope: "both",
+		nativeControl: "/onboarding preferences (Show link URLs) or .pi/settings.json markdown.showLinkUrls",
+		aliases: ["show link urls", "link urls", "link targets", "markdown link urls"],
 	},
 	{
 		id: "cacheWarming",
 		label: "Prompt cache warming",
 		description: "Keep eligible provider prompt caches warm during and between active runs.",
+		owner: "settings",
 		path: ["cacheWarming"],
 		values: ["idle", "streaming", "off"],
 		scope: "global",
+		nativeControl: "/onboarding preferences (Prompt cache warming) or .pi/settings.json cacheWarming",
+		aliases: ["prompt cache warming", "cache warming", "cache warm"],
+	},
+	{
+		id: "delegation.mode",
+		label: "Delegation mode",
+		description:
+			"Delegation guardrail mode owned by the delegation config (orchestrator-delegation.json or trusted project .pi/orchestrator.json#delegation).",
+		owner: "delegation",
+		path: ["mode"],
+		values: DELEGATION_MODES,
+		scope: "both",
+		nativeControl: "/delegation, /onboarding delegation, or orchestrator-delegation.json (and project .pi/orchestrator.json#delegation)",
+		aliases: ["delegation mode", "delegation"],
 	},
 ];
 

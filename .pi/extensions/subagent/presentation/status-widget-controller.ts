@@ -15,6 +15,8 @@ import {
 	advanceStatusState,
 	classifyStatus,
 	createStatusState,
+	humanStatusLabel,
+	isAdaptiveHumanProgressEnabled,
 	observeStatus,
 	statusDetail,
 	withRunStatus,
@@ -25,6 +27,7 @@ import {
 } from "../status.ts";
 import { formatRunLabel } from "../tui-format.ts";
 import { createStatusWidget, type PlanHeaderSummary, type StatusRow } from "../widget.ts";
+import { redactDisplayText } from "./redaction.ts";
 import { formatDuration } from "./run-view.ts";
 
 const WIDGET_ACTIVE_TICK_MS = 200;
@@ -129,6 +132,7 @@ export function createStatusWidgetController(
 		kind === "interrupted";
 
 	const toWidgetRunEntry = (run: RunRecord, now: number): { row: StatusRow; priority: number; sortTime: number } => {
+		const adaptive = isAdaptiveHumanProgressEnabled();
 		if (holdsChild(run.status)) {
 			// classifyStatus, not advanceStatusState: the stored state is already
 			// advanced by refreshStatusWidget, and rendering must not move it.
@@ -158,7 +162,7 @@ export function createStatusWidgetController(
 				task: run.task,
 				kind,
 				elapsedText: formatDuration(run.startedAt ?? run.createdAt, run.finishedAt) ?? "0s",
-				detail: run.status,
+				detail: adaptive ? humanStatusLabel(kind) : run.status,
 				planId: run.planId,
 			},
 			priority: statusPriority(kind),
@@ -347,10 +351,19 @@ export function createStatusWidgetController(
 			uiCtx.ui.notify("No subagent runs found.", "info");
 			return;
 		}
-		const labels = pickerEntries.map(
-			({ run }) =>
-				`${formatRunLabel(run.id, run.role)} (${run.id.slice(0, 8)}) [${run.status}] — ${run.task.replace(/\s+/g, " ").trim().slice(0, 60)}`,
-		);
+		const adaptive = isAdaptiveHumanProgressEnabled();
+		const kindForPicker = (run: RunRecord): SubagentStatusKind => {
+			if (run.status !== "running") return run.status as SubagentStatusKind;
+			if (run.activity?.phase === "starting") return "starting";
+			if (run.activity?.phase === "waiting") return "waiting";
+			return "active";
+		};
+		const labels = pickerEntries.map(({ run }) => {
+			const task = run.task.replace(/\s+/g, " ").trim().slice(0, 60);
+			const statusLabel = adaptive ? humanStatusLabel(kindForPicker(run)) : run.status;
+			const role = adaptive && run.role ? redactDisplayText(run.role) : run.role;
+			return `${formatRunLabel(run.id, role)} (${run.id.slice(0, 8)}) [${statusLabel}] — ${adaptive ? redactDisplayText(task) : task}`;
+		});
 		const chosen = await uiCtx.ui.select("Inspect subagent run", labels);
 		if (!chosen) return;
 		const idx = labels.indexOf(chosen);

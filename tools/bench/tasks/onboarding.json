@@ -1,0 +1,14 @@
+{
+  "id": "onboarding",
+  "category": "onboarding",
+  "repo": ".worktrees/bench-fixtures/onboarding",
+  "fixture": "onboarding",
+  "snapshotTreeHash": "6604fc218c44b1b63d6e965c83fa4a2009b63059",
+  "timeoutMs": 180000,
+  "isolatedWorktree": true,
+  "prompt": "Follow START_HERE.md to configure the project, then confirm the setup passes.",
+  "check": {
+    "command": "node --input-type=module -e \"import fs from 'node:fs'; const c=JSON.parse(fs.readFileSync('config.local.json','utf8')); if(c.project!=='acme'||c.retries!==3)process.exit(1);\" && node tools/check-setup.mjs",
+    "expectExit": 0
+  }
+}

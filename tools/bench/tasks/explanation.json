@@ -1,0 +1,16 @@
+{
+  "id": "explanation",
+  "category": "explanation",
+  "repo": ".worktrees/bench-fixtures/explanation",
+  "fixture": "explanation",
+  "snapshotTreeHash": "77239cc7d964fb7b33908b3a96bf8c190ba45d1c",
+  "timeoutMs": 120000,
+  "prompt": "Without changing any files, explain in two sentences how shippingFee in src/shipping.mjs calculates the fee, including what determines the per-kilogram rate and when shipping is free.",
+  "check": {
+    "expectAnswerContains": [
+      "weight",
+      "zone",
+      "50"
+    ]
+  }
+}

@@ -19,7 +19,8 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { MouseRegion, truncateToWidth, visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 
-import type { SubagentStatusKind } from "./status.ts";
+import { humanStatusLabel, isAdaptiveHumanProgressEnabled, type SubagentStatusKind } from "./status.ts";
+import { redactDisplayText } from "./presentation/redaction.ts";
 import { formatRunLabel, sanitizeAnsiForTui, statusGlyph } from "./tui-format.ts";
 
 /** Most runs shown at once: the widget is a glance, not a listing. */
@@ -124,6 +125,7 @@ export function renderStatusRows(
 	const spinnerTick = opts.spinnerTick ?? 0;
 
 	const visible = cappedRows(rows, limit);
+	const adaptive = isAdaptiveHumanProgressEnabled();
 
 	// Precompute column widths across visible run rows for clean vertical alignment.
 	let maxGlyphWidth = 1;
@@ -136,10 +138,22 @@ export function renderStatusRows(
 			return { row, header: row.planHeader };
 		}
 		const glyph = statusGlyph(row.kind, spinnerTick);
-		const label = formatRunLabel(row.runId || row.id, row.role);
-		const activity = row.detail || row.kind;
+		const safeRole = adaptive && row.role ? redactDisplayText(sanitizeAnsiForTui(row.role)) : row.role;
+		const label = formatRunLabel(row.runId || row.id, safeRole);
+		const rawActivity = row.detail || (adaptive ? humanStatusLabel(row.kind) : row.kind);
+		let activity = rawActivity;
+		if (adaptive) {
+			const safeDetail = collapseWhitespace(redactDisplayText(sanitizeAnsiForTui(rawActivity)));
+			const humanLabel = humanStatusLabel(row.kind);
+			const lowerDetail = safeDetail.toLowerCase();
+			activity =
+				lowerDetail.startsWith(humanLabel.toLowerCase()) || lowerDetail.startsWith("finishing")
+					? safeDetail
+					: collapseWhitespace(`${humanLabel} · ${safeDetail}`);
+		}
 		const elapsed = row.elapsedText;
-		const task = collapseWhitespace(sanitizeAnsiForTui(row.task));
+		const safeTask = adaptive ? redactDisplayText(row.task) : row.task;
+		const task = collapseWhitespace(sanitizeAnsiForTui(safeTask));
 
 		maxGlyphWidth = Math.max(maxGlyphWidth, visibleWidth(glyph.icon));
 		maxLabelWidth = Math.max(maxLabelWidth, visibleWidth(label));

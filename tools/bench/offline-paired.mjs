@@ -17,9 +17,13 @@
 //   - only the first request is recorded, to measure fixed prompt/instruction
 //     overhead (request/system-prompt/tool/context sizes plus chars/4 estimate).
 //
+// Arms: vanilla Pi, current harness default (warn guidance), and -- with
+// --candidate -- the opt-in adaptive candidate (PI_HARNESS_ADAPTIVE=1 delivered
+// only to the candidate arm; vanilla and current-warn stay unmodified).
+//
 // Usage:
 //   node tools/bench/offline-paired.mjs \
-//     --ref HEAD --runs 2 --work-dir /tmp/pi-baseline-offline-run \
+//     --ref HEAD --runs 2 [--candidate] --work-dir /tmp/pi-baseline-offline-run \
 //     --out tools/bench/results/offline/paired-first-request.json
 //
 // --work-dir must not already exist; it is created, used and removed by this
@@ -33,6 +37,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 const PROMPT = "Reply with only OK.";
@@ -51,13 +56,28 @@ function round(value, digits = 2) {
   return Math.round(value * factor) / factor;
 }
 
-function parseArgs(argv) {
+export function selectedArms(candidate = false) {
+  return candidate ? ["vanilla", "current-warn", "candidate"] : ["vanilla", "current-warn"];
+}
+
+export function armConfig(arm) {
+  if (arm === "vanilla") {
+    return { guidance: "none", flags: ["--no-extensions", "--no-skills", "--no-mcp"], env: {} };
+  }
+  if (arm === "candidate") {
+    return { guidance: "adaptive", flags: [], env: { PI_HARNESS_ADAPTIVE: "1" } };
+  }
+  return { guidance: "warn", flags: [], env: {} };
+}
+
+export function parseArgs(argv) {
   const args = {
     ref: "HEAD",
     runs: 2,
     workDir: null,
     out: null,
     timeoutMs: DEFAULT_TIMEOUT_MS,
+    candidate: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -90,10 +110,13 @@ function parseArgs(argv) {
           throw new Error("--timeout must be a positive number of milliseconds");
         }
         break;
+      case "--candidate":
+        args.candidate = true;
+        break;
       case "--help":
       case "-h":
         console.log(
-          "usage: node tools/bench/offline-paired.mjs [--ref <rev>] [--runs <n>] [--work-dir <nonexistent-dir>] [--out <file.json>] [--timeout <ms>]",
+          "usage: node tools/bench/offline-paired.mjs [--ref <rev>] [--runs <n>] [--work-dir <nonexistent-dir>] [--out <file.json>] [--timeout <ms>] [--candidate]",
         );
         process.exit(0);
       default:
@@ -419,8 +442,8 @@ function analyzeRequest(request, fixtureDir) {
   };
 }
 
-function buildArmEnv({ homeDir, agentDir }) {
-  return {
+export function buildArmEnv({ homeDir, agentDir, arm = "harness", candidate = false }) {
+  const env = {
     PATH: MINIMAL_PATH,
     HOME: homeDir,
     USER: "bench",
@@ -441,9 +464,14 @@ function buildArmEnv({ homeDir, agentDir }) {
     GIT_TERMINAL_PROMPT: "0",
     NO_COLOR: "1",
   };
+  // Candidate compaction is opt-in and candidate/harness-only: never leak it to vanilla.
+  if (arm === "candidate" || (candidate && arm !== "vanilla")) env.PI_HARNESS_ADAPTIVE = "1";
+  return env;
 }
 
-function runArm({ arm, runIndex, fixtureDir, workRoot, port, requests, timeoutMs, piBinary }) {
+function runArm({ arm, runIndex, fixtureDir, workRoot, port, requests, timeoutMs, piBinary, candidate = false }) {
+  const config = armConfig(arm);
+  const candidateArm = arm === "candidate" || (candidate && arm !== "vanilla");
   const runRoot = path.join(workRoot, "runs", `${arm}-${runIndex + 1}`);
   const homeDir = path.join(runRoot, "home");
   const agentDir = path.join(runRoot, "agent");
@@ -471,7 +499,7 @@ function runArm({ arm, runIndex, fixtureDir, workRoot, port, requests, timeoutMs
     MODEL_ID,
     "--thinking",
     "off",
-    ...(arm === "vanilla" ? ["--no-extensions", "--no-skills", "--no-mcp"] : []),
+    ...config.flags,
     PROMPT,
   ];
   const displayArgs = [
@@ -490,11 +518,16 @@ function runArm({ arm, runIndex, fixtureDir, workRoot, port, requests, timeoutMs
     MODEL_ID,
     "--thinking",
     "off",
-    ...(arm === "vanilla" ? ["--no-extensions", "--no-skills", "--no-mcp"] : []),
+    ...config.flags,
     PROMPT,
   ];
 
-  const env = buildArmEnv({ homeDir, agentDir });
+  const env = buildArmEnv({
+    homeDir,
+    agentDir,
+    arm: candidateArm ? "candidate" : arm,
+    candidate: candidateArm,
+  });
   const loadBefore = readHostLoad();
   const before = requests.length;
   const started = performance.now();
@@ -554,6 +587,11 @@ function runArm({ arm, runIndex, fixtureDir, workRoot, port, requests, timeoutMs
       resolve({
         arm,
         run: runIndex + 1,
+        guidance: config.guidance,
+        config: { ...config.env },
+        runnerFlags: [...config.flags],
+        candidate: candidateArm,
+        adaptiveCandidateEnv: candidateArm ? { PI_HARNESS_ADAPTIVE: "1" } : {},
         isolatedRelativeDir: `runs/${arm}-${runIndex + 1}`,
         args: displayArgs,
         setupMs,
@@ -711,9 +749,10 @@ async function main() {
     const fixtureTreeBefore = hashTree(fixtureDir);
 
     stub = await startStub();
+    const armNames = selectedArms(args.candidate);
     const arms = {};
     const allFailures = [];
-    for (const arm of ["vanilla", "harness"]) {
+    for (const arm of armNames) {
       const runs = [];
       for (let runIndex = 0; runIndex < args.runs; runIndex++) {
         const fixtureBefore = hashTree(fixtureDir);
@@ -726,6 +765,7 @@ async function main() {
           requests: stub.requests,
           timeoutMs: args.timeoutMs,
           piBinary,
+          candidate: arm === "candidate",
         });
         const fixtureAfter = hashTree(fixtureDir);
         if (fixtureBefore.treeSha256 !== fixtureAfter.treeSha256) {
@@ -750,14 +790,41 @@ async function main() {
       allFailures.push("fixture tree changed across arms");
     }
 
-    for (const arm of ["vanilla", "harness"]) {
+    for (const arm of armNames) {
       const stability = checkRepeatStability(arm, arms[arm].runs);
       arms[arm].stability = stability;
       if (!stability.stable) {
         allFailures.push(`${arm} repeat stability failed: ${JSON.stringify(stability.mismatches)}`);
       }
       arms[arm].summary = summarizeArm(arm, arms[arm].runs);
+      arms[arm].guidance = armConfig(arm).guidance;
+      arms[arm].config = { ...armConfig(arm).env };
+      arms[arm].runnerFlags = [...armConfig(arm).flags];
     }
+    // Backwards-compatible harness alias for the current default warn arm.
+    if (arms["current-warn"]) arms.harness = arms["current-warn"];
+    const currentWarn = arms["current-warn"].summary;
+    const vanillaSummary = arms.vanilla.summary;
+    const candidateSummary = arms.candidate?.summary ?? null;
+    const comparison = {
+      vanilla: vanillaSummary,
+      "current-warn": currentWarn,
+      harness: currentWarn,
+      ...(candidateSummary ? { candidate: candidateSummary } : {}),
+      delta: delta(vanillaSummary, currentWarn),
+      deltas: {
+        "current-warn-vs-vanilla": delta(vanillaSummary, currentWarn),
+        ...(candidateSummary
+          ? {
+              "candidate-vs-vanilla": delta(vanillaSummary, candidateSummary),
+              "candidate-vs-current-warn": delta(currentWarn, candidateSummary),
+            }
+          : {}),
+      },
+    };
+    const repeatStability = {};
+    for (const arm of armNames) repeatStability[arm] = arms[arm].stability;
+    if (arms["current-warn"]) repeatStability.harness = arms["current-warn"].stability;
 
     const result = {
       schema: "pi-bench-offline-paired/1",
@@ -802,6 +869,13 @@ async function main() {
           prompt: PROMPT,
           vanillaExtraFlags: ["--no-extensions", "--no-skills", "--no-mcp"],
           harnessExtraFlags: [],
+          arms: armNames,
+          armConfigs: Object.fromEntries(armNames.map((arm) => [arm, armConfig(arm)])),
+          candidate: armNames.includes("candidate"),
+          candidateEnv: armNames.includes("candidate") ? { PI_HARNESS_ADAPTIVE: "1" } : {},
+          candidateScope: armNames.includes("candidate")
+            ? "candidate arm only; vanilla and current-warn arms remain unmodified (minimal isolated env, host env is not inherited)"
+            : "none (candidate arm not requested; pass --candidate for the three-arm run)",
         },
         fixtureExport: {
           ...fixtureExport,
@@ -810,15 +884,8 @@ async function main() {
         },
       },
       arms,
-      comparison: {
-        vanilla: arms.vanilla.summary,
-        harness: arms.harness.summary,
-        delta: delta(arms.vanilla.summary, arms.harness.summary),
-      },
-      repeatStability: {
-        vanilla: arms.vanilla.stability,
-        harness: arms.harness.stability,
-      },
+      comparison,
+      repeatStability,
       failures: allFailures,
       limitations: [
         "Token estimates use ceil(chars / 4); they are heuristics, not tokenizer counts or real model usage.",
@@ -854,7 +921,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.stack : String(err));
-  process.exitCode = 1;
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.stack : String(err));
+    process.exitCode = 1;
+  });
+}

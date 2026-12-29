@@ -1,0 +1,35 @@
+{
+  "mode": "warn",
+  "roles": {
+    "explore": {
+      "provider": "opencode-go",
+      "model": "deepseek-v4.1-flash",
+      "thinking": "high"
+    },
+    "research": {
+      "provider": "opencode-go",
+      "model": "deepseek-v4.1-flash",
+      "thinking": "high"
+    },
+    "oracle": {
+      "provider": "opencode-go",
+      "model": "deepseek-v4.1-flash",
+      "thinking": "high"
+    },
+    "coder": {
+      "provider": "opencode-go",
+      "model": "deepseek-v4.1-flash",
+      "thinking": "high"
+    },
+    "reviewer": {
+      "provider": "opencode-go",
+      "model": "deepseek-v4.1-flash",
+      "thinking": "high"
+    },
+    "security-reviewer": {
+      "provider": "opencode-go",
+      "model": "deepseek-v4.1-flash",
+      "thinking": "high"
+    }
+  }
+}

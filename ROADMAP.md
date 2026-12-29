@@ -34,6 +34,29 @@ pre-building their infrastructure.
 | **5 — Automate** | Authorized background continuation and end-to-end automation (destination). | No active IDs; see product decisions 8, 15, 34, 38 |
 | **6 — Improve** | Continuous, evidence-led improvement including repository intelligence. | INTEL-01, INTEL-02, INTEL-03 |
 
+## Delivery waves
+
+Delivery waves are separate from the seven strategic phases above (the phases
+are not renumbered). Engineering waves 3–5 precede broader developer-experience
+work in Wave 6; Wave 4 is shadow-first and security-gated, and Wave 6 consumes
+the Wave 3–5 contracts read-only. Waves 2–6 below remain candidate/planning
+scope: none of these documents grants approval, default promotion, or
+completion; the roadmap initiative statuses below are unchanged.
+
+| Wave | Scope | Status and evidence |
+|---|---|---|
+| [Wave 1 foundations](docs/specs/2026-12-28-wave-1-foundations.md) | Consolidate reality and complete P0 commitments | P0 items (`CONS-01`–`CONS-04`, `ONB-01`) Done; `BENCH-01` remains In progress. |
+| [Wave 2 adaptive execution](docs/specs/2026-12-28-wave-2-adaptive-execution.md) | Opt-in adaptive guidance/context, skill discovery, progress/preferences, benchmark wiring | Integrated offline scope is opt-in only; [wave2-15](docs/specs/tickets/2026-12-28-wave-2-adaptive-execution-15-integrated-same-head-offline-proof-rollback.md) records offline proof on `e738efa`. [wave2-13](docs/specs/tickets/2026-12-28-wave-2-adaptive-execution-13-install-route-decision-candidate.md) install-route candidate remains pending approval (staged/unapplied); [wave2-16](docs/specs/tickets/2026-12-28-wave-2-adaptive-execution-16-authorized-live-three-arm-comparison.md) is blocked (no authorized all-category live evidence); [wave2-17](docs/specs/tickets/2026-12-28-wave-2-adaptive-execution-17-explicit-default-promotion-approval.md) is blocked (no default promotion). |
+| [Wave 2.1 direct-first follow-up](docs/specs/2026-12-28-wave-2-1-direct-first-execution.md) | Direct-first advisory guidance, capability-aware bounds, honest model/budget accounting | Offline scope integrated at `e406eb5` (opt-in `PI_HARNESS_ADAPTIVE=1`); [wave21-07](docs/specs/tickets/2026-12-28-wave-2-1-direct-first-execution-07-offline-pinned-proof-and-rollback.md) is done on pinned `e406eb5`. [wave1-09](docs/specs/tickets/2026-12-28-wave-1-foundations-09-record-authorized-vanilla-bench.md) and [wave21-08](docs/specs/tickets/2026-12-28-wave-2-1-direct-first-execution-08-optional-authorized-minimal-pilot.md) remain blocked: controlled pilot evidence is partial/mixed and is not a full baseline, matched-set, same-model, or efficiency verdict, nor approval. |
+| [Wave 3 production readiness](docs/specs/2026-12-29-wave-3-production-readiness.md) | Veto-first readiness, exact-final-candidate closure, controlled verifier, immutable evidence, `BENCH-03` | Planned docs-only contract based on `e406eb5`; not implemented, approved, or Done. |
+| [Wave 4 incremental verification](docs/specs/2026-12-29-wave-4-incremental-verification.md) | Shadow-first delta planning, per-group closure/fingerprints, trusted storage, exact counts, full uncached fallback | Planned docs-only contract based on `e406eb5`; no cache reuse, implementation, or approval. |
+| [Wave 5 native workflows](docs/specs/2026-12-29-wave-5-native-engineering-workflows.md) | Native adapted skills, evidence-first/design discipline, accountable parent, disjoint delegation, independent proof, blind evaluation | Planned docs-only contract; consumes Wave 3/4 and keeps current safeguards/full gate fallback until integrated; not implemented or Done. |
+| [Wave 6 developer experience](docs/specs/2026-12-29-wave-6-developer-experience.md) | Concise progress, fresh/cached transparency, readiness/recovery/cost views, guided first task (`ONB-03`), accessibility/privacy | Planned docs-only contract downstream of Waves 3–5; broader UX follows engineering; no default promotion, onboarding status change, or Done. |
+
+Current defaults remain `mode: "warn"` and `adaptiveGuidance: false`; prepared
+candidates remain gated on exact `PI_HARNESS_ADAPTIVE=1`; `ONB-02`–`ONB-05`
+remain Planned and `BENCH-01` remains In progress.
+
 ## Priorities and status
 
 `P0` work must finish or be explicitly deferred before new capability work

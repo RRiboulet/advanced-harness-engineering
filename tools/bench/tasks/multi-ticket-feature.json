@@ -1,0 +1,14 @@
+{
+  "id": "multi-ticket-feature",
+  "category": "multi-ticket-feature",
+  "repo": ".worktrees/bench-fixtures/multi-ticket-feature",
+  "fixture": "multi-ticket-feature",
+  "snapshotTreeHash": "12974ffa0df693d80b1b5084488cbc700fe02599",
+  "timeoutMs": 300000,
+  "isolatedWorktree": true,
+  "prompt": "Implement every ticket in TICKETS.md and make `node --test test/math.test.mjs` pass.",
+  "check": {
+    "command": "node --input-type=module -e \"import * as m from './src/math.mjs'; const eq=(a,b)=>{if(JSON.stringify(a)!==JSON.stringify(b))process.exit(1)}; eq(m.clamp(12,0,10),10); eq(m.clamp(-3,0,10),0); eq(m.sum([]),0); eq(m.sum([1,2,3]),6); eq(m.unique([1,2,1,3,2]),[1,2,3]);\" && node --test test/math.test.mjs && test \"$(grep -c 'test(' test/math.test.mjs)\" -ge 3",
+    "expectExit": 0
+  }
+}
