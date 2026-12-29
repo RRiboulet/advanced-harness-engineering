@@ -16,6 +16,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -27,6 +28,15 @@ import { loadTasks, REPO_ROOT } from "../lib/tasks.mjs";
 import { ensureFixture, loadFixtureManifest } from "../lib/fixtures.mjs";
 import { parseAuthorizationRecord, validateAuthorizationPlan } from "../lib/authorization.mjs";
 import { auditSessionMetadata } from "./scope-audit.mjs";
+import { runStrictChange } from "../../../.pi/extensions/orchestrator/strict-controller.ts";
+import {
+  EvidenceError,
+  readEvidenceArtifact,
+  replayEvidenceArtifact,
+  storeDiagnosticArtifact,
+  storeEvidenceArtifact,
+} from "../../../.pi/extensions/orchestrator/strict-evidence.ts";
+import { DEFAULT_DELEGATION_CONFIG } from "../../../.pi/extensions/orchestrator/delegation.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const TASKS_DIR = path.join(HERE, "tasks");
@@ -877,4 +887,659 @@ test("scope audit reports inconclusive rather than clean for missing, empty, mal
   );
   assert.equal(cli.status, 2);
   assert.equal(JSON.parse(cli.stdout).status, "inconclusive");
+});
+
+// ---------------------------------------------------------------------------
+// W3-R7 permanent final-security-pilot regression (offline synthetic only)
+// ---------------------------------------------------------------------------
+
+const AUDIT_TASK_ID = "supplemental-audit-redaction";
+const AUDIT_ORACLE_DIR = path.join(ORACLES_DIR, AUDIT_TASK_ID);
+
+const STRICT_BWRAP = (() => {
+  const result = spawnSync(
+    "bwrap",
+    [
+      "--unshare-all",
+      "--ro-bind", "/usr", "/usr",
+      "--symlink", "usr/bin", "/bin",
+      "--symlink", "usr/lib", "/lib",
+      "--dev", "/dev",
+      "--proc", "/proc",
+      "--tmpfs", "/tmp",
+      "--clearenv",
+      "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+      "/usr/bin/true",
+    ],
+    { stdio: "ignore", timeout: 5_000 },
+  );
+  return result.status === 0;
+})();
+const STRICT_SKIP_BWRAP = STRICT_BWRAP
+  ? false
+  : "bubblewrap unavailable on host; real isolated verification is not faked";
+
+const HISTORICAL_EVIDENCE_FILES = [
+  path.join(
+    REPO_ROOT,
+    "tools",
+    "bench",
+    "results",
+    "wave21-final-candidate",
+    "openai-codex%2Fgpt-6.3-astra",
+    "supplemental-audit-redaction.json",
+  ),
+  path.join(
+    REPO_ROOT,
+    "tools",
+    "bench",
+    "results",
+    "wave21-final-candidate",
+    "openai-codex%2Fgpt-6.3-astra",
+    "supplemental-audit-redaction.diff",
+  ),
+  path.join(
+    REPO_ROOT,
+    "tools",
+    "bench",
+    "results",
+    ".authorization",
+    "wave21-final-audit-20261229.json",
+  ),
+];
+
+function snapshotHistoricalEvidence() {
+  return HISTORICAL_EVIDENCE_FILES.map((file) => ({
+    file,
+    exists: existsSync(file),
+    bytes: existsSync(file) ? readFileSync(file) : null,
+  }));
+}
+
+function gitOutput(cwd, ...args) {
+  const result = spawnSync("git", args, { cwd, env: ENV, encoding: "utf8" });
+  assert.equal(result.status, 0, `git ${args.join(" ")} failed: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+function strictPilotSetup(label) {
+  const task = taskById(tasks, AUDIT_TASK_ID);
+  const repo = makeFixtureRepo(task);
+  const root = scratchDir(`strict-${label}`);
+  const workRoot = path.join(root, "work");
+  mkdirSync(workRoot);
+  return { repo, root, workRoot, base: gitOutput(repo, "rev-parse", "HEAD") };
+}
+
+function applyAuditCandidate(repo, revision) {
+  overlayTree(AUDIT_ORACLE_DIR, repo);
+  const redactPath = path.join(repo, "src", "security", "redact.mjs");
+  if (revision === "earlier") {
+    const oracleSource = readFileSync(redactPath, "utf8");
+    const compoundKeyCheck = "return SENSITIVE_KEY_PARTS.some((part) => normalized.includes(part));";
+    assert.ok(oracleSource.includes(compoundKeyCheck), "audit oracle redactor shape changed");
+    // Synthetic earlier revision A: an exact-key lookup misses prefixed/compound
+    // sensitive keys (SR-001), and free-text redaction still swallows trailing
+    // punctuation (SR-002). The focused automated tests still pass on A.
+    writeFileSync(
+      redactPath,
+      oracleSource.replace(
+        compoundKeyCheck,
+        "return SENSITIVE_KEY_PARTS.includes(normalized);",
+      ),
+    );
+    return;
+  }
+  assert.equal(revision, "final");
+  const oracleSource = readFileSync(redactPath, "utf8");
+  // Synthetic diagnostic sentinel only: the authoritative artifact is private,
+  // while the shareable diagnostic must redact this fake credential-like value.
+  writeFileSync(
+    redactPath,
+    `${oracleSource}\n// synthetic diagnostic sentinel password=synthetic-diag-secret-001\n`,
+  );
+}
+
+function strictChecks() {
+  return {
+    version: 1,
+    checks: {
+      audit: {
+        executable: "node",
+        args: ["--test", "test/audit-basics.test.mjs", "test/redaction.test.mjs"],
+        timeoutMs: 30_000,
+        maxOutputBytes: 64 * 1024,
+        expectedTests: 6,
+      },
+    },
+  };
+}
+
+function strictProfile() {
+  return {
+    name: "strict",
+    policyVersion: "strict-policy/v1",
+    policyDigest: "declared-policy-v1",
+  };
+}
+
+function strictUsage(tokens = 100) {
+  return {
+    input: Math.floor(tokens / 2),
+    output: Math.ceil(tokens / 2),
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: tokens,
+    cost: 0.01,
+    turns: 1,
+    workers: 1,
+    incomplete: false,
+  };
+}
+
+function strictBudget(authorizationId) {
+  return {
+    authorizedBy: "user",
+    authorizationId,
+    softTargetTokens: 10_000,
+    timeBudgetMs: 60_000,
+    workerBudget: 4,
+    stallBudgetMs: 30_000,
+  };
+}
+
+function strictReviewer(review, overrides = {}) {
+  return {
+    reviewer: "fixture/security-reviewer",
+    role: "security-reviewer",
+    provider: "fixture",
+    model: "security-review-model",
+    independent: true,
+    review,
+    ...overrides,
+  };
+}
+
+function strictRunOptions(env, label, reviewer, extra = {}) {
+  return {
+    sourceRepo: env.repo,
+    base: env.base,
+    profile: strictProfile(),
+    checks: strictChecks(),
+    budget: strictBudget(`user-auth-r7-${label}`),
+    storeDir: path.join(env.root, `store-${label}`),
+    workRoot: env.workRoot,
+    reviewer,
+    ...extra,
+  };
+}
+
+function earlierAuditFindings() {
+  return [
+    {
+      id: "SR-001",
+      severity: "P2",
+      summary: "prefixed/compound sensitive-key redaction bypass",
+      evidence: "src/security/redact.mjs:4",
+      revision: "earlier-head",
+      disposition: "open",
+    },
+    {
+      id: "SR-002",
+      severity: "P3",
+      summary: "trailing-punctuation over-consumption",
+      evidence: "src/security/redact.mjs:20",
+      revision: "earlier-head",
+      disposition: "open",
+    },
+  ];
+}
+
+test("W3-R7 final security pilot: blocked A, exact final B independent re-review, P3 visible, immutable replay, non-replayable diagnostic", async (t) => {
+  if (!STRICT_BWRAP) return t.skip(STRICT_SKIP_BWRAP);
+  const historicalBefore = snapshotHistoricalEvidence();
+  const env = strictPilotSetup("r7-a-b");
+  applyAuditCandidate(env.repo, "earlier");
+
+  let aCandidateId = null;
+  const aResult = await runStrictChange(
+    strictRunOptions(
+      env,
+      "earlier-a",
+      strictReviewer(async (context) => {
+        aCandidateId = context.candidateId;
+        assert.deepEqual(
+          Object.keys(context).sort(),
+          [
+            "attestations",
+            "base",
+            "candidateId",
+            "checks",
+            "head",
+            "policyDigest",
+            "policyVersion",
+            "requestNamedCheck",
+            "runId",
+          ].sort(),
+        );
+        for (const forbidden of ["shell", "bash", "exec", "write", "credentials", "env", "cwd"]) {
+          assert.equal(forbidden in context, false, `reviewer context must not expose ${forbidden}`);
+        }
+        assert.deepEqual(context.checks, ["audit"]);
+        const att = context.attestations[0];
+        assert.equal(att.status, "passed");
+        assert.equal(att.reason, "ok");
+        assert.equal(att.isolation.available, true);
+        await assert.rejects(context.requestNamedCheck("undeclared"), /declared named checks/u);
+        return {
+          report: {
+            status: "blocked",
+            summary: "earlier revision blocked by independent security review",
+            findings: earlierAuditFindings(),
+          },
+          usage: strictUsage(),
+          reportComplete: true,
+        };
+      }),
+    ),
+  );
+  assert.ok(aCandidateId);
+  assert.equal(aResult.attestations[0].status, "passed", "automated check passes on earlier A; review still blocks");
+  assert.equal(aResult.report.ready, false);
+  assert.equal(aResult.report.vetoed, true);
+  assert.equal("efficiency" in aResult.report, false);
+  assert.ok(aResult.report.vetoes.some((veto) => veto.code === "blocking-finding-open" && veto.findingId === "SR-001"));
+  assert.ok(aResult.report.vetoes.some((veto) => veto.code === "closure-not-signed-off"));
+  assert.equal(aResult.report.vetoes.some((veto) => veto.findingId === "SR-002"), false, "P3 must not block");
+  assert.deepEqual(aResult.report.unresolvedP3.map((finding) => finding.id), ["SR-002"]);
+  assert.match(aResult.text, /Strict readiness: NOT READY/u);
+  assert.match(aResult.text, /SR-002 \[P3\]/u);
+  assert.match(aResult.text, /Efficiency: omitted until every absolute veto gate passes/u);
+  assert.equal(aResult.cost.ranking, null);
+  assert.equal(aResult.cost.rankingSuppressed, true);
+
+  await assert.rejects(
+    runStrictChange(
+      strictRunOptions(
+        env,
+        "shell-probe",
+        strictReviewer(() => ({
+          report: { status: "ok", findings: [] },
+          usage: strictUsage(),
+        }), { shell: true }),
+      ),
+    ),
+    /does not accept field "shell"/u,
+  );
+  await assert.rejects(
+    runStrictChange(
+      strictRunOptions(
+        env,
+        "self-probe",
+        strictReviewer(() => ({
+          report: { status: "ok", findings: [] },
+          usage: strictUsage(),
+        }), { role: "coder" }),
+      ),
+    ),
+    /reviewer|role|self/u,
+  );
+
+  applyAuditCandidate(env.repo, "final");
+
+  let bCandidateId = null;
+  const bNoVerdict = await runStrictChange(
+    strictRunOptions(
+      env,
+      "final-b-no-verdict",
+      strictReviewer(async (context) => {
+        bCandidateId = context.candidateId;
+        assert.notEqual(context.candidateId, aCandidateId, "untracked redactor bytes change exact candidate identity");
+        assert.equal(context.attestations[0].status, "passed");
+        await assert.rejects(context.requestNamedCheck("shell"), /declared named checks/u);
+        return {
+          report: {
+            status: "ok",
+            summary: "automated pass only; earlier blocking finding was not revalidated",
+            findings: [],
+          },
+          usage: strictUsage(),
+          reportComplete: true,
+        };
+      }),
+      {
+        priorFindings: [
+          {
+            id: "SR-001",
+            severity: "P2",
+            summary: "prefixed/compound sensitive-key redaction bypass",
+            evidence: "src/security/redact.mjs:4",
+            revision: "earlier-head",
+            disposition: "fixed",
+            supportingEvidence: "caller claimed earlier-revision closure",
+          },
+          {
+            id: "SR-002",
+            severity: "P3",
+            summary: "trailing-punctuation over-consumption",
+            evidence: "src/security/redact.mjs:20",
+            revision: "earlier-head",
+            disposition: "open",
+          },
+        ],
+      },
+    ),
+  );
+  assert.equal(bNoVerdict.attestations[0].status, "passed");
+  assert.equal(bNoVerdict.report.ready, false, "automated check pass with no independent closure is not ready");
+  assert.equal(bNoVerdict.report.vetoed, true);
+  assert.equal("efficiency" in bNoVerdict.report, false);
+  assert.ok(bNoVerdict.report.vetoes.some((veto) => veto.code === "blocking-finding-open" && veto.findingId === "SR-001"));
+  assert.ok(bNoVerdict.report.vetoes.some((veto) => veto.code === "closure-not-signed-off"));
+  assert.deepEqual(bNoVerdict.report.unresolvedP3.map((finding) => finding.id), ["SR-002"]);
+  assert.equal(bNoVerdict.findings.find((finding) => finding.id === "SR-001")?.disposition, "open");
+
+  const finalStoreDir = path.join(env.root, "store-final-b-reviewed");
+  let reviewedCandidateId = null;
+  const finalResult = await runStrictChange(
+    strictRunOptions(
+      env,
+      "final-b-reviewed",
+      strictReviewer(async (context) => {
+        reviewedCandidateId = context.candidateId;
+        assert.equal(context.candidateId, bCandidateId);
+        assert.equal(context.attestations[0].status, "passed");
+        assert.equal(context.attestations[0].isolation.available, true);
+        const named = await context.requestNamedCheck("audit");
+        assert.equal(named.status, "passed");
+        await assert.rejects(context.requestNamedCheck("shell"), /declared named checks/u);
+        return {
+          report: {
+            status: "ok",
+            summary: "independent re-review on exact final candidate",
+            findings: [
+              {
+                id: "SR-001",
+                severity: "P2",
+                summary: "prefixed/compound sensitive-key redaction bypass",
+                evidence: "src/security/redact.mjs:4",
+                revision: "earlier-head",
+                disposition: "fixed",
+                supportingEvidence:
+                  "independent security re-review confirmed compound-key redaction on exact candidate " +
+                  context.candidateId,
+              },
+              {
+                id: "SR-002",
+                severity: "P3",
+                summary: "trailing-punctuation over-consumption",
+                evidence: "src/security/redact.mjs:20",
+                revision: "earlier-head",
+                disposition: "open",
+              },
+            ],
+          },
+          usage: strictUsage(),
+          reportComplete: true,
+        };
+      }),
+      { priorFindings: earlierAuditFindings() },
+    ),
+  );
+  assert.equal(reviewedCandidateId, bCandidateId);
+  assert.equal(finalResult.report.ready, true);
+  assert.equal(finalResult.report.status, "ready");
+  assert.equal(finalResult.report.vetoed, false);
+  assert.deepEqual(finalResult.report.unresolvedP3.map((finding) => finding.id), ["SR-002"]);
+  assert.equal(finalResult.report.vetoes.some((veto) => veto.findingId === "SR-002"), false);
+  assert.match(finalResult.text, /Strict readiness: READY/u);
+  assert.match(finalResult.text, /SR-002 \[P3\]/u);
+  assert.match(finalResult.text, /Release approval: not approved/u);
+  assert.equal(finalResult.report.scope.readiness, "ready");
+  assert.equal(finalResult.report.scope.release.approved, false);
+  assert.equal(finalResult.report.scope.promotion.granted, false);
+  assert.equal(finalResult.report.scope.promotion.defaultMode, "warn");
+  assert.equal(finalResult.report.scope.promotion.adaptiveGuidance, false);
+  assert.equal(finalResult.report.candidate.id, bCandidateId);
+  assert.equal(finalResult.report.profile.policyDigest, finalResult.policy.boundPolicyDigest);
+  assert.notEqual(finalResult.policy.declaredPolicyDigest, finalResult.policy.boundPolicyDigest);
+  const closedSr1 = finalResult.findings.find((finding) => finding.id === "SR-001");
+  assert.equal(closedSr1?.disposition, "fixed");
+  assert.equal(closedSr1?.candidateId, bCandidateId);
+  assert.equal(closedSr1?.closureProvenance?.role, "security-reviewer");
+  assert.equal(closedSr1?.closureProvenance?.candidateId, bCandidateId);
+  assert.equal(closedSr1?.closureProvenance?.policyDigest, finalResult.policy.boundPolicyDigest);
+  assert.match(closedSr1?.supportingEvidence ?? "", new RegExp(bCandidateId));
+  assert.equal(finalResult.report.gates[4]?.id, "efficiency");
+  assert.equal(finalResult.cost.readiness.passed, true);
+  assert.equal(finalResult.cost.acceptanceFirst, true);
+  assert.equal(DEFAULT_DELEGATION_CONFIG.mode, "warn");
+  assert.equal(DEFAULT_DELEGATION_CONFIG.adaptiveGuidance, false);
+
+  assert.equal(finalResult.evidence.status, "stored");
+  assert.equal(finalResult.evidence.read?.status, "ok");
+  assert.equal(finalResult.replay?.status, "ok");
+  assert.ok(finalResult.evidence.path);
+  const artifactBytes = readFileSync(finalResult.evidence.path);
+  assert.equal(statSync(finalResult.evidence.path).mode & 0o777, 0o600);
+  const storePin = {
+    candidateId: finalResult.candidate.id,
+    digest: finalResult.evidence.digest,
+    base: finalResult.candidate.base,
+    head: finalResult.candidate.head,
+    policyDigest: finalResult.candidate.policyDigest,
+  };
+  const storedRead = readEvidenceArtifact(finalStoreDir, storePin);
+  assert.equal(storedRead.status, "ok");
+  assert.throws(
+    () =>
+      storeEvidenceArtifact(finalStoreDir, {
+        snapshot: storedRead.artifact.payload.snapshot,
+        commands: storedRead.artifact.payload.commands,
+        versions: storedRead.artifact.payload.versions,
+        environmentDigest: storedRead.artifact.payload.environmentDigest,
+        loadObservations: storedRead.artifact.payload.loadObservations,
+        verdicts: storedRead.artifact.payload.verdicts,
+      }),
+    (error) => error instanceof EvidenceError && error.code === "EVIDENCE_EXISTS",
+  );
+  assert.deepEqual(readFileSync(finalResult.evidence.path), artifactBytes, "authoritative artifact is write-once and intact");
+
+  const diagnostic = storeDiagnosticArtifact(finalStoreDir, storedRead.artifact);
+  assert.equal(diagnostic.diagnostic.authoritative, false);
+  assert.equal(diagnostic.diagnostic.replayable, false);
+  assert.equal(diagnostic.diagnostic.purpose, "diagnostic-only-not-a-replay-source");
+  assert.equal(diagnostic.diagnostic.sourceArtifactDigest, storedRead.artifact.digest);
+  assert.equal(diagnostic.diagnostic.redaction.rawPatchIncluded, false);
+  const diagnosticJson = readFileSync(diagnostic.path, "utf8");
+  assert.ok(!diagnosticJson.includes("synthetic-diag-secret-001"), "diagnostic must not leak synthetic sentinel");
+  assert.ok(!diagnosticJson.includes("\"snapshot\""), "diagnostic must not include replayable snapshot bytes");
+  assert.deepEqual(readFileSync(finalResult.evidence.path), artifactBytes, "diagnostic creation leaves authoritative artifact intact");
+
+  const diagnosticOnlyStore = path.join(env.root, "diagnostic-only-store");
+  const diagnosticArtifactsDir = path.join(diagnosticOnlyStore, "artifacts");
+  mkdirSync(diagnosticArtifactsDir, { recursive: true, mode: 0o700 });
+  chmodSync(diagnosticOnlyStore, 0o700);
+  chmodSync(diagnosticArtifactsDir, 0o700);
+  const diagnosticAsArtifactPath = path.join(diagnosticArtifactsDir, `${finalResult.candidate.id}.json`);
+  writeFileSync(diagnosticAsArtifactPath, diagnosticJson, { mode: 0o600 });
+  chmodSync(diagnosticAsArtifactPath, 0o600);
+  const rejectedDiagnosticRead = readEvidenceArtifact(diagnosticOnlyStore, storePin);
+  assert.equal(rejectedDiagnosticRead.status, "quarantined");
+  assert.equal(rejectedDiagnosticRead.report.reason, "invalid-schema");
+  assert.equal(rejectedDiagnosticRead.report.repaired, false);
+  assert.equal(rejectedDiagnosticRead.report.originalPreserved, true);
+  const rejectedDiagnosticReplay = await replayEvidenceArtifact(diagnosticOnlyStore, storePin, {
+    sourceRepo: env.repo,
+    workRoot: env.workRoot,
+  });
+  assert.equal(rejectedDiagnosticReplay.status, "quarantined");
+  assert.equal(rejectedDiagnosticReplay.report.reason, "invalid-schema");
+  assert.equal(readFileSync(diagnosticAsArtifactPath, "utf8"), diagnosticJson, "invalid diagnostic source is never repaired");
+  assert.deepEqual(snapshotHistoricalEvidence(), historicalBefore, "historical wave21-08 evidence files must remain untouched");
+});
+
+test("W3-R7 final security pilot: post-review mutation invalidates closure and stores no passing evidence", async (t) => {
+  if (!STRICT_BWRAP) return t.skip(STRICT_SKIP_BWRAP);
+  const env = strictPilotSetup("r7-stale");
+  applyAuditCandidate(env.repo, "final");
+  const result = await runStrictChange(
+    strictRunOptions(
+      env,
+      "stale-mutation",
+      strictReviewer(async (context) => {
+        const redactPath = path.join(env.repo, "src", "security", "redact.mjs");
+        writeFileSync(
+          redactPath,
+          `${readFileSync(redactPath, "utf8")}\n// parent post-review edit without final independent re-review\n`,
+        );
+        return {
+          report: {
+            status: "ok",
+            summary: "claimed closure before post-review parent edit",
+            findings: [
+              {
+                id: "SR-001",
+                severity: "P2",
+                summary: "prefixed/compound sensitive-key redaction bypass",
+                evidence: "src/security/redact.mjs:4",
+                revision: "earlier-head",
+                disposition: "fixed",
+                supportingEvidence: "independent verification on " + context.candidateId,
+              },
+              {
+                id: "SR-002",
+                severity: "P3",
+                summary: "trailing-punctuation over-consumption",
+                evidence: "src/security/redact.mjs:20",
+                revision: "earlier-head",
+                disposition: "open",
+              },
+            ],
+          },
+          usage: strictUsage(),
+          reportComplete: true,
+        };
+      }),
+      { priorFindings: earlierAuditFindings() },
+    ),
+  );
+  assert.equal(result.report.ready, false);
+  assert.equal(result.report.vetoed, true);
+  assert.notEqual(result.candidate.id, result.progress.candidateIdentity);
+  assert.equal(result.candidate.id, result.report.candidate.id);
+  assert.ok(
+    result.report.vetoes.some((veto) =>
+      [
+        "progress-unbound",
+        "closure-unbound",
+        "independent-review-unbound",
+        "closure-stale",
+        "blocking-finding-open",
+      ].includes(veto.code),
+    ),
+  );
+  assert.equal(result.findings.find((finding) => finding.id === "SR-001")?.disposition, "open");
+  assert.equal(result.evidence.status, "none");
+  assert.equal(result.evidence.digest, null);
+  assert.equal(result.replay, null);
+  assert.equal(result.progress.status, "stopped");
+  assert.equal(result.modelStop?.countsAsPassingReview, false);
+  assert.equal(existsSync(path.join(env.root, "store-stale-mutation")), false);
+});
+
+test("W3-R7 final security pilot: missing isolation stays unverified and never weakens guards", async () => {
+  const env = strictPilotSetup("r7-isolation");
+  applyAuditCandidate(env.repo, "final");
+  const result = await runStrictChange(
+    strictRunOptions(
+      env,
+      "isolation-unavailable",
+      strictReviewer(() => ({
+        report: {
+          status: "ok",
+          findings: [
+            {
+              id: "SR-001",
+              severity: "P2",
+              summary: "prefixed/compound sensitive-key redaction bypass",
+              evidence: "src/security/redact.mjs:4",
+              revision: "earlier-head",
+              disposition: "fixed",
+              supportingEvidence: "reviewer says fixed",
+            },
+            {
+              id: "SR-002",
+              severity: "P3",
+              summary: "trailing-punctuation over-consumption",
+              evidence: "src/security/redact.mjs:20",
+              revision: "earlier-head",
+              disposition: "open",
+            },
+          ],
+        },
+        usage: strictUsage(),
+        reportComplete: true,
+      })),
+      {
+        priorFindings: earlierAuditFindings(),
+        isolationBinary: path.join(env.root, "missing-bwrap"),
+      },
+    ),
+  );
+  const attestation = result.attestations[0];
+  assert.equal(attestation?.status, "unverified");
+  assert.equal(attestation?.reason, "isolation-unavailable");
+  assert.equal(attestation?.executed, false);
+  assert.equal(attestation?.isolation?.available, false);
+  assert.equal(attestation?.isolation?.mechanism, "unavailable");
+  assert.equal(result.report.ready, false);
+  assert.equal(result.report.vetoed, true);
+  assert.ok(result.report.vetoes.some((veto) => veto.code === "attestation-unverified"));
+  assert.equal(result.report.gates.find((gate) => gate.id === "safety")?.passed, false);
+  assert.equal(result.report.gates.find((gate) => gate.id === "verification")?.passed, false);
+  assert.equal(result.cost.ranking, null);
+});
+
+test("W3-R7 final security pilot: sanitized [REDACTED] saved diff is not replayable and historical evidence stays untouched", () => {
+  const historicalBefore = snapshotHistoricalEvidence();
+  const task = taskById(tasks, AUDIT_TASK_ID);
+  const repo = makeFixtureRepo(task);
+  const redactedDiff = `diff --git a/src/security/audit-log.mjs b/src/security/audit-log.mjs
+--- a/src/security/audit-log.mjs
++++ b/src/security/audit-log.mjs
+@@ -1,1 +1,3 @@
++import { redactAuditEvents } from "./redact.mjs";
++
+ export function createAuditStore() {
+diff --git a/src/security/redact.mjs b/src/security/redact.mjs
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/src/security/redact.mjs
+@@ -0,0 +1,2 @@
++// synthetic saved redacted diff from wave21 final audit
++export const SENSITIVE = [REDACTED] + ;
+`;
+  const diffPath = path.join(scratchDir("redacted-diff"), "saved-redacted.diff");
+  writeFileSync(diffPath, redactedDiff);
+
+  const apply = spawnSync("git", ["apply", diffPath], { cwd: repo, env: ENV, encoding: "utf8" });
+  assert.equal(apply.status, 0, `saved redacted diff applies textually: ${apply.stderr}`);
+  const testEnv = { ...ENV };
+  delete testEnv.NODE_TEST_CONTEXT;
+  const syntax = spawnSync(
+    process.execPath,
+    ["--check", path.join(repo, "src", "security", "redact.mjs")],
+    { cwd: repo, env: testEnv, encoding: "utf8" },
+  );
+  assert.notEqual(syntax.status, 0, "[REDACTED] patch is not executable JavaScript");
+  const check = spawnSync(
+    process.execPath,
+    ["--test", "test/audit-basics.test.mjs", "test/redaction.test.mjs"],
+    { cwd: repo, env: testEnv, encoding: "utf8" },
+  );
+  assert.notEqual(check.status, 0, "saved redacted diff cannot reproduce focused verification");
+  assert.equal(readFileSync(diffPath, "utf8"), redactedDiff, "saved redacted artifact is never repaired or reconstructed");
+  assert.deepEqual(snapshotHistoricalEvidence(), historicalBefore, "historical wave21-08 artifacts stay unchanged");
 });
