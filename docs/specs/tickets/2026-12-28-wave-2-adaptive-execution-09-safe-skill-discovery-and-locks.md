@@ -1,6 +1,6 @@
 ---
 id: "wave2-09"
-status: completed
+status: done
 blocked-by: []
 ---
 
@@ -9,7 +9,7 @@ blocked-by: []
 **Parent:** [Wave 2 adaptive execution and Wave 1 remainder specification](../2026-12-28-wave-2-adaptive-execution.md)
 **Requirements:** R7
 **Blocked by:** None
-**Status:** ready
+**Status:** done (historical evidence at `d48c5ac`/`21df5d0`/`0fbbc25`; current metadata reconciled to canonical `done`; adaptive skill-discovery path remains opt-in and default promotion remains gated)
 **Conflict group:** shared orchestrator policy/skill-workflow/docs/tests (serialize with wave2-06/08; consult wave2-05 audit; independent of wave2-06)
 
 ## Scope
@@ -34,7 +34,7 @@ Manual: add/observe the broad-read-only vs locked-path/skills-root regression; o
 ## Evidence
 
 - **Revision:** initial implementation `d48c5ac` on `w2-locks`; review-fix code/test commit `21df5d07d8d057851a43fe8918e8a6d7541e6fdd` on `feature/wave2-adaptive` (base `b50c9da`; `node tools/branch-base.mjs` reported `correct`, exit 0, before the review-fix commits). This evidence edit is docs-only after the tested code revision.
-- **Audit consultation:** inspected wave2-05 at `b50c9da`; its restriction register was not present yet (status `ready`). Broader discovery allowances stay opt-in behind exact `PI_HARNESS_ADAPTIVE=1`; default `detectLockedSkillAccess` behavior is unchanged and no safety boundary was removed. Coordinate with wave2-05 when its register lands before any default promotion.
+- **Audit consultation (historical at `b50c9da`; wave2-05 is now `done`):** inspected wave2-05 at `b50c9da`; its restriction register was not present yet (status `ready`). Broader discovery allowances stay opt-in behind exact `PI_HARNESS_ADAPTIVE=1`; default `detectLockedSkillAccess` behavior is unchanged and no safety boundary was removed. Coordinate with wave2-05 when its register lands before any default promotion.
 - **Implementation (review-fixed):** `policy.ts` now restricts the adaptive candidate exception to provable name-only, nonexecuting listings: `glob`/`find` tool name patterns such as `skills/*`, `**/*skill*`, and `**/*locked*`; shell `find`/`fd`/`ls` listings such as `find . -path 'skills/*'` and `ls skills/*` only with no executable/mutating flags (`-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`, `fd -x`/`-X`/`--exec*`), no shell pipeline or command/process substitution, and no global suppression across operands or brace expansions. Tool `grep` content searches and shell `grep`/`rg`/`ag`/`ack` content searches over skills paths, `skills/*`/`skills/**`/`skills/*/SKILL.md` content globs, and any `SKILL.md` catalog target fail closed. Benign search-pattern/name mentions and defaults remain allowed. No change to `skill-workflow.ts`, unlock authority, workflow persistence, or structured rejection.
 - **Decision (safety wins):** the reviewer's P1 authorization bypass overrode the broad discovery allowance. Lock integrity and locked-file confidentiality win over discovery convenience: wildcards, content globs, executable listing args, pipelines, and multi-operand expansion cannot suppress a lock; only provable name-only listings stay allowed.
 - **Initial red/green (d48c5ac):** `node --test --test-name-pattern='wave2-09' .pi/extensions/subagent/test/orchestrator-policy.test.ts` → 2 failed before implementation; same command → 2 passed after initial implementation.
@@ -42,3 +42,4 @@ Manual: add/observe the broad-read-only vs locked-path/skills-root regression; o
 - **Green after review fix:** same command → 2 passed, 0 failed (`wave2-09: opt-in broad skill discovery avoids false positives while preserving locks and roots`; `wave2-09: adaptive opt-in preserves workflow-only unlock, relock, and structured denial`).
 - **Ticket validation:** `node --test .pi/extensions/subagent/test/uce-11-skill-selection.test.ts .pi/extensions/subagent/test/uce-11-skill-mounting.test.ts .pi/extensions/subagent/test/uce-12-workflow-skill-activation.test.ts .pi/extensions/subagent/test/orchestrator-policy.test.ts .pi/extensions/subagent/test/authorization/worker-guardrails.test.ts` → 54 passed, 0 failed, 0 skipped, 0 cancelled (~10.8s). `node --test .pi/extensions/subagent/test/orchestrator-policy-sec-regressions.test.ts` → 3 passed, 0 failed. Existing UCE-11 selection/mounting, UCE-12 activation/completion/abandonment/restart/history-no-authority, `/skill:<name>` structured denial, and worker guardrail coverage passed unchanged.
 - **Limitations:** synthetic policy and host-hook tests only; no real Pi grep/glob tool execution or runtime stub probe, no live model/provider calls, no full suite or quality gate, no timeout edits, no capability grants, no default promotion, and no push. The adaptive path remains an opt-in candidate pending wave2-05 audit coordination and R10 authorized rollout evidence; no unlock/pin preference or silent unlock was added.
+- **Metadata reconciliation (today; historical sections above retained):** frontmatter/body status reconciled from stale `completed`/`ready` to canonical `done` matching the recorded implementation/review-fix evidence. Current focused verification on today's working tree: `node --test --test-name-pattern='wave2-09' .pi/extensions/subagent/test/orchestrator-policy.test.ts` -> exit `0`, 2 tests, 2 pass, 0 fail. No approval, default promotion, or live call was added; wave2-13 remains pending approval and wave2-16/17 remain blocked.

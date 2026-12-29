@@ -131,6 +131,49 @@ function isDelegationBlockText(text) {
   return lower.includes("delegation") && (lower.includes("blocked") || lower.includes("denied") || lower.includes("enforce"));
 }
 
+// Exact authoritative inheritance-justification refusals emitted by
+// `.pi/extensions/subagent/domain/handoff-session.ts` before a worker starts.
+// Never substring-match: a near-miss or post-dispatch failure must stay unknown.
+const AUTHORITATIVE_FORK_PREDISPATCH_ERRORS = new Set([
+  "fork inheritance requires a structured justification recorded by the user through an interactive UI.",
+  "fork inheritance requires a structured justification recorded by the user.",
+]);
+
+function hasLaunchedWorkerHandle(details) {
+  if (!details || typeof details !== "object" || Array.isArray(details)) return false;
+  const nonEmpty = (value) => typeof value === "string" && value.trim().length > 0;
+  for (const key of [
+    "id",
+    "runId",
+    "runDir",
+    "resultPath",
+    "operationId",
+    "workerId",
+    "taskId",
+    "attachCommand",
+    "tmuxSession",
+    "tmuxTarget",
+  ]) {
+    if (nonEmpty(details[key])) return true;
+  }
+  if (details.recovery && typeof details.recovery === "object") return true;
+  if (details.workerBrief && typeof details.workerBrief === "object") return true;
+  if (Array.isArray(details.runs) || Array.isArray(details.plans)) return true;
+  return details.plan !== undefined && details.plan !== null;
+}
+
+function isSingleForkSubagentInvocation(args) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return false;
+  if (args.handoff !== "fork") return false;
+  if (args.tasks !== undefined) return false;
+  return typeof args.task === "string" && args.task.trim().length > 0;
+}
+
+function isAuthoritativeForkPredispatchFailure(message) {
+  const text = textOf(message).trim();
+  return AUTHORITATIVE_FORK_PREDISPATCH_ERRORS.has(text);
+}
+
 function parseNestedArgs(rawArgs) {
   if (rawArgs && typeof rawArgs === "object") return rawArgs;
   if (typeof rawArgs !== "string" || !rawArgs.trim()) return {};
@@ -203,6 +246,10 @@ export function summarizeEvents(records) {
   let subagentSpawns = 0;
   const subagentSpawnsByRole = {};
   let subagentErrors = 0;
+  const toolCallIdCounts = new Map();
+  const toolResultIdCounts = new Map();
+  const assistantSubagentCallsById = new Map();
+  const subagentResults = [];
   let delegationBlocks = 0;
   let parentUsageObservations = 0;
   let parentObservedTotalKnown = false;
@@ -260,8 +307,15 @@ export function summarizeEvents(records) {
       for (const block of message.content ?? []) {
         if (block?.type === "toolCall") {
           toolCalls.push({ name: block.name, arguments: block.arguments });
+          const callId = typeof block.id === "string" && block.id.trim() ? block.id.trim() : null;
+          if (callId) toolCallIdCounts.set(callId, (toolCallIdCounts.get(callId) ?? 0) + 1);
           if (block.name === "subagent") {
             subagentSpawns += countSubagentSpawns(block.arguments, subagentSpawnsByRole);
+            if (callId) {
+              const calls = assistantSubagentCallsById.get(callId) ?? [];
+              calls.push(block.arguments);
+              assistantSubagentCallsById.set(callId, calls);
+            }
           }
         }
       }
@@ -274,8 +328,18 @@ export function summarizeEvents(records) {
       const durationMs = Number(message.durationMs ?? 0);
       const toolName = message.toolName ?? "unknown";
       const isError = Boolean(message.isError);
+      const resultCallId = typeof message.toolCallId === "string" && message.toolCallId.trim() ? message.toolCallId.trim() : null;
+      if (resultCallId) toolResultIdCounts.set(resultCallId, (toolResultIdCounts.get(resultCallId) ?? 0) + 1);
       toolResults.push({ toolName, durationMs, isError });
       toolDurations[toolName] = (toolDurations[toolName] ?? 0) + durationMs;
+      if (toolName === "subagent" && resultCallId) {
+        subagentResults.push({
+          toolCallId: resultCallId,
+          isError,
+          details: message.details,
+          message,
+        });
+      }
 
       let nestedDelegationBlocks = 0;
       const nestedCalls = getNestedCalls(message);
@@ -329,8 +393,49 @@ export function summarizeEvents(records) {
     }
   }
 
+  const preDispatchRejections = [];
+  const subagentResultsByCallId = new Map();
+  for (const result of subagentResults) {
+    const existing = subagentResultsByCallId.get(result.toolCallId) ?? [];
+    existing.push(result);
+    subagentResultsByCallId.set(result.toolCallId, existing);
+  }
+  for (const [callId, results] of subagentResultsByCallId) {
+    if (results.length !== 1) continue;
+    const result = results[0];
+    if (!result.isError) continue;
+    if (toolCallIdCounts.get(callId) !== 1 || toolResultIdCounts.get(callId) !== 1) continue;
+    const calls = assistantSubagentCallsById.get(callId);
+    if (!calls || calls.length !== 1) continue;
+    if (!isSingleForkSubagentInvocation(calls[0])) continue;
+    if (hasLaunchedWorkerHandle(result.details)) continue;
+    if (!isAuthoritativeForkPredispatchFailure(result.message)) continue;
+    const args = calls[0];
+    const role = typeof args.role === "string" && args.role.trim() ? args.role.trim() : null;
+    const runId =
+      result.details && typeof result.details === "object" && typeof result.details.runId === "string" && result.details.runId.trim()
+        ? result.details.runId.trim()
+        : null;
+    preDispatchRejections.push({
+      callId,
+      role,
+      ...(runId ? { runId } : {}),
+      evidence: "exact-authoritative-error",
+    });
+  }
+
   const toolCallsByName = Object.create(null);
   for (const call of toolCalls) toolCallsByName[call.name] = (toolCallsByName[call.name] ?? 0) + 1;
+  const orchestration = {
+    subagentSpawns,
+    subagentSpawnsByRole,
+    subagentErrors,
+    delegationBlocks,
+  };
+  if (preDispatchRejections.length > 0) {
+    orchestration.subagentPreDispatchRejections = preDispatchRejections.length;
+    orchestration.subagentDispatchedSpawns = Math.max(0, subagentSpawns - preDispatchRejections.length);
+  }
 
   return {
     toolCalls,
@@ -352,12 +457,8 @@ export function summarizeEvents(records) {
     errors,
     aborted,
     finalAnswer,
-    orchestration: {
-      subagentSpawns,
-      subagentSpawnsByRole,
-      subagentErrors,
-      delegationBlocks,
-    },
+    orchestration,
+    preDispatchRejections,
     observedModels: collectModelObservations(records),
     usageAccounting: {
       known: parentUsageObservations > 0 && parentUsageTotalKnown,
@@ -598,6 +699,16 @@ function roleFromNote(note) {
   return prefix || null;
 }
 
+function parseSubagentUsageRecord(record) {
+  if (!record || typeof record !== "object") return null;
+  if (record.type !== "usage" || record.kind !== "subagent") return null;
+  const id = workerIdFromNote(record.note) ?? (nonEmptyString(record.workerId) ? record.workerId.trim() : null);
+  const role = roleFromNote(record.note);
+  const identity = normalizeModelIdentity(record.provider, record.model) ?? normalizeModelIdentity(record.usage?.provider, record.usage?.model);
+  const tokens = readUsageObject(record.usage);
+  return { id, role, identity, tokens };
+}
+
 function readBriefRole(runDir) {
   try {
     const value = JSON.parse(fs.readFileSync(path.join(runDir, "brief.json"), "utf8"));
@@ -606,6 +717,695 @@ function readBriefRole(runDir) {
   } catch {
     return null;
   }
+}
+
+// A pre-dispatch rejection creates only the run/session directories; any brief or
+// session artifact proves preparation progressed and must stay accounted for.
+function isEmptyPredispatchRunLayout(runDir) {
+  try {
+    const entries = fs.readdirSync(runDir, { withFileTypes: true });
+    return entries.length === 1 && entries[0].name === "session" && entries[0].isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function nonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isSafeIdComponent(value) {
+  return nonEmptyString(value) && value === value.trim() && value !== "." && value !== ".." && !/[\\/\0]/.test(value);
+}
+
+function isWithinPath(base, candidate) {
+  const relative = path.relative(base, candidate);
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+function usageIsAbsentOrZero(usage) {
+  if (!isPlainObject(usage)) return true;
+  const values = [usage.totalTokens, usage.input, usage.output, usage.cacheRead, usage.cacheWrite, usage.cost?.total];
+  return values.every((value) => value === undefined || (typeof value === "number" && Number.isFinite(value) && value === 0));
+}
+
+function isIncompleteAbortedAssistant(message) {
+  if (!message || typeof message !== "object") return false;
+  const abortedOrError =
+    message.stopReason === "aborted" ||
+    message.stopReason === "error" ||
+    (typeof message.errorMessage === "string" && message.errorMessage.trim().length > 0);
+  if (!abortedOrError) return false;
+  return usageIsAbsentOrZero(message.usage);
+}
+
+function recordMessageOf(record) {
+  if (!record || typeof record !== "object") return null;
+  if (record.type !== "message" && record.type !== "message_end") return null;
+  return isPlainObject(record.message) ? record.message : null;
+}
+
+function extractSessionHeaderId(records) {
+  for (const record of records) {
+    if (record && typeof record === "object" && record.type === "session" && nonEmptyString(record.id)) {
+      return record.id.trim();
+    }
+  }
+  return null;
+}
+
+function readStrictSessionFile(filePath) {
+  let content;
+  try {
+    content = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return { ok: false, reason: "unreadable" };
+  }
+  if (!content) return { ok: false, reason: "empty" };
+  const lines = content.split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  if (lines.length === 0) return { ok: false, reason: "empty" };
+  const entries = [];
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    if (!line.trim()) continue;
+    try {
+      entries.push({ index, record: JSON.parse(line) });
+    } catch {
+      return { ok: false, reason: "malformed" };
+    }
+  }
+  if (entries.length === 0) return { ok: false, reason: "empty" };
+  return { ok: true, entries, physicalLineCount: lines.length };
+}
+
+function extractBaseRunsFromRecords(records) {
+  const byId = new Map();
+  const addOne = (value) => {
+    if (!isPlainObject(value) || !nonEmptyString(value.id)) return;
+    const id = value.id.trim();
+    const hasProvider = value.provider !== undefined;
+    const hasModel = value.model !== undefined;
+    let identity = null;
+    let identityInvalid = false;
+    if (hasProvider || hasModel) {
+      if (nonEmptyString(value.provider) && nonEmptyString(value.model)) {
+        identity = normalizeModelIdentity(value.provider, value.model);
+        if (!identity) identityInvalid = true;
+      } else {
+        identityInvalid = true;
+      }
+    }
+    const entry = {
+      id,
+      attempt: value.attempt,
+      mode: typeof value.mode === "string" ? value.mode : null,
+      role: nonEmptyString(value.role) ? value.role.trim() : null,
+      identity: identity ? identity.identity : null,
+      identityInvalid,
+      runDir: nonEmptyString(value.runDir) ? value.runDir.trim() : null,
+    };
+    const list = byId.get(id) ?? [];
+    list.push(entry);
+    byId.set(id, list);
+  };
+  for (const record of records) {
+    const message = recordMessageOf(record);
+    if (!message || message.role !== "toolResult") continue;
+    if (message.toolName !== "subagent" || message.isError === true) continue;
+    if (!isPlainObject(message.details)) continue;
+    addOne(message.details);
+    if (Array.isArray(message.details.runs)) {
+      for (const run of message.details.runs) addOne(run);
+    }
+  }
+  return byId;
+}
+
+function extractUsageByRecords(records) {
+  const byId = new Map();
+  for (const record of records) {
+    const parsed = parseSubagentUsageRecord(record);
+    if (!parsed || !parsed.id) continue;
+    const list = byId.get(parsed.id) ?? [];
+    list.push(parsed);
+    byId.set(parsed.id, list);
+  }
+  return byId;
+}
+
+function extractResumeCandidatesFromRecords(records) {
+  const callCounts = new Map();
+  const callsById = new Map();
+  const resultCounts = new Map();
+  const resultsById = new Map();
+  for (const record of records) {
+    const message = recordMessageOf(record);
+    if (!message) continue;
+    if (message.role === "assistant" && Array.isArray(message.content)) {
+      for (const block of message.content) {
+        if (!isPlainObject(block) || block.type !== "toolCall" || !nonEmptyString(block.id)) continue;
+        const id = block.id.trim();
+        callCounts.set(id, (callCounts.get(id) ?? 0) + 1);
+        const list = callsById.get(id) ?? [];
+        list.push(block);
+        callsById.set(id, list);
+      }
+    }
+    if (message.role === "toolResult" && nonEmptyString(message.toolCallId)) {
+      const id = message.toolCallId.trim();
+      resultCounts.set(id, (resultCounts.get(id) ?? 0) + 1);
+      const list = resultsById.get(id) ?? [];
+      list.push(message);
+      resultsById.set(id, list);
+    }
+  }
+  const candidates = [];
+  let rejectedCandidateCount = 0;
+  for (const [toolCallId, blocks] of callsById) {
+    if (blocks.length !== 1 || callCounts.get(toolCallId) !== 1) continue;
+    const call = blocks[0];
+    if (call.name !== "subagent_resume") continue;
+    if (resultCounts.get(toolCallId) !== 1) continue;
+    const results = resultsById.get(toolCallId) ?? [];
+    if (results.length !== 1) continue;
+    const result = results[0];
+    if (result.toolName !== "subagent_resume" || result.isError === true) continue;
+    const args = call.arguments;
+    if (!isPlainObject(args)) continue;
+    if (args.mode !== undefined) continue;
+    if (!nonEmptyString(args.id) || args.id !== args.id.trim()) continue;
+    if (typeof args.message !== "string" || !args.message.trim()) continue;
+    const details = result.details;
+    if (!isPlainObject(details)) continue;
+    if (!nonEmptyString(details.id) || details.id !== details.id.trim()) continue;
+    if (details.resumeOf !== args.id || details.id === args.id) continue;
+    if (details.mode !== "resume") continue;
+    if (!Number.isInteger(details.attempt) || details.attempt < 2) continue;
+    if (!nonEmptyString(details.sessionFile)) continue;
+    if (
+      details.usageFromLine !== undefined &&
+      (!Number.isInteger(details.usageFromLine) || details.usageFromLine < 1)
+    ) {
+      rejectedCandidateCount++;
+      continue;
+    }
+    let identity = null;
+    if (details.provider !== undefined || details.model !== undefined) {
+      if (!nonEmptyString(details.provider) || !nonEmptyString(details.model)) continue;
+      identity = normalizeModelIdentity(details.provider, details.model);
+      if (!identity) continue;
+    }
+    if (details.runDir !== undefined && !nonEmptyString(details.runDir)) continue;
+    candidates.push({
+      toolCallId,
+      ancestorId: args.id,
+      runId: details.id,
+      attempt: details.attempt,
+      sessionFile: details.sessionFile.trim(),
+      runDir: details.runDir !== undefined ? details.runDir.trim() : null,
+      usageFromLine: details.usageFromLine,
+      identity: identity ? identity.identity : null,
+      role: nonEmptyString(details.role) ? details.role.trim() : null,
+    });
+  }
+  return { candidates, rejectedCandidateCount };
+}
+
+function resolveAncestorTranscript({ agentReal, contextId, rootId }) {
+  const subagentsRoot = path.join(agentReal, "subagents");
+  const contextDir = path.join(subagentsRoot, contextId);
+  let contextReal;
+  try {
+    contextReal = fs.realpathSync(contextDir);
+  } catch {
+    return null;
+  }
+  if (contextReal !== contextDir || !fs.statSync(contextReal).isDirectory()) return null;
+  const baseRunDir = path.join(contextReal, rootId);
+  let baseRunReal;
+  try {
+    baseRunReal = fs.realpathSync(baseRunDir);
+  } catch {
+    return null;
+  }
+  if (baseRunReal !== baseRunDir || !fs.statSync(baseRunReal).isDirectory()) return null;
+  const sessionDir = path.join(baseRunReal, "session");
+  let sessionReal;
+  try {
+    sessionReal = fs.realpathSync(sessionDir);
+  } catch {
+    return null;
+  }
+  if (sessionReal !== sessionDir || !fs.statSync(sessionReal).isDirectory()) return null;
+  let entries;
+  try {
+    entries = fs.readdirSync(sessionDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const jsonl = entries.filter((entry) => entry.name.endsWith(".jsonl") && entry.name !== "stream.jsonl");
+  if (jsonl.length !== 1) return null;
+  const rawPath = path.join(sessionDir, jsonl[0].name);
+  let canonical;
+  try {
+    canonical = fs.realpathSync(rawPath);
+  } catch {
+    return null;
+  }
+  if (!isWithinPath(baseRunReal, canonical)) return null;
+  let stat;
+  try {
+    stat = fs.statSync(canonical);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
+  const strict = readStrictSessionFile(canonical);
+  if (!strict.ok) return null;
+  if (extractSessionHeaderId(strict.entries.map((entry) => entry.record)) !== rootId) return null;
+  return { baseRunReal, canonical, rawPath, ...strict };
+}
+
+function checkContinuationRunDir({ agentReal, contextId, runId, expectedRunDir }) {
+  const subagentsRoot = path.join(agentReal, "subagents");
+  const contextDir = path.join(subagentsRoot, contextId);
+  let contextReal;
+  try {
+    contextReal = fs.realpathSync(contextDir);
+  } catch {
+    return false;
+  }
+  if (contextReal !== contextDir) return false;
+  const runDir = path.join(contextReal, runId);
+  let runReal;
+  try {
+    runReal = fs.realpathSync(runDir);
+  } catch {
+    return false;
+  }
+  if (runReal !== runDir || !fs.statSync(runReal).isDirectory()) return false;
+  if (expectedRunDir) {
+    if (!path.isAbsolute(expectedRunDir) || path.basename(expectedRunDir) !== runId) return false;
+    let expectedReal;
+    try {
+      expectedReal = fs.realpathSync(expectedRunDir);
+    } catch {
+      return false;
+    }
+    if (expectedReal !== runReal) return false;
+  }
+  const sessionPath = path.join(runReal, "session");
+  let sessionExists = false;
+  try {
+    const stat = fs.lstatSync(sessionPath);
+    sessionExists = true;
+    if (!stat.isDirectory()) return false;
+    const sessionReal = fs.realpathSync(sessionPath);
+    if (sessionReal !== sessionPath || !fs.statSync(sessionReal).isDirectory()) return false;
+  } catch (error) {
+    if (!error || error.code !== "ENOENT") return false;
+  }
+  if (!sessionExists) return true;
+  let entries;
+  try {
+    entries = fs.readdirSync(sessionPath);
+  } catch {
+    return false;
+  }
+  return entries.length === 0;
+}
+
+function analyzeAssistantUsageSegment(entries, fromLine, toLine) {
+  const segment = {
+    assistantCount: 0,
+    incompleteTurn: false,
+    totalKnown: true,
+    totalTokens: 0,
+    freshKnown: true,
+    freshTokens: 0,
+    cachedKnown: true,
+    cachedTokens: 0,
+    outputKnown: true,
+    outputTokens: 0,
+    cacheWriteKnown: true,
+    cacheWriteTokens: 0,
+    costKnown: true,
+    cost: 0,
+  };
+  for (const entry of entries) {
+    if (entry.index < fromLine || entry.index >= toLine) continue;
+    const record = entry.record;
+    if (!record || (record.type !== "message" && record.type !== "message_end")) continue;
+    const message = record.message;
+    if (!isPlainObject(message) || message.role !== "assistant") continue;
+    segment.assistantCount++;
+    if (isIncompleteAbortedAssistant(message)) {
+      segment.incompleteTurn = true;
+      segment.totalKnown = false;
+      segment.freshKnown = false;
+      segment.cachedKnown = false;
+      segment.outputKnown = false;
+      segment.cacheWriteKnown = false;
+      segment.costKnown = false;
+      continue;
+    }
+    const usage = isPlainObject(message.usage) ? message.usage : {};
+    if (!finiteNonNegative(usage.totalTokens)) segment.totalKnown = false;
+    else segment.totalTokens += usage.totalTokens;
+    if (!finiteNonNegative(usage.input)) segment.freshKnown = false;
+    else segment.freshTokens += usage.input;
+    if (!finiteNonNegative(usage.cacheRead)) segment.cachedKnown = false;
+    else segment.cachedTokens += usage.cacheRead;
+    if (!finiteNonNegative(usage.output)) segment.outputKnown = false;
+    else segment.outputTokens += usage.output;
+    if (!finiteNonNegative(usage.cacheWrite)) segment.cacheWriteKnown = false;
+    else segment.cacheWriteTokens += usage.cacheWrite;
+    if (!finiteNonNegative(usage.cost?.total)) segment.costKnown = false;
+    else segment.cost += usage.cost.total;
+  }
+  return segment;
+}
+
+function usageCostMatches(left, right) {
+  return Math.abs(left - right) <= Math.max(1e-9, Math.abs(right) * 1e-9);
+}
+
+function validateResumeLineage({ agentReal, contextId, rootId, nodes, baseEntry, usageById, workers }) {
+  if (baseEntry.identityInvalid) return null;
+  if (!Number.isInteger(baseEntry.attempt) || baseEntry.attempt < 1) return null;
+  const ancestor = resolveAncestorTranscript({ agentReal, contextId, rootId });
+  if (!ancestor) return null;
+  if (baseEntry.runDir) {
+    if (!path.isAbsolute(baseEntry.runDir)) return null;
+    let baseRunDirReal;
+    try {
+      baseRunDirReal = fs.realpathSync(baseEntry.runDir);
+    } catch {
+      return null;
+    }
+    if (baseRunDirReal !== ancestor.baseRunReal || path.basename(baseEntry.runDir) !== rootId) return null;
+  }
+  const rootWorkers = workers.filter(
+    (worker) =>
+      worker &&
+      worker.id === rootId &&
+      worker.source === "child-session" &&
+      worker.missingSession !== true &&
+      worker.transcriptCanonicalPath === ancestor.canonical,
+  );
+  if (rootWorkers.length !== 1) return null;
+  const rootWorker = rootWorkers[0];
+  if (rootWorker.malformed || rootWorker.truncated || rootWorker.unreadable) return null;
+  const rootIdentities = Array.isArray(rootWorker.identities)
+    ? rootWorker.identities.filter((value) => typeof value === "string" && value.trim())
+    : [];
+  if (rootIdentities.length > 1) return null;
+
+  const identities = new Set();
+  const addIdentity = (value) => {
+    if (typeof value === "string" && value.trim()) identities.add(value.trim());
+  };
+  if (baseEntry.identity) addIdentity(baseEntry.identity);
+  for (const identity of rootIdentities) addIdentity(identity);
+
+  const roles = new Set();
+  const addRole = (value) => {
+    if (typeof value === "string" && value.trim()) roles.add(value.trim());
+  };
+  addRole(baseEntry.role);
+
+  const lineageIds = [rootId];
+  let previousId = rootId;
+  let previousAttempt = baseEntry.attempt;
+  let lastUsageFromLine = null;
+  for (const node of nodes) {
+    if (node.ancestorId !== previousId) return null;
+    if (!Number.isInteger(node.attempt) || node.attempt !== previousAttempt + 1) return null;
+    if (!path.isAbsolute(node.sessionFile)) return null;
+    let canonicalSession;
+    try {
+      canonicalSession = fs.realpathSync(path.resolve(node.sessionFile));
+    } catch {
+      return null;
+    }
+    if (canonicalSession !== ancestor.canonical || !isWithinPath(ancestor.baseRunReal, canonicalSession)) return null;
+    if (
+      !checkContinuationRunDir({
+        agentReal,
+        contextId,
+        runId: node.runId,
+        expectedRunDir: node.runDir,
+      })
+    ) {
+      return null;
+    }
+    if (
+      !Number.isInteger(node.usageFromLine) ||
+      node.usageFromLine < 1 ||
+      node.usageFromLine > ancestor.physicalLineCount
+    ) {
+      return null;
+    }
+    if (lastUsageFromLine !== null && node.usageFromLine < lastUsageFromLine) return null;
+    lastUsageFromLine = node.usageFromLine;
+    addIdentity(node.identity);
+    addRole(node.role);
+    lineageIds.push(node.runId);
+    previousId = node.runId;
+    previousAttempt = node.attempt;
+  }
+  if (roles.size > 1) return null;
+
+  const usageEntriesByRunId = new Map();
+  for (const id of lineageIds) {
+    const entries = usageById.get(id) ?? [];
+    if (entries.length > 1) return null;
+    const entry = entries[0] ?? null;
+    if (entry && entry.tokens.known !== true) return null;
+    usageEntriesByRunId.set(id, entry);
+    if (entry?.identity) addIdentity(entry.identity.identity);
+  }
+  if (identities.size > 1) return null;
+
+  let incomplete = false;
+  for (let index = 0; index < nodes.length; index++) {
+    const node = nodes[index];
+    let endLine;
+    if (index + 1 < nodes.length) {
+      endLine = nodes[index + 1].usageFromLine;
+    } else {
+      endLine = ancestor.physicalLineCount;
+    }
+    if (endLine < node.usageFromLine) return null;
+    const segment = analyzeAssistantUsageSegment(ancestor.entries, node.usageFromLine, endLine);
+    if (segment.assistantCount === 0 || segment.incompleteTurn || !segment.totalKnown) incomplete = true;
+    const usageEntry = usageEntriesByRunId.get(node.runId);
+    if (!usageEntry) continue;
+    const tokens = usageEntry.tokens;
+    if (segment.assistantCount === 0) {
+      if (finiteNonNegative(tokens.totalTokens) && tokens.totalTokens > 0) return null;
+      continue;
+    }
+    if (!segment.totalKnown) {
+      if (finiteNonNegative(tokens.totalTokens) && tokens.totalTokens > 0) return null;
+      continue;
+    }
+    if (!finiteNonNegative(tokens.totalTokens) || tokens.totalTokens !== segment.totalTokens) return null;
+    if (tokens.freshTokens !== null && (!segment.freshKnown || tokens.freshTokens !== segment.freshTokens)) return null;
+    if (tokens.cachedTokens !== null && (!segment.cachedKnown || tokens.cachedTokens !== segment.cachedTokens)) return null;
+    if (tokens.outputTokens !== null && (!segment.outputKnown || tokens.outputTokens !== segment.outputTokens)) return null;
+    if (tokens.cacheWriteTokens !== null && (!segment.cacheWriteKnown || tokens.cacheWriteTokens !== segment.cacheWriteTokens)) {
+      return null;
+    }
+    if (tokens.cost !== null && (!segment.costKnown || !usageCostMatches(tokens.cost, segment.cost))) return null;
+  }
+
+  return {
+    rootId,
+    contextId,
+    continuationIds: nodes.map((node) => node.runId),
+    incomplete,
+    attempts: [
+      { id: rootId, attempt: baseEntry.attempt },
+      ...nodes.map((node) => ({
+        id: node.runId,
+        attempt: node.attempt,
+        ...(node.usageFromLine !== undefined ? { usageFromLine: node.usageFromLine } : {}),
+      })),
+    ],
+  };
+}
+
+function resolveResumeLineages({ agentDir, proofSources, workers }) {
+  const lineages = [];
+  let rejectedCandidateCount = 0;
+  let agentReal;
+  try {
+    agentReal = fs.realpathSync(agentDir);
+    if (!fs.statSync(agentReal).isDirectory()) return { lineages, rejectedCandidateCount };
+  } catch {
+    return { lineages, rejectedCandidateCount };
+  }
+  const contexts = new Map();
+  const mergeMap = (target, source) => {
+    for (const [key, list] of source) {
+      const existing = target.get(key) ?? [];
+      existing.push(...list);
+      target.set(key, existing);
+    }
+  };
+  for (const source of proofSources) {
+    if (!source || !nonEmptyString(source.contextId) || source.headerId !== source.contextId) continue;
+    const contextId = source.contextId;
+    let context = contexts.get(contextId);
+    if (!context) {
+      context = { contextId, candidates: [], baseById: new Map(), usageById: new Map() };
+      contexts.set(contextId, context);
+    }
+    const extracted = extractResumeCandidatesFromRecords(source.records);
+    rejectedCandidateCount += extracted.rejectedCandidateCount;
+    for (const candidate of extracted.candidates) {
+      context.candidates.push({ ...candidate, contextId });
+    }
+    mergeMap(context.baseById, extractBaseRunsFromRecords(source.records));
+    mergeMap(context.usageById, extractUsageByRecords(source.records));
+  }
+
+  const approved = [];
+  for (const context of contexts.values()) {
+    if (context.candidates.length === 0) continue;
+    const structurallyValid = [];
+    for (const candidate of context.candidates) {
+      if (
+        !isSafeIdComponent(context.contextId) ||
+        !isSafeIdComponent(candidate.ancestorId) ||
+        !isSafeIdComponent(candidate.runId) ||
+        !path.isAbsolute(candidate.sessionFile)
+      ) {
+        rejectedCandidateCount++;
+        continue;
+      }
+      structurallyValid.push(candidate);
+    }
+    const byRunId = new Map();
+    for (const candidate of structurallyValid) {
+      const list = byRunId.get(candidate.runId) ?? [];
+      list.push(candidate);
+      byRunId.set(candidate.runId, list);
+    }
+    const duplicateRunIds = new Set();
+    for (const [runId, list] of byRunId) {
+      if (list.length > 1) duplicateRunIds.add(runId);
+    }
+    const groups = new Map();
+    for (const candidate of structurallyValid) {
+      let current = candidate;
+      const visited = new Set();
+      let rootId = null;
+      let failed = false;
+      while (true) {
+        if (visited.has(current.runId)) {
+          failed = true;
+          break;
+        }
+        visited.add(current.runId);
+        const parents = byRunId.get(current.ancestorId);
+        if (!parents || parents.length === 0) {
+          rootId = current.ancestorId;
+          break;
+        }
+        if (parents.length > 1) {
+          failed = true;
+          break;
+        }
+        current = parents[0];
+      }
+      if (failed) {
+        rejectedCandidateCount++;
+        continue;
+      }
+      let group = groups.get(rootId);
+      if (!group) {
+        group = { rootId, candidates: [] };
+        groups.set(rootId, group);
+      }
+      group.candidates.push(candidate);
+    }
+
+    for (const group of groups.values()) {
+      let invalid = duplicateRunIds.has(group.rootId);
+      const seenRunIds = new Set();
+      const childByParent = new Map();
+      for (const candidate of group.candidates) {
+        if (seenRunIds.has(candidate.runId) || duplicateRunIds.has(candidate.runId)) invalid = true;
+        seenRunIds.add(candidate.runId);
+        if (childByParent.has(candidate.ancestorId)) invalid = true;
+        childByParent.set(candidate.ancestorId, candidate);
+      }
+      if (invalid) {
+        rejectedCandidateCount += group.candidates.length;
+        continue;
+      }
+      const nodes = [];
+      const used = new Set();
+      let parentId = group.rootId;
+      while (true) {
+        const next = childByParent.get(parentId);
+        if (!next) break;
+        if (used.has(next.runId)) {
+          invalid = true;
+          break;
+        }
+        used.add(next.runId);
+        nodes.push(next);
+        parentId = next.runId;
+      }
+      if (invalid || nodes.length !== group.candidates.length) {
+        rejectedCandidateCount += group.candidates.length;
+        continue;
+      }
+      const baseEntries = context.baseById.get(group.rootId) ?? [];
+      if (baseEntries.length !== 1) {
+        rejectedCandidateCount += nodes.length;
+        continue;
+      }
+      const lineage = validateResumeLineage({
+        agentReal,
+        contextId: context.contextId,
+        rootId: group.rootId,
+        nodes,
+        baseEntry: baseEntries[0],
+        usageById: context.usageById,
+        workers,
+      });
+      if (!lineage) {
+        rejectedCandidateCount += nodes.length;
+        continue;
+      }
+      approved.push(lineage);
+    }
+  }
+
+  const idCounts = new Map();
+  for (const lineage of approved) {
+    for (const id of [lineage.rootId, ...lineage.continuationIds]) {
+      idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+    }
+  }
+  const collidedIds = new Set([...idCounts].filter(([, count]) => count > 1).map(([id]) => id));
+  for (const lineage of approved) {
+    if (collidedIds.has(lineage.rootId) || lineage.continuationIds.some((id) => collidedIds.has(id))) {
+      rejectedCandidateCount += lineage.continuationIds.length;
+      continue;
+    }
+    lineages.push(lineage);
+  }
+  return { lineages, rejectedCandidateCount };
 }
 
 function emptyParentModels() {
@@ -639,8 +1439,20 @@ function mergeParentModels(parts) {
  */
 export function collectSubagentAccounting({ parentSessionId, agentDir, parentEntryIds, parentSessionDir }) {
   const captureIssues = [];
-  const addCaptureIssue = (issue) => {
-    if (typeof issue === "string" && issue && !captureIssues.includes(issue)) captureIssues.push(issue);
+  const captureIssuesIgnoringPredispatchEmpty = [];
+  const issueOrigins = new Map();
+  const addCaptureIssue = (issue, { predispatchCandidate = false, runDirId = null } = {}) => {
+    if (typeof issue !== "string" || !issue) return;
+    if (!captureIssues.includes(issue)) captureIssues.push(issue);
+    if (!predispatchCandidate && !captureIssuesIgnoringPredispatchEmpty.includes(issue)) {
+      captureIssuesIgnoringPredispatchEmpty.push(issue);
+    }
+    let origins = issueOrigins.get(issue);
+    if (!origins) {
+      origins = new Set();
+      issueOrigins.set(issue, origins);
+    }
+    origins.add(runDirId ?? null);
   };
   const parentData = parentSessionDir
     ? readSessionDirRecords(parentSessionDir)
@@ -657,22 +1469,27 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
   const parentUsageById = new Map();
   let usageIndex = 0;
   for (const record of parentData.records) {
-    if (!record || typeof record !== "object") continue;
-    if (record.type !== "usage" || record.kind !== "subagent") continue;
-    const id = workerIdFromNote(record.note) ?? (typeof record.workerId === "string" ? record.workerId.trim() : null);
-    const role = roleFromNote(record.note);
-    const identity = normalizeModelIdentity(record.provider, record.model) ?? normalizeModelIdentity(record.usage?.provider, record.usage?.model);
-    const tokens = readUsageObject(record.usage);
-    const key = id ?? `usage-record-${usageIndex + 1}`;
+    const parsed = parseSubagentUsageRecord(record);
+    if (!parsed) continue;
+    const key = parsed.id ?? `usage-record-${usageIndex + 1}`;
     usageIndex++;
     if (parentUsageById.has(key)) continue;
-    parentUsageById.set(key, { id, role, identity, tokens });
+    parentUsageById.set(key, parsed);
+  }
+  const proofSources = [];
+  if (parentData.records.length > 0 && nonEmptyString(parentSessionId)) {
+    proofSources.push({
+      contextId: parentSessionId,
+      headerId: extractSessionHeaderId(parentData.records),
+      records: parentData.records,
+    });
   }
 
-  const makeMissingWorker = ({ id = null, role = null, parentWorkerId = null, malformed = false, truncated = false, unreadable = false } = {}) => ({
+  const makeMissingWorker = ({ id = null, role = null, parentWorkerId = null, runDirId = null, malformed = false, truncated = false, unreadable = false } = {}) => ({
     id,
     role,
     parentWorkerId,
+    ...(runDirId ? { runDirId } : {}),
     provider: null,
     model: null,
     identity: null,
@@ -705,11 +1522,14 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
     subagentCost: 0,
     subagentSessionCount: 0,
     workers: [],
+    resumeContinuations: [],
     parentSessionModels,
     parentSessionMalformed,
     parentTraceAvailable,
     captureComplete: false,
+    captureCompleteIgnoringPredispatchEmpty: false,
     captureIssues: [...captureIssues],
+    captureIssuesIgnoringPredispatchEmpty: [...captureIssuesIgnoringPredispatchEmpty],
   });
   if (!parentSessionId || !agentDir) {
     if (!parentSessionId) addCaptureIssue("parent-session-id-missing");
@@ -732,7 +1552,7 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
   let subagentTokens = 0;
   let subagentCost = 0;
   let subagentSessionCount = 0;
-  const workers = [];
+  let workers = [];
   const queue = [parentSessionId];
   const visitedSessionIds = new Set();
   const seenFiles = new Set();
@@ -770,8 +1590,8 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
       const runSessionDir = path.join(runDir, "session");
       const briefRole = readBriefRole(runDir);
       if (!fs.existsSync(runSessionDir)) {
-        addCaptureIssue("worker-session-unavailable");
-        workers.push(makeMissingWorker({ role: briefRole }));
+        addCaptureIssue("worker-session-unavailable", { runDirId: runEntry.name });
+        workers.push(makeMissingWorker({ role: briefRole, runDirId: runEntry.name }));
         continue;
       }
 
@@ -779,8 +1599,16 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
       try {
         sessionFiles = fs.readdirSync(runSessionDir, { withFileTypes: true });
       } catch {
-        addCaptureIssue("worker-session-unreadable");
-        workers.push(makeMissingWorker({ role: briefRole, unreadable: true }));
+        addCaptureIssue("worker-session-unreadable", { runDirId: runEntry.name });
+        workers.push(makeMissingWorker({ role: briefRole, runDirId: runEntry.name, unreadable: true }));
+        continue;
+      }
+      if (sessionFiles.length === 0 && isEmptyPredispatchRunLayout(runDir)) {
+        addCaptureIssue("worker-session-empty", { predispatchCandidate: true, runDirId: runEntry.name });
+        workers.push({
+          ...makeMissingWorker({ role: briefRole, runDirId: runEntry.name }),
+          emptyPredispatchRunDir: true,
+        });
         continue;
       }
       let runHadSessionFile = false;
@@ -804,8 +1632,8 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
         try {
           parsed = parseJsonlTolerant(fs.readFileSync(filePath, "utf8"));
         } catch {
-          addCaptureIssue("worker-session-unreadable");
-          workers.push(makeMissingWorker({ id: sessionIdFromFilename(filePath), role: briefRole, unreadable: true }));
+          addCaptureIssue("worker-session-unreadable", { runDirId: runEntry.name });
+          workers.push(makeMissingWorker({ id: sessionIdFromFilename(filePath), role: briefRole, runDirId: runEntry.name, unreadable: true }));
           continue;
         }
         const records = parsed.records;
@@ -816,9 +1644,12 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
           queue.push(childSessionId);
         }
 
+        const headerIdForSource = extractSessionHeaderId(records);
+        const ownRecords = [];
         const modelDetails = [];
         let sawAssistant = false;
         let sawTokenObservation = false;
+        let incomplete = false;
         let allTotalKnown = true;
         let allFreshKnown = true;
         let allCachedKnown = true;
@@ -842,6 +1673,7 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
             if (seenRecordIds.has(recordId)) continue;
             seenRecordIds.add(recordId);
           }
+          ownRecords.push(record);
 
           if (record.type === "model_change") {
             addModelObservation(modelDetails, record.provider, record.modelId ?? record.model);
@@ -855,8 +1687,14 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
             sawAssistant = true;
             addModelObservation(modelDetails, message.provider ?? record.provider, message.model ?? message.modelId ?? record.model);
             const usage = message.usage ?? {};
-            if (!finiteNonNegative(usage.totalTokens)) allTotalKnown = false;
-            else sawTokenObservation = true;
+            const abortedWithoutUsage = isIncompleteAbortedAssistant(message);
+            const usageAbsent = !isPlainObject(message.usage);
+            if (abortedWithoutUsage || usageAbsent || !finiteNonNegative(usage.totalTokens)) {
+              allTotalKnown = false;
+              if (abortedWithoutUsage || usageAbsent) incomplete = true;
+            } else {
+              sawTokenObservation = true;
+            }
             if (!finiteNonNegative(usage.input)) allFreshKnown = false;
             if (!finiteNonNegative(usage.cacheRead)) allCachedKnown = false;
             if (!finiteNonNegative(usage.output)) allOutputKnown = false;
@@ -896,16 +1734,19 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
 
         const malformed = parsed.warnings.length > 0;
         const truncated = parsed.truncated;
-        if (malformed) addCaptureIssue("worker-session-malformed");
-        if (truncated) addCaptureIssue("worker-session-truncated");
-        if (!sawAssistant) addCaptureIssue("worker-session-empty");
-        const complete = !malformed && !truncated;
+        if (malformed) addCaptureIssue("worker-session-malformed", { runDirId: runEntry.name });
+        if (truncated) addCaptureIssue("worker-session-truncated", { runDirId: runEntry.name });
+        if (incomplete) addCaptureIssue("worker-session-incomplete", { runDirId: runEntry.name });
+        if (!sawAssistant) addCaptureIssue("worker-session-empty", { runDirId: runEntry.name });
+        const complete = !malformed && !truncated && !incomplete;
         const models = buildModelObservations(modelDetails);
         const tokensKnown = sawAssistant && allTotalKnown && complete;
         const worker = {
           id: childSessionId,
           role: briefRole,
           parentWorkerId: sessionId === parentSessionId ? null : sessionId,
+          runDirId: runEntry.name,
+          transcriptCanonicalPath: canonicalPath,
           provider: models.provider,
           model: models.model,
           identity: models.identity,
@@ -927,27 +1768,88 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
           errors: complete ? errors : null,
           malformed,
           truncated,
+          incomplete,
           missingSession: false,
           source: "child-session",
         };
+        if (headerIdForSource && headerIdForSource === childSessionId) {
+          proofSources.push({ contextId: childSessionId, headerId: headerIdForSource, records: ownRecords });
+        }
         workers.push(worker);
       }
       if (!runHadSessionFile) {
-        addCaptureIssue("worker-session-empty");
-        workers.push(makeMissingWorker({ role: briefRole }));
+        addCaptureIssue("worker-session-empty", { runDirId: runEntry.name });
+        workers.push(makeMissingWorker({ role: briefRole, runDirId: runEntry.name }));
       }
     }
   }
 
-  // Supplement workers with parent-session usage records when child traces are absent
-  // or incomplete. Child traces win for tokens/tools/errors; usage records fill models
-  // and mark a missing child session explicitly instead of inventing one.
+  const { lineages: resumeContinuations, rejectedCandidateCount } = resolveResumeLineages({
+    agentDir,
+    proofSources,
+    workers,
+  });
+  if (rejectedCandidateCount > 0) addCaptureIssue("worker-resume-unproven");
+  const aliasRootByRunId = new Map();
+  for (const lineage of resumeContinuations) {
+    for (const runId of lineage.continuationIds) aliasRootByRunId.set(runId, lineage.rootId);
+  }
+  if (aliasRootByRunId.size > 0) {
+    workers = workers.filter(
+      (worker) =>
+        !worker ||
+        (!aliasRootByRunId.has(worker.runDirId) && !aliasRootByRunId.has(worker.id)),
+    );
+    for (const [issue, origins] of issueOrigins) {
+      if (origins.has(null)) continue;
+      if ([...origins].every((runDirId) => aliasRootByRunId.has(runDirId))) {
+        const remove = (list) => {
+          const index = list.indexOf(issue);
+          if (index !== -1) list.splice(index, 1);
+        };
+        remove(captureIssues);
+        remove(captureIssuesIgnoringPredispatchEmpty);
+      }
+    }
+  }
+  for (const lineage of resumeContinuations) {
+    if (!lineage.incomplete) continue;
+    const rootWorker = workers.find(
+      (worker) => worker && worker.id === lineage.rootId && worker.source === "child-session" && worker.missingSession !== true,
+    );
+    if (!rootWorker) continue;
+    rootWorker.incomplete = true;
+    rootWorker.tokensKnown = false;
+    rootWorker.tokens = {
+      ...rootWorker.tokens,
+      totalTokens: null,
+      freshTokens: null,
+      cachedTokens: null,
+      outputTokens: null,
+      cacheWriteTokens: null,
+      cost: null,
+      known: false,
+    };
+    rootWorker.toolCalls = null;
+    rootWorker.toolCallsByName = null;
+    rootWorker.errors = null;
+    addCaptureIssue("worker-session-incomplete", { runDirId: rootWorker.runDirId });
+  }
+
+  // Supplement workers with parent-session usage records when child traces are absent.
+  // Present child traces always win for tokens/tools/errors, even when their own
+  // usage is unknown: a complete parent usage record must never mask an incomplete
+  // child transcript. Usage records still fill missing models/roles and create an
+  // explicit missing placeholder when no child trace exists at all.
   const workersById = new Map();
   for (const worker of workers) {
     if (worker.id && !workersById.has(worker.id)) workersById.set(worker.id, worker);
   }
   for (const [key, usage] of parentUsageById) {
-    const matched = usage.id ? workersById.get(usage.id) : null;
+    let matched = usage.id ? workersById.get(usage.id) : null;
+    if (!matched && usage.id && aliasRootByRunId.has(usage.id)) {
+      matched = workersById.get(aliasRootByRunId.get(usage.id)) ?? null;
+    }
     if (matched) {
       if (!matched.role && usage.role) matched.role = usage.role;
       if (!matched.identity && usage.identity) {
@@ -957,7 +1859,7 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
         matched.identities = [usage.identity.identity];
         matched.modelSource = "parent-usage";
       }
-      if (!matched.tokensKnown && usage.tokens.known) {
+      if (matched.missingSession === true && !matched.tokensKnown && usage.tokens.known) {
         matched.tokens = { ...usage.tokens, observedTotalTokens: usage.tokens.totalTokens };
         matched.tokensKnown = true;
         matched.tokensFromUsageRecord = true;
@@ -981,26 +1883,48 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
       errors: null,
       malformed: false,
       truncated: false,
+      incomplete: false,
       missingSession: true,
       source: "parent-usage",
       modelSource: identity ? "parent-usage" : null,
     });
   }
 
-  if (workers.some((worker) => worker.missingSession || worker.source === "missing")) addCaptureIssue("worker-session-missing");
-  const workersComplete = workers.every(
-    (worker) => !worker.missingSession && worker.source !== "missing" && !worker.malformed && !worker.truncated && worker.unreadable !== true,
+  const isMissingWorker = (worker) => worker.missingSession || worker.source === "missing";
+  if (workers.some(isMissingWorker)) {
+    if (!captureIssues.includes("worker-session-missing")) captureIssues.push("worker-session-missing");
+    if (
+      workers.some((worker) => worker.emptyPredispatchRunDir !== true && isMissingWorker(worker)) &&
+      !captureIssuesIgnoringPredispatchEmpty.includes("worker-session-missing")
+    ) {
+      captureIssuesIgnoringPredispatchEmpty.push("worker-session-missing");
+    }
+  }
+  const isCompleteWorker = (worker) =>
+    !worker.missingSession &&
+    worker.source !== "missing" &&
+    !worker.malformed &&
+    !worker.truncated &&
+    worker.incomplete !== true &&
+    worker.unreadable !== true;
+  const workersComplete = workers.every(isCompleteWorker);
+  const workersCompleteIgnoringPredispatchEmpty = workers.every(
+    (worker) => worker.emptyPredispatchRunDir === true || isCompleteWorker(worker),
   );
   return {
     subagentTokens,
     subagentCost,
     subagentSessionCount,
     workers,
+    resumeContinuations,
     parentSessionModels,
     parentSessionMalformed,
     parentTraceAvailable,
     captureComplete: captureIssues.length === 0 && workersComplete && agentDirAvailable,
+    captureCompleteIgnoringPredispatchEmpty:
+      captureIssuesIgnoringPredispatchEmpty.length === 0 && workersCompleteIgnoringPredispatchEmpty && agentDirAvailable,
     captureIssues: [...captureIssues],
+    captureIssuesIgnoringPredispatchEmpty: [...captureIssuesIgnoringPredispatchEmpty],
   };
 }
 
@@ -1010,10 +1934,12 @@ export function mergeSubagentAccounting(parts) {
     subagentCost: 0,
     subagentSessionCount: 0,
     workers: [],
+    resumeContinuations: [],
     parentSessionModels: emptyParentModels(),
     parentSessionMalformed: false,
     parentTraceAvailable: null,
     captureIssues: [],
+    captureIssuesIgnoringPredispatchEmpty: [],
   };
   const workerMap = new Map();
   let anonIndex = 0;
@@ -1024,11 +1950,26 @@ export function mergeSubagentAccounting(parts) {
     merged.subagentCost += Number.isFinite(part.subagentCost) ? part.subagentCost : 0;
     merged.subagentSessionCount += finiteNonNegative(part.subagentSessionCount) ? part.subagentSessionCount : 0;
     if (part.parentSessionMalformed) merged.parentSessionMalformed = true;
+    if (Array.isArray(part.resumeContinuations)) {
+      for (const lineage of part.resumeContinuations) {
+        if (lineage && typeof lineage === "object") merged.resumeContinuations.push(lineage);
+      }
+    }
     if (typeof part.captureComplete === "boolean") anyExplicitCapture = true;
     if (part.parentTraceAvailable === true && merged.parentTraceAvailable !== false) merged.parentTraceAvailable = true;
     if (part.parentTraceAvailable === false) merged.parentTraceAvailable = false;
     for (const issue of Array.isArray(part.captureIssues) ? part.captureIssues : []) {
       if (typeof issue === "string" && issue && !merged.captureIssues.includes(issue)) merged.captureIssues.push(issue);
+    }
+    const partIgnoringIssues = Array.isArray(part.captureIssuesIgnoringPredispatchEmpty)
+      ? part.captureIssuesIgnoringPredispatchEmpty
+      : Array.isArray(part.captureIssues)
+        ? part.captureIssues
+        : [];
+    for (const issue of partIgnoringIssues) {
+      if (typeof issue === "string" && issue && !merged.captureIssuesIgnoringPredispatchEmpty.includes(issue)) {
+        merged.captureIssuesIgnoringPredispatchEmpty.push(issue);
+      }
     }
     for (const worker of Array.isArray(part.workers) ? part.workers : []) {
       if (!worker || typeof worker !== "object") continue;
@@ -1046,14 +1987,21 @@ export function mergeSubagentAccounting(parts) {
           replacement.identities = Array.isArray(existing.identities) ? [...existing.identities] : [existing.identity];
           replacement.modelSource = existing.modelSource ?? "parent-usage";
         }
-        if (!replacement.tokensKnown && existing.tokensKnown) {
+        replacement.incomplete = replacement.incomplete === true || existing.incomplete === true;
+        if (replacement.missingSession === true && !replacement.tokensKnown && existing.tokensKnown) {
           replacement.tokens = { ...existing.tokens };
           replacement.tokensKnown = true;
           replacement.tokensFromUsageRecord = true;
         }
         workerMap.set(key, replacement);
       } else if (!existing.identity && worker.identity) {
-        const combined = { ...existing, ...worker, source: existing.source, tokens: existing.tokens };
+        const combined = {
+          ...existing,
+          ...worker,
+          source: existing.source,
+          tokens: existing.tokens,
+          incomplete: existing.incomplete === true || worker.incomplete === true,
+        };
         workerMap.set(key, combined);
       }
     }
@@ -1065,7 +2013,13 @@ export function mergeSubagentAccounting(parts) {
       (part) => !part || typeof part !== "object" || typeof part.captureComplete !== "boolean" || part.captureComplete === true,
     );
     const workersComplete = merged.workers.every(
-      (worker) => !worker.missingSession && worker.source !== "missing" && !worker.malformed && !worker.truncated && worker.unreadable !== true,
+      (worker) =>
+        !worker.missingSession &&
+        worker.source !== "missing" &&
+        !worker.malformed &&
+        !worker.truncated &&
+        worker.incomplete !== true &&
+        worker.unreadable !== true,
     );
     merged.captureComplete =
       allPartsComplete &&
@@ -1073,6 +2027,29 @@ export function mergeSubagentAccounting(parts) {
       !merged.parentSessionMalformed &&
       workersComplete &&
       merged.captureIssues.length === 0;
+    const allPartsBaseComplete = parts.every((part) => {
+      if (!part || typeof part !== "object") return true;
+      const hasBase = typeof part.captureCompleteIgnoringPredispatchEmpty === "boolean";
+      if (hasBase) return part.captureCompleteIgnoringPredispatchEmpty === true;
+      if (typeof part.captureComplete === "boolean") return part.captureComplete === true;
+      return true;
+    });
+    const workersCompleteIgnoring = merged.workers.every(
+      (worker) =>
+        worker.emptyPredispatchRunDir === true ||
+        (!worker.missingSession &&
+          worker.source !== "missing" &&
+          !worker.malformed &&
+          !worker.truncated &&
+          worker.incomplete !== true &&
+          worker.unreadable !== true),
+    );
+    merged.captureCompleteIgnoringPredispatchEmpty =
+      allPartsBaseComplete &&
+      merged.parentTraceAvailable !== false &&
+      !merged.parentSessionMalformed &&
+      workersCompleteIgnoring &&
+      merged.captureIssuesIgnoringPredispatchEmpty.length === 0;
   }
   return merged;
 }
@@ -1233,15 +2210,89 @@ const MISSING_WORKER_TOKENS = Object.freeze({
 });
 
 export function buildCellAccounting({ protocolModel = null, summary = {}, subagentAccounting = {}, captureComplete = true }) {
-  const workerInputs = Array.isArray(subagentAccounting?.workers) ? subagentAccounting.workers : [];
-  const expectedFromSummary = finiteNonNegative(summary?.orchestration?.subagentSpawns)
+  const rawWorkerInputs = Array.isArray(subagentAccounting?.workers) ? subagentAccounting.workers : [];
+  const preDispatchRejections = Array.isArray(summary?.preDispatchRejections)
+    ? summary.preDispatchRejections.filter((entry) => entry && typeof entry === "object")
+    : [];
+  const rejectionsFromOrchestration = finiteNonNegative(summary?.orchestration?.subagentPreDispatchRejections)
+    ? Math.trunc(summary.orchestration.subagentPreDispatchRejections)
+    : preDispatchRejections.length;
+  const rawSpawnCount = finiteNonNegative(summary?.orchestration?.subagentSpawns)
     ? Math.trunc(summary.orchestration.subagentSpawns)
     : 0;
+  const expectedFromSummary = finiteNonNegative(summary?.orchestration?.subagentDispatchedSpawns)
+    ? Math.trunc(summary.orchestration.subagentDispatchedSpawns)
+    : Math.max(0, rawSpawnCount - rejectionsFromOrchestration);
   const hasCaptureMetadata = typeof subagentAccounting?.captureComplete === "boolean";
-  const workerCaptureComplete = hasCaptureMetadata ? subagentAccounting.captureComplete === true : true;
-  const captureIssues = Array.isArray(subagentAccounting?.captureIssues)
+
+  const candidateIndices = [];
+  for (let i = 0; i < rawWorkerInputs.length; i++) {
+    const worker = rawWorkerInputs[i];
+    if (
+      worker &&
+      typeof worker === "object" &&
+      worker.emptyPredispatchRunDir === true &&
+      typeof worker.runDirId === "string" &&
+      worker.runDirId.trim()
+    ) {
+      candidateIndices.push(i);
+    }
+  }
+  const excludedIndices = new Set();
+  if (candidateIndices.length > 0) {
+    const candidatesByRunDirId = new Map();
+    for (const idx of candidateIndices) {
+      const runDirId = rawWorkerInputs[idx].runDirId.trim();
+      const list = candidatesByRunDirId.get(runDirId) ?? [];
+      list.push(idx);
+      candidatesByRunDirId.set(runDirId, list);
+    }
+    const structuredProofCounts = new Map();
+    let structuredCount = 0;
+    for (const proof of preDispatchRejections) {
+      if (typeof proof?.runId === "string" && proof.runId.trim()) {
+        const runId = proof.runId.trim();
+        structuredProofCounts.set(runId, (structuredProofCounts.get(runId) ?? 0) + 1);
+        structuredCount++;
+      }
+    }
+    let structuredAllMatched = true;
+    for (const [runId, count] of structuredProofCounts) {
+      const matches = candidatesByRunDirId.get(runId) ?? [];
+      if (count === 1 && matches.length === 1 && !excludedIndices.has(matches[0])) {
+        excludedIndices.add(matches[0]);
+      } else {
+        structuredAllMatched = false;
+      }
+    }
+    const legacyProofCount = preDispatchRejections.length - structuredCount;
+    const remainingCandidates = candidateIndices.filter((idx) => !excludedIndices.has(idx));
+    if (structuredAllMatched && legacyProofCount === 1 && remainingCandidates.length === 1) {
+      excludedIndices.add(remainingCandidates[0]);
+    }
+  }
+  const remainingCandidateCount = candidateIndices.length - excludedIndices.size;
+  const rawCaptureIssues = Array.isArray(subagentAccounting?.captureIssues)
     ? subagentAccounting.captureIssues.filter((issue) => typeof issue === "string" && issue)
     : [];
+  const baseCaptureIssues = Array.isArray(subagentAccounting?.captureIssuesIgnoringPredispatchEmpty)
+    ? subagentAccounting.captureIssuesIgnoringPredispatchEmpty.filter((issue) => typeof issue === "string" && issue)
+    : rawCaptureIssues;
+  const captureIssues = excludedIndices.size > 0 ? [...baseCaptureIssues] : [...rawCaptureIssues];
+  if (excludedIndices.size > 0 && remainingCandidateCount > 0 && !captureIssues.includes("worker-session-empty")) {
+    captureIssues.push("worker-session-empty");
+  }
+  let workerCaptureComplete = hasCaptureMetadata ? subagentAccounting.captureComplete === true : true;
+  if (excludedIndices.size > 0) {
+    const baseComplete =
+      typeof subagentAccounting?.captureCompleteIgnoringPredispatchEmpty === "boolean"
+        ? subagentAccounting.captureCompleteIgnoringPredispatchEmpty === true
+        : remainingCandidateCount === 0
+          ? workerCaptureComplete
+          : false;
+    workerCaptureComplete = baseComplete && remainingCandidateCount === 0;
+  }
+  const workerInputs = rawWorkerInputs.filter((_, index) => !excludedIndices.has(index));
 
   const parentModels = mergeParentModels([{ parentSessionModels: summary?.observedModels }, { parentSessionModels: subagentAccounting?.parentSessionModels }]);
   let parentProvider = parentModels.provider;
@@ -1326,6 +2377,7 @@ export function buildCellAccounting({ protocolModel = null, summary = {}, subage
       errors: worker.missingSession ? null : finiteNonNegative(worker.errors) ? worker.errors : null,
       malformed: worker.malformed === true,
       truncated: worker.truncated === true,
+      incomplete: worker.incomplete === true,
       missingSession: worker.missingSession === true || worker.source === "missing",
       source: worker.source ?? (worker.missingSession ? "missing" : "child-session"),
       modelSource: worker.modelSource ?? null,
@@ -1354,6 +2406,7 @@ export function buildCellAccounting({ protocolModel = null, summary = {}, subage
       errors: null,
       malformed: false,
       truncated: false,
+      incomplete: false,
       missingSession: true,
       source: "missing",
       modelSource: null,
@@ -1363,7 +2416,12 @@ export function buildCellAccounting({ protocolModel = null, summary = {}, subage
 
   const parentTokensKnownFinal = parent.tokens.known === true;
   const workersClean = workers.every(
-    (worker) => !worker.missingSession && !worker.malformed && !worker.truncated && worker.unreadable !== true,
+    (worker) =>
+      !worker.missingSession &&
+      !worker.malformed &&
+      !worker.truncated &&
+      worker.incomplete !== true &&
+      worker.unreadable !== true,
   );
   const workersTokensKnown =
     workerCaptureComplete &&
@@ -1390,11 +2448,19 @@ export function buildCellAccounting({ protocolModel = null, summary = {}, subage
     else unknownReasons.push("worker-capture-incomplete");
   }
   for (const worker of workers) {
-    if (worker.tokens.known === true && !worker.missingSession && !worker.malformed && !worker.truncated && worker.unreadable !== true) {
+    if (
+      worker.tokens.known === true &&
+      !worker.missingSession &&
+      !worker.malformed &&
+      !worker.truncated &&
+      worker.incomplete !== true &&
+      worker.unreadable !== true
+    ) {
       continue;
     }
     if (worker.missingSession) unknownReasons.push("worker-session-missing");
     else if (worker.malformed || worker.truncated) unknownReasons.push("worker-malformed");
+    else if (worker.incomplete) unknownReasons.push("worker-session-incomplete");
     else if (worker.unreadable) unknownReasons.push("worker-session-unreadable");
     else unknownReasons.push("worker-usage-unknown");
   }
@@ -1448,6 +2514,7 @@ export function buildCellAccounting({ protocolModel = null, summary = {}, subage
     expectedWorkers: expectedFromSummary,
     missingWorkers: missingFromSpawns,
     workerCountMismatch,
+    preDispatchRejections: rejectionsFromOrchestration,
     parent,
     workers,
     tokens,

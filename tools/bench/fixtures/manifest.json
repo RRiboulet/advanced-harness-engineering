@@ -84,6 +84,24 @@
       "source": "files",
       "dir": "onboarding",
       "treeHash": "6604fc218c44b1b63d6e965c83fa4a2009b63059"
+    },
+    "supplemental-retry-bug": {
+      "path": ".worktrees/bench-fixtures/supplemental-retry-bug",
+      "source": "files",
+      "dir": "supplemental-retry-bug",
+      "treeHash": "477e68477d49c19e56b834548f748d6c95e7a286"
+    },
+    "supplemental-feature-cache": {
+      "path": ".worktrees/bench-fixtures/supplemental-feature-cache",
+      "source": "files",
+      "dir": "supplemental-feature-cache",
+      "treeHash": "6cc0575c7cd2d372a97e1701462839ab6f515df0"
+    },
+    "supplemental-audit-redaction": {
+      "path": ".worktrees/bench-fixtures/supplemental-audit-redaction",
+      "source": "files",
+      "dir": "supplemental-audit-redaction",
+      "treeHash": "f25e20a285a63059505a41c869f8a5825cc276f6"
     }
   }
 }

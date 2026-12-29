@@ -219,9 +219,47 @@ for a worker:
 - `workers[]`: one entry per captured child session path or parent-session
   `type: "usage", kind: "subagent"` fallback, with `id`, `role`, `provider`,
   `model`, `identity`, token breakdown, `toolCalls`, `errors`, `malformed`,
-  `truncated`, `missingSession`, and `source` (`child-session`, `parent-usage`,
-  or `missing`). Missing worker sessions become explicit missing placeholders;
-  they never inherit the protocol model.
+  `truncated`, `incomplete`, `missingSession`, and `source` (`child-session`,
+  `parent-usage`, or `missing`). Missing worker sessions become explicit missing
+  placeholders; they never inherit the protocol model. A present child
+  transcript whose assistant turn has missing usage, or is an aborted/errored
+  turn with absent or all-zero usage, stays `incomplete` with unknown usage and
+  capture incomplete; a complete parent-session usage record never masks it.
+- Same-transcript `subagent_resume` continuations are proven only from a unique
+  successful `subagent_resume` assistant call/result pair whose structured
+  `details` carry a new run id, matching `resumeOf`, `mode: "resume"`, an
+  incremented `attempt`, and a canonical `sessionFile` resolving inside the
+  ancestor run's non-empty transcript. Every resume link must carry a valid
+  integer `usageFromLine`; missing, malformed (non-integer or `< 1`), or
+  non-monotonic boundaries across chained resumes fail closed and record
+  `worker-resume-unproven` rather than collapsing. Each segment boundary must
+  agree with its parent-session usage record (including totals and breakdown);
+  run dirs, roles, models, and usage records must be consistent, the
+  continuation run dir must exist with an empty/absent `session/` (no
+  conflicting own transcript), and the chain must be unambiguous with no
+  branching or duplicate run ids. Proven continuations collapse once into the
+  ancestor transcript's lineage (`resumeContinuations` records `rootId`,
+  `contextId`, `continuationIds`, and `attempts`), so no empty worker
+  placeholder and no duplicate `parent-usage` worker/tokens are created.
+  Unverified or inconsistent resumes never discard continuation spend or report
+  a known total: continuation workers/parent-usage records stay accounted and
+  usage remains unknown. Missing, malformed/truncated, ambiguous, mismatched,
+  symlinked-outside, or conflicting-transcript evidence fails closed, and a
+  proven continuation killed mid-attempt still collapses while remaining
+  incomplete/unknown. Historical cells and stored results are never rewritten.
+- `preDispatchRejections`: count of proven pre-dispatch rejections excluded
+  from `expectedWorkers` (also reported with `orchestration.subagentPreDispatchRejections`
+  and `orchestration.subagentDispatchedSpawns`; raw `subagentSpawns`, tool-call,
+  and error counts stay intact). Only a single-run `subagent` call with
+  `handoff: "fork"` is eligible, and only when its unique `toolCallId` matches a
+  unique assistant tool call and result with `isError: true`, no launched-run
+  details/handle, and the exact authoritative inheritance-justification refusal
+  message (never substring matching). An empty run directory is excluded from
+  the missing-worker list only when unambiguously tied to the proof (unique
+  candidate, or an explicit structured `runId`); ambiguous multiple empty
+  directories, `tasks[]` plans, post-dispatch errors with worker handles,
+  malformed/session-bearing directories, missing IDs, near-miss text, and
+  continuations keep their missing workers, unknown usage, and terminal stops.
 - `tokens`: `{ known, parent, workers, total, parentKnown, workersKnown,
   observedParentTokens, observedWorkerTokens, unknownReasons }`. Unknown is
   never `0`: `total` is `null` when any required participant usage is unknown.
@@ -293,6 +331,7 @@ includes `bench-authorization`, for example:
   "expiresAt": "2026-12-29T19:44:57.000Z",
   "arms": ["vanilla", "current-warn", "candidate"],
   "models": ["openai-codex/gpt-6.3-astra"],
+  "workerModel": "opencode-go/deepseek-v4.1-flash",
   "tasks": ["typo", "single-file-bug", "cross-file-change"],
   "maxCells": 9,
   "conditions": {
@@ -324,6 +363,36 @@ in the future. `maxCells` caps total cells for the authorization;
 `oneRunPerCell`, `noRetries`, and `noSubstitutions` are enforced by rejecting
 replayed logical cells and exact model/task/arm/scope mismatches.
 
+Two optional top-level fields extend the same version-1 schema:
+
+- `workerModel`: full `provider/model` identity (non-empty provider and model
+  segments, no whitespace/control/path-traversal segments). It defaults to the
+  same identity as the parent when omitted. When present it becomes the
+  expected worker identity for the pre-spawn route preflight and the post-cell
+  model stop, while `models` remains the authorized parent model list. When
+  omitted, hosts keep the existing same-model default. A
+  `--dry-run --worker-model <provider/model>` flag checks a specified worker
+  identity without requiring an active authorization record; `--worker-model`
+  has no effect on live runs except to fail closed and never authorizes live
+  spend.
+- `priorExperiment`: `{ "id": "<non-empty string>", "cells": [ { "path":
+  "<exact canonical results-root-relative .json path>", "sha256":
+  "<64 lowercase hex>", "totalTokens": <positive finite number> } ] }` (exact
+  keys, non-empty `cells`, unique paths and unique in-scope cell identities).
+  Every declared file must exist as a regular non-symlink file under the
+  canonical authorized results root, match the exact relative path and file
+  digest, be a legacy cell record whose positive `metrics.tokens` equals
+  `totalTokens`, be in authorization scope (`runner`, `arm`, `model`, `task`),
+  and have no `budget.authorizationId` (neither current-auth nor any already
+  attributed result may be listed). Missing, invalid, attributed, out-of-scope,
+  digest/total-mismatched, or duplicate entries fail closed before any spawn.
+  Only those exact separately attributed historical cell files are exempt from
+  current replay and current spend; all other unattributed historical cells keep
+  the default replay/unknown/budget handling and lock/replay/budget stops still
+  apply. The ledger records `priorUsage` (`id`, declared cells, summed
+  `totalTokens`) separately from current `committed` usage for audit, and budget
+  stop details retain `priorUsage` separately.
+
 Cumulative accounting lives in the shared main checkout's
 `tools/bench/results/.authorization/<authorization-id>.json` (resolved through
 the Git common dir so every linked worktree shares the same ledger and
@@ -353,7 +422,57 @@ cumulative before/after, and overrun). Tests use temporary checkout clones with
 offline fixture authorization records and stub runners; they make no live
 provider calls or credentials.
 
-For mutating tasks, a task may set `"isolatedWorktree": true` (with optional `"baseRef"`, defaulting to `HEAD`) to run in a temporary detached Git worktree, symlink `.venv` if present, capture `<task>.diff`, and clean up unconditionally. Tasks with `isolatedWorktree: true` may also declare `oracleCheck` (`targetRef`, `overlayPaths`, `command`, optional `expectExit`, `expectContains`, `qualityCommand`) for two-stage grading; `run.mjs --validate-oracles` verifies without LLM calls that every oracle fails on `baseRef` and passes on `targetRef`.
+### Matched worker routing and `stopOnWrongModel` preflight
+
+Paid Pi harness cells (`harness`, `current-warn`, `candidate`) perform a
+read-only route preflight before any cell is spawned. For `isolatedWorktree`
+mutating tasks it creates and cleans up the same detached `baseRef` worktree the
+runner will use, and evaluates that worktree's project config, effective agent
+dir (`bin/pi-agent-dir --print`, never seeding or writing config), environment,
+and trust instead of the dirty source checkout. It reads delegation config
+through the real `readDelegationConfig` reader and resolves every enabled role
+(including global/project overrides, disabled roles, and
+`PI_SUBAGENT_PROVIDER`/`PI_SUBAGENT_MODEL`) through the real `resolveModel`
+semantics. Expected worker identity comes from the authorization's optional
+`workerModel` (disabled roles and zero enabled roles are allowed; inherited
+roles match only when the expected worker is the parent, while explicit role
+pins must resolve to the expected worker identity). Slash-containing explicit
+model pins whose provider-prefix or exact-id resolution depends on Pi's model
+registry — which this offline preflight does not read — fail closed as
+ambiguous/unknown. Inherited/matched explicit pins under the expected identity
+are allowed; any enabled role mismatch, ambiguous registry-dependent pin,
+malformed/unreadable config or trust store, or unresolvable identity fails
+closed before spawn with the offending cell/role, records a `model-stop`, and
+leaves all cells unrun. `vanilla` and non-Pi runners skip the worker-routing
+check. The preflight never writes config; a host with mismatched role pins must
+set matching pins, disable the role, or clear the pin with `inheritModel: true`
+in its own config before harness cells can run.
+
+`--dry-run` exposes the same check token-free and authorization-free: each line
+includes `route=matched|mismatch|unknown|unaffected`, and a cell that would run
+with a non-ok route fails the invocation without writing config or spawning a
+runner. `--dry-run --worker-model <provider/model>` checks a specified full
+worker identity without active authorization; the flag is rejected before live
+spend and the CLI never authorizes a live run.
+
+After each paid Pi cell, `stopOnWrongModel` is enforced from captured
+`accounting.models`: the captured parent identity must match the authorized
+parent model and every captured worker (including missing/unknown/mixed/
+malformed capture) must match the expected worker identity (`workerModel` when
+present, otherwise the captured/authorized parent identity); zero workers is
+allowed, and vanilla cells have no workers to check. A mismatch or
+unverifiable/missing capture stops the run even on the first or last cell. The
+recorded `accounting.models` metadata stays truthful: a legitimate split
+parent/worker still reports mixed/unverified and the same-model summary filters
+are not weakened. The cell's result, usage ledger commit, and overrun metadata
+are retained first; remaining cells stay unrun and are recorded in
+`<out>/<state>/model-stop.json` and the shared ledger `lastStop` plus terminal
+`terminalStop`. That terminal refusal persists across later
+invocations/arms sharing the authorization even if `lastStop` is overwritten.
+Unknown usage alone remains owned by the existing budget stop
+(`usage-unknown`), not mislabeled as a wrong model.
+
+For mutating tasks, a task may set `"isolatedWorktree": true` (with optional `"baseRef"`, defaulting to `HEAD`) to run in a temporary detached Git worktree, symlink `.venv` if present, capture `<task>.diff`, and clean up unconditionally. Tasks with `isolatedWorktree: true` may also declare `oracleCheck` (`targetRef`, `overlayPaths`, `command`, optional `expectExit`, `expectContains`, `qualityCommand`) for two-stage grading; `run.mjs --validate-oracles` verifies without LLM calls that every oracle fails on `baseRef` and passes on `targetRef`. Isolated-worktree check, oracle, and quality commands run with a minimal clean environment (`PATH`, `TMPDIR`/`TMP`/`TEMP`, locale, `TZ`, and fixed null git config with `GIT_TERMINAL_PROMPT=0`) under `bash --noprofile --norc`, so ambient host variables, `--env` overrides, and login profiles are not exposed to agent-authored check code. This is environment hygiene, not an OS sandbox; the check process still runs with the runner user's filesystem and network reach.
 
 ### Isolation
 

@@ -62,6 +62,8 @@ import {
   canonicalPath,
   resolveAuthorizationSharedState,
   scanAuthorizationResultCells,
+  resolvePriorExperimentCells,
+  isFullModelIdentity,
 } from "./lib/authorization.mjs";
 import { VALID_RUNNERS, getRunner } from "./lib/runners.mjs";
 import { loadTasks, selectTasks, renderPrompt, resolveTaskRepos, REPO_ROOT } from "./lib/tasks.mjs";
@@ -75,6 +77,11 @@ import {
 } from "./lib/worktree.mjs";
 import { suiteFromAnswer } from "./lib/suite.mjs";
 import { ensureTaskFixtures } from "./lib/fixtures.mjs";
+import {
+  evaluateWorkerRouting,
+  formatRouteFailureDetails,
+  resolveIsolatedAgentDirReadOnly,
+} from "./lib/routing.mjs";
 
 const BENCH_DIR = import.meta.dirname;
 const DEFAULT_TASKS_DIR = path.join(BENCH_DIR, "tasks");
@@ -102,6 +109,12 @@ const ALLOWLISTED_ENV_KEYS = new Set([
   "CLAUDE_CONFIG_DIR",
   "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_TERMINAL_PROMPT",
   "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+]);
+// Isolated task checks run agent-authored code, so they get an even smaller
+// environment than the runner cell: only locale/temp/PATH plus safe fixed git
+// settings. No HOME, proxy, token, --env override, or other ambient host value.
+const CHECK_ENV_KEYS = new Set([
+  "PATH", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
 ]);
 
 function sha256(value) {
@@ -194,6 +207,10 @@ function usage() {
   --validate-oracles      verify selected oracleCheck tasks fail on baseRef and pass on targetRef
   --allow-dirty           allow a dirty task repo (recorded in the result)
   --dry-run               print the cells without running them
+  --worker-model <provider/model>
+                          dry-run only: expected full worker identity for the route
+                          check; live runs read workerModel from the recorded
+                          authorization and a CLI value never authorizes spend
   --list                  list the tasks and models and exit
 `;
 }
@@ -251,6 +268,24 @@ function buildCellEnv(hostEnv, { agentDir, envOverrides, isolated, cellLabel }) 
   Object.assign(base, envOverrides);
   base.PI_BENCH_CELL = cellLabel;
   return base;
+}
+
+function buildCheckEnv(hostEnv, { isolated = false } = {}) {
+  if (!isolated) return { ...hostEnv };
+  const env = {};
+  for (const key of CHECK_ENV_KEYS) {
+    if (Object.hasOwn(hostEnv, key) && hostEnv[key] !== undefined) {
+      env[key] = hostEnv[key];
+    }
+  }
+  env.GIT_CONFIG_GLOBAL = "/dev/null";
+  env.GIT_CONFIG_SYSTEM = "/dev/null";
+  env.GIT_TERMINAL_PROMPT = "0";
+  return env;
+}
+
+function checkShellInvocation(command, isolated) {
+  return isolated ? ["--noprofile", "--norc", "-c", command] : ["-lc", command];
 }
 
 function maskEnvOverrides(envOverrides) {
@@ -386,6 +421,7 @@ function parseArgs(argv) {
       case "--validate-oracles": args.validateOracles = true; break;
       case "--allow-dirty": args.allowDirty = true; break;
       case "--dry-run": args.dryRun = true; break;
+      case "--worker-model": args.workerModel = next(); break;
       case "--list": args.list = true; break;
       case "-h":
       case "--help": args.help = true; break;
@@ -653,6 +689,89 @@ function canonicalDir(dir) {
   }
 }
 
+function checkCellRouting({ task, model, state, args, runtime, hostEnv = process.env, expectedWorkerModel = null }) {
+  if (args.runner !== "pi" || runtime.recordArm === "vanilla") {
+    return evaluateWorkerRouting({
+      projectCwd: task.repo,
+      parentModel: model,
+      env: hostEnv,
+      agentDir: null,
+      repoRoot: REPO_ROOT,
+      arm: runtime.recordArm,
+      runner: args.runner,
+      expectedWorkerModel,
+    });
+  }
+  const isolated = Boolean(task.isolatedWorktree);
+  let worktree = null;
+  try {
+    if (isolated) {
+      // Evaluate the same baseRef worktree the runner will spawn into, not the
+      // request's source checkout (which may be dirty or at a different ref).
+      worktree = createIsolatedWorktree(task.repo, {
+        baseRef: task.baseRef ?? "HEAD",
+      });
+    }
+    const projectCwd = worktree ? worktree.path : task.repo;
+    let agentDir = null;
+    if (worktree) {
+      const resolved = resolveIsolatedAgentDirReadOnly(projectCwd, { repoRoot: REPO_ROOT });
+      if (!resolved.ok) {
+        return {
+          ok: false,
+          status: "unknown",
+          reason: resolved.reason,
+          runner: args.runner,
+          arm: runtime.recordArm,
+          parent: null,
+          roles: [],
+          mismatchedRoles: [],
+          unknownRoles: [],
+          warnings: [],
+          details: resolved.details,
+        };
+      }
+      agentDir = resolved.agentDir;
+    }
+    const spawnEnv = buildCellEnv(hostEnv, {
+      agentDir,
+      envOverrides: runtime.envOverrides,
+      isolated,
+      cellLabel: `${state}/${model}/${task.id}`,
+    });
+    return evaluateWorkerRouting({
+      projectCwd,
+      parentModel: model,
+      env: spawnEnv,
+      agentDir,
+      repoRoot: REPO_ROOT,
+      // The Pi runner passes --approve for isolated worktrees; non-isolated
+      // cells resolve trust from the effective agent dir/trust store.
+      projectTrustOverride: isolated ? true : undefined,
+      projectTrustOverrideSet: isolated,
+      arm: runtime.recordArm,
+      runner: args.runner,
+      expectedWorkerModel,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      status: "unknown",
+      reason: "model-parity-unknown",
+      runner: args.runner,
+      arm: runtime.recordArm,
+      parent: null,
+      roles: [],
+      mismatchedRoles: [],
+      unknownRoles: [],
+      warnings: [err instanceof Error ? err.message : String(err)],
+      details: { error: err instanceof Error ? err.message : String(err) },
+    };
+  } finally {
+    worktree?.cleanup();
+  }
+}
+
 function candidateAgentDirs(agentDir, envOverrides) {
   const raw = [
     agentDir,
@@ -748,7 +867,7 @@ function verifyCmdTimeout(timeoutMs) {
   return timeoutMs > 0 ? Math.min(timeoutMs, 300_000) : 300_000;
 }
 
-async function runCheck(check, { repo, timeoutMs, redact = (text) => text }) {
+async function runCheck(check, { repo, timeoutMs, redact = (text) => text, isolated = false }) {
   if (!check) return { passed: true, failures: [], command: null };
   const failures = [];
 
@@ -763,10 +882,10 @@ async function runCheck(check, { repo, timeoutMs, redact = (text) => text }) {
     return { passed: failures.length === 0, failures, command: null };
   }
 
-  const result = await runProcess("bash", ["-lc", check.command], {
+  const result = await runProcess("bash", checkShellInvocation(check.command, isolated), {
     cwd: repo,
     timeoutMs: verifyCmdTimeout(timeoutMs),
-    env: process.env,
+    env: buildCheckEnv(process.env, { isolated }),
   });
   const output = redact(`${result.stdout}\n${result.stderr}`);
   for (const needle of check.expectContains ?? []) {
@@ -785,7 +904,7 @@ async function runCheck(check, { repo, timeoutMs, redact = (text) => text }) {
   };
 }
 
-async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, runQuality = true, redact = (text) => text }) {
+async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, runQuality = true, redact = (text) => text, isolated = false }) {
   if (overlay) {
     try {
       overlayPathsFromRef(repo, oracleCheck.targetRef, oracleCheck.overlayPaths);
@@ -805,10 +924,10 @@ async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, ru
     }
   }
   const cmdTimeout = verifyCmdTimeout(timeoutMs);
-  const cmdRes = await runProcess("bash", ["-lc", oracleCheck.command], {
+  const cmdRes = await runProcess("bash", checkShellInvocation(oracleCheck.command, isolated), {
     cwd: repo,
     timeoutMs: cmdTimeout,
-    env: process.env,
+    env: buildCheckEnv(process.env, { isolated }),
   });
   const rawCmdOutput = `${cmdRes.stdout}\n${cmdRes.stderr}`;
   const expectExit = oracleCheck.expectExit ?? 0;
@@ -826,10 +945,10 @@ async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, ru
 
   let quality = null;
   if (runQuality && oracleCheck.qualityCommand) {
-    const qRes = await runProcess("bash", ["-lc", oracleCheck.qualityCommand], {
+    const qRes = await runProcess("bash", checkShellInvocation(oracleCheck.qualityCommand, isolated), {
       cwd: repo,
       timeoutMs: cmdTimeout,
-      env: process.env,
+      env: buildCheckEnv(process.env, { isolated }),
     });
     const qOutput = redact(`${qRes.stdout}\n${qRes.stderr}`);
     quality = {
@@ -976,7 +1095,10 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       ? captureWorktreeDiff(worktree.path, path.join(stateDir, `${task.id}.diff`), { baseHead: worktree.head, redact })
       : null;
 
-    const check = await runCheck({ ...(resolvedCheck ?? {}), answer: summary.finalAnswer }, { repo: runCwd, timeoutMs, redact });
+    const check = await runCheck(
+      { ...(resolvedCheck ?? {}), answer: summary.finalAnswer },
+      { repo: runCwd, timeoutMs, redact, isolated: Boolean(worktree) },
+    );
     const oracleCheck =
       worktree && task.oracleCheck
         ? await runOracleCheck(
@@ -987,7 +1109,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
                 ? renderPrompt(task.oracleCheck.qualityCommand, vars)
                 : undefined,
             },
-            { repo: runCwd, timeoutMs, overlay: true, runQuality: true, redact },
+            { repo: runCwd, timeoutMs, overlay: true, runQuality: true, redact, isolated: Boolean(worktree) },
           )
         : null;
     const overallPassed = check.passed && (oracleCheck ? oracleCheck.passed : true);
@@ -1236,7 +1358,7 @@ async function validateOracles(tasks, { timeoutOverride }) {
             ...task.oracleCheck,
             command: renderPrompt(task.oracleCheck.command, vars),
           },
-          { repo: baseWt.path, timeoutMs, overlay: true, runQuality: false },
+          { repo: baseWt.path, timeoutMs, overlay: true, runQuality: false, isolated: true },
         );
         if (baseRes.overlayError) {
           errorMessage = baseRes.overlayError;
@@ -1261,7 +1383,7 @@ async function validateOracles(tasks, { timeoutOverride }) {
                 ? renderPrompt(task.oracleCheck.qualityCommand, vars)
                 : undefined,
             },
-            { repo: targetWt.path, timeoutMs, overlay: false, runQuality: true },
+            { repo: targetWt.path, timeoutMs, overlay: false, runQuality: true, isolated: true },
           );
           targetPassed = targetRes.passed;
         } finally {
@@ -1332,6 +1454,9 @@ function authorizationFailure(reason, details, unrunCells, state, arm) {
       detailBits.push(`unknown=${details.unknown.join(",")}`);
     }
     if (details.expiresAt) detailBits.push(`expiresAt=${details.expiresAt}`);
+    if (details.originalReason) detailBits.push(`originalReason=${details.originalReason}`);
+    if (details.status) detailBits.push(`status=${details.status}`);
+    if (details.task) detailBits.push(`task=${details.task}`);
   }
   const err = new Error(
     `authorization preflight rejected: ${reason}${detailBits.length > 0 ? ` (${detailBits.join("; ")})` : ""}; unrun cells: ${formatUnrunCells(unrunCells, state, arm)}`,
@@ -1430,6 +1555,15 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
         runtime.recordArm,
       );
     }
+    const prior = resolvePriorExperimentCells({
+      authorization,
+      resultsRoot: canonicalPath(args.out),
+      attributedPaths: scan.attributed.map((entry) => entry.filePath),
+      ledger: ledgerRead.exists ? ledgerRead.ledger : null,
+    });
+    if (!prior.ok) {
+      throw authorizationFailure(prior.reason, prior.details, unrunCells, args.state, runtime.recordArm);
+    }
     let ledger;
     if (!ledgerRead.exists) {
       if (scan.attributed.length > 0) {
@@ -1449,6 +1583,7 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
         committed: [],
         usedCells: [],
         lastStop: null,
+        ...(prior.usage ? { priorUsage: prior.usage } : {}),
       };
     } else {
       ledger = ledgerRead.ledger;
@@ -1456,6 +1591,40 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
         throw authorizationFailure(
           "authorization-record-changed",
           { authorizationId: authorization.id },
+          unrunCells,
+          args.state,
+          runtime.recordArm,
+        );
+      }
+      if (prior.usage) {
+        if (ledger.priorUsage !== undefined && JSON.stringify(ledger.priorUsage) !== JSON.stringify(prior.usage)) {
+          throw authorizationFailure(
+            "authorization-ledger-invalid",
+            { field: "priorUsage" },
+            unrunCells,
+            args.state,
+            runtime.recordArm,
+          );
+        }
+        ledger.priorUsage = prior.usage;
+      } else if (ledger.priorUsage !== undefined && ledger.priorUsage !== null) {
+        throw authorizationFailure(
+          "authorization-ledger-invalid",
+          { field: "priorUsage" },
+          unrunCells,
+          args.state,
+          runtime.recordArm,
+        );
+      }
+      const terminal = ledger.terminalStop ?? (ledger.lastStop?.kind === "model-stop" ? ledger.lastStop : null);
+      if (terminal) {
+        throw authorizationFailure(
+          "model-stop-terminal",
+          {
+            originalReason: terminal.reason ?? null,
+            status: terminal.details?.status ?? null,
+            task: terminal.cell?.task ?? null,
+          },
           unrunCells,
           args.state,
           runtime.recordArm,
@@ -1498,11 +1667,15 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
       }
     }
 
+    const priorPathSet = new Set(prior.cells.map((cell) => cell.absPath));
+    const remainingLegacy = scan.unattributed.filter(
+      (legacy) => !priorPathSet.has(canonicalPath(legacy.filePath)),
+    );
     const usedSet = new Set(Array.isArray(ledger.usedCells) ? ledger.usedCells : []);
     for (const entry of ledger.committed) {
       if (entry && typeof entry.cellKey === "string") usedSet.add(entry.cellKey);
     }
-    for (const legacy of scan.unattributed) {
+    for (const legacy of remainingLegacy) {
       usedSet.add(
         authorizationCellKey({
           runner: legacy.record.protocol.runner,
@@ -1558,7 +1731,9 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
       paths,
       ledger,
       release,
-      legacyCells: scan.unattributed,
+      legacyCells: remainingLegacy,
+      priorCells: prior.cells,
+      priorUsage: prior.usage,
       resultRoots,
     };
   } catch (err) {
@@ -1568,7 +1743,15 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
 }
 
 function checkAuthorizationBudget(session, { state, runtime, task, model, now = Date.now() }) {
-  const { authorization, ledger, resultRoots, legacyCells } = session;
+  const { authorization, ledger, resultRoots, legacyCells, priorUsage } = session;
+  const terminal = ledger.terminalStop ?? (ledger.lastStop?.kind === "model-stop" ? ledger.lastStop : null);
+  if (terminal) {
+    return {
+      ok: false,
+      reason: "model-stop-terminal",
+      details: { originalReason: terminal.reason ?? null, status: terminal.details?.status ?? null },
+    };
+  }
   const expiresAtMs = Date.parse(authorization.expiresAt);
   if (!Number.isFinite(expiresAtMs) || expiresAtMs <= now) {
     return { ok: false, reason: "authorization-expired", details: { expiresAt: authorization.expiresAt } };
@@ -1622,6 +1805,7 @@ function checkAuthorizationBudget(session, { state, runtime, task, model, now = 
       details: {
         knownTokens,
         observedLegacyTokens,
+        priorUsage: priorUsage ?? null,
         unknownReasons: uniqueUnknown,
         pendingReservationTokens: pendingTokens,
         pendingCell: ledger.pending.cellKey ?? null,
@@ -1637,6 +1821,7 @@ function checkAuthorizationBudget(session, { state, runtime, task, model, now = 
       details: {
         knownTokens,
         observedLegacyTokens,
+        priorUsage: priorUsage ?? null,
         unknownReasons: uniqueUnknown,
         pendingReservationTokens: pendingTokens,
         reservationTokens,
@@ -1650,6 +1835,7 @@ function checkAuthorizationBudget(session, { state, runtime, task, model, now = 
       reason: "budget-exhausted",
       details: {
         knownTokens,
+        priorUsage: priorUsage ?? null,
         pendingReservationTokens: 0,
         reservationTokens,
         softTargetTokens,
@@ -1663,6 +1849,7 @@ function checkAuthorizationBudget(session, { state, runtime, task, model, now = 
       reason: "reservation-exceeds-soft-target",
       details: {
         knownTokens,
+        priorUsage: priorUsage ?? null,
         pendingReservationTokens: 0,
         reservationTokens,
         softTargetTokens,
@@ -1685,16 +1872,178 @@ function checkAuthorizationBudget(session, { state, runtime, task, model, now = 
   };
 }
 
-function recordBudgetStop(session, { outRoot, state, reason, details, unrunCells, runtime }) {
-  const auth = session.authorization;
-  const runner = auth.scope.runner;
-  const cells = unrunCells.map(({ task, model }) => ({
+function buildStopCells(unrunCells, { state, runtime, runner }) {
+  return unrunCells.map(({ task, model }) => ({
     state,
     model,
     task: task.id,
     arm: runtime.recordArm,
     cellKey: authorizationCellKey({ runner, arm: runtime.recordArm, model, task: task.id }),
   }));
+}
+
+function writeModelStop(session, stop, { outRoot, state }) {
+  session.ledger.lastStop = stop;
+  session.ledger.terminalStop = stop;
+  writeAuthorizationLedger(session.paths, session.ledger);
+  const stateDir = path.join(outRoot, state);
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, "model-stop.json"), `${JSON.stringify(stop, null, 2)}\n`);
+}
+
+function recordModelStop(session, { outRoot, state, reason, details, unrunCells, runtime, cell = null }) {
+  const auth = session.authorization;
+  const runner = auth.scope.runner;
+  const cells = buildStopCells(unrunCells, { state, runtime, runner });
+  const stop = {
+    schemaVersion: 1,
+    kind: "model-stop",
+    authorizationId: auth.id,
+    state,
+    stoppedAt: new Date().toISOString(),
+    reason,
+    details: details ?? {},
+    unrunCells: cells,
+    cell: cell
+      ? {
+          state,
+          model: cell.model,
+          task: cell.task.id,
+          arm: runtime.recordArm,
+          cellKey: authorizationCellKey({ runner, arm: runtime.recordArm, model: cell.model, task: cell.task.id }),
+        }
+      : null,
+  };
+  writeModelStop(session, stop, { outRoot, state });
+  return stop;
+}
+
+function modelIdentityMatchesAuthorizedParent(expectedModel, identity) {
+  if (typeof expectedModel !== "string" || !expectedModel.trim()) return false;
+  if (typeof identity !== "string" || !identity.trim()) return false;
+  const expected = expectedModel.trim();
+  const actual = identity.trim();
+  if (expected.includes("/")) return actual === expected;
+  const slash = actual.indexOf("/");
+  return expected === (slash === -1 ? actual : actual.slice(slash + 1));
+}
+
+function wrongModelStopForRecord(record, authorization = null) {
+  if (!record || record.runner !== "pi") return null;
+  const expectedParentModel =
+    typeof record.cell?.model === "string" ? record.cell.model : record.protocol?.model ?? null;
+  const expectedWorkerModel =
+    authorization && typeof authorization.workerModel === "string" ? authorization.workerModel : null;
+  const models = record.accounting && typeof record.accounting === "object" ? record.accounting.models : null;
+  const detailDefaults = { expectedParentModel, expectedWorkerModel };
+  if (!models || typeof models !== "object") {
+    return {
+      reason: "model-parity-unknown",
+      details: {
+        ...detailDefaults,
+        status: "missing-accounting",
+        verified: false,
+        mismatchFlags: ["legacy-missing-accounting"],
+        protocolModel: record.protocol?.model ?? null,
+      },
+    };
+  }
+  const flags = Array.isArray(models.mismatchFlags) ? models.mismatchFlags.map(String) : [];
+  const flagSet = new Set(flags);
+  const accounting = record.accounting;
+  const workers = Array.isArray(accounting.workers)
+    ? accounting.workers.filter((entry) => entry && typeof entry === "object")
+    : [];
+  const listedWorkerIdentities = Array.isArray(models.workerIdentities) ? models.workerIdentities : [];
+  let unknown = false;
+  let mismatch = false;
+
+  const missingFlags = [
+    "parent-model-missing",
+    "parent-model-mixed",
+    "worker-session-missing",
+    "worker-malformed",
+    "worker-model-missing",
+    "capture-incomplete",
+    "worker-count-mismatch",
+  ];
+  for (const flag of missingFlags) {
+    if (flagSet.has(flag)) unknown = true;
+  }
+  for (const flag of ["worker-model-mixed", "mixed-worker-models", "protocol-vs-parent-mismatch"]) {
+    if (flagSet.has(flag)) mismatch = true;
+  }
+  const recognizedFlags = new Set([
+    ...missingFlags,
+    "worker-model-mixed",
+    "mixed-worker-models",
+    "protocol-vs-parent-mismatch",
+    "worker-vs-parent-mismatch",
+    "protocol-vs-worker-mismatch",
+    "usage-unknown",
+  ]);
+  if (flags.some((flag) => !recognizedFlags.has(flag))) unknown = true;
+  if (accounting.captureComplete === false) unknown = true;
+
+  const parentIdentity =
+    typeof models.parentIdentity === "string" && models.parentIdentity.length > 0
+      ? models.parentIdentity
+      : null;
+  if (!parentIdentity) {
+    unknown = true;
+  } else if (!modelIdentityMatchesAuthorizedParent(expectedParentModel, parentIdentity)) {
+    mismatch = true;
+  }
+  if (models.protocolMatch === false) mismatch = true;
+
+  if (workers.length !== listedWorkerIdentities.length) unknown = true;
+  for (let index = 0; index < workers.length; index++) {
+    const worker = workers[index];
+    const identity = listedWorkerIdentities[index];
+    const workerIdentities = Array.isArray(worker.identities)
+      ? worker.identities.filter((value) => typeof value === "string" && value.trim())
+      : [];
+    if (
+      worker.missingSession === true ||
+      worker.source === "missing" ||
+      worker.malformed === true ||
+      worker.truncated === true ||
+      worker.unreadable === true ||
+      typeof identity !== "string" ||
+      identity.length === 0
+    ) {
+      unknown = true;
+      continue;
+    }
+    if (worker.mixed === true || worker.mixedModel === true || workerIdentities.length > 1) {
+      mismatch = true;
+      continue;
+    }
+    const expectedIdentity = expectedWorkerModel ?? parentIdentity;
+    if (expectedIdentity && identity !== expectedIdentity) mismatch = true;
+  }
+
+  if (!unknown && !mismatch) return null;
+  return {
+    reason: mismatch ? "worker-model-mismatch" : "model-parity-unknown",
+    details: {
+      ...detailDefaults,
+      status: models.status ?? "unknown",
+      verified: models.verified === true,
+      parentIdentity,
+      workerIdentities: listedWorkerIdentities,
+      protocolModel: models.protocolModel ?? record.protocol?.model ?? null,
+      protocolMatch: models.protocolMatch ?? null,
+      mismatchFlags: flags,
+      reasons: Array.isArray(models.reasons) ? models.reasons : flags,
+    },
+  };
+}
+
+function recordBudgetStop(session, { outRoot, state, reason, details, unrunCells, runtime }) {
+  const auth = session.authorization;
+  const runner = auth.scope.runner;
+  const cells = buildStopCells(unrunCells, { state, runtime, runner });
   const stop = {
     schemaVersion: 1,
     kind: "budget-stop",
@@ -1747,6 +2096,11 @@ async function main() {
   if (args.recheck && args.force) {
     throw new Error("--recheck is offline-only and cannot be combined with --force (no model run)");
   }
+  if (args.workerModel !== undefined && !isFullModelIdentity(args.workerModel)) {
+    throw new Error(
+      `invalid --worker-model ${JSON.stringify(args.workerModel)}: expected a full provider/model identity`,
+    );
+  }
 
   if (args.timeout !== undefined && (!Number.isFinite(args.timeout) || args.timeout < 0)) {
     throw new Error("--timeout must be a non-negative number of milliseconds (0 disables timeout)");
@@ -1780,14 +2134,36 @@ async function main() {
     let skipped = 0;
     const revision = harnessRevision();
     const configLabel = cliConfigSummary(runtime.config);
+    const routeFailures = [];
     for (const { task, model } of cells) {
       const willRun = cellWillRun(task, model, scope);
       if (!willRun) skipped += 1;
+      const route = checkCellRouting({
+        task,
+        model,
+        state: args.state,
+        args,
+        runtime,
+        expectedWorkerModel: args.workerModel ?? null,
+      });
+      const routeBits = [`route=${route.status}`];
+      if (route.expectedWorkerModel) routeBits.push(`workerModel=${route.expectedWorkerModel}`);
+      if (route.status === "mismatch") routeBits.push(`routeRoles=${route.mismatchedRoles.map((role) => role.role).join(",")}`);
+      if (route.status === "unknown" && route.reason) routeBits.push(`routeReason=${route.reason}`);
+      if (willRun && !route.ok) routeFailures.push({ task, model, route });
       console.log(
-        `${args.state}\t${modelSlug(model)}\t${task.id}\t${task.repo}\tarm=${runtime.recordArm}\tconfig=${configLabel}\tsnapshot=${task.snapshotTreeHash ?? "-"}\trevision=${revision.commit ?? "-"}${willRun ? "" : "\tskip (exists; --force to rerun)"}`,
+        `${args.state}\t${modelSlug(model)}\t${task.id}\t${task.repo}\tarm=${runtime.recordArm}\tconfig=${configLabel}\tsnapshot=${task.snapshotTreeHash ?? "-"}\trevision=${revision.commit ?? "-"}\t${routeBits.join("\t")}${willRun ? "" : "\tskip (exists; --force to rerun)"}`,
       );
     }
     console.log(`${cells.length} cell(s)${skipped > 0 ? `, ${skipped} skipped (stored results; --force to rerun)` : ""}`);
+    if (routeFailures.length > 0) {
+      const rendered = routeFailures
+        .map(({ task, model, route }) => `${task.id}(${model}): ${route.reason}${formatRouteFailureDetails(route) ? ` [${formatRouteFailureDetails(route)}]` : ""}`)
+        .join(", ");
+      throw new Error(
+        `worker route preflight rejected: ${rendered}; unrun cells: ${formatUnrunCells(routeFailures, args.state, runtime.recordArm)}`,
+      );
+    }
     return;
   }
 
@@ -1812,7 +2188,61 @@ async function main() {
   let stopped = false;
   const rows = [];
   try {
-    for (let index = 0; index < cells.length; index++) {
+    if (args.workerModel !== undefined && !args.dryRun) {
+      throw new Error(
+        "--worker-model is dry-run only and cannot authorize a live run; set workerModel in the structured authorization record",
+      );
+    }
+    if (authSession) {
+      const routeFailures = [];
+      for (const cell of paidCells) {
+        const route = checkCellRouting({
+          task: cell.task,
+          model: cell.model,
+          state: args.state,
+          args,
+          runtime,
+          expectedWorkerModel: authSession.authorization.workerModel ?? null,
+        });
+        if (!route.ok) routeFailures.push({ ...cell, route });
+      }
+      if (routeFailures.length > 0) {
+        const first = routeFailures[0];
+        const details = {
+          reason: first.route.reason,
+          status: first.route.status,
+          task: first.task.id,
+          model: first.model,
+          expectedWorkerModel: authSession.authorization.workerModel ?? null,
+          failures: routeFailures.map(({ task, model, route }) => ({
+            task: task.id,
+            model,
+            reason: route.reason,
+            status: route.status,
+            mismatchedRoles: (route.mismatchedRoles ?? []).map((role) => role.role),
+            unknownRoles: (route.unknownRoles ?? []).map((role) => role.role),
+          })),
+        };
+        recordModelStop(authSession, {
+          outRoot: args.out,
+          state: args.state,
+          reason: first.route.reason,
+          details,
+          unrunCells: paidCells,
+          runtime,
+          cell: { task: first.task, model: first.model },
+        });
+        const rendered = routeFailures
+          .map(({ task, model, route }) => `${task.id}(${model}): ${route.reason}${formatRouteFailureDetails(route) ? ` [${formatRouteFailureDetails(route)}]` : ""}`)
+          .join(", ");
+        console.error(
+          `bench: worker route preflight rejected: ${rendered}; unrun cells: ${formatUnrunCells(paidCells, args.state, runtime.recordArm)}`,
+        );
+        process.exitCode = 1;
+        stopped = true;
+      }
+    }
+    for (let index = 0; index < cells.length && !stopped; index++) {
       const { task, model } = cells[index];
       const willRun = cellWillRun(task, model, scope);
       const paid = !args.recheck && willRun;
@@ -1921,6 +2351,27 @@ async function main() {
         console.log(
           `${(record.wallMs / 1000).toFixed(1)} s, ${record.metrics.toolCallCount} calls, ${record.metrics.tokens} tok, ${record.overallPassed ? "pass" : "CHECK FAILED"}`,
         );
+        if (paid && authSession) {
+          const wrongModel = wrongModelStopForRecord(record, authSession.authorization);
+          if (wrongModel) {
+            const unrun = cells.slice(index + 1).filter(isPaidCell);
+            recordModelStop(authSession, {
+              outRoot: args.out,
+              state: args.state,
+              reason: wrongModel.reason,
+              details: wrongModel.details,
+              unrunCells: unrun,
+              runtime,
+              cell: { task, model },
+            });
+            console.error(
+              `bench: model stop: ${wrongModel.reason} (${task.id}, ${model}); unrun cells: ${unrun.length > 0 ? formatUnrunCells(unrun, args.state, runtime.recordArm) : "none"}`,
+            );
+            process.exitCode = 1;
+            stopped = true;
+            break;
+          }
+        }
       } catch (err) {
         console.log("ERROR");
         throw err;

@@ -9,7 +9,7 @@ blocked-by: ["wave21-03"]
 **Parent:** [Wave 2.1 direct-first adaptive execution specification](../2026-12-28-wave-2-1-direct-first-execution.md)
 **Requirements:** R3
 **Blocked by:** wave21-03
-**Status:** ready
+**Status:** done
 **Conflict group:** shared tools/bench summarize/comparison/fixtures/tests (serialize with wave21-03/06/07; starts after wave21-03)
 
 ## Scope
@@ -48,3 +48,9 @@ Manual: inspect summarize output for fixtures covering verified match, worker mi
   - `--state legacy-current-warn --results-dir tools/bench/fixtures/accounting/results --out /tmp/wave21-legacy.json` -> exit `0`, legacy v1 cell readable with `legacy-missing (legacy-missing-accounting)`.
 - **Tests/verification:** `node --test tools/bench/run.test.mjs .pi/extensions/subagent/test/bench.test.ts` -> exit `0`, 91 tests, 91 pass, 0 fail (includes new runner/redaction/subagent-accounting tests and summarize fixture/gating tests); `git diff --check` clean.
 - **Limitations:** cells created before wave21-03 lack accounting and therefore can no longer be compared as same-model/efficiency evidence (deliberately excluded; acceptance still visible). Same-model verification requires captured actual fields from pi traces/sessions; non-pi runners or missing/malformed traces remain unknown. Fixtures are synthetic offline data, not live benchmark evidence; no default promotion, no new live spend, no full gate.
+
+### Metadata reconciliation (today; historical sections above retained)
+
+- Historical evidence above was recorded on the `e738efa` working tree and is preserved unchanged; the code landed in `033b220` and later HEAD `e406eb5`.
+- Current focused verification on today's working tree: `node --test tools/bench/run.test.mjs .pi/extensions/subagent/test/bench.test.ts` -> exit `0`, 135 tests (`run.test.mjs` 92 + `bench.test.ts` 43), 135 pass, 0 fail/cancelled/skipped/todo.
+- Body `**Status:**` reconciled from stale `ready` to `done` (frontmatter was already `done`). Same-model exclusions remain enforced; no live calls, result edits, approvals, or default promotion were made.

@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "id": "supplemental-timeout-v2",
+  "changedFromVersion": 1,
+  "reason": "Remaining cache/audit cells need more wall time after a 240000 ms current-warn timeout with checks already passing.",
+  "timeoutMsByTask": {
+    "supplemental-retry-bug": 240000,
+    "supplemental-feature-cache": 420000,
+    "supplemental-audit-redaction": 420000
+  },
+  "timingComparison": "do not compare wall-time/timing across protocol v1 (240000 ms) and protocol v2 (420000 ms) cells; historic cells remain unchanged"
+}

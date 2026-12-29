@@ -9,7 +9,7 @@ blocked-by: []
 **Parent:** [Wave 2.1 direct-first adaptive execution specification](../2026-12-28-wave-2-1-direct-first-execution.md)
 **Requirements:** R3
 **Blocked by:** None
-**Status:** ready
+**Status:** done
 **Conflict group:** shared tools/bench cell schema/events/runner/tests and fixtures (serialize with wave21-04/05/06/07; independent of prompt work)
 
 ## Scope
@@ -53,3 +53,9 @@ Manual: inspect offline fixtures for mixed models, unknown/missing worker fields
 - **Tests added/updated:** synthetic offline cases in `.pi/extensions/subagent/test/bench.test.ts` cover unknown (missing parent trace, missing session id, missing agent dir, parent read error, missing/unreadable run sessions, unreadable child JSONL, unknown parent usage), zero (proven zero-worker direct run with complete trace), complete (matched parent/worker verification with observed totals), partial (malformed/truncated worker observed total preserved, known false), and capture merge propagation.
 - **Commands/verification:** `node --test .pi/extensions/subagent/test/bench.test.ts` -> exit `0`, 29 tests, 29 pass, 0 fail. `node --test tools/bench/run.test.mjs` -> 73 pass, 3 fail; the 3 failures are existing wave21-05/06 budget tests whose bare pi stub writes no parent session trace, so they now correctly fail closed as `usage-unknown` under finding 4 and need their stub fixture updated by the `run.test.mjs` owner. `node tools/bench/summarize.mjs --state legacy-current-warn --results-dir tools/bench/fixtures/accounting/results --out /tmp/wave21-f4-legacy.json` -> exit `0`; `git diff --check -- tools/bench/lib/events.mjs .pi/extensions/subagent/test/bench.test.ts docs/specs/tickets/2026-12-28-wave-2-1-direct-first-execution-03-benchmark-actual-model-accounting-metadata.md` clean.
 - **Limitations:** capture completeness can only prove what is visible in the parent session dir and provided agent dirs; if pi writes child sessions into an unlisted agent directory, events.mjs cannot see that missed directory unless the runner passes capture proof/that dir. Synthetic `subagentAccounting` objects with no explicit `captureComplete` metadata (e.g. non-pi runner branch) retain the legacy proven-zero behavior for backwards compatibility; pi collection always sets explicit capture metadata. Parent-usage-only fallback is treated as incomplete capture (unknown tokens) to fail closed. No full quality gate, no commits, no live cells.
+
+### Metadata reconciliation (today; historical sections above retained)
+
+- Historical evidence above was recorded on the `e738efa` working tree and is preserved unchanged; the code landed in `033b220` and later HEAD `e406eb5`. The earlier finding-4 checkpoint (`73 pass, 3 fail` from the bare pi stub writing no parent trace) was subsequently resolved by the `run.test.mjs` owner's stub fixture update.
+- Current focused verification on today's working tree: `node --test tools/bench/run.test.mjs .pi/extensions/subagent/test/bench.test.ts` -> exit `0`, 135 tests (`run.test.mjs` 92 + `bench.test.ts` 43), 135 pass, 0 fail/cancelled/skipped/todo.
+- Body `**Status:**` reconciled from stale `ready` to `done` (frontmatter was already `done`). No historical result/pilot edits, live calls, authorization changes, or default promotion were made.

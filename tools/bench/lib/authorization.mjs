@@ -42,10 +42,15 @@ const TOP_LEVEL_KEYS = new Set([
   "maxCells",
   "conditions",
   "budget",
+  "workerModel",
+  "priorExperiment",
 ]);
 const SCOPE_KEYS = new Set(["runner", "tasksDir", "resultsRoot"]);
 const BUDGET_KEYS = new Set(["unit", "softTargetTokens", "perCellReservationTokens"]);
+const PRIOR_EXPERIMENT_KEYS = new Set(["id", "cells"]);
+const PRIOR_CELL_KEYS = new Set(["path", "sha256", "totalTokens"]);
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const SHA256_RE = /^[a-f0-9]{64}$/;
 
 function sha256(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
@@ -65,6 +70,34 @@ function isNonEmptyString(value) {
 
 function isPositiveFinite(value) {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+/** A full model identity is an unqualified provider/model string (model may contain '/'). */
+export function parseFullModelIdentity(value) {
+  if (!isNonEmptyString(value)) return null;
+  if (/[\s\0\\]/.test(value)) return null;
+  const segments = value.split("/");
+  if (segments.length < 2) return null;
+  if (segments.some((segment) => !segment || segment === "." || segment === "..")) return null;
+  return {
+    provider: segments[0],
+    model: segments.slice(1).join("/"),
+    identity: value,
+  };
+}
+
+export function isFullModelIdentity(value) {
+  return Boolean(parseFullModelIdentity(value));
+}
+
+function isCanonicalRelativeResultPath(value) {
+  if (!isNonEmptyString(value)) return false;
+  if (value.includes("\\") || value.includes("\0")) return false;
+  if (path.posix.isAbsolute(value)) return false;
+  if (value.endsWith("/")) return false;
+  const segments = value.split("/");
+  if (segments.some((segment) => !segment || segment === "." || segment === "..")) return false;
+  return path.posix.normalize(value) === value;
 }
 
 function hasExactKeys(value, allowed, required = []) {
@@ -134,6 +167,58 @@ export function parseAuthorizationRecord(markdown, { now = Date.now() } = {}) {
   }
   if (!isNonEmptyString(parsed.id) || !ID_RE.test(parsed.id)) {
     return fail("authorization-incomplete", { field: "id" });
+  }
+  if (Object.hasOwn(parsed, "workerModel") && !isFullModelIdentity(parsed.workerModel)) {
+    return fail("authorization-worker-model-invalid", { field: "workerModel", value: parsed.workerModel });
+  }
+  if (Object.hasOwn(parsed, "priorExperiment")) {
+    const prior = parsed.priorExperiment;
+    if (!isPlainObject(prior)) {
+      return fail("authorization-prior-experiment-invalid", { field: "priorExperiment" });
+    }
+    const priorKeys = hasExactKeys(prior, PRIOR_EXPERIMENT_KEYS, ["id", "cells"]);
+    if (priorKeys.missing.length > 0 || priorKeys.unknown.length > 0) {
+      return fail("authorization-prior-experiment-invalid", {
+        field: "priorExperiment",
+        missing: priorKeys.missing.map((key) => `priorExperiment.${key}`),
+        unknown: priorKeys.unknown.map((key) => `priorExperiment.${key}`),
+      });
+    }
+    if (!isNonEmptyString(prior.id)) {
+      return fail("authorization-prior-experiment-invalid", { field: "priorExperiment.id" });
+    }
+    if (!Array.isArray(prior.cells) || prior.cells.length === 0) {
+      return fail("authorization-prior-experiment-invalid", { field: "priorExperiment.cells" });
+    }
+    const seenPaths = new Set();
+    for (let index = 0; index < prior.cells.length; index++) {
+      const cell = prior.cells[index];
+      const label = `priorExperiment.cells[${index}]`;
+      if (!isPlainObject(cell)) {
+        return fail("authorization-prior-experiment-invalid", { field: label });
+      }
+      const cellKeys = hasExactKeys(cell, PRIOR_CELL_KEYS, ["path", "sha256", "totalTokens"]);
+      if (cellKeys.missing.length > 0 || cellKeys.unknown.length > 0) {
+        return fail("authorization-prior-experiment-invalid", {
+          field: label,
+          missing: cellKeys.missing.map((key) => `${label}.${key}`),
+          unknown: cellKeys.unknown.map((key) => `${label}.${key}`),
+        });
+      }
+      if (!isCanonicalRelativeResultPath(cell.path)) {
+        return fail("authorization-prior-experiment-invalid", { field: `${label}.path`, path: cell.path });
+      }
+      if (typeof cell.sha256 !== "string" || !SHA256_RE.test(cell.sha256)) {
+        return fail("authorization-prior-experiment-invalid", { field: `${label}.sha256` });
+      }
+      if (!isPositiveFinite(cell.totalTokens)) {
+        return fail("authorization-prior-experiment-invalid", { field: `${label}.totalTokens` });
+      }
+      if (seenPaths.has(cell.path)) {
+        return fail("authorization-prior-experiment-duplicate", { path: cell.path });
+      }
+      seenPaths.add(cell.path);
+    }
   }
   if (parsed.status !== "active") {
     return fail("authorization-not-active", { status: parsed.status });
@@ -449,6 +534,195 @@ function isCellRecord(record) {
     typeof record.protocol.arm === "string" &&
     typeof record.protocol.runner === "string"
   );
+}
+
+/**
+ * Validate the optional priorExperiment declaration against immutable historical
+ * cell files under the canonical results root. Every declared cell must exist,
+ * match its digest and positive legacy metrics.tokens total, be in authorization
+ * scope, and be an unattributed historical cell (never current-auth/attributed).
+ * Exact paths are returned so only those cells can be excluded from current
+ * replay/spend; prior usage is returned separately for audit.
+ */
+export function resolvePriorExperimentCells({ authorization, resultsRoot, attributedPaths = [], ledger = null }) {
+  const declaration = authorization?.priorExperiment;
+  if (!declaration || typeof declaration !== "object") {
+    return { ok: true, cells: [], paths: new Set(), usage: null };
+  }
+  const root = canonicalPath(resultsRoot);
+  const attributedSet = new Set(
+    (Array.isArray(attributedPaths) ? attributedPaths : [])
+      .filter((entry) => typeof entry === "string" && entry.length > 0)
+      .map((entry) => canonicalPath(entry)),
+  );
+  const committedSet = new Set();
+  if (ledger && Array.isArray(ledger.committed)) {
+    for (const entry of ledger.committed) {
+      if (!entry || typeof entry.resultPath !== "string") continue;
+      const abs = path.resolve(root, entry.resultPath);
+      const rel = path.relative(root, abs);
+      if (rel && rel !== "." && !rel.startsWith("..") && !path.isAbsolute(rel)) committedSet.add(abs);
+    }
+  }
+
+  const resolvedCells = [];
+  const seenCellKeys = new Set();
+  for (let index = 0; index < declaration.cells.length; index++) {
+    const declared = declaration.cells[index];
+    const label = `priorExperiment.cells[${index}]`;
+    if (!isPlainObject(declared) || !isCanonicalRelativeResultPath(declared.path)) {
+      return fail("prior-experiment-cell-invalid", { field: label, path: declared?.path ?? null });
+    }
+    const abs = path.resolve(root, declared.path);
+    const rel = path.relative(root, abs);
+    if (rel !== declared.path || !rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      return fail("prior-experiment-cell-invalid", { field: `${label}.path`, path: declared.path });
+    }
+    if (attributedSet.has(abs) || committedSet.has(abs)) {
+      return fail("prior-experiment-cell-attributed", { path: declared.path });
+    }
+    let stat;
+    try {
+      stat = fs.lstatSync(abs);
+    } catch (err) {
+      if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+        return fail("prior-experiment-cell-missing", { path: declared.path });
+      }
+      return fail("prior-experiment-cell-invalid", {
+        path: declared.path,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      return fail("prior-experiment-cell-invalid", { path: declared.path, reason: "not-regular-file" });
+    }
+    if (canonicalPath(abs) !== abs) {
+      return fail("prior-experiment-cell-invalid", { path: declared.path, reason: "non-canonical-path" });
+    }
+    let bytes;
+    try {
+      bytes = fs.readFileSync(abs);
+    } catch (err) {
+      return fail("prior-experiment-cell-missing", {
+        path: declared.path,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    const digest = sha256(bytes);
+    if (digest !== declared.sha256) {
+      return fail("prior-experiment-digest-mismatch", {
+        path: declared.path,
+        expected: declared.sha256,
+        actual: digest,
+      });
+    }
+    let record;
+    try {
+      record = JSON.parse(bytes.toString("utf8"));
+    } catch (err) {
+      return fail("prior-experiment-cell-invalid", {
+        path: declared.path,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    if (!isCellRecord(record)) {
+      return fail("prior-experiment-cell-invalid", { path: declared.path, reason: "not-cell-record" });
+    }
+    const authId =
+      record.budget && typeof record.budget === "object" && typeof record.budget.authorizationId === "string"
+        ? record.budget.authorizationId
+        : null;
+    if (authId) {
+      return fail("prior-experiment-cell-attributed", { path: declared.path, authorizationId: authId });
+    }
+    const protocol = record.protocol;
+    const scopeChecks = [
+      ["runner", protocol.runner === authorization.scope.runner, protocol.runner],
+      ["arm", authorization.arms.includes(protocol.arm), protocol.arm],
+      ["model", authorization.models.includes(protocol.model), protocol.model],
+      ["task", authorization.tasks.includes(record.cell.task), record.cell.task],
+    ];
+    const scopeFailure = scopeChecks.find(([, ok]) => !ok);
+    if (scopeFailure) {
+      return fail("prior-experiment-scope-mismatch", {
+        path: declared.path,
+        field: scopeFailure[0],
+        value: scopeFailure[2],
+      });
+    }
+    if (typeof record.cell.model === "string" && record.cell.model !== protocol.model) {
+      return fail("prior-experiment-scope-mismatch", {
+        path: declared.path,
+        field: "cell.model",
+        value: record.cell.model,
+        protocolModel: protocol.model,
+      });
+    }
+    const actualTokens = record.metrics && typeof record.metrics === "object" ? record.metrics.tokens : undefined;
+    if (typeof actualTokens !== "number" || !Number.isFinite(actualTokens) || actualTokens <= 0) {
+      return fail("prior-experiment-total-mismatch", {
+        path: declared.path,
+        expected: declared.totalTokens,
+        actual: actualTokens,
+        reason: "missing-or-nonpositive-metrics-tokens",
+      });
+    }
+    if (actualTokens !== declared.totalTokens) {
+      return fail("prior-experiment-total-mismatch", {
+        path: declared.path,
+        expected: declared.totalTokens,
+        actual: actualTokens,
+      });
+    }
+    const accountingTotal = record.accounting?.tokens?.total;
+    if (
+      record.accounting?.tokens?.known === true &&
+      typeof accountingTotal === "number" &&
+      Number.isFinite(accountingTotal) &&
+      accountingTotal !== actualTokens
+    ) {
+      return fail("prior-experiment-total-mismatch", {
+        path: declared.path,
+        expected: actualTokens,
+        actual: accountingTotal,
+        reason: "accounting-vs-metrics-mismatch",
+      });
+    }
+    const cellKey = authorizationCellKey({
+      runner: protocol.runner,
+      arm: protocol.arm,
+      model: protocol.model,
+      task: record.cell.task,
+    });
+    if (seenCellKeys.has(cellKey)) {
+      return fail("authorization-prior-experiment-duplicate", { path: declared.path, cellKey });
+    }
+    seenCellKeys.add(cellKey);
+    resolvedCells.push({
+      path: declared.path,
+      absPath: abs,
+      sha256: declared.sha256,
+      totalTokens: declared.totalTokens,
+      cellKey,
+      record,
+    });
+  }
+
+  const usage = {
+    id: declaration.id,
+    cells: resolvedCells.map(({ path: declaredPath, sha256: digest, totalTokens }) => ({
+      path: declaredPath,
+      sha256: digest,
+      totalTokens,
+    })),
+    totalTokens: resolvedCells.reduce((sum, cell) => sum + cell.totalTokens, 0),
+  };
+  return {
+    ok: true,
+    cells: resolvedCells,
+    paths: new Set(resolvedCells.map((cell) => cell.absPath)),
+    usage,
+  };
 }
 
 /**

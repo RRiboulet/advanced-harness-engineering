@@ -1,6 +1,6 @@
 ---
 id: "wave2-15"
-status: blocked
+status: done
 blocked-by: ["wave2-01", "wave2-05", "wave2-08", "wave2-09", "wave2-10", "wave2-12", "wave2-13", "wave2-14"]
 ---
 
@@ -9,7 +9,7 @@ blocked-by: ["wave2-01", "wave2-05", "wave2-08", "wave2-09", "wave2-10", "wave2-
 **Parent:** [Wave 2 adaptive execution and Wave 1 remainder specification](../2026-12-28-wave-2-adaptive-execution.md)
 **Requirements:** R10
 **Blocked by:** wave2-01, wave2-05, wave2-08, wave2-09, wave2-10, wave2-12, wave2-13, wave2-14
-**Status:** blocked (focused R1–R9 checks and rollback verified on clean `0fbbc25`; `final_gate` failed at `validate-skills` on a broken relative link in wave2-13 evidence, so passing final gate on one clean HEAD is still open; no retry or timeout/concurrency change)
+**Status:** done (clean `e738efaa29d98a9fed2ba53594f005a377e373c5`: `branch-base` correct, focused R1–R9 rerun passed, fresh uncached `final_gate` passed 9/9 steps and 2887/2887 tests; original `0fbbc25` `validate-skills` failure retained; narrow `pi-subagent-tests` margin and output truncation noted)
 **Conflict group:** integration/gate/timing shared with all lanes (serialize last; no overlapping timed runs)
 
 ## Scope
@@ -19,7 +19,7 @@ Integrate accepted Wave 2 changes on one recorded branch/HEAD and verify `node t
 No live spend or requiring a paid run; no default promotion without authorized R3 evidence and explicit approval (wave2-17); no hidden failures/missing cells; no stale/multiple HEAD evidence; no missing/unsafe rollback; no reopening/weakening Wave 1 P0 or safety; no background/automation infrastructure.
 
 ## Acceptance criteria
-- [ ] One integrated HEAD is recorded before/after with `branch-base`, focused R1–R9 groups, and `final_gate --no-cache` passing with load/failures/limitations recorded. (Focused/branch-base recorded; single `final_gate` failed early at `validate-skills` on a pre-existing wave2-13 evidence link; passing gate pending committed link fix and a new clean-HEAD run.)
+- [x] One integrated HEAD is recorded before/after with `branch-base`, focused R1–R9 groups, and `final_gate --no-cache` passing with load/failures/limitations recorded. (Clean `e738efa` passes `branch-base`, focused R1–R9, and fresh uncached `final_gate`; the first `0fbbc25` failure is retained; final docs evidence is uncommitted after tested HEAD.)
 - [x] Rollback for each user-facing/default behavior is documented and verified; R2 remains blocked without authorization; offline commands run without live credentials; defaults remain opt-in/disabled and Wave 1 P0s remain closed.
 
 ## Failure conditions
@@ -34,6 +34,8 @@ node tools/quality-gate.mjs --stage final_gate --no-cache
 Manual: run focused R1–R9 test/offline groups without live credentials; inspect rollback notes/tests and default config values; verify no unexpected live cells; record HEAD before/after and host load.
 
 ## Evidence
+
+**Status reconciliation (today):** status remains `done` for Wave 2 R10. The historical verification below on `e738efa` is preserved; current HEAD `e406eb55b7ecefc14025f353f567ec6f96f33b48` (`e406eb5`, descendant of `e738efa` via `033b220`) is later verified by [wave21-07](2026-12-28-wave-2-1-direct-first-execution-07-offline-pinned-proof-and-rollback.md) with a fresh uncached `final_gate` pass and focused R1–R6. No approval, default promotion, or live spend is claimed.
 
 ### Integrated revision, host, and preflight
 
@@ -70,7 +72,7 @@ All commands exited `0` unless noted; no full pi suite was repeated outside the 
 | Quality-gate timeout (`wave2-01`, R1) | No timeout/concurrency change to revert; retains evidenced 240s + `require_executed_tests` | `.agent/quality.yaml`/`--list` confirm 240s and flag |
 | Three-arm bench wiring (`wave2-14`, R3) | Candidate arm only opt-in via `--arm candidate`/`--candidate`/`--env PI_HARNESS_ADAPTIVE=1`; ambient env stripped; vanilla/current-warn unchanged; commits revertible | R3 tests + dry-runs show default arms `config=none` vs candidate `PI_HARNESS_ADAPTIVE=1`; no live result cells; `BENCH-01` open |
 
-### Single final-gate run — FAILED early at `validate-skills` (no retry)
+### First final-gate run on `0fbbc25` — FAILED early at `validate-skills` (retained, no timeout retry)
 
 - **Command:** `timeout 650 node tools/quality-gate.mjs --stage final_gate --no-cache --json` on clean `0fbbc25`, started `2026-12-28T18:58:20Z`, finished `2026-12-28T18:58:21Z`.
 - **Result:** exit `1`, external elapsed `920 ms`, wrapper `elapsedMs: 862`, `wrapperExpired: false`; `ok: false`, `complete: false`; gate `treeHash` `28cdfdfe6a156ff98bd4c84d2819e9623f807fd859cd73132b5a300f5c1c69ae`; stdout JSON 5,241 B, stderr 0 B.
@@ -78,7 +80,36 @@ All commands exited `0` unless noted; no full pi suite was repeated outside the 
 - **Failure (reproducible):** `syntax` passed (346 ms); `validate-skills` failed exit 1 (465 ms) with `docs/specs/tickets/2026-12-28-wave-2-adaptive-execution-13-install-route-decision-candidate.md: broken link '../strategy/assessments/2026-12-27-harness-assessment.md'` (1 problem). Remaining `rule-table`, `skills-index`, `self-test`, `pi-subagent-tests`, `worker-startup-smoke`, `rule-table-tests`, `tools-tests` were `not_run` with reason `previous_failure`. `pi-subagent-tests` therefore did not execute and no timed 240s margin/suite counts were produced on this HEAD.
 - **Blocker/follow-up:** failure is a pre-existing relative-link typo in ticket 13 evidence, not code. A post-gate uncommitted docs fix changes that link to `../../strategy/assessments/2026-12-27-harness-assessment.md`; after that docs-only edit, `python3 scripts/validate.py` exited 0 (`ok: 31 skills`), but the fix is outside tested HEAD and was not re-gated here (gate run was not retried; no timeout/concurrency edit). To close this ticket, commit the docs link fix on a clean HEAD and run one fresh `final_gate --no-cache` on that new HEAD, then record pass/fail counts, duration, and 240s margin/load.
 
-### Limitations
+### Limitations (first run on `0fbbc25`)
 
 - Single final-gate run failed before any test step; focused R1–R9 groups passed but are not a substitute for the gate's full suite/`pi-subagent-tests` execution or the narrow 240s timing margin. No timeout/cancellation/concurrency change or gate retry was made to hide the failure.
 - Offline context/bench measurements are token-free localhost-stub `chars/4` heuristics only, not live tokens/cost/acceptance; no live model/provider/network call, credentials, R3 live cells, install network run, or real TUI/PTY observation was performed. `BENCH-01` stays In progress and blocked by wave1-09; no approval/default promotion was invented.
+
+### Clean rerun on committed HEAD `e738efa` (historical; ancestor of current HEAD `e406eb5`)
+
+- **Committed docs-only fix before rerun:** `e738efaa29d98a9fed2ba53594f005a377e373c5` (`HEAD^{tree}` `8288a85720b2432a2a7600ad8b56bca3b6fd71cd`) on `feature/wave2-adaptive`, commit `docs(wave2): record wave2-15 gate failure and fix ticket 13 link` changed only tickets 13 and 15–17 (the wave2-13 relative-link fix plus the prior gate-failure/blocker evidence). `python3 scripts/validate.py` exited `0` (`ok: 31 skills`), `git diff --check` exited `0`, and `git status --short` was 0 lines before and after every e738efa focused/gate run. `node tools/branch-base.mjs` exited `0`: `correct — feature/wave2-adaptive descends from origin/dev (315be72) and carries 42 commits of its own`. No code, test, timeout, concurrency, default, or live-spend change was made; no timeout retry occurred.
+- **Host/versions and loads:** 2 vCPUs, Node `v24.22.2`, Pi `1.12.0`. Focused-check start load `1.29 1.10 1.54 4/543 2885113`; offline-paired baseline post-load `2.94 1.50 1.66 3/556 2885970`, HEAD run pre-load `2.94 1.50 1.66 3/556 2885970` and post-load `2.73 1.52 1.67 4/562 2886582`. Independent focused test batches overlapped; the timed `final_gate` ran alone after host load dropped to pre-load `0.80 1.36 1.60 1/540 2903527` (post-load `5.56 6.24 3.80 1/544 2957920` reflecting the gate's own concurrency).
+
+#### Focused R1–R9 rerun on `e738efa`
+
+All commands exited `0`; counts/durations are from the rerun output.
+
+| Req | Result on `e738efa` |
+|---|---|
+| R1 | `node tools/quality-gate.mjs --list` and `.agent/quality.yaml` keep `self-test`/`pi-subagent-tests` at 240s and `require_executed_tests: true`/`requireExecutedTests`; `node tools/branch-base.mjs` correct (42 commits); no timeout/concurrency edit |
+| R2 | `find tools/bench/results -type f` still only `README.md` and `offline/paired-first-request.json`; wave1-09 still `status: blocked` with no explicit live-spend authorization; `node tools/bench/run.mjs --state vanilla --vanilla --tasks head-hash --models fast-model --dry-run --repo .worktrees/w1-bench` exited 0 with 1 cell at revision `e738efa`; `.worktrees/w1-bench` had 0 status lines |
+| R3 | `node --test tools/bench/run.test.mjs tools/bench/offline-paired.test.mjs .pi/extensions/subagent/test/bench.test.ts tools/bench/skills.test.mjs`: 102 tests, 102 pass, 0 fail/cancelled/skipped/todo (`duration_ms 16246.316958`); `--list` shows 26 tasks (all 12 categories), 3 arms; all-arm `--tasks all --models offline-model --dry-run` exited 0 with 26 cells each, `config=none` for vanilla/current-warn and `PI_HARNESS_ADAPTIVE=1` for candidate, revision `e738efa`, no live cells |
+| R4 | `node --test tools/quality-gate.test.mjs .pi/extensions/subagent/test/orchestrator-policy.test.ts .pi/extensions/subagent/test/orchestrator-delegation.test.ts .pi/extensions/subagent/test/authorization/worker-guardrails.test.ts`: 283 tests, 283 pass, 0 fail/cancelled/skipped/todo (`duration_ms 36193.64864`); `node tools/quality-gate.mjs --check rule-table` exit 0 (`elapsed_ms 151`) |
+| R5 | `node --test .pi/extensions/subagent/test/orchestrator-delegation.test.ts .pi/extensions/subagent/test/orchestrator-delegation-runtime.test.ts .pi/extensions/subagent/test/uce-09-delegation-and-workflow-compatibility.test.ts .pi/extensions/subagent/test/authorization/uce-09-delegation-and-workflow-compatibility.test.ts`: 313 tests, 313 pass, 0 fail (`duration_ms 32295.171906`) |
+| R6 | Same four context/compaction test files: 39 tests, 39 pass, 0 fail (`duration_ms 10889.734154`). `node tools/bench/offline-paired.mjs --ref 1a88337 --runs 2`: exit 0, `failures: []`, repeat stability stable for vanilla/current-warn (vanilla `13,063 B`; current-warn `28,602 B`). `node tools/bench/offline-paired.mjs --ref HEAD --runs 2 --candidate`: exit 0, `failures: []`, repeat stability stable for vanilla/current-warn/candidate; vanilla `13,063 B`, current-warn `28,602 B`, candidate `24,275 B` (`-4,327 B`, `-15.13%` vs current-warn; system `15,836 -> 13,479` chars; tools `9/9,199 B -> 7/7,420 B`; injected delta `2,937 -> 2,820`; distinct system/tool hashes). Default remains flag-off/unchanged; candidate is opt-in/reversible |
+| R7 | `node --test .pi/extensions/subagent/test/uce-11-skill-selection.test.ts .pi/extensions/subagent/test/uce-11-skill-mounting.test.ts .pi/extensions/subagent/test/uce-12-workflow-skill-activation.test.ts .pi/extensions/subagent/test/orchestrator-policy.test.ts .pi/extensions/subagent/test/authorization/worker-guardrails.test.ts`: 54 tests, 54 pass, 0 fail (`duration_ms 20398.199542`) |
+| R8 | `node --test .pi/extensions/subagent/test/presentation/*.test.ts .pi/extensions/subagent/test/orchestrator-redaction-review.test.ts .pi/extensions/subagent/test/rpc/rpc-stream-redaction.test.ts .pi/extensions/subagent/test/orchestrator-compact-snapshot.test.ts .pi/extensions/subagent/test/onboarding-flow.test.ts`: 231 tests, 7 suites, 231 pass, 0 fail (`duration_ms 43984.367753`) |
+| R9 | Same six onboarding test files: 103 tests, 103 pass, 0 fail (`duration_ms 26148.002918`); isolated `env -i HOME=<temp> PI_CODING_AGENT_DIR=<temp>/agent bash scripts/bootstrap.sh --check --json`: exit 0, stderr 0 B, temp HOME 0 entries before/after, `harness.state: not-installed`, `conflicts: []`, `onboarding.exists: false` |
+
+#### Fresh uncached final-gate run on `e738efa` — PASSED
+
+- **Command:** `timeout 650 node tools/quality-gate.mjs --stage final_gate --no-cache --json` on clean `e738efa`, started `2026-12-28T19:05:45Z`, finished `2026-12-28T19:11:01Z`.
+- **Result:** exit `0`, external elapsed `315,584 ms` (315.6s), wrapper `elapsedMs: 315517`, `budgetMs: null`, `wrapperExpired: false`; `ok: true`, `complete: true`, `outputTruncated: true`, `diagnosticsComplete: false`; gate `treeHash` `023fe67b8fc3f1096d59372b60a4299cc02725801b1755b154de7fff72c28fa5`; stdout JSON 5,841 B, stderr 0 B.
+- **Parsed steps/counts:** steps total 9, required 9, executed 9, cached 0, notRun 0, passed 9, failed 0, timeout 0, wrapperTimeout 0; executed counts tests 2,887, pass 2,887, fail 0, cancelled 0, skipped 0, todo 0, suites 13, steps 5; cached counts all zero; `unknownSteps: ["syntax", "validate-skills", "rule-table", "skills-index"]`; `partialSteps: []`; `truncatedSteps: ["pi-subagent-tests"]`.
+- **Per-step timings and counts:** `syntax` 341 ms, `validate-skills` 436 ms, `rule-table` 84 ms, `skills-index` 79 ms (all timeout 300s); `self-test` 26,693 ms / 240s (80 tests, 80 pass); `pi-subagent-tests` 233,207 ms / 240s (2,602 tests, 2,602 pass, 0 fail, 13 suites, `requireExecutedTests: true`, `executedTests: 2602`, `outputTruncated: true`); `worker-startup-smoke` 6,018 ms / 180s (4 tests, 4 pass); `rule-table-tests` 4,612 ms / 300s (49 tests, 49 pass); `tools-tests` 43,828 ms / 300s (152 tests, 152 pass).
+- **Margin/limitations (final run):** `pi-subagent-tests` passed with only `6,793 ms` (~2.8%) headroom under the unchanged 240s timeout and its stdout output was truncated (`diagnosticsComplete: false` even though counts were complete); no timeout/cancellation/concurrency change was made. Offline context/bench figures are token-free localhost-stub `chars/4` heuristics, not live tokens/cost/acceptance; no live model/provider/network call, credential, R3 live cell, install network run, or real TUI/PTY observation occurred. `BENCH-01` stays In progress and wave1-09 remains blocked without explicit live-spend authorization; no default or approval was changed. At the time of that rerun, all three post-gate doc updates (tickets 15–17) were intentionally left uncommitted so the verified HEAD remained `e738efa`; today those ticket updates remain uncommitted working-tree edits while HEAD has advanced to `e406eb5` (via `033b220`), covered by wave21-07's fresh gate pass.
