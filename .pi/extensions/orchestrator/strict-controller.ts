@@ -949,7 +949,14 @@ export async function runStrictChange(
 				errors.push(`evidence replay did not reproduce verification (${replayResult.status})`);
 			}
 		} catch (error) {
-			errors.push(`evidence replay failed: ${error instanceof Error ? error.message.slice(0, 300) : String(error)}`);
+			const message = error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300);
+			errors.push(`evidence replay failed: ${message}`);
+			replayResult = {
+				status: "failed",
+				candidateId: snapshot.id,
+				reason: "replay-failed",
+				message,
+			};
 		}
 		completedStages.add("replay");
 	}
@@ -1043,6 +1050,7 @@ export async function runStrictChange(
 		attestations,
 		progress: finalProgress,
 		replay: replayResult,
+		errors,
 		expectedChecks: validatedChecks.checks,
 		expectedConfigDigest: validatedChecks.digest,
 	});

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
@@ -432,6 +432,42 @@ test("W3 integration budget stop/resume: known-usage review stop preserves resum
 		assert.equal(resumed.evidence.status, "stored");
 		assert.equal(resumed.replay?.status, "ok");
 	} finally {
+		await rm(env.root, { recursive: true, force: true });
+	}
+});
+
+test("W3 integration replay throw path: a runtime replay failure vetoes readiness and suppresses efficiency", async (t) => {
+	if (!BWRAP) return t.skip(SKIP_BWRAP);
+	const env = await setup();
+	try {
+		const result = await runStrictChange({
+			sourceRepo: env.repo,
+			base: env.base,
+			profile: profile(),
+			checks: checks(),
+			budget: budget(),
+			storeDir: env.storeDir,
+			workRoot: env.workRoot,
+			reviewer: hookReviewer(async () => {
+				// Make the disposable replay root read-only so replayEvidenceArtifact's
+				// mkdtempSync throws after review and evidence retention completed.
+				await chmod(env.workRoot, 0o500);
+				return { report: { status: "ok", findings: [] }, usage: knownUsage() };
+			}),
+		});
+		assert.equal(result.replay?.status, "failed");
+		assert.ok(result.errors.some((error) => /evidence replay failed/u.test(error)));
+		assert.equal(result.report.ready, false);
+		assert.equal(result.report.status, "not-ready");
+		assert.equal(result.report.vetoed, true);
+		assert.ok(result.report.vetoes.some((veto) => veto.code === "replay-failed"));
+		assert.ok(result.report.vetoes.some((veto) => veto.code === "controller-errors"));
+		assert.equal(result.report.gates.some((gate) => gate.id === "efficiency"), false);
+		assert.equal(result.report.scope.readiness, "not-ready");
+		assert.equal(result.cost.readiness.passed, false);
+		assert.equal(result.cost.ranking, null);
+	} finally {
+		await chmod(env.workRoot, 0o700).catch(() => {});
 		await rm(env.root, { recursive: true, force: true });
 	}
 });

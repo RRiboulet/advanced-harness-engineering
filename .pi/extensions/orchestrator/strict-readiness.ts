@@ -27,8 +27,9 @@
  *      closures, and forged deferred labels veto. Open P3 stays visible and
  *      non-blocking; explicit user-accepted deferral remains visible.
  *   4. verification — validated immutable evidence artifact, declared command
- *      results, and digest-bound controlled-verifier attestations for every
- *      expected check. Missing/corrupt/stale/unbound/non-pass proof vetoes.
+ *      results, digest-bound controlled-verifier attestations for every
+ *      expected check, and mandatory positive clean-checkout replay proof.
+ *      Missing/corrupt/stale/unbound/non-pass proof vetoes.
  *
  * Gate 5 (efficiency/cost, BENCH-03) is never evaluated or exposed on a vetoed
  * report; it appears only after every absolute gate passes and only as
@@ -294,8 +295,10 @@ export interface StrictReadinessInput {
 	closure: StrictReviewFindingsResult | null | undefined;
 	evidence: EvidenceReadResult | EvidenceArtifact | null | undefined;
 	attestations: readonly StrictVerificationAttestation[] | null | undefined;
-	/** Optional clean-checkout replay result; when supplied it must reproduce verification. */
+	/** Mandatory clean-checkout replay proof; missing or non-positive replay vetoes verification. */
 	replay?: EvidenceReplayResult | null;
+	/** Controller runtime errors; any recorded error vetoes readiness. */
+	errors?: readonly string[];
 	progress:
 		| StrictProgressSnapshot
 		| StrictProgressLedger
@@ -788,6 +791,20 @@ export function evaluateStrictReadiness(input: StrictReadinessInput): StrictRead
 				"correctness",
 				`acceptance-${statusSuffix(status)}`,
 				`correctness/acceptance is ${statusSuffix(status)}${summary ? `: ${summary}` : ""}`,
+			);
+		}
+	}
+
+	if (source.errors !== undefined) {
+		if (!Array.isArray(source.errors)) {
+			addVeto(vetoes, "correctness", "controller-errors", "strict controller errors field is malformed");
+		} else if (source.errors.length > 0) {
+			const first = cleanText(source.errors.find((error) => typeof error === "string" && error.trim()), 200);
+			addVeto(
+				vetoes,
+				"correctness",
+				"controller-errors",
+				`strict controller recorded ${source.errors.length} runtime error(s)${first ? `: ${first}` : ""}`,
 			);
 		}
 	}
@@ -1326,29 +1343,50 @@ export function evaluateStrictReadiness(input: StrictReadinessInput): StrictRead
 		}
 	}
 
-	if (source.replay !== undefined && source.replay !== null) {
-		const replay = source.replay;
-		if (!isRecord(replay) || typeof replay.status !== "string") {
-			addVeto(vetoes, "verification", "replay-invalid", "evidence replay result is malformed");
-		} else if (replay.status !== "ok") {
-			const detail =
-				replay.status === "quarantined" && isRecord(replay.report) && typeof replay.report.reason === "string"
-					? ` (${replay.report.reason})`
-					: replay.status === "failed" && typeof replay.message === "string"
-						? `: ${cleanText(replay.message, 200)}`
-						: "";
+	const replayRaw: unknown = source.replay;
+	if (replayRaw === undefined || replayRaw === null) {
+		addVeto(vetoes, "verification", "replay-missing", "clean-checkout evidence replay proof is missing");
+	} else if (!isRecord(replayRaw) || typeof replayRaw.status !== "string") {
+		addVeto(vetoes, "verification", "replay-invalid", "evidence replay result is malformed");
+	} else if (replayRaw.status !== "ok") {
+		const detail =
+			replayRaw.status === "quarantined" && isRecord(replayRaw.report) && typeof replayRaw.report.reason === "string"
+				? ` (${replayRaw.report.reason})`
+				: replayRaw.status === "failed" && typeof replayRaw.message === "string"
+					? `: ${cleanText(replayRaw.message, 200)}`
+					: "";
+		addVeto(
+			vetoes,
+			"verification",
+			`replay-${replayRaw.status}`,
+			`clean-checkout evidence replay did not reproduce verification: ${replayRaw.status}${detail}`,
+		);
+	} else if (!candidateId || typeof replayRaw.candidateId !== "string" || replayRaw.candidateId !== candidateId) {
+		addVeto(
+			vetoes,
+			"verification",
+			"replay-unbound",
+			"clean-checkout evidence replay is bound to a different candidate identity",
+		);
+	} else {
+		const verification = replayRaw.verification;
+		const commands = isRecord(verification) && Array.isArray(verification.commands) ? verification.commands : null;
+		const mismatches = isRecord(verification) && Array.isArray(verification.mismatches) ? verification.mismatches : null;
+		const positive =
+			replayRaw.reproducedIdentity === true &&
+			isRecord(verification) &&
+			verification.matched === true &&
+			mismatches !== null &&
+			mismatches.length === 0 &&
+			commands !== null &&
+			commands.length > 0 &&
+			commands.every((command) => isRecord(command) && command.matched === true);
+		if (!positive) {
 			addVeto(
 				vetoes,
 				"verification",
-				`replay-${replay.status}`,
-				`clean-checkout evidence replay did not reproduce verification: ${replay.status}${detail}`,
-			);
-		} else if (candidateId && typeof replay.candidateId === "string" && replay.candidateId !== candidateId) {
-			addVeto(
-				vetoes,
-				"verification",
-				"replay-unbound",
-				"clean-checkout evidence replay is bound to a different candidate identity",
+				"replay-invalid",
+				"evidence replay result does not prove a positive reproduced verification",
 			);
 		}
 	}

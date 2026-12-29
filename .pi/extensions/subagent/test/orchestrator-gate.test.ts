@@ -2898,6 +2898,28 @@ function strictProgress(
 	return controller.progress();
 }
 
+function strictReplay(candidate: CandidateSnapshot, overrides: Record<string, unknown> = {}) {
+	return {
+		status: "ok" as const,
+		candidateId: candidate.id,
+		reproducedIdentity: true as const,
+		verification: {
+			commands: [
+				{
+					id: "focused",
+					status: "passed" as const,
+					exitCode: 0,
+					outputDigest: "d".repeat(64),
+					matched: true,
+				},
+			],
+			mismatches: [],
+			matched: true,
+		},
+		...overrides,
+	};
+}
+
 function strictInput(candidate: CandidateSnapshot, overrides: Partial<StrictReadinessInput> = {}): StrictReadinessInput {
 	const { closure, reviewer } = strictClosure(candidate);
 	return {
@@ -2909,6 +2931,7 @@ function strictInput(candidate: CandidateSnapshot, overrides: Partial<StrictRead
 		closure,
 		evidence: strictEvidence(candidate),
 		attestations: [strictAttestation(candidate)],
+		replay: strictReplay(candidate),
 		progress: strictProgress(candidate),
 		expectedChecks: ["focused"],
 		expectedConfigDigest: "1".repeat(64),
@@ -3163,6 +3186,9 @@ test("wave3 R5: any missing, unbound, stale, or unverified proof vetoes and omit
 	delete deferredFinding.acceptanceProvenance;
 	assertVetoed({ closure: { ...untrustedDeferred, ready: true, blocking: false, openBlocking: [] }, reviewer: fixed.reviewer }, "untrusted-user-override", "review");
 
+	// Gate 1: controller runtime errors are never hidden behind a ready report.
+	assertVetoed({ errors: ["evidence replay failed: EACCES"] }, "controller-errors", "correctness");
+
 	// Gate 4: reproducible evidence artifact + controlled verifier attestations.
 	assertVetoed({ evidence: null }, "evidence-missing", "verification");
 	assertVetoed(
@@ -3235,6 +3261,31 @@ test("wave3 R5: any missing, unbound, stale, or unverified proof vetoes and omit
 	assertVetoed(
 		{ expectedChecks: ["focused", "security"] },
 		"attestation-missing",
+		"verification",
+	);
+
+	// Gate 4: replay proof is mandatory; missing, failed, mismatched, or unbound replay vetoes.
+	assertVetoed({ replay: null }, "replay-missing", "verification");
+	assertVetoed({ replay: undefined }, "replay-missing", "verification");
+	assertVetoed(
+		{ replay: strictReplay(candidate, { status: "failed", reason: "replay-failed", message: "EACCES" }) },
+		"replay-failed",
+		"verification",
+	);
+	assertVetoed(
+		{
+			replay: strictReplay(candidate, {
+				status: "mismatch",
+				verification: { commands: [], mismatches: [{ commandId: "focused" }], matched: false },
+			}),
+		},
+		"replay-mismatch",
+		"verification",
+	);
+	assertVetoed({ replay: strictReplay(otherCandidate) }, "replay-unbound", "verification");
+	assertVetoed(
+		{ replay: strictReplay(candidate, { verification: { commands: [], mismatches: [], matched: false } }) },
+		"replay-invalid",
 		"verification",
 	);
 });
