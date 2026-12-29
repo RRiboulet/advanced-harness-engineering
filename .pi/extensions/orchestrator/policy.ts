@@ -719,8 +719,10 @@ export function detectLockedSkillAccess(
 	userOnlySkills: ReadonlySet<string>,
 	unlockedSkills: ReadonlySet<string>,
 	cwd?: string,
+	depth = 0,
 ): string | null {
 	if (!isRecord(input)) return null;
+	if (depth > 5) return firstLockedSkill(userOnlySkills, unlockedSkills);
 	const adaptive = adaptiveSkillDiscoveryEnabled();
 	const ambiguousShell = hasShellPipelineOrSubstitution(
 		typeof input.command === "string" ? input.command : "",
@@ -729,8 +731,14 @@ export function detectLockedSkillAccess(
 	if (toolName === "bash" || toolName === "powershell") {
 		const cmd = typeof input.command === "string" ? input.command : "";
 		if (!cmd) return null;
+		const commandSegments = splitCommandSegments(cmd);
+		const singleStaticListingCommand =
+			depth === 0 &&
+			commandSegments.length === 1 &&
+			!ambiguousShell &&
+			!hasAmbiguousListingSyntax(cmd);
 		let cwdHint: string | null = null;
-		for (const segment of splitCommandSegments(cmd)) {
+		for (const segment of commandSegments) {
 			const tokens = tokenizeShellSegment(segment);
 			if (tokens.length === 0) continue;
 			const stripped = stripCommandWrappers(tokens);
@@ -785,12 +793,11 @@ export function detectLockedSkillAccess(
 								if (globHit) {
 									const broadAdaptiveScan =
 										adaptive &&
+										singleStaticListingCommand &&
 										isBroadWildcardSegment(globMatch[1]) &&
 										ADAPTIVE_BROAD_LISTING_COMMANDS.has(cmdName) &&
 										!patternTargetsSkillCatalogFile(norm) &&
-										!ambiguousShell &&
 										!stripped.wrapped &&
-										!hasAmbiguousListingSyntax(segment) &&
 										!hasExecutableListingArgs(cmdName, stripped.tokens);
 									if (!broadAdaptiveScan) return globHit;
 								}
@@ -829,11 +836,30 @@ export function detectLockedSkillAccess(
 				}
 			}
 
-			// Also check inner shell wrapper commands (-c)
+			// Also check inner shell wrapper commands (-c) and eval payloads.
 			const inner = extractShellWrapperInnerCommand(stripped.tokens);
 			if (inner) {
-				const innerHit = detectLockedSkillAccess("bash", { command: inner }, userOnlySkills, unlockedSkills, cwd);
+				const innerHit = detectLockedSkillAccess(
+					"bash",
+					{ command: inner },
+					userOnlySkills,
+					unlockedSkills,
+					cwd,
+					depth + 1,
+				);
 				if (innerHit) return innerHit;
+			}
+			const evalInner = extractEvalInnerCommand(stripped.tokens);
+			if (evalInner) {
+				const evalHit = detectLockedSkillAccess(
+					"bash",
+					{ command: evalInner },
+					userOnlySkills,
+					unlockedSkills,
+					cwd,
+					depth + 1,
+				);
+				if (evalHit) return evalHit;
 			}
 		}
 		return null;
@@ -1010,7 +1036,7 @@ function hasShellPipelineOrSubstitution(command: string): boolean {
 				inDouble = false;
 				continue;
 			}
-			if (ch === "`" || (ch === "$" && command[i + 1] === "(")) return true;
+			if (ch === "`" || ch === "$") return true;
 			continue;
 		}
 		if (ch === "\\") {
@@ -1027,8 +1053,12 @@ function hasShellPipelineOrSubstitution(command: string): boolean {
 		}
 		if (
 			ch === "`" ||
+			ch === "$" ||
 			ch === "|" ||
-			(ch === "$" && command[i + 1] === "(") ||
+			ch === ";" ||
+			ch === "&" ||
+			ch === "\n" ||
+			ch === "\r" ||
 			(ch === "<" && command[i + 1] === "(") ||
 			(ch === ">" && command[i + 1] === "(")
 		) {
@@ -1510,6 +1540,14 @@ function extractShellWrapperInnerCommand(tokens: string[]): string | null {
 		if (!tok.startsWith("-")) break;
 	}
 	return null;
+}
+
+function extractEvalInnerCommand(tokens: string[]): string | null {
+	if (tokens.length < 2) return null;
+	const cmd = path.posix.basename(tokens[0].replace(/\\/g, "/"));
+	if (cmd !== "eval") return null;
+	const payload = tokens.slice(1).join(" ").trim();
+	return payload || null;
 }
 
 function stripCommandWrappers(rawTokens: string[]): {

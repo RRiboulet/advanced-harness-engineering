@@ -738,6 +738,30 @@ test("R6 adversarial: locked skill path normalization, grep/find globs, skills r
 	assert.equal(detectLockedSkillAccess("grep", { path: "../repo-dir", pattern: "foo", glob: "*implement*.ts" }, arenaLocked, unlocked, "/home/example/work/repo-dir"), null);
 });
 
+test("wave2-09: detectLockedSkillAccess unfolds quoted eval without widening default listings", () => {
+	const locked = new Set<string>([...DEFAULT_USER_ONLY_SKILLS, "arena"]);
+	const unlocked = new Set<string>();
+
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "eval 'cat skills/arena/SKILL.md'" }, locked, unlocked),
+		"arena",
+	);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "eval \"cat skills/arena/SKILL.md\"" }, locked, unlocked),
+		"arena",
+	);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "eval \"eval 'cat skills/arena/SKILL.md'\"" }, locked, unlocked),
+		"arena",
+	);
+	assert.equal(detectLockedSkillAccess("bash", { command: "eval 'echo hello'" }, locked, unlocked), null);
+	assert.equal(detectLockedSkillAccess("bash", { command: "eval 'ls src'" }, locked, unlocked), null);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "find . -path 'skills/*'" }, locked, unlocked),
+		"arena",
+	);
+});
+
 test("wave2-09: opt-in broad skill discovery avoids false positives while preserving locks and roots", async () => {
 	const locked = new Set<string>([...DEFAULT_USER_ONLY_SKILLS, "arena"]);
 	const unlocked = new Set<string>();
@@ -849,6 +873,15 @@ test("wave2-09: opt-in broad skill discovery avoids false positives while preser
 			["bash", { command: "find . -path 'skills/*' | xargs cat" }, "arena"],
 			["bash", { command: "ls skills/* | xargs cat" }, "arena"],
 			["bash", { command: "ls skills/* skills/*/SKILL.md" }, "arena"],
+			["bash", { command: "trap 'cat skills/arena/SKILL.md' EXIT; find . -path 'skills/*'" }, "arena"],
+			["bash", { command: "trap 'cat skills/arena/SKILL.md' EXIT && find . -path 'skills/*'" }, "arena"],
+			["bash", { command: "trap 'cat skills/arena/SKILL.md' DEBUG; ls skills/*" }, "arena"],
+			["bash", { command: "find() { command find \"$@\" -exec cat {} \\;; }; find . -path 'skills/*'" }, "arena"],
+			["bash", { command: "alias f='cat skills/arena/SKILL.md'; find . -path 'skills/*'" }, "arena"],
+			["bash", { command: "X=-exec; find . -path 'skills/*'" }, "arena"],
+			["bash", { command: "X=-exec && find . -path 'skills/*'" }, "arena"],
+			["bash", { command: "PATH=/tmp; find . -path 'skills/*'" }, "arena"],
+			["bash", { command: "eval 'ls skills/*'" }, "arena"],
 		];
 		for (const [tool, input, expected] of denied) {
 			assert.equal(
