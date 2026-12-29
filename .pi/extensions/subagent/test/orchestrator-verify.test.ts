@@ -13,14 +13,24 @@
 // cannot show that a session survives one.
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
 import type { ExecResult } from "@earendil-works/pi-coding-agent";
 
+import { captureCandidate, type CandidateSnapshot } from "../../orchestrator/candidate.ts";
 import { gateConfigPath } from "../../orchestrator/config.ts";
+import {
+	STRICT_ENV_DIGEST,
+	createStrictVerifier,
+	strictAttestationDigest,
+	validateStrictVerifierConfig,
+	verifyStrictAttestation,
+	type StrictVerifierConfig,
+} from "../../orchestrator/strict-verifier.ts";
 import { GATE_ENTRY_TYPE, type GateVerdict } from "../../orchestrator/gate.ts";
 import type { OrchestratorRole } from "../../orchestrator/role.ts";
 import {
@@ -684,4 +694,393 @@ test("a model-run command clears edits only when its evidence is a real pass", a
 		assert.equal(verdictOf(settled).verification, null);
 		assert.equal(verdictOf(settled).decision, "report");
 	});
+});
+
+// --- W3-R2: controlled strict verifier --------------------------------------
+
+const strictGit = (repo: string, ...args: string[]) =>
+	execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+async function createStrictFixture(root: string) {
+	const repo = path.join(root, "repo");
+	await mkdir(repo, { recursive: true });
+	strictGit(repo, "init", "-q");
+	strictGit(repo, "config", "user.email", "test@example.com");
+	strictGit(repo, "config", "user.name", "Test");
+	await writeFile(path.join(repo, "base.txt"), "base\n");
+	strictGit(repo, "add", ".");
+	strictGit(repo, "commit", "-qm", "base");
+	const base = strictGit(repo, "rev-parse", "HEAD");
+	await writeFile(path.join(repo, "feature.txt"), "feature\n");
+	await writeFile(
+		path.join(repo, "check.test.mjs"),
+		'import { test } from "node:test";\nimport { readFileSync } from "node:fs";\n' +
+			'test("feature replayed", () => { readFileSync("feature.txt", "utf8"); });\n' +
+			'test("base present", () => { readFileSync("base.txt", "utf8"); });\n',
+	);
+	return { repo, base, snapshot: captureCandidate(repo, base, "policy-v1") };
+}
+
+function nodePrintingTests(tests: number, lines = true): string {
+	return lines
+		? `# tests ${tests}\n# pass ${tests}\n# fail 0\n`
+		: `pass ${tests}\n`;
+}
+
+test("R2: strict verifier validates declared checks and rejects undeclared or arbitrary reviewer requests", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "strict-request-"));
+	try {
+		const { repo, snapshot } = await createStrictFixture(root);
+		const config: StrictVerifierConfig = {
+			version: 1,
+			checks: {
+				unit: {
+					executable: "node",
+					args: ["-e", `console.log(${JSON.stringify(nodePrintingTests(1))})`],
+					timeoutMs: 5_000,
+					maxOutputBytes: 4_096,
+					expectedTests: 1,
+				},
+			},
+		};
+		assert.throws(() => validateStrictVerifierConfig({ version: 1, checks: {} }), /check/i);
+		assert.throws(
+			() => validateStrictVerifierConfig({ version: 1, checks: { "bad name": config.checks.unit } }),
+			/check/i,
+		);
+		assert.throws(
+			() => validateStrictVerifierConfig({
+				version: 1,
+				checks: { unit: { ...config.checks.unit, expectedTests: 0 } },
+			}),
+			/expectedTests/i,
+		);
+		assert.throws(
+			() => validateStrictVerifierConfig({
+				version: 1,
+				checks: { unit: { ...config.checks.unit, timeoutMs: 10 * 60 * 1000 + 1 } },
+			}),
+			/timeout/i,
+		);
+		assert.throws(
+			() => validateStrictVerifierConfig({
+				version: 1,
+				checks: { unit: { ...config.checks.unit, executable: "../escape" } },
+			}),
+			/executable/i,
+		);
+		assert.throws(
+			() => validateStrictVerifierConfig({
+				version: 1,
+				checks: { unit: { ...config.checks.unit, cwd: "../escape" } },
+			}),
+			/cwd/i,
+		);
+		assert.throws(
+			() => validateStrictVerifierConfig({
+				version: 1,
+				checks: { unit: { ...config.checks.unit, testCountPattern: "(" } },
+			}),
+			/pattern/i,
+		);
+
+		const controller = createStrictVerifier({ sourceRepo: repo, snapshot, config });
+		assert.deepEqual(controller.checks, ["unit"]);
+		assert.equal(controller.candidateId, snapshot.id);
+		assert.equal(controller.configDigest, validateStrictVerifierConfig(config).digest);
+		assert.match(controller.configDigest, /^[0-9a-f]{64}$/);
+
+		await assert.rejects(controller.runCheck("not-declared"), /undeclared|declared/i);
+		await assert.rejects(
+			controller.runCheck({ check: "unit", command: "id" } as never),
+			/named checks|only/i,
+		);
+		await assert.rejects(
+			controller.runCheck({ check: "unit", candidateId: "0".repeat(64) }),
+			/candidate/i,
+		);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("R2: a declared check runs against a disposable replay with full attestation digests", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "strict-pass-"));
+	const workRoot = path.join(root, "work");
+	try {
+		await mkdir(workRoot);
+		const { repo, snapshot } = await createStrictFixture(root);
+		const config: StrictVerifierConfig = {
+			version: 1,
+			checks: {
+				unit: {
+					executable: "node",
+					args: ["--test", "check.test.mjs"],
+					timeoutMs: 30_000,
+					maxOutputBytes: 64 * 1024,
+					expectedTests: 2,
+				},
+			},
+		};
+		const controller = createStrictVerifier({ sourceRepo: repo, snapshot, config, workRoot });
+		const attestation = await controller.runCheck({ check: "unit", candidateId: snapshot.id });
+
+		assert.equal(attestation.kind, "strict-verification-attestation");
+		assert.equal(attestation.version, 1);
+		assert.equal(attestation.check, "unit");
+		assert.equal(attestation.status, "passed");
+		assert.equal(attestation.reason, "ok");
+		assert.equal(attestation.executed, true);
+		assert.equal(attestation.exitCode, 0);
+		assert.equal(attestation.timedOut, false);
+		assert.equal(attestation.truncated, false);
+		assert.equal(attestation.expectedTests, 2);
+		assert.equal(attestation.observedTests, 2);
+		assert.equal(attestation.candidateId, snapshot.id);
+		assert.equal(attestation.candidateBase, snapshot.base);
+		assert.equal(attestation.candidateHead, snapshot.head);
+		assert.equal(attestation.policyDigest, snapshot.policyDigest);
+		assert.equal(attestation.configDigest, controller.configDigest);
+		assert.equal(attestation.envDigest, STRICT_ENV_DIGEST);
+		assert.match(attestation.commandDigest, /^[0-9a-f]{64}$/);
+		assert.match(attestation.outputDigest, /^[0-9a-f]{64}$/);
+		assert.match(attestation.resultDigest, /^[0-9a-f]{64}$/);
+		assert.equal(attestation.resultDigest, strictAttestationDigest(attestation));
+		assert.equal(verifyStrictAttestation(attestation), true);
+		assert.equal(verifyStrictAttestation({ ...attestation, status: "unverified" }), false);
+		assert.notEqual(strictAttestationDigest({ ...attestation, status: "unverified" }), attestation.resultDigest);
+		assert.deepEqual(attestation.isolation, {
+			available: true,
+			mechanism: "bwrap",
+			hostWorkspaceAccess: "none",
+			hostStoreAccess: "none",
+			network: "unshared",
+		});
+		assert.match(attestation.outputExcerpt, /pass\s+2/i);
+		assert.ok(Buffer.byteLength(attestation.outputExcerpt, "utf8") <= 2_048);
+
+		// The retained source candidate is unchanged and the disposable copy is removed.
+		assert.equal(captureCandidate(repo, snapshot.base, snapshot.policyDigest).id, snapshot.id);
+		assert.deepEqual(await readdir(workRoot), []);
+		assert.equal(await readFile(path.join(repo, "feature.txt"), "utf8"), "feature\n");
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("R2: exact expected test counts, zero tests, non-zero exits, weak commands and patterns are unverified", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "strict-counts-"));
+	try {
+		const { repo, snapshot } = await createStrictFixture(root);
+		const nodeCheck = (name: string, script: string, extra: Record<string, unknown> = {}) => ({
+			executable: "node",
+			args: ["-e", script],
+			timeoutMs: 5_000,
+			maxOutputBytes: 4_096,
+			expectedTests: 1,
+			...extra,
+		});
+		const config: StrictVerifierConfig = {
+			version: 1,
+			checks: {
+				mismatch: nodeCheck("mismatch", `console.log(${JSON.stringify(nodePrintingTests(2))})`, { expectedTests: 3 }),
+				missing: nodeCheck("missing", 'console.log("ok")'),
+				zero: nodeCheck("zero", 'console.log("0 passing")'),
+				nonzero: nodeCheck("nonzero", `console.log(${JSON.stringify(nodePrintingTests(1))}); process.exit(4)`),
+				weak: {
+					executable: "bash",
+					args: ["-lc", "echo '# tests 1'; echo '# pass 1'; echo '# fail 0'; true"],
+					timeoutMs: 5_000,
+					maxOutputBytes: 4_096,
+					expectedTests: 1,
+				},
+				pattern: nodeCheck(
+					"pattern",
+					`console.log(${JSON.stringify(nodePrintingTests(1))})`,
+					{ successPattern: "ALL GREEN" },
+				),
+				custom: nodeCheck("custom", 'console.log("RESULT 1")', { testCountPattern: "RESULT (\\d+)" }),
+			},
+		};
+		const controller = createStrictVerifier({ sourceRepo: repo, snapshot, config });
+		const cases = [
+			["mismatch", "expected-tests-mismatch", 2],
+			["missing", "missing-expected-tests", null],
+			["zero", "inconclusive", 0],
+			["nonzero", "non-zero-exit", 1],
+			["weak", "weak-command", 1],
+			["pattern", "success-pattern-mismatch", 1],
+		] as const;
+		for (const [check, reason, observed] of cases) {
+			const attestation = await controller.runCheck(check);
+			assert.equal(attestation.status, "unverified", check);
+			assert.equal(attestation.reason, reason, check);
+			assert.equal(attestation.observedTests, observed, check);
+			assert.equal(attestation.resultDigest, strictAttestationDigest(attestation), check);
+		}
+		const custom = await controller.runCheck("custom");
+		assert.equal(custom.status, "passed");
+		assert.equal(custom.observedTests, 1);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("R2: timeout and output bounds kill the check and stay unverified", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "strict-bounds-"));
+	try {
+		const { repo, snapshot } = await createStrictFixture(root);
+		const config: StrictVerifierConfig = {
+			version: 1,
+			checks: {
+				slow: {
+					executable: "node",
+					args: ["-e", "setTimeout(() => {}, 60_000)"],
+					timeoutMs: 250,
+					maxOutputBytes: 4_096,
+					expectedTests: 1,
+				},
+				flood: {
+					executable: "node",
+					args: ["-e", "process.stdout.write('x'.repeat(200000))"],
+					timeoutMs: 5_000,
+					maxOutputBytes: 512,
+					expectedTests: 1,
+				},
+			},
+		};
+		const controller = createStrictVerifier({ sourceRepo: repo, snapshot, config });
+
+		const started = Date.now();
+		const slow = await controller.runCheck("slow");
+		assert.ok(Date.now() - started < 5_000, "the timed-out process is killed promptly");
+		assert.equal(slow.status, "unverified");
+		assert.equal(slow.reason, "timed-out");
+		assert.equal(slow.timedOut, true);
+		assert.equal(slow.executed, true);
+
+		const flood = await controller.runCheck("flood");
+		assert.equal(flood.status, "unverified");
+		assert.equal(flood.reason, "truncated");
+		assert.equal(flood.truncated, true);
+		assert.ok(Buffer.byteLength(flood.outputExcerpt, "utf8") <= 512);
+		assert.match(flood.outputDigest, /^[0-9a-f]{64}$/);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("R2: isolated check gets no credentials, no host workspace/store access, and redacts excerpts", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "strict-isolation-"));
+	try {
+		const { repo, base, snapshot } = await createStrictFixture(root);
+		const store = path.join(root, "store");
+		await mkdir(store);
+		const storeFile = path.join(store, "artifact.txt");
+		await writeFile(storeFile, "trusted-store-secret\n");
+		const sourceFile = path.join(repo, "base.txt");
+		await symlink(storeFile, path.join(repo, "escape-link"));
+		const withLink = captureCandidate(repo, base, "policy-v1");
+
+		const previousSecret = process.env.STRICT_VERIFIER_TEST_SECRET;
+		process.env.STRICT_VERIFIER_TEST_SECRET = "ambient-secret-value-123";
+		try {
+			const probe = [
+				'const fs = require("fs");',
+				"const paths = process.argv.slice(1);",
+				'const expected = "HOME,LANG,LC_ALL,PATH,PWD,TMPDIR";',
+				'const keys = Object.keys(process.env).sort().join(",");',
+				'let failed = process.env.STRICT_VERIFIER_TEST_SECRET !== undefined || keys !== expected || process.cwd() !== "/workspace";',
+				"for (const p of paths) { try { fs.readFileSync(p); failed = true; } catch {} }",
+				`try { fs.writeFileSync(${JSON.stringify(sourceFile)}, "mutated\\n"); failed = true; } catch {}`,
+				'try { fs.readFileSync("escape-link"); failed = true; } catch {}',
+				'if (fs.readFileSync("base.txt", "utf8") !== "base\\n") failed = true;',
+				'if (failed) { console.error("ISOLATION_FAIL", keys, process.cwd()); process.exit(3); }',
+				`console.log(${JSON.stringify(nodePrintingTests(1))});`,
+			].join("\n");
+			const config: StrictVerifierConfig = {
+				version: 1,
+				checks: {
+					probe: {
+						executable: "node",
+						args: ["-e", probe, sourceFile, storeFile],
+						timeoutMs: 10_000,
+						maxOutputBytes: 8_192,
+						expectedTests: 1,
+					},
+					redacted: {
+						executable: "node",
+						args: [
+							"-e",
+							'console.log("token=super-secret-token-12345"); console.log("# tests 1\\n# pass 1\\n# fail 0");',
+						],
+						timeoutMs: 10_000,
+						maxOutputBytes: 8_192,
+						expectedTests: 1,
+					},
+				},
+			};
+			const controller = createStrictVerifier({ sourceRepo: repo, snapshot: withLink, config });
+			const result = await controller.runCheck("probe");
+			assert.equal(result.status, "passed", `${result.reason}: ${result.outputExcerpt}`);
+			assert.equal(result.observedTests, 1);
+			assert.equal(await readFile(sourceFile, "utf8"), "base\n");
+			assert.equal(await readFile(storeFile, "utf8"), "trusted-store-secret\n");
+			assert.equal(captureCandidate(repo, base, "policy-v1").id, withLink.id);
+
+			const redacted = await controller.runCheck("redacted");
+			assert.equal(redacted.status, "passed");
+			assert.match(redacted.outputExcerpt, /\[redacted\]/);
+			assert.doesNotMatch(redacted.outputExcerpt, /super-secret-token-12345/);
+		} finally {
+			if (previousSecret === undefined) delete process.env.STRICT_VERIFIER_TEST_SECRET;
+			else process.env.STRICT_VERIFIER_TEST_SECRET = previousSecret;
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("R2: unavailable isolation and stale candidates fail closed without executing", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "strict-unavailable-"));
+	try {
+		const { repo, base, snapshot } = await createStrictFixture(root);
+		const config: StrictVerifierConfig = {
+			version: 1,
+			checks: {
+				unit: {
+					executable: "node",
+					args: ["-e", `console.log(${JSON.stringify(nodePrintingTests(1))})`],
+					timeoutMs: 5_000,
+					maxOutputBytes: 4_096,
+					expectedTests: 1,
+				},
+			},
+		};
+		const unavailable = createStrictVerifier({
+			sourceRepo: repo,
+			snapshot,
+			config,
+			isolationBinary: path.join(root, "missing-bwrap"),
+		});
+		const result = await unavailable.runCheck("unit");
+		assert.equal(result.status, "unverified");
+		assert.equal(result.reason, "isolation-unavailable");
+		assert.equal(result.executed, false);
+		assert.equal(result.isolation?.available, false);
+		assert.equal(result.isolation?.mechanism, "unavailable");
+		assert.ok(result.isolation && "detail" in result.isolation && result.isolation.detail.length > 0);
+		assert.equal(result.exitCode, null);
+
+		// A later edit makes the snapshot stale; the controller refuses before execution.
+		await writeFile(path.join(repo, "feature.txt"), "changed-after-snapshot\n");
+		assert.notEqual(captureCandidate(repo, base, "policy-v1").id, snapshot.id);
+		const stale = createStrictVerifier({ sourceRepo: repo, snapshot, config });
+		const staleResult = await stale.runCheck("unit");
+		assert.equal(staleResult.status, "unverified");
+		assert.equal(staleResult.reason, "candidate-changed");
+		assert.equal(staleResult.executed, false);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
 });
