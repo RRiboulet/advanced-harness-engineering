@@ -16,6 +16,7 @@ import { GATE_CONFIG_BASENAME } from "./config.ts";
 import {
 	acceptReviewFindingsByUser,
 	mergeReviewFindings,
+	mergeStrictReviewFindings,
 	restoreReviewFindings,
 	reviewChangeKey as reviewChangeKeyFor,
 	reviewRevision,
@@ -23,11 +24,14 @@ import {
 	summarizeOpenFindings,
 	hasUnaccountedBlockingFindings,
 	REVIEW_FINDINGS_ENTRY_TYPE,
+	type ReviewFindingClosureProvenance,
 	type ReviewFindingRecord,
+	type StrictReviewFindingsResult,
 } from "./review-findings.ts";
 export {
 	acceptReviewFindingsByUser,
 	mergeReviewFindings,
+	mergeStrictReviewFindings,
 	restoreReviewFindings,
 	reviewChangeKey as reviewChangeKeyFor,
 	reviewRevision,
@@ -35,7 +39,9 @@ export {
 	summarizeOpenFindings,
 	hasUnaccountedBlockingFindings,
 	REVIEW_FINDINGS_ENTRY_TYPE,
+	type ReviewFindingClosureProvenance,
 	type ReviewFindingRecord,
+	type StrictReviewFindingsResult,
 } from "./review-findings.ts";
 import { resolveSubagentWaitRef, type RunSettledPayload, type RunStartedPayload, type RunsSnapshotPayload } from "./events.ts";
 import { ALL_CAPABILITIES } from "./policy.ts";
@@ -71,6 +77,22 @@ export interface MainModelReviewResult {
 	ok: boolean;
 	error?: string;
 	review?: MainModelReviewRecord;
+}
+
+/** Trusted-controller-only strict settlement options (opt-in; no defaults change). */
+export interface StrictDelegationSettlementOptions {
+	candidateId: string;
+	provenance?: ReviewFindingClosureProvenance;
+	reportComplete?: boolean;
+	timedOut?: boolean;
+	truncated?: boolean;
+	unavailable?: boolean;
+	attempt?: number;
+	maxAttempts?: number;
+	attemptCapExhausted?: boolean;
+	userAcceptedFindingIds?: Iterable<string>;
+	userAcceptanceEvidence?: string;
+	revision?: string;
 }
 
 export type TurnMode = "qa" | "debug" | "review" | "implement" | "quick-fix" | "security";
@@ -213,6 +235,9 @@ export interface DelegationState {
 	lastMainReview: MainModelReviewRecord | null;
 	reviewChangeKey: string;
 	reviewFindings: ReviewFindingRecord[];
+	/** Strict opt-in controller only; absent/false preserves default warn/enforce behavior. */
+	strictClosureActive?: boolean;
+	strictClosureBlocking?: boolean;
 	runLineage: Map<string, string>;
 	runTurnModes: Map<string, TurnMode>;
 	runRoles: Map<string, string>;
@@ -6270,19 +6295,30 @@ export function recordPassedCommand(
 
 const DEGRADED_REVIEW_REPORT_SUMMARY = "reviewer completed without a parseable subagent-report";
 
-export function recordChildSettled(
+function recordChildSettledInternal(
 	state: DelegationState,
 	config: DelegationConfig,
 	payload: RunSettledPayload,
 	projectVerifyCmd?: string | null,
 	fallbackCwd?: string,
-	options?: { gitCheckIgnoreRunner?: GitCheckIgnoreRunner; branchEntries?: readonly unknown[] },
-): void {
+	options?: {
+		gitCheckIgnoreRunner?: GitCheckIgnoreRunner;
+		branchEntries?: readonly unknown[];
+		strict?: StrictDelegationSettlementOptions;
+	},
+): StrictReviewFindingsResult | undefined {
 	const settledRunId = hasNonEmptyString(payload.runId) ? payload.runId.trim() : "";
-	const settledRole = typeof payload.role === "string" ? normalizeRoleName(payload.role) : "";
+	const reportedRole = typeof payload.role === "string" ? normalizeRoleName(payload.role) : "";
+	const strictOptions = options?.strict;
+	const strictPinnedRole =
+		strictOptions?.provenance && typeof strictOptions.provenance.role === "string"
+			? normalizeRoleName(strictOptions.provenance.role)
+			: "";
+	const settledRole = reportedRole || strictPinnedRole;
+	let strictResult: StrictReviewFindingsResult | undefined;
 	// Reject duplicate delivery of an already-completed review settlement before
 	// consuming bindings or mutating review state, including after branch switches.
-	if (settledRunId && hasSettledReviewRun(state, settledRunId)) return;
+	if (settledRunId && hasSettledReviewRun(state, settledRunId)) return undefined;
 	let reviewVerifiedSuccessfully = false;
 	let settledTurnMode: TurnMode | undefined;
 	let removedLiveReview = false;
@@ -6588,12 +6624,35 @@ export function recordChildSettled(
 		);
 		// Record every completed review for its change, even when this session
 		// authored none of the diff and holds no session-tracked dirty state.
-		state.reviewFindings = mergeReviewFindings(state.reviewFindings, payload.report, {
-			changeKey: mergeKey,
-			revision,
-			now: payload.finishedAt,
-			runId: payload.runId,
-		});
+		if (strictOptions) {
+			strictResult = mergeStrictReviewFindings(state.reviewFindings, payload.report, {
+				changeKey: mergeKey,
+				candidateId: strictOptions.candidateId,
+				provenance: strictOptions.provenance,
+				revision: strictOptions.revision ?? revision,
+				now: payload.finishedAt,
+				runId: payload.runId,
+				settlementStatus: payload.status,
+				settledRole,
+				reportComplete: strictOptions.reportComplete,
+				timedOut: strictOptions.timedOut,
+				truncated: strictOptions.truncated,
+				unavailable: strictOptions.unavailable,
+				attempt: strictOptions.attempt,
+				maxAttempts: strictOptions.maxAttempts,
+				attemptCapExhausted: strictOptions.attemptCapExhausted,
+				userAcceptedFindingIds: strictOptions.userAcceptedFindingIds,
+				userAcceptanceEvidence: strictOptions.userAcceptanceEvidence,
+			});
+			state.reviewFindings = strictResult.findings;
+		} else {
+			state.reviewFindings = mergeReviewFindings(state.reviewFindings, payload.report, {
+				changeKey: mergeKey,
+				revision,
+				now: payload.finishedAt,
+				runId: payload.runId,
+			});
+		}
 		// A review of a different worktree/change is recorded in the ledger but
 		// must never re-key or clear the active change's settlement state.
 		if (mergeKey === state.reviewChangeKey) {
@@ -6633,9 +6692,116 @@ export function recordChildSettled(
 			}
 		}
 	}
+	if (strictOptions) {
+		if (!strictResult) {
+			const strictKey =
+				state.reviewChangeKey ||
+				(typeof payload.cwd === "string" && payload.cwd.trim() ? reviewChangeKeyFor(payload.cwd) : "") ||
+				(fallbackCwd ? reviewChangeKeyFor(fallbackCwd) : "");
+			strictResult = mergeStrictReviewFindings(state.reviewFindings, payload.report, {
+				changeKey: strictKey,
+				candidateId: strictOptions.candidateId,
+				provenance: strictOptions.provenance,
+				revision: strictOptions.revision,
+				now: payload.finishedAt,
+				runId: payload.runId,
+				settlementStatus: payload.status,
+				settledRole,
+				reportComplete: false,
+				timedOut: strictOptions.timedOut,
+				truncated: strictOptions.truncated,
+				unavailable: strictOptions.unavailable,
+				attempt: strictOptions.attempt,
+				maxAttempts: strictOptions.maxAttempts,
+				attemptCapExhausted: strictOptions.attemptCapExhausted,
+				userAcceptedFindingIds: strictOptions.userAcceptedFindingIds,
+				userAcceptanceEvidence: strictOptions.userAcceptanceEvidence,
+			});
+			state.reviewFindings = strictResult.findings;
+		}
+		state.strictClosureActive = true;
+		state.strictClosureBlocking = strictResult.blocking;
+		if (strictResult.blocking) {
+			state.reviewVerified = false;
+			state.reviewFindingsBlocking = true;
+			state.lastReviewFindingsSummary =
+				summarizeOpenFindings(state.reviewFindings, state.reviewChangeKey) ??
+				summarizeOpenFindings(state.reviewFindings, strictResult.changeKey) ??
+				strictResult.reason ??
+				"strict review closure blocked";
+		} else {
+			state.reviewFindingsBlocking = false;
+			state.lastReviewFindingsSummary = undefined;
+			state.reviewVerified = true;
+		}
+	}
 	if (settledRunId && payload.status === "completed" && REVIEW_ROLES.has(settledRole)) {
 		markSettledReviewRun(state, settledRunId);
 	}
+	return strictResult;
+}
+
+export function recordChildSettled(
+	state: DelegationState,
+	config: DelegationConfig,
+	payload: RunSettledPayload,
+	projectVerifyCmd?: string | null,
+	fallbackCwd?: string,
+	options?: {
+		gitCheckIgnoreRunner?: GitCheckIgnoreRunner;
+		branchEntries?: readonly unknown[];
+		strict?: StrictDelegationSettlementOptions;
+	},
+): void {
+	recordChildSettledInternal(state, config, payload, projectVerifyCmd, fallbackCwd, options);
+}
+
+/** Typed strict settlement API for a later trusted controller. */
+export function recordStrictReviewSettlement(
+	state: DelegationState,
+	config: DelegationConfig,
+	payload: RunSettledPayload,
+	strict: StrictDelegationSettlementOptions,
+	options: {
+		projectVerifyCmd?: string | null;
+		fallbackCwd?: string;
+		branchEntries?: readonly unknown[];
+		gitCheckIgnoreRunner?: GitCheckIgnoreRunner;
+	} = {},
+): StrictReviewFindingsResult {
+	const result = recordChildSettledInternal(
+		state,
+		config,
+		payload,
+		options.projectVerifyCmd ?? null,
+		options.fallbackCwd,
+		{
+			...(options.gitCheckIgnoreRunner ? { gitCheckIgnoreRunner: options.gitCheckIgnoreRunner } : {}),
+			...(options.branchEntries ? { branchEntries: options.branchEntries } : {}),
+			strict,
+		},
+	);
+	if (result) return result;
+	const changeKey =
+		state.reviewChangeKey ||
+		(typeof payload.cwd === "string" && payload.cwd.trim() ? reviewChangeKeyFor(payload.cwd) : "");
+	const failed = mergeStrictReviewFindings(state.reviewFindings, payload.report, {
+		changeKey,
+		candidateId: strict.candidateId,
+		provenance: strict.provenance,
+		now: payload.finishedAt,
+		runId: payload.runId,
+		settlementStatus: "incomplete",
+		reportComplete: false,
+	});
+	state.reviewFindings = failed.findings;
+	state.strictClosureActive = true;
+	state.strictClosureBlocking = true;
+	state.reviewVerified = false;
+	state.reviewFindingsBlocking = true;
+	state.lastReviewFindingsSummary =
+		summarizeOpenFindings(state.reviewFindings, state.reviewChangeKey) ?? failed.reason ?? "strict review closure blocked";
+	return failed;
 }
 
 export function clearDirtyState(state: DelegationState): void {
@@ -6659,6 +6825,7 @@ export function clearDirtyState(state: DelegationState): void {
 	state.hasCompletedReview = false;
 	state.postReviewDirtyFiles.clear();
 	state.reviewFindingsBlocking = false;
+	state.strictClosureBlocking = false;
 	state.lastReviewFindingsSummary = undefined;
 	state.lastCodeEditAt = 0;
 	state.lastReviewEditAt = 0;
@@ -6752,7 +6919,17 @@ export function evaluateCompletionGate(
 		if (state.lastReviewFindingsSummary !== DEGRADED_REVIEW_REPORT_SUMMARY) state.lastReviewFindingsSummary = openFindingSummary;
 	}
 	const hasOpenLedgerFindings = hasUnaccountedBlockingFindings(state.reviewFindings, state.reviewChangeKey);
-	if (config.mode === "enforce" && ((reviewTriggered && !state.reviewVerified) || state.reviewFindingsBlocking || hasOpenLedgerFindings)) {
+	const strictActive = state.strictClosureActive === true;
+	const strictRequiresReview =
+		strictActive &&
+		(state.strictClosureBlocking === true ||
+			state.reviewFindingsBlocking ||
+			hasOpenLedgerFindings ||
+			(reviewTriggered && !state.reviewVerified));
+	if (
+		(config.mode === "enforce" && ((reviewTriggered && !state.reviewVerified) || state.reviewFindingsBlocking || hasOpenLedgerFindings)) ||
+		strictRequiresReview
+	) {
 		pending.push("code-review");
 	}
 	if (pending.length === 0) {

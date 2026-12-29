@@ -43,6 +43,19 @@ export type ReviewFindingDisposition = "open" | "fixed" | "disproved" | "deferre
 export type ReviewFindingSeverity = "P0" | "P1" | "P2" | "P3";
 export type ReviewFindingAcceptanceProvenance = "explicit-user-acceptance";
 
+/** Controller-pinned, independent reviewer provenance for strict closure.
+ *  Strict reports can never set or alter this metadata. */
+export interface ReviewFindingClosureProvenance {
+	source: "strict-controller";
+	runId: string;
+	candidateId: string;
+	role: "reviewer" | "security-reviewer";
+	reviewer: string;
+	independent: true;
+	policyDigest?: string;
+	attestationId?: string;
+}
+
 export interface ReviewFindingRecord {
 	id: string;
 	changeKey: string;
@@ -54,6 +67,11 @@ export interface ReviewFindingRecord {
 	supportingEvidence?: string;
 	acceptedBy?: string;
 	acceptanceProvenance?: ReviewFindingAcceptanceProvenance;
+	/** Strict opt-in only: exact opaque candidate ID that a fixed/disproved
+	 *  disposition is bound to. Absent in the default (warn/enforce) ledger. */
+	candidateId?: string;
+	/** Strict opt-in only: controller-pinned independent reviewer provenance. */
+	closureProvenance?: ReviewFindingClosureProvenance;
 	legacy?: boolean;
 	/** Bounded identities of review reports that have already delivered this
 	 *  finding. They distinguish a fresh review run from duplicate delivery or
@@ -89,10 +107,84 @@ export interface ReviewReportLike {
 	unresolved?: string[];
 	findings?: unknown[];
 	revision?: string;
+	candidateId?: string;
+	reviewCandidateId?: string;
+}
+
+export interface StrictReviewFindingMergeOptions extends ReviewFindingMergeOptions {
+	/** Current exact candidate identity supplied by the trusted controller. */
+	candidateId: unknown;
+	/** Controller-pinned independent reviewer provenance (never from a report). */
+	provenance?: unknown;
+	reportComplete?: boolean;
+	settlementStatus?: string;
+	settledRole?: string;
+	timedOut?: boolean;
+	truncated?: boolean;
+	unavailable?: boolean;
+	attempt?: number;
+	maxAttempts?: number;
+	attemptCapExhausted?: boolean;
+}
+
+export interface StrictReviewFindingsResult {
+	changeKey: string;
+	candidateId: string;
+	accepted: boolean;
+	ready: boolean;
+	blocking: boolean;
+	findings: ReviewFindingRecord[];
+	openBlocking: ReviewFindingRecord[];
+	openNonBlocking: ReviewFindingRecord[];
+	closedFindingIds: string[];
+	invalidatedFindingIds: string[];
+	reason?: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+const STRICT_REVIEWER_ROLES = new Set(["reviewer", "security-reviewer"]);
+
+function normalizeStrictOpaqueString(value: unknown, maxChars = 512): string {
+	if (typeof value !== "string") return "";
+	const raw = value.trim();
+	if (!raw || raw.length > maxChars || /[\u0000-\u001f\u007f]/.test(raw)) return "";
+	return raw;
+}
+
+/** Validate an opaque strict candidate ID without hashing or rewriting it. */
+export function normalizeStrictCandidateId(value: unknown): string {
+	return normalizeStrictOpaqueString(value, 512);
+}
+
+export function isStrictReviewerRole(value: unknown): boolean {
+	return typeof value === "string" && STRICT_REVIEWER_ROLES.has(value.trim().toLowerCase());
+}
+
+/** Validate controller-pinned strict closure provenance. */
+export function normalizeStrictClosureProvenance(value: unknown): ReviewFindingClosureProvenance | undefined {
+	if (!isRecord(value)) return undefined;
+	if (value.source !== "strict-controller" || value.independent !== true) return undefined;
+	const role = typeof value.role === "string" ? value.role.trim().toLowerCase() : "";
+	if (!STRICT_REVIEWER_ROLES.has(role)) return undefined;
+	const runId = normalizeStrictOpaqueString(value.runId, 256);
+	const candidateId = normalizeStrictCandidateId(value.candidateId);
+	const reviewer = normalizeStrictOpaqueString(value.reviewer, 256);
+	if (!runId || !candidateId || !reviewer) return undefined;
+	const policyDigest = normalizeStrictOpaqueString(value.policyDigest, 512);
+	const attestationId = normalizeStrictOpaqueString(value.attestationId, 256);
+	return {
+		source: "strict-controller",
+		runId,
+		candidateId,
+		role: role as "reviewer" | "security-reviewer",
+		reviewer,
+		independent: true,
+		...(policyDigest ? { policyDigest } : {}),
+		...(attestationId ? { attestationId } : {}),
+	};
 }
 
 function asString(value: unknown): string {
@@ -370,6 +462,12 @@ function sanitizeFindingRecord(finding: ReviewFindingRecord): ReviewFindingRecor
 		finding.acceptanceProvenance === REVIEW_FINDINGS_ACCEPTANCE_PROVENANCE
 			? REVIEW_FINDINGS_ACCEPTANCE_PROVENANCE
 			: undefined;
+	const candidateId = normalizeStrictCandidateId(finding.candidateId);
+	const closureProvenance = normalizeStrictClosureProvenance(finding.closureProvenance);
+	const hasStrictClosure =
+		(finding.disposition === "fixed" || finding.disposition === "disproved") &&
+		Boolean(candidateId) &&
+		Boolean(closureProvenance && closureProvenance.candidateId === candidateId);
 	const seenReportKeys = sanitizeReportKeys(finding.seenReportKeys);
 	return {
 		id: sanitizeFindingId(finding.id),
@@ -384,6 +482,7 @@ function sanitizeFindingRecord(finding: ReviewFindingRecord): ReviewFindingRecor
 		...(acceptanceProvenance && finding.disposition === "deferred" && acceptedBy
 			? { acceptanceProvenance }
 			: {}),
+		...(hasStrictClosure ? { candidateId, closureProvenance: closureProvenance! } : {}),
 		...(finding.legacy === true ? { legacy: true } : {}),
 		...(seenReportKeys.length > 0 ? { seenReportKeys } : {}),
 		firstSeenAt: finding.firstSeenAt,
@@ -621,6 +720,15 @@ export function mergeReviewFindings(
 		if (normalized.disposition === "fixed" || normalized.disposition === "disproved") {
 			delete updated.acceptedBy;
 			delete updated.acceptanceProvenance;
+			// Ordinary reports have no candidate-bound strict provenance; clear any
+			// prior strict metadata here. The strict wrapper re-binds valid closure
+			// from controller-pinned options after the merge.
+			delete updated.candidateId;
+			delete updated.closureProvenance;
+		}
+		if (normalized.disposition === "deferred") {
+			delete updated.candidateId;
+			delete updated.closureProvenance;
 		}
 		// Reopening is allowed when a genuinely fresh review explicitly returns
 		// an open finding, even if it preserved the finding's original revision
@@ -630,6 +738,8 @@ export function mergeReviewFindings(
 			delete updated.supportingEvidence;
 			delete updated.acceptedBy;
 			delete updated.acceptanceProvenance;
+			delete updated.candidateId;
+			delete updated.closureProvenance;
 		}
 		next[index] = updated;
 	};
@@ -706,8 +816,9 @@ export function acceptReviewFindingsByUser(
 		) {
 			return finding;
 		}
+		const { candidateId: _candidateId, closureProvenance: _closureProvenance, ...rest } = finding;
 		return {
-			...finding,
+			...rest,
 			disposition: "deferred",
 			supportingEvidence: evidence,
 			acceptedBy: "user",
@@ -737,6 +848,191 @@ export function summarizeOpenFindings(
 		)
 		.join("; ");
 	return boundText(summary, 300);
+}
+
+/** Reopen fixed/disproved findings whose strict closure is not bound to the
+ *  exact current candidate identity. Preserves original evidence/revision. */
+export function invalidateStaleReviewClosures(
+	findings: readonly ReviewFindingRecord[],
+	changeKey: string,
+	candidateIdInput: unknown,
+	now = 0,
+): { findings: ReviewFindingRecord[]; invalidatedFindingIds: string[] } {
+	const candidateId = normalizeStrictCandidateId(candidateIdInput);
+	const invalidatedFindingIds: string[] = [];
+	const next = findings.map((finding) => {
+		if (finding.changeKey !== changeKey) return finding;
+		if (finding.disposition !== "fixed" && finding.disposition !== "disproved") return finding;
+		const provenance = normalizeStrictClosureProvenance(finding.closureProvenance);
+		const valid = Boolean(
+			candidateId &&
+			strictCandidateClosureValid(finding, candidateId, provenance),
+		);
+		if (valid) return finding;
+		invalidatedFindingIds.push(finding.id);
+		const { supportingEvidence: _support, candidateId: _candidate, closureProvenance: _provenance, ...rest } = finding;
+		return {
+			...rest,
+			disposition: "open" as const,
+			updatedAt: now > 0 ? now : finding.updatedAt,
+		};
+	});
+	return { findings: next, invalidatedFindingIds };
+}
+
+function strictCandidateClosureValid(
+	finding: ReviewFindingRecord,
+	candidateId: string,
+	provenance: ReviewFindingClosureProvenance | undefined,
+): boolean {
+	return Boolean(
+		finding.candidateId === candidateId &&
+		provenance &&
+		provenance.candidateId === candidateId &&
+		finding.supportingEvidence?.trim(),
+	);
+}
+
+export function mergeStrictReviewFindings(
+	existing: readonly ReviewFindingRecord[],
+	report: ReviewReportLike | undefined,
+	options: StrictReviewFindingMergeOptions,
+): StrictReviewFindingsResult {
+	const now = options.now;
+	const changeKey = options.changeKey;
+	const candidateId = normalizeStrictCandidateId(options.candidateId);
+	const reconciled = invalidateStaleReviewClosures(existing, changeKey, candidateId, now);
+	const invalidated = new Set(reconciled.invalidatedFindingIds);
+	const provenance = normalizeStrictClosureProvenance(options.provenance);
+	const reportRecord = isRecord(report) ? report : undefined;
+	const settledRole =
+		typeof options.settledRole === "string" ? options.settledRole.trim().toLowerCase() : "";
+	const reportStatus = reportRecord && typeof reportRecord.status === "string" ? reportRecord.status.trim().toLowerCase() : "";
+
+	const fail = (reason: string): StrictReviewFindingsResult => {
+		const findings = reconciled.findings;
+		return {
+			changeKey,
+			candidateId,
+			accepted: false,
+			ready: false,
+			blocking: true,
+			findings,
+			openBlocking: openBlockingFindings(findings, changeKey),
+			openNonBlocking: findings.filter(
+				(finding) => finding.changeKey === changeKey && finding.disposition === "open" && finding.severity === "P3",
+			),
+			closedFindingIds: [],
+			invalidatedFindingIds: [...invalidated],
+			reason,
+		};
+	};
+
+	if (!candidateId) return fail("strict candidate identity required");
+	if (!provenance) return fail("untrusted or missing reviewer provenance");
+	if (provenance.candidateId !== candidateId) {
+		return fail("reviewer provenance was pinned to a different candidate identity");
+	}
+	if (settledRole && settledRole !== provenance.role) return fail("reviewer role does not match pinned provenance");
+	if (options.settlementStatus && options.settlementStatus !== "completed") {
+		return fail(`review settlement status is ${options.settlementStatus}`);
+	}
+	if (
+		options.reportComplete === false ||
+		options.timedOut === true ||
+		options.truncated === true ||
+		options.unavailable === true ||
+		options.attemptCapExhausted === true
+	) {
+		return fail("incomplete, timed-out, truncated, unavailable, or cap-exhausted review");
+	}
+	if (
+		typeof options.attempt === "number" &&
+		Number.isFinite(options.attempt) &&
+		typeof options.maxAttempts === "number" &&
+		Number.isFinite(options.maxAttempts) &&
+		options.maxAttempts >= 0 &&
+		options.attempt > options.maxAttempts
+	) {
+		return fail("review attempt cap exceeded");
+	}
+	if (!reportRecord) return fail("missing review report");
+	if (reportRecord.complete === false || reportRecord.incomplete === true || reportRecord.truncated === true || reportRecord.timedOut === true) {
+		return fail("incomplete review report");
+	}
+	if (reportStatus !== "ok" && reportStatus !== "blocked") return fail("incomplete review report status");
+	if (!Array.isArray(reportRecord.findings)) return fail("incomplete review report findings");
+	const reportCandidate =
+		(typeof reportRecord.candidateId === "string" && reportRecord.candidateId.trim()) ||
+		(typeof reportRecord.reviewCandidateId === "string" && reportRecord.reviewCandidateId.trim()) ||
+		"";
+	if (reportCandidate && reportCandidate !== candidateId) {
+		return fail("stale review report candidate identity");
+	}
+
+	const before = new Map(
+		reconciled.findings
+			.filter((finding) => finding.changeKey === changeKey)
+			.map((finding) => [finding.id, finding] as const),
+	);
+	const merged = mergeReviewFindings(reconciled.findings, reportRecord as ReviewReportLike, {
+		changeKey,
+		revision: options.revision,
+		now,
+		runId: options.runId,
+		userAcceptedFindingIds: options.userAcceptedFindingIds,
+		userAcceptanceEvidence: options.userAcceptanceEvidence,
+	});
+	const findings = merged.map((finding) => {
+		if (finding.changeKey !== changeKey) return finding;
+		if (finding.disposition === "fixed" || finding.disposition === "disproved") {
+			const previous = before.get(finding.id);
+			const previousValid = Boolean(
+				previous &&
+				previous.disposition === finding.disposition &&
+				previous.candidateId === candidateId &&
+				normalizeStrictClosureProvenance(previous.closureProvenance),
+			);
+			return {
+				...finding,
+				candidateId,
+				closureProvenance: previousValid ? previous!.closureProvenance! : provenance,
+			};
+		}
+		const { candidateId: _candidateId, closureProvenance: _closureProvenance, ...rest } = finding;
+		return rest;
+	});
+	const closedFindingIds: string[] = [];
+	for (const finding of findings) {
+		if (finding.changeKey !== changeKey) continue;
+		if (finding.disposition !== "fixed" && finding.disposition !== "disproved") continue;
+		const previous = before.get(finding.id);
+		const previouslyValid = Boolean(
+			previous &&
+			(previous.disposition === "fixed" || previous.disposition === "disproved") &&
+			previous.candidateId === candidateId &&
+			normalizeStrictClosureProvenance(previous.closureProvenance),
+		);
+		if (!previouslyValid) closedFindingIds.push(finding.id);
+	}
+	const openBlocking = openBlockingFindings(findings, changeKey);
+	const openNonBlocking = findings.filter(
+		(finding) =>
+			finding.changeKey === changeKey && finding.disposition === "open" && finding.severity === "P3",
+	);
+	const blocking = openBlocking.length > 0 || reportStatus !== "ok";
+	return {
+		changeKey,
+		candidateId,
+		accepted: true,
+		ready: !blocking,
+		blocking,
+		findings,
+		openBlocking,
+		openNonBlocking,
+		closedFindingIds,
+		invalidatedFindingIds: [...invalidated],
+	};
 }
 
 export interface PersistedReviewLedgerEntry {
@@ -776,13 +1072,23 @@ function restartFindingsFromEntry(
 			ledgerVersion >= 2 &&
 			acceptanceProvenance === REVIEW_FINDINGS_ACCEPTANCE_PROVENANCE &&
 			isTrustedUserAcceptor(acceptedBy);
+		const strictAnnotated = raw.candidateId !== undefined || raw.closureProvenance !== undefined;
+		const candidateId = normalizeStrictCandidateId(raw.candidateId);
+		const closureProvenance = normalizeStrictClosureProvenance(raw.closureProvenance);
+		const strictClosureValid =
+			Boolean(candidateId) &&
+			Boolean(closureProvenance) &&
+			closureProvenance?.candidateId === candidateId;
 		const effectiveDisposition: ReviewFindingDisposition =
-			(disposition === "fixed" || disposition === "disproved") && !supportingEvidence
+			(disposition === "fixed" || disposition === "disproved") &&
+			(!supportingEvidence || (strictAnnotated && !strictClosureValid))
 				? "open"
 				: disposition === "deferred" && !trustedExplicitAcceptance
 					? "open"
 					: disposition;
 		const keepAcceptance = effectiveDisposition === "deferred" && trustedExplicitAcceptance;
+		const keepStrictClosure =
+			(effectiveDisposition === "fixed" || effectiveDisposition === "disproved") && strictClosureValid;
 		const seenReportKeys = sanitizeReportKeys(raw.seenReportKeys);
 		restored.push({
 			id,
@@ -795,6 +1101,7 @@ function restartFindingsFromEntry(
 			...(supportingEvidence && effectiveDisposition !== "open" ? { supportingEvidence } : {}),
 			...(keepAcceptance && acceptedBy ? { acceptedBy } : {}),
 			...(keepAcceptance ? { acceptanceProvenance: REVIEW_FINDINGS_ACCEPTANCE_PROVENANCE as const } : {}),
+			...(keepStrictClosure ? { candidateId, closureProvenance: closureProvenance! } : {}),
 			...(raw.legacy === true ? { legacy: true } : {}),
 			...(seenReportKeys.length > 0 ? { seenReportKeys } : {}),
 			firstSeenAt: typeof raw.firstSeenAt === "number" ? raw.firstSeenAt : 0,
@@ -929,6 +1236,14 @@ function mergeRestoredFindings(
 			} else {
 				delete updated.acceptedBy;
 				delete updated.acceptanceProvenance;
+			}
+			if (record.candidateId && (record.disposition === "fixed" || record.disposition === "disproved")) {
+				updated.candidateId = record.candidateId;
+				if (record.closureProvenance) updated.closureProvenance = record.closureProvenance;
+				else delete updated.closureProvenance;
+			} else {
+				delete updated.candidateId;
+				delete updated.closureProvenance;
 			}
 			if (record.legacy) updated.legacy = true;
 			updated.updatedAt = record.updatedAt;
