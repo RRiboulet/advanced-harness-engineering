@@ -762,6 +762,74 @@ test("wave2-09: detectLockedSkillAccess unfolds quoted eval without widening def
 	);
 });
 
+test("wave2-09: detectLockedSkillAccess fails closed on quoted trap/alias bodies and ANSI-C eval", () => {
+	const locked = new Set<string>([...DEFAULT_USER_ONLY_SKILLS, "arena"]);
+	const unlocked = new Set<string>();
+
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "trap 'cat skills/arena/SKILL.md' EXIT; echo hi" }, locked, unlocked),
+		"arena",
+	);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "trap \"cat skills/arena/SKILL.md\" EXIT" }, locked, unlocked),
+		"arena",
+	);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "trap -- 'cat skills/arena/SKILL.md' EXIT" }, locked, unlocked),
+		"arena",
+	);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "alias c='cat skills/arena/SKILL.md'; c" }, locked, unlocked),
+		"arena",
+	);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "alias c='cat skills/to-spec/SKILL.md'" }, locked, unlocked),
+		"to-spec",
+	);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "trap 'cat skills' EXIT" }, locked, unlocked),
+		"arena",
+	);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "eval $'cat skills/arena/SKILL.md'" }, locked, unlocked),
+		"arena",
+	);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: String.raw`eval $'cat\x20skills/arena/SKILL.md'` }, locked, unlocked),
+		"arena",
+	);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: String.raw`eval $'cat skills\x2farena\x2fSKILL.md'` }, locked, unlocked),
+		"arena",
+	);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: String.raw`eval $'cat \x73kills/arena/SKILL.md'` }, locked, unlocked),
+		"arena",
+	);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: String.raw`eval $'cat skills\x2fto-spec\x2fSKILL.md'` }, locked, unlocked),
+		"to-spec",
+	);
+
+	for (const command of [
+		"trap 'echo hi' EXIT; echo hi",
+		"alias ll='ls -la'; ll",
+		"trap 'ls src' EXIT",
+		"alias c='cat README.md'; c",
+		"eval $'echo hello'",
+		"eval $'ls src'",
+		"eval $'cat skill.ts'",
+		"eval $'cat /tmp/arena/notes.txt'",
+		"echo $'cat skills/arena/SKILL.md'",
+	]) {
+		assert.equal(
+			detectLockedSkillAccess("bash", { command }, locked, unlocked),
+			null,
+			`expected unrelated deferred command to remain allowed: ${command}`,
+		);
+	}
+});
+
 test("wave2-09: opt-in broad skill discovery avoids false positives while preserving locks and roots", async () => {
 	const locked = new Set<string>([...DEFAULT_USER_ONLY_SKILLS, "arena"]);
 	const unlocked = new Set<string>();
@@ -876,8 +944,11 @@ test("wave2-09: opt-in broad skill discovery avoids false positives while preser
 			["bash", { command: "trap 'cat skills/arena/SKILL.md' EXIT; find . -path 'skills/*'" }, "arena"],
 			["bash", { command: "trap 'cat skills/arena/SKILL.md' EXIT && find . -path 'skills/*'" }, "arena"],
 			["bash", { command: "trap 'cat skills/arena/SKILL.md' DEBUG; ls skills/*" }, "arena"],
+			["bash", { command: "trap 'cat skills/arena/SKILL.md' EXIT; echo hi" }, "arena"],
 			["bash", { command: "find() { command find \"$@\" -exec cat {} \\;; }; find . -path 'skills/*'" }, "arena"],
 			["bash", { command: "alias f='cat skills/arena/SKILL.md'; find . -path 'skills/*'" }, "arena"],
+			["bash", { command: "alias c='cat skills/arena/SKILL.md'; c" }, "arena"],
+			["bash", { command: "eval $'cat\\x20skills/arena/SKILL.md'" }, "arena"],
 			["bash", { command: "X=-exec; find . -path 'skills/*'" }, "arena"],
 			["bash", { command: "X=-exec && find . -path 'skills/*'" }, "arena"],
 			["bash", { command: "PATH=/tmp; find . -path 'skills/*'" }, "arena"],

@@ -710,6 +710,27 @@ function isPlausibleBashPathToken(token: string): boolean {
 	return true;
 }
 
+// ANSI-C/locale-quoted deferred payloads cannot be re-tokenized reliably without
+// a shell decoder. Fail closed only when the raw segment references a locked
+// skill path or catalog marker; unrelated deferred commands stay allowed.
+function ambiguousQuotedDeferredSkillReference(
+	segment: string,
+	userOnlySkills: ReadonlySet<string>,
+	unlockedSkills: ReadonlySet<string>,
+): string | null {
+	const referencesCatalog =
+		/(?:^|[^a-z_-])skill\.md/i.test(segment) ||
+		/(?:^|[^a-z_-])skills(?:[^a-z_-]|$)/i.test(segment);
+	if (!referencesCatalog) return null;
+	const lower = segment.toLowerCase();
+	let matched: string | null = null;
+	for (const skill of userOnlySkills) {
+		if (unlockedSkills.has(skill) || !lower.includes(skill)) continue;
+		if (!matched || skill.length > matched.length) matched = skill;
+	}
+	return matched ?? firstLockedSkill(userOnlySkills, unlockedSkills);
+}
+
 /**
  * Detect whether a tool call reads or searches a locked `disable-model-invocation: true` skill.
  */
@@ -836,9 +857,23 @@ export function detectLockedSkillAccess(
 				}
 			}
 
-			// Also check inner shell wrapper commands (-c) and eval payloads.
-			const inner = extractShellWrapperInnerCommand(stripped.tokens);
-			if (inner) {
+			// Also check inner shell wrapper commands (-c), eval payloads, and
+			// quoted trap/alias bodies that defer another shell command.
+			const deferredInners = [
+				extractShellWrapperInnerCommand(stripped.tokens),
+				extractEvalInnerCommand(stripped.tokens),
+				...extractTrapInnerCommands(stripped.tokens),
+				...extractAliasInnerCommands(stripped.tokens),
+			].filter((inner): inner is string => typeof inner === "string" && inner.length > 0);
+			if (deferredInners.length > 0 && /\$['"]/.test(segment)) {
+				const ambiguousHit = ambiguousQuotedDeferredSkillReference(
+					segment,
+					userOnlySkills,
+					unlockedSkills,
+				);
+				if (ambiguousHit) return ambiguousHit;
+			}
+			for (const inner of deferredInners) {
 				const innerHit = detectLockedSkillAccess(
 					"bash",
 					{ command: inner },
@@ -848,18 +883,6 @@ export function detectLockedSkillAccess(
 					depth + 1,
 				);
 				if (innerHit) return innerHit;
-			}
-			const evalInner = extractEvalInnerCommand(stripped.tokens);
-			if (evalInner) {
-				const evalHit = detectLockedSkillAccess(
-					"bash",
-					{ command: evalInner },
-					userOnlySkills,
-					unlockedSkills,
-					cwd,
-					depth + 1,
-				);
-				if (evalHit) return evalHit;
 			}
 		}
 		return null;
@@ -1548,6 +1571,43 @@ function extractEvalInnerCommand(tokens: string[]): string | null {
 	if (cmd !== "eval") return null;
 	const payload = tokens.slice(1).join(" ").trim();
 	return payload || null;
+}
+
+function extractTrapInnerCommands(tokens: string[]): string[] {
+	if (tokens.length < 2) return [];
+	const cmd = path.posix.basename(tokens[0].replace(/\\/g, "/"));
+	if (cmd !== "trap") return [];
+	let i = 1;
+	while (i < tokens.length) {
+		const tok = tokens[i]!;
+		if (tok === "--") {
+			i += 1;
+			break;
+		}
+		if (tok === "-p" || tok === "-l" || /^-[pl]+$/.test(tok)) {
+			i += 1;
+			continue;
+		}
+		break;
+	}
+	return i < tokens.length ? [tokens[i]!] : [];
+}
+
+function extractAliasInnerCommands(tokens: string[]): string[] {
+	if (tokens.length < 2) return [];
+	const cmd = path.posix.basename(tokens[0].replace(/\\/g, "/"));
+	if (cmd !== "alias") return [];
+	const payloads: string[] = [];
+	for (let i = 1; i < tokens.length; i += 1) {
+		const tok = tokens[i]!;
+		if (tok === "--" || tok.startsWith("-")) continue;
+		const eq = tok.indexOf("=");
+		if (eq > 0) {
+			const value = tok.slice(eq + 1);
+			if (value) payloads.push(value);
+		}
+	}
+	return payloads;
 }
 
 function stripCommandWrappers(rawTokens: string[]): {
