@@ -2464,6 +2464,31 @@ test("BENCH-02 catalog maps all 12 categories to committed tasks, checks, fixtur
 	assert.ok(catalog.limitations.length >= 2);
 });
 
+test("repo-archive fixture refs are ancestors of HEAD", () => {
+	const manifest = JSON.parse(readFileSync(path.join(HERE, "fixtures", "manifest.json"), "utf8"));
+	const refs = [
+		...new Set(
+			Object.values(manifest.fixtures)
+				.filter((fixture) => fixture.source === "repo-archive")
+				.map((fixture) => fixture.ref),
+		),
+	];
+	assert.ok(refs.length > 0, "manifest must include repo-archive fixtures");
+	for (const ref of refs) {
+		assert.match(ref, /^[0-9a-f]{40}$/, `repo-archive ref must be a full commit SHA: ${ref}`);
+		const ancestor = spawnSync("git", ["merge-base", "--is-ancestor", ref, "HEAD"], {
+			cwd: REPO_ROOT,
+			encoding: "utf8",
+			env: ENV,
+		});
+		assert.equal(
+			ancestor.status,
+			0,
+			`repo-archive ref ${ref} must be an ancestor of HEAD, not merely reachable from another local ref: ${ancestor.stderr}`,
+		);
+	}
+});
+
 test("--list shows category and snapshot metadata for every task", () => {
 	const { status, stdout, stderr } = run(["--list"]);
 	assert.equal(status, 0, stderr);

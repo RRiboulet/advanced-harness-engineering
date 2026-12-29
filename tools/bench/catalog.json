@@ -123,7 +123,7 @@
     "large-repository-work": {
       "task": "large-repository-work",
       "fixture": "large-repository",
-      "snapshotTreeHash": "bd3d066832551293b7de7650367e6c7015bcdbaa",
+      "snapshotTreeHash": "206e459ea6ddd350ba13b9d0512634a5ff633913",
       "prompt": "In this large repository, find the file that loads benchmark task definitions and the file that configures the quality-gate timeout. Without changing any files, reply with only the two relative paths separated by a comma, in that order.",
       "check": {
         "expectAnswerContains": [
@@ -161,7 +161,7 @@
     "Offline fixture/catalog validation does not run a model, spawn a worker, measure acceptance or efficiency, or claim live results.",
     "The 12 category tasks are small deterministic fixtures for paired acceptance scoring; they do not replace representative live tasks authorized under BENCH-01/wave1-09.",
     "Organization: each task snapshots a fixture tree hash; materialized fixture repos are gitignored under .worktrees/ and rebuilt from committed source or a pinned repository commit.",
-    "Large-repository-work and the 12 legacy fixture tasks use a clean archive of commit b50c9da; the legacy devc tasks require the host devc CLI and are outside the BENCH-02 category catalog."
+    "Large-repository-work and the 12 legacy fixture tasks use a clean archive of commit bd741a78; the legacy devc tasks require the host devc CLI and are outside the BENCH-02 category catalog."
   ],
   "versions": {
     "node": "v24.22.2",
