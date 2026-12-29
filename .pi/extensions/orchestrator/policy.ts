@@ -436,11 +436,10 @@ function hasExecutableListingArgs(cmdName: string, tokens: readonly string[]): b
 	if (cmdName === "fd") {
 		return tokens.slice(1).some(
 			(tok) =>
-				tok === "-x" ||
-				tok === "-X" ||
+				tok.startsWith("--exec") ||
 				tok.startsWith("-x") ||
 				tok.startsWith("-X") ||
-				tok.startsWith("--exec"),
+				/^-[^-]*[xX]/u.test(tok),
 		);
 	}
 	return false;
@@ -790,6 +789,8 @@ export function detectLockedSkillAccess(
 										ADAPTIVE_BROAD_LISTING_COMMANDS.has(cmdName) &&
 										!patternTargetsSkillCatalogFile(norm) &&
 										!ambiguousShell &&
+										!stripped.wrapped &&
+										!hasAmbiguousListingSyntax(segment) &&
 										!hasExecutableListingArgs(cmdName, stripped.tokens);
 									if (!broadAdaptiveScan) return globHit;
 								}
@@ -1035,6 +1036,97 @@ function hasShellPipelineOrSubstitution(command: string): boolean {
 		}
 	}
 	return false;
+}
+
+// Broad opt-in listings must be provably static. Reject shell constructs that
+// can rewrite arguments after tokenization (expansions, ANSI-C/locale quoting,
+// brace expansion, line continuations) and unquoted globs that can expand into
+// option-looking tokens such as `-exe?` -> `-exec`.
+function hasAmbiguousListingSyntax(segment: string): boolean {
+	let inSingle = false;
+	let inDouble = false;
+	let escaped = false;
+	let hasToken = false;
+	let tokenFirst = "";
+	let tokenStartsWithGlob = false;
+	let tokenHasUnquotedGlob = false;
+
+	const append = (ch: string): void => {
+		if (tokenFirst === "") tokenFirst = ch;
+		hasToken = true;
+	};
+	const finishToken = (): boolean => {
+		const risky = tokenHasUnquotedGlob && (tokenStartsWithGlob || tokenFirst === "-");
+		hasToken = false;
+		tokenFirst = "";
+		tokenStartsWithGlob = false;
+		tokenHasUnquotedGlob = false;
+		return risky;
+	};
+
+	for (let i = 0; i < segment.length; i += 1) {
+		const ch = segment[i]!;
+		if (escaped) {
+			if (ch === "\n") return true;
+			append(ch);
+			escaped = false;
+			continue;
+		}
+		if (inSingle) {
+			if (ch === "'") {
+				inSingle = false;
+				hasToken = true;
+			} else {
+				append(ch);
+			}
+			continue;
+		}
+		if (inDouble) {
+			if (ch === "\\") {
+				escaped = true;
+				hasToken = true;
+				continue;
+			}
+			if (ch === '"') {
+				inDouble = false;
+				hasToken = true;
+				continue;
+			}
+			if (ch === "$" || ch === "`") return true;
+			append(ch);
+			continue;
+		}
+		if (ch === "\\") {
+			escaped = true;
+			hasToken = true;
+			continue;
+		}
+		if (ch === "'") {
+			inSingle = true;
+			hasToken = true;
+			continue;
+		}
+		if (ch === '"') {
+			inDouble = true;
+			hasToken = true;
+			continue;
+		}
+		if (ch === "$" || ch === "`") return true;
+		if (ch === "{" || ch === "}") return true;
+		if (ch === "*" || ch === "?" || ch === "[") {
+			tokenHasUnquotedGlob = true;
+			if (tokenFirst === "") tokenStartsWithGlob = true;
+			append(ch);
+			continue;
+		}
+		if (/\s/u.test(ch)) {
+			if (finishToken()) return true;
+			continue;
+		}
+		append(ch);
+	}
+	if (escaped) return true;
+	return hasToken ? finishToken() : false;
 }
 
 function splitCommandSegments(command: string): string[] {
@@ -1424,6 +1516,7 @@ function stripCommandWrappers(rawTokens: string[]): {
 	tokens: string[];
 	hasSudo: boolean;
 	env: Readonly<Record<string, string>>;
+	wrapped: boolean;
 } {
 	const tokens = [...rawTokens];
 	const env: Record<string, string> = {};
@@ -1543,7 +1636,7 @@ function stripCommandWrappers(rawTokens: string[]): {
 	if (rest.length > 0) {
 		rest[0] = path.posix.basename(rest[0].replace(/\\/g, "/"));
 	}
-	return { tokens: rest, hasSudo, env };
+	return { tokens: rest, hasSudo, env, wrapped: i > 0 };
 }
 
 function extractGitSubcommand(tokens: string[]): string | null {

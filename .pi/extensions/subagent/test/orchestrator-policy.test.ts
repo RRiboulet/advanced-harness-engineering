@@ -750,6 +750,19 @@ test("wave2-09: opt-in broad skill discovery avoids false positives while preser
 		detectLockedSkillAccess("bash", { command: "find . -path 'skills/*'" }, locked, unlocked),
 		"arena",
 	);
+	assert.equal(
+		detectLockedSkillAccess(
+			"bash",
+			{ command: "X=-exec find . -path 'skills/*' $X cat {} \\;" },
+			locked,
+			unlocked,
+		),
+		"arena",
+	);
+	assert.equal(
+		detectLockedSkillAccess("bash", { command: "sudo find . -path 'skills/*'" }, locked, unlocked),
+		"arena",
+	);
 
 	await withEnv({ PI_HARNESS_ADAPTIVE: "1" }, async () => {
 		// Only provable name-only listings and benign mentions may bypass the broad skills wildcard.
@@ -762,6 +775,7 @@ test("wave2-09: opt-in broad skill discovery avoids false positives while preser
 			["grep", { path: ".", pattern: "skills/arena/SKILL.md" }],
 			["grep", { path: ".", pattern: "arena" }],
 			["bash", { command: "find . -path 'skills/*'" }],
+			["bash", { command: "find . -path 'skills/*' -name '*.md'" }],
 			["bash", { command: "grep -r 'skills/arena/SKILL.md' ." }],
 			["bash", { command: "find . -name '*skill*'" }],
 			["bash", { command: "ls skills/*" }],
@@ -813,6 +827,19 @@ test("wave2-09: opt-in broad skill discovery avoids false positives while preser
 			["bash", { command: "ls skills/*/SKILL.md" }, "arena"],
 			["bash", { command: "find . -path 'skills/*/SKILL.md'" }, "arena"],
 			["bash", { command: "find . -path 'skills/*' -exec cat {} \\;" }, "arena"],
+			["bash", { command: "X=-exec find . -path 'skills/*' $X cat {} \\;" }, "arena"],
+			["bash", { command: "X=-exec find . -path 'skills/*'" }, "arena"],
+			["bash", { command: "X=-exec; find . -path 'skills/*' $X cat {} \\;" }, "arena"],
+			["bash", { command: "env X=-exec find . -path 'skills/*' $X cat {} \\;" }, "arena"],
+			["bash", { command: "command find . -path 'skills/*'" }, "arena"],
+			["bash", { command: "sudo find . -path 'skills/*'" }, "arena"],
+			["bash", { command: "env FOO=1 find . -path 'skills/*'" }, "arena"],
+			["bash", { command: "find . -path 'skills/*' $X cat {} \\;" }, "arena"],
+			["bash", { command: "find . -path 'skills/*' ${X} cat {} \\;" }, "arena"],
+			["bash", { command: "find . -path 'skills/*' $'\\x2dexec' cat {} \\;" }, "arena"],
+			["bash", { command: "find . -path 'skills/*' {-,}exec cat {} \\;" }, "arena"],
+			["bash", { command: "find . -path 'skills/*' -exe? cat {} \\;" }, "arena"],
+			["bash", { command: "find . -path 'skills/*' -ex\\\nec cat {} \\;" }, "arena"],
 			["bash", { command: "find . -path 'skills/*' -execdir cat {} \\;" }, "arena"],
 			["bash", { command: "find . -path 'skills/*' -ok cat {} \\;" }, "arena"],
 			["bash", { command: "find . -path 'skills/*' -delete" }, "arena"],
