@@ -600,11 +600,20 @@ function normalizeCheckFields(item, name, stage) {
 		required = item.required;
 	}
 
+	let requireExecutedTests = false;
+	if (item.require_executed_tests !== undefined) {
+		if (typeof item.require_executed_tests !== "boolean") {
+			throw new Error(`Invalid require_executed_tests for check "${name}" in stage "${stage}": expected boolean`);
+		}
+		requireExecutedTests = item.require_executed_tests;
+	}
+
 	return {
 		timeoutSeconds,
 		workingDirectory,
 		environment,
 		required,
+		requireExecutedTests,
 	};
 }
 
@@ -622,7 +631,7 @@ function digestEffectiveEnvironment(environment, key) {
 	return crypto.createHmac("sha256", key).update(JSON.stringify(entries)).digest("hex");
 }
 
-function computeCheckHash({ command, timeoutSeconds, workingDirectory, environment, envKey }) {
+function computeCheckHash({ command, timeoutSeconds, workingDirectory, environment, requireExecutedTests, envKey }) {
 	const sortedEnv =
 		environment && Object.keys(environment).length > 0
 			? Object.fromEntries(Object.entries(environment).sort(([a], [b]) => a.localeCompare(b)))
@@ -634,6 +643,7 @@ function computeCheckHash({ command, timeoutSeconds, workingDirectory, environme
 			timeoutSeconds: timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS,
 			workingDirectory: workingDirectory ?? ".",
 			environment: sortedEnv,
+			...(requireExecutedTests === true ? { requireExecutedTests: true } : {}),
 			effectiveEnvDigest,
 		}),
 	);
@@ -1770,15 +1780,20 @@ export function getReceiptStatus(cwd = process.cwd(), { configPath } = {}) {
 			const entry = byName.get(r.checkName);
 			if (!entry || typeof entry.item.command !== "string") continue;
 			let expectedHash;
+			let fields;
 			try {
-				const fields = normalizeCheckFields(entry.item, r.checkName, entry.stage);
+				fields = normalizeCheckFields(entry.item, r.checkName, entry.stage);
 				expectedHash = computeCheckHash({ command: entry.item.command, ...fields, envKey });
 			} catch {
 				continue;
 			}
-			if (r.commandHash === expectedHash) {
-				passedChecksSet.add(r.checkName);
+			if (r.commandHash !== expectedHash) continue;
+			if (fields.requireExecutedTests) {
+				if (r.countsStatus !== "complete" || !r.counts || typeof r.counts !== "object") continue;
+				const contract = evaluateExecutedTestContract("complete", normalizeCounts(r.counts));
+				if (!contract.ok) continue;
 			}
+			passedChecksSet.add(r.checkName);
 		}
 	}
 
@@ -1855,6 +1870,42 @@ function normalizeCounts(summary) {
 		counts[key] = Number.isFinite(summary[key]) ? summary[key] : null;
 	}
 	return counts;
+}
+
+function evaluateExecutedTestContract(countsStatus, counts) {
+	if (countsStatus !== "complete" || !counts || typeof counts !== "object") {
+		return { ok: false, executed: null, condition: `countsStatus=${countsStatus} (expected complete)` };
+	}
+	const requiredFields = ["tests", "pass", "fail", "cancelled", "skipped", "todo"];
+	const missing = requiredFields.filter((field) => !Number.isFinite(counts[field]));
+	if (missing.length > 0) {
+		return {
+			ok: false,
+			executed: null,
+			condition: `missing counts: ${missing.join(",")} (must not default to zero)`,
+		};
+	}
+	const executed = counts.tests - counts.skipped - counts.todo - counts.cancelled;
+	if (!(counts.tests > 0)) {
+		return { ok: false, executed, condition: `tests=${counts.tests} (must be > 0)` };
+	}
+	if (!(counts.fail === 0)) {
+		return { ok: false, executed, condition: `fail=${counts.fail} (must be 0)` };
+	}
+	if (!(counts.cancelled === 0)) {
+		return { ok: false, executed, condition: `cancelled=${counts.cancelled} (must be 0)` };
+	}
+	if (!(executed > 0)) {
+		return {
+			ok: false,
+			executed,
+			condition: `executed=${executed} (must be > 0; tests=${counts.tests} skipped=${counts.skipped} todo=${counts.todo} cancelled=${counts.cancelled})`,
+		};
+	}
+	if (!(counts.pass > 0)) {
+		return { ok: false, executed, condition: `pass=${counts.pass} (must be > 0)` };
+	}
+	return { ok: true, executed, condition: null };
 }
 
 // Parses the final summary block emitted by Node's test runner (spec or TAP)
@@ -2228,12 +2279,11 @@ export async function runQualityGate(options = {}) {
 				break;
 			}
 			const commandHash = computeCheckHash({ ...step, envKey });
-			const hit = !noCache && tree ? findMatchingReceipt(receipts, tree.hash, step.name, commandHash) : null;
+			let hit = !noCache && tree ? findMatchingReceipt(receipts, tree.hash, step.name, commandHash) : null;
+			let rejectedHitReason = null;
+			let hitContract = null;
 
 			if (hit) {
-				if (!json) {
-					console.log(`[receipt HIT] ${step.name} (tree ${tree.shortHash}) — skipped`);
-				}
 				const hitCounts =
 					hit.counts && typeof hit.counts === "object" ? normalizeCounts(hit.counts) : null;
 				let hitCountsStatus = "unknown";
@@ -2244,27 +2294,56 @@ export async function runQualityGate(options = {}) {
 					hitCountsStatus = "complete";
 				}
 				if (!hitCounts) hitCountsStatus = "unknown";
-				const hitOutputTruncated = hit.outputTruncated === true;
-				const hitStdoutTruncated = hit.stdoutTruncated === true;
-				const hitStderrTruncated = hit.stderrTruncated === true;
-				results.push({
-					name: step.name,
-					stage: step.stage,
-					required: step.required !== false,
-					status: "hit",
-					execution: "cached",
-					outcome: "pass",
-					exitCode: 0,
-					durationMs: 0,
-					timeoutSeconds: step.timeoutSeconds,
-					...(Number.isFinite(hit.durationMs) ? { cachedDurationMs: hit.durationMs } : {}),
-					counts: hitCountsStatus === "unknown" ? null : hitCounts,
-					countsStatus: hitCountsStatus,
-					outputTruncated: hitOutputTruncated,
-					stdoutTruncated: hitStdoutTruncated,
-					stderrTruncated: hitStderrTruncated,
-				});
-				continue;
+				if (step.requireExecutedTests) {
+					const explicitStatus =
+						hit.countsStatus === "complete"
+							? "complete"
+							: hit.countsStatus === "partial"
+								? "partial"
+								: "unknown";
+					hitContract = evaluateExecutedTestContract(explicitStatus, hitCounts);
+					if (!hitContract.ok) {
+						rejectedHitReason = hitContract.condition;
+						hit = null;
+					}
+				}
+				if (hit) {
+					if (!json) {
+						console.log(`[receipt HIT] ${step.name} (tree ${tree.shortHash}) — skipped`);
+					}
+					const hitOutputTruncated = hit.outputTruncated === true;
+					const hitStdoutTruncated = hit.stdoutTruncated === true;
+					const hitStderrTruncated = hit.stderrTruncated === true;
+					results.push({
+						name: step.name,
+						stage: step.stage,
+						required: step.required !== false,
+						status: "hit",
+						execution: "cached",
+						outcome: "pass",
+						exitCode: 0,
+						durationMs: 0,
+						timeoutSeconds: step.timeoutSeconds,
+						...(Number.isFinite(hit.durationMs) ? { cachedDurationMs: hit.durationMs } : {}),
+						counts: hitCountsStatus === "unknown" ? null : hitCounts,
+						countsStatus: hitCountsStatus,
+						...(step.requireExecutedTests
+							? { requireExecutedTests: true, executedTests: hitContract?.executed ?? null }
+							: {}),
+						outputTruncated: hitOutputTruncated,
+						stdoutTruncated: hitStdoutTruncated,
+						stderrTruncated: hitStderrTruncated,
+					});
+					continue;
+				}
+			}
+
+			if (rejectedHitReason) {
+				if (!json) {
+					console.log(
+						`[receipt MISS] ${step.name} (tree ${tree.shortHash}) — cached receipt failed require_executed_tests (${rejectedHitReason}); re-running`,
+					);
+				}
 			}
 
 			if (!json) {
@@ -2276,8 +2355,12 @@ export async function runQualityGate(options = {}) {
 				timeoutMs: step.timeoutSeconds * 1000,
 				wrapperDeadlineMs: wrapperDeadline,
 			});
+			const contract = step.requireExecutedTests
+				? evaluateExecutedTestContract(execRes.countsStatus, execRes.counts)
+				: { ok: true, executed: null, condition: null };
+			const contractFailed = !contract.ok;
 
-			if (execRes.exitCode === 0) {
+			if (execRes.exitCode === 0 && !contractFailed) {
 				const passedResult = {
 					name: step.name,
 					stage: step.stage,
@@ -2290,6 +2373,9 @@ export async function runQualityGate(options = {}) {
 					timeoutSeconds: step.timeoutSeconds,
 					counts: execRes.countsStatus === "unknown" ? null : execRes.counts,
 					countsStatus: execRes.countsStatus,
+					...(step.requireExecutedTests
+						? { requireExecutedTests: true, executedTests: contract.executed }
+						: {}),
 					outputTruncated: execRes.outputTruncated,
 					stdoutTruncated: execRes.stdoutTruncated,
 					stderrTruncated: execRes.stderrTruncated,
@@ -2359,6 +2445,12 @@ export async function runQualityGate(options = {}) {
 							console.error(`[timeout] ${step.name} exceeded ${step.timeoutSeconds}s`);
 						}
 					}
+					if (step.requireExecutedTests && contractFailed) {
+						const countsLabel = execRes.counts ? JSON.stringify(execRes.counts) : "none";
+						console.error(
+							`[require_executed_tests] ${step.name} failed condition: ${contract.condition} (countsStatus=${execRes.countsStatus} counts=${countsLabel} exit=${execRes.exitCode})`,
+						);
+					}
 					if (!isRequired) {
 						console.error(`[warn] optional check ${step.name} failed (exit ${execRes.exitCode})`);
 					}
@@ -2386,6 +2478,13 @@ export async function runQualityGate(options = {}) {
 					...(execRes.timedOut ? { timeoutKind: execRes.timeoutKind ?? "suite" } : {}),
 					counts: execRes.countsStatus === "unknown" ? null : execRes.counts,
 					countsStatus: execRes.countsStatus,
+					...(step.requireExecutedTests
+						? {
+							requireExecutedTests: true,
+							executedTests: contract.executed,
+							...(contractFailed ? { failedCondition: contract.condition } : {}),
+						}
+						: {}),
 					outputTruncated: execRes.outputTruncated,
 					stdoutTruncated: execRes.stdoutTruncated,
 					stderrTruncated: execRes.stderrTruncated,

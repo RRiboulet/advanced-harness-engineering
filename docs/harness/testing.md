@@ -31,6 +31,11 @@ Before timing anything, check `cat /proc/loadavg` and `ps`, and record the load 
   - `--no-cache` ignores cached receipts and forces a fresh run.
   - `--cwd <dir>` / `--config <path>` target another working directory or `quality.yaml` file.
   - `--json` emits machine-readable JSON output.
+- **Opt-in executed-test contract (`require_executed_tests: true`):**
+  - Per-command opt-in boolean (default `false`); commands and count-less lint/shell checks without it keep prior exit-status behavior. The flag is part of the command hash, so changing it invalidates cached receipts.
+  - With the flag enabled, a command passes only when it exits 0, the parsed summary has `countsStatus: complete` with all required counts present (missing counts are never defaulted to zero), `tests > 0`, `pass > 0`, `fail == 0`, `cancelled == 0`, and `executed = tests - skipped - todo - cancelled > 0`. Positive `fail` or `cancelled` counts fail even when the command exits 0.
+  - Cached receipts are revalidated against the same contract: a compliant hit passes, while a legacy or incomplete cached receipt is treated as a miss and re-run. `--no-cache` also re-runs and re-enforces the contract. Contract failures are never written as passing receipts and report the check name, `countsStatus`, counts, and failed condition in diagnostics (plus `failedCondition` in JSON results).
+  - Node's test reporter in this repo (Node 24) prints complete `tests/suites/pass/fail/cancelled/skipped/todo` summaries; shell suites printing `all N tests passed` also parse as complete. `.agent/quality.yaml` opts in only the Node test checks (`pi-subagent-tests`, `worker-startup-smoke`, `rule-table-tests`, `tools-tests`), leaving `self-test` and lint checks untouched until verified separately.
 - **Tests:** `node --test tools/quality-gate.test.mjs`.
 
 ## Deliberate absence of typechecking
@@ -43,7 +48,7 @@ There is no `tsconfig.json` and no `tsc` step in this repository (decision recor
 ## Tests
 
 ```bash
-bash -n scripts/install.sh && bash -n scripts/test.sh && for f in skills/*/scripts/*.sh; do bash -n "$f" || exit 1; done && python3 -m py_compile scripts/validate.py && for f in tools/*.mjs; do node --check "$f" || exit 1; done
+bash -n scripts/install.sh && bash -n scripts/bootstrap.sh && bash -n scripts/test.sh && for f in skills/*/scripts/*.sh; do bash -n "$f" || exit 1; done && python3 -m py_compile scripts/validate.py && for f in tools/*.mjs; do node --check "$f" || exit 1; done
 python3 scripts/validate.py                               # skill portability, links, package manifest
 bash scripts/test.sh                                      # installer + validator self-tests
 bash .pi/extensions/subagent/test/setup-deps.sh              # once: link pi's packages

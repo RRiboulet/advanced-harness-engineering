@@ -16,7 +16,7 @@ commands:
   format_check: []
   lint:
     - name: "syntax"
-      command: "bash -n scripts/install.sh && bash -n scripts/test.sh && for f in skills/*/scripts/*.sh; do bash -n \"$f\" || exit 1; done && python3 -m py_compile scripts/validate.py && for f in tools/*.mjs; do node --check \"$f\" || exit 1; done"
+      command: "bash -n scripts/install.sh && bash -n scripts/bootstrap.sh && bash -n scripts/test.sh && for f in skills/*/scripts/*.sh; do bash -n \"$f\" || exit 1; done && python3 -m py_compile scripts/validate.py && for f in tools/*.mjs; do node --check \"$f\" || exit 1; done"
     - name: "validate-skills"
       command: "python3 scripts/validate.py"
     - name: "rule-table"
@@ -33,13 +33,17 @@ commands:
     - name: "pi-subagent-tests"
       command: "node --test --test-concurrency=8 .pi/extensions/subagent/test/*.test.ts"
       timeout_seconds: 240
+      require_executed_tests: true
     - name: "worker-startup-smoke"
       command: "node --test --test-concurrency=1 .pi/extensions/subagent/test/worker-startup-smoke.ts"
       timeout_seconds: 180
+      require_executed_tests: true
     - name: "rule-table-tests"
       command: "node --test skills/prevent-recurrence/scripts/test/*.test.mjs"
+      require_executed_tests: true
     - name: "tools-tests"
       command: "node --test tools/bench/skills.test.mjs tools/bench/run.test.mjs tools/branch-base.test.mjs tools/quality-gate.test.mjs"
+      require_executed_tests: true
   coverage: []   # shell and stdlib scripts; behavior is covered by scripts/test.sh and unit suites
   security: []
   dependency_check: []

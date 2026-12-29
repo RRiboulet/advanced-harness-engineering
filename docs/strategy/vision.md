@@ -1,52 +1,90 @@
 # Vision and design principles
 
-> **Build a coding harness that makes everyday software development effortless,
-> complex engineering reliable, and advanced capabilities available without
-> imposing their complexity on the user.**
+> **Build an exceptionally capable engineering harness that makes AI-assisted
+> software development dramatically more effective, efficient and effortless
+> than the underlying models and agent runtime alone.**
 
-The harness is an engineering layer on top of the `pi` coding agent. It should
-help developers produce accepted, verified changes with less effort and fewer
-unnecessary tool calls, tokens, worker launches, and manual configuration steps.
-It should preserve strong verification, security, and reproducibility guarantees
-without making every task carry the full process.
+A developer should be able to express an engineering outcome in natural
+language and obtain an accepted, verified result with the minimum necessary
+human intervention, time, cost and cognitive effort — while preserving quality,
+security, transparency and control.
+
+The harness is an opinionated engineering assistant built on the `pi` coding
+agent. It preserves Pi's strengths and native experience, and extends it where
+that improves the work. The goal is not minimalism: complexity that buys
+effectiveness is welcome if it is captured by the harness rather than imposed
+on the user. See the agreed [product principles and 51
+decisions](product-principles.md).
+
+## Three pillars
+
+| Pillar | What it means |
+|---|---|
+| **Effectiveness** | Produce correct, reliable, high-quality results and handle increasingly complex engineering work. This is the primary objective. |
+| **Efficiency** | Get more useful results per unit of time, money, tokens and tooling; remove unproductive overhead, not valuable capability. |
+| **Experience** | Make advanced capabilities intuitive, discoverable, flexible and controllable, with little prerequisite knowledge. |
+
+Optimization is **adaptive**: keep a high effectiveness baseline, then invest
+more time, cost or delegation than a straightforward task would justify when
+complexity or risk calls for it. Users can also state preferences. Mandatory
+safety, permission and verification guarantees do not weaken under a faster or
+cheaper workflow.
 
 ## Design principles
 
-1. **Simple by default, powerful when necessary.** A user should be able to ask
-   for a small change without knowing skill names, worker roles, or orchestration
-   modes. Advanced mechanisms remain available for complex work.
-2. **Progressive disclosure over mandatory configuration.** Install, connect a
-   model, complete a useful first task, and discover customization later.
-   Advanced settings stay documented and accessible without becoming prerequisites.
-3. **Adaptive execution over systematic orchestration.** Task complexity and risk
-   determine whether to work directly, plan, delegate, parallelize, or require
-   independent review. Safety policies do not become weaker when a faster
-   workflow is selected.
-4. **Evidence over assumptions.** Measure elapsed time, tokens, cost, launches,
-   verification outcomes, and human interventions per accepted, verified change.
-   Do not judge a harness improvement by its number of skills, agents, or
-   extensions.
-5. **Reliability without unnecessary friction.** Preserve checkpoints, isolated
-   worktrees, explicit verification, review gates, and clear permission
-   boundaries, but make them mostly invisible during ordinary coding.
+- **Simple interface, not reduced capability.** Abstract necessary complexity;
+  remove unnecessary complexity. A user can request work without knowing skill
+  names, roles or orchestration modes, while advanced controls remain available.
+- **Model judgment within deterministic safeguards.** Let the model decide how
+  to investigate, plan, delegate, parallelize and recover. The harness enforces
+  permissions, mandatory verification, safety and authorized resource limits.
+- **Outcomes, not prescribed steps.** Work can span tasks, sessions and
+  workers, and should survive interruptions. Automation of authorized outcomes
+  is an end goal; users retain control.
+- **Progressive disclosure.** Installation and a first useful task require no
+  advanced configuration. Explain meaningful progress in user language and keep
+  internal diagnostics one step away.
+- **Native first.** Prefer Pi's existing capabilities; extend them when
+  insufficient rather than rebuilding the runtime, model access or tools.
+- **Evidence over assumptions.** Measure outcomes against vanilla Pi with the
+  same models and repository snapshots. Do not judge improvements by the number
+  of skills, agents, launches or lines of orchestration.
+- **Subtract before adding, and keep what works.** Audit every rule, extension
+  and instruction for demonstrated value. Retire mechanisms that become
+  unnecessary as models improve; do not drop effective capabilities merely to
+  look simple.
 
 ## What we optimize for
 
-- **North star:** lower cost and elapsed time per accepted, verified change.
-- **Onboarding:** a newcomer can install the harness and complete a verified
-  code change without assistance.
-- **Everyday coding:** direct, focused edits and checks are fast; ordinary edits
-  do not pay the coordination cost designed for large changes.
-- **Complex engineering:** specifications, parallel worktrees, specialist
-  workers, independent review, and strong verification remain available and
-  trustworthy.
-- **Security:** autonomy preferences may change speed or delegation, but never
-  silently weaken destination checks, permissions, or review requirements.
+- **Accepted outcomes:** completion and first-pass correctness, code quality,
+  regression rate, and ability to solve difficult, long-horizon work.
+- **Productive resource use:** time, monetary cost, fresh and cached tokens,
+  tool calls, worker launches and rework per accepted, verified change. The
+  primary efficiency target is lowest total cost and time to an accepted,
+  verified outcome, subject to quality and safety.
+- **Low decision burden:** human interventions should be reserved for material
+  choices that affect scope, outcome, risk, cost or reversal; routine decisions
+  are handled by the harness and model.
+- **Onboarding and everyday flow:** a newcomer can install, connect a model and
+  complete a verified change without assistance; ordinary edits avoid
+  coordination designed for large changes.
+- **Trust and control:** users can see why consequential actions occurred, pause,
+  redirect, cancel, inspect, restore a checkpoint, take over or resume, with
+  clear limits around irreversible operations.
 
-## Boundaries
+## Boundaries and aspirations
 
-Do not rebuild `pi`'s runtime, model access, or tool execution unnecessarily.
-Do not add an abstraction without a demonstrated recurring need or measurable
-benefit. Do not inject large strategy documents into every session; keep
-routing lightweight and link to details. Keep historical assessments immutable
-and record new evidence in dated documents.
+Do not rebuild Pi's runtime, model access or tool execution without a
+demonstrated need. Do not turn the harness into a general-purpose multi-agent
+orchestration platform, a configuration-heavy framework, a replacement for
+Pi's interface, or an attempt to support every possible workflow. Do not
+maximize autonomy at the expense of user control, and never silently weaken
+destination checks, permissions or review requirements.
+
+Persistent outcomes, background continuation, event-driven and end-to-end
+automation, automatic model choice, self-improvement and rich cross-session
+workspaces are **strategic destinations**, not permission to build large
+infrastructure before the everyday experience is better. Follow the phased
+[roadmap](../../ROADMAP.md); keep new abstractions behind proven recurring
+needs, route to detail instead of injecting large strategy documents into every
+session, and preserve historical assessments as immutable snapshots.
