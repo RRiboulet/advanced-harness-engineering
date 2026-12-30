@@ -23,6 +23,20 @@ Open review findings are carried across later reviews for the same change. A lat
 - Ids are matched exactly and case-sensitively as whole tokens (never scanned from prose before or after the directive, and never interpreted as regex/glob patterns).
 - Only the listed ids are deferred; an ordinary `/gate override <reason>` remains a one-shot soft-workflow bypass and does not permanently accept findings. Findings whose ids contain whitespace or are exactly `--` cannot be named by this syntax and must be fixed or disproved instead.
 
+## Author-independent proofs and bounded remediation
+
+- Independent review is author-independent and read-only: use the read-only `reviewer` or `security-reviewer` role, `/review`, or `interrogate` (2-3 adversarial angles plus one deduplicating verifier). `prove-it-works` is author-only evidence and never counts as a review.
+- High-risk, security, complex, or explicitly requested changes require an independent proof. Sensitive diffs (the `selfReviewBlockedPatterns` paths plus auth, security, crypto, policy, credentials, migrations, and workflows) require `security-reviewer`. Cross-family reviewers remain optional through the role model override above; no default model pins are added.
+- Never run redundant sequential re-reviews for an unchanged diff, never launch a gratuitous second reviewer, and never allow recursive reviewer spawning. One structured fan-out with a single deduplicating verifier is the maximum.
+- Findings preserve concrete proof (failing test/repro/output), stable `id`, `severity` (P0-P3), original `evidence` and `revision`, and `disposition`. Keep unverified leads separate from confirmed findings. Confirmed adversarial, security, or correctness findings block. A later review cannot downgrade, omit, or erase an earlier finding; `fixed`/`disproved` requires `supportingEvidence` on the exact final candidate, and open P0-P2 findings remain blocking until evidenced resolution or the exact `/gate override --accept-findings <id> [<id> ...] -- <reason>` user deferral.
+- The parent remediates root cause with tests and evidence, then revalidates the exact final candidate. Remediation is bounded by `attemptCap` 3, `loopAttemptCap` 3, `settleAttemptCap` 2, and plan `retries`. A cap, stall, flake, timeout, truncation, or unavailable review stops the loop and escalates with remaining findings, attempts, and evidence; fail-open statuses never clear a finding or count as passing proof.
+- Role and ledger ownership stay single: no new reviewer role, finding ledger, or review pipeline.
+
+## Opt-in strict closure versus legacy review revision
+
+- W3 strict readiness is opt-in (`runStrictChange`, see [strict-readiness.md](strict-readiness.md)): vetoes are absolute and require a pinned independent exact-candidate closure, controlled bubblewrap verification, write-once evidence with clean-checkout replay, and reject stale/unbound/forged-deferred findings, candidate drift (including untracked bytes/modes/symlinks), missing/refused isolation, and corrupted/incomplete evidence. P3 stays visible and non-blocking; explicit trusted user acceptance remains visible.
+- Legacy default `reviewRevision` hashes HEAD plus porcelain status plus tracked `git diff HEAD`, so it omits untracked bytes and is not whole-candidate proof. Self-review, `warn` mode, child reports, and W4 shadow/delta/cache proposals are never strict closure proof. Defaults stay `mode: "warn"` and `adaptiveGuidance: false`; no default strict/proof promotion or downgrade occurs.
+
 ## One ad-hoc review, only on request
 
 Never start an ad-hoc `/review` automatically because a change seems non-trivial. When the user requests a review, run one isolated review:

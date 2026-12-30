@@ -1,0 +1,3 @@
+{"type":"session"}
+{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"read","arguments":{"path":"src/config.mjs"}},{"type":"toolCall","name":"read","arguments":{"path":"src/backoff.mjs"}}]}}
+{"type":"message","message":{"role":"toolResult","isError":false,"content":[{"type":"text","text":"SYNTHETIC_RESULT_CONTENT_SENTINEL"}]}}

@@ -37,6 +37,12 @@ Link relevant specifications to their roadmap initiative. Update roadmap status 
 
 Skill routing lives in `instructions/AGENTS.md` (provenance and mechanics: `docs/harness/skills.md`). Only the user starts the 15 `disable-model-invocation: true` skills (`/skill:<name>`).
 
+Evidence-first: `diagnosing-bugs` owns pre-edit observation, deterministic red repro, minimization, falsifiable hypotheses, root-cause fix or stop/report, and a real-seam regression; `tdd` owns red for the asserted reason → minimal green → widen, with impractical-seam exceptions only when unavoidable; `prove-it-works` records revision, command/observation, failing-before, passing-after (redact secrets), rejects fail-open/already-passing/unrelated/weak/zero-test/truncated/timeout/unavailable proof as green, reports pre-existing failures honestly, and uses revert-fails where practical else `not_run` with reason. Trivial non-behavioral edits get proportional checks with no design or red-test ceremony.
+
+Design: ambiguous/multi-file/cross-boundary work records `in-your-own-words` playback (goal/scope/done-when/assumptions), `blast-radius` (changed contracts, safe-because fact + evidence-ladder level, search stops, `file:line` risks, cleared checks, likely files, validation commands), and `architect` before a boundary (two distinct shapes, one owner per mutable state, chosen shape + rejected-alt reason); contract/schema/persistence/wire/config/concurrency/migration changes need consumer/compat proof, not callers alone; escalate ambiguous/irreversible tradeoffs; record in existing conversation/spec/ticket/workflow records only.
+
+Recurrence: on a repeated mistake class (twice) or recurring review/retro finding, prefer the highest durable check first (architecture, type, lint, test, prose last) with fail-then-pass class-seam proof; suggest `/skill:prevent-recurrence` only and never read/auto-invoke/unlock it; if enforced, update the `AGENTS.md` rule row and run the configured checker, stopping with no extra review/commit.
+
 Repo overrides over adapted skill bodies: commits follow `commit`; worktrees use `.worktrees/` (`worktree`); reviews follow `## Reviews` below (`/skill:implement` and `prove-it-works` end at proof, never start a review); delegation in `enforce` mode overrides inline edit/test steps via `coder` delegation (`docs/harness/skills.md`).
 
 ## Subagent tools
@@ -66,7 +72,7 @@ Ad-hoc reviews run only when requested (`/review` dispatches `subagent({ role: "
 | CHANGELOG.md keeps ## Unreleased at H2 above descending versions | test | `node --test .pi/extensions/subagent/test/changelog-structure.test.ts` | `.pi/extensions/subagent/test/changelog-structure.test.ts` |
 | CHANGELOG.md holds ## Unreleased plus the newest major's releases only, older ones via git show | test | `node --test .pi/extensions/subagent/test/changelog-structure.test.ts` | `.pi/extensions/subagent/test/changelog-structure.test.ts` |
 | CHANGELOG.md merges with the union driver so concurrent Unreleased appends merge | test | `node --test .pi/extensions/subagent/test/changelog-union-attribute.test.ts` | `.pi/extensions/subagent/test/changelog-union-attribute.test.ts` |
-| Skills follow naming, invocation, byte-cap, and reference-link contracts | test | `node --test .pi/extensions/subagent/test/coding-skills.test.ts` | `.pi/extensions/subagent/test/coding-skills.test.ts` |
+| Skills and guidance follow naming, invocation, evidence and design contracts, byte-cap, and reference-link contracts | test | `node --test .pi/extensions/subagent/test/coding-skills.test.ts` | `.pi/extensions/subagent/test/coding-skills.test.ts` |
 | README skill index matches skills/ frontmatter | test | `node tools/skills-index.mjs --check` | `.pi/extensions/subagent/test/skills-index.test.ts` |
 | Pragmatic Orchestrator delegation enforces role routing, parent budgets/edit caps, and post-edit test/reviewer gates | test | `node --test .pi/extensions/subagent/test/orchestrator-delegation.test.ts` | `.pi/extensions/subagent/test/orchestrator-delegation.test.ts` |
 

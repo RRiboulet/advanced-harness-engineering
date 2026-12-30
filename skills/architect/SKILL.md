@@ -5,7 +5,7 @@ description: "Sketch interfaces, cut pass-throughs, keep one state owner. Use wh
 
 # Architect
 
-Settle the shape of a change before writing code so complexity shrinks instead of spreading. The output is a sketch — types, seams, and state ownership — not a working implementation.
+Settle the shape of a change before writing code so complexity shrinks instead of spreading. The output is a sketch — types, seams, and state ownership — not a working implementation. Skip this for trivial edits and bounded changes with no boundary.
 
 ## 1. Map what the change touches
 
@@ -38,6 +38,7 @@ Evaluate both shapes against six rules:
 ## 4. Pick or escalate
 
 - Pick the simpler shape and explain in 2–4 lines why the alternative lost.
+- Record the chosen shape, the rejected-alt reason, and the one owner per mutable state in the existing conversation, spec, ticket, or workflow record; do not create a design store.
 - If both shapes carry real product or irreversible architectural tradeoffs, load the `grilling` skill to settle the decision with the user before coding.
 
 ## 5. When the sketch keeps costing

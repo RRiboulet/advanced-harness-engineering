@@ -3,6 +3,7 @@
 // deliberately structural, so these are the tests that pin its contract.
 
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 
 import {
@@ -24,6 +25,7 @@ import {
 	type PlanStepSpec,
 } from "../../plan.ts";
 import { classifyWorkerFailure } from "../../recovery.ts";
+import { withHarness } from "../support/lifecycle-harness.ts";
 
 const retryableLaunchFailure = classifyWorkerFailure({
 	status: "failed",
@@ -459,4 +461,111 @@ test("abandonQueuedPlanStep marks an admitted step cancelled without changing pl
 	assert.equal(step(plan, "a").finishedAt, 2_000);
 	assert.equal(plan.reason, undefined, "abandonment does not write the plan-level stop reason");
 	assert.equal(abandonQueuedPlanStep(plan, "missing"), false);
+});
+
+test("wave5-05 same-file writers serialize without concurrent overlap while read-only roles share paths", () => {
+	const plan = build([
+		spec("writer-a", { role: "coder", task: "Own mutable src/shared.ts; edit only src/shared.ts." }),
+		spec("writer-b", {
+			role: "coder",
+			task: "Own mutable src/shared.ts; edit only src/shared.ts.",
+			dependsOn: ["writer-a"],
+		}),
+		spec("explore-a", { role: "explore", task: "Read-only inspect src/shared.ts." }),
+		spec("explore-b", { role: "explore", task: "Read-only inspect src/shared.ts." }),
+	]);
+
+	assert.deepEqual(
+		readyStepIds(plan),
+		["writer-a", "explore-a", "explore-b"],
+		"the dependent writer waits while read-only explorers may start immediately on the shared path",
+	);
+	launch(plan, "writer-a", "run-writer-a");
+	launch(plan, "explore-a", "run-explore-a");
+	launch(plan, "explore-b", "run-explore-b");
+	assert.equal(readyStepIds(plan).includes("writer-b"), false, "overlapping writers are never concurrent");
+	assert.equal(step(plan, "explore-a").status, "running");
+	assert.equal(step(plan, "explore-b").status, "running");
+
+	const settledWriter = settlePlanStep(plan, {
+		stepId: "writer-a",
+		runId: "run-writer-a",
+		outcome: "completed",
+	});
+	assert.deepEqual(settledWriter.launch, ["writer-b"], "the overlapping writer launches only after the first completes");
+});
+
+test("wave5-05 plan steps stay carrier-neutral without ownership metadata fields", () => {
+	const plan = build([spec("writer", { role: "coder", task: "Own src/shared.ts; edit src/shared.ts." })]);
+	const fields = Object.keys(step(plan, "writer"));
+	for (const forbidden of [
+		"ownedFiles",
+		"ownedPaths",
+		"ownership",
+		"ownershipCarrier",
+		"writeOwner",
+		"pathScope",
+	] as const) {
+		assert.equal(fields.includes(forbidden), false, `plan schema must not add ${forbidden}`);
+	}
+	assert.equal(fields.some((field) => /^owned/i.test(field)), false);
+});
+
+test("wave5-05 carrier-neutral safe fanout guidance is injected and records the open carrier decision", async () => {
+	await withHarness({}, async (harness) => {
+		const tool = harness.tools.get("subagent");
+		assert.ok(tool, "subagent tool is registered");
+		const injected = ((tool.promptGuidelines as string[] | undefined) ?? []).join("\n");
+		assert.match(injected, /partition bounded units/i);
+		assert.match(injected, /owned mutable files\/dirs/i);
+		assert.match(injected, /no concurrent writer overlap/i);
+		assert.match(injected, /serialize or isolate[^\n]*\.worktrees\/<slug>/i);
+		assert.match(injected, /bin\/pi-agent-dir --print/);
+		assert.match(injected, /PI_CODING_AGENT_DIR/);
+		assert.match(injected, /dependsOn/);
+		assert.match(injected, /read-only roles[^\n]*share paths/i);
+		assert.match(injected, /advisory only/i);
+		assert.match(injected, /not isolation\/proof\/security boundaries/i);
+		assert.match(injected, /changed files vs declared ownership/i);
+		assert.match(injected, /out-of-scope edits/i);
+		assert.match(injected, /reconcile before completion/i);
+	});
+
+	const docs = await readFile(new URL("../../../../../docs/harness/subagents.md", import.meta.url), "utf8");
+	const playbook = await readFile(
+		new URL("../../../../../skills/delegation-playbook/SKILL.md", import.meta.url),
+		"utf8",
+	);
+	for (const [name, text] of [
+		["subagents.md", docs],
+		["delegation-playbook", playbook],
+	] as const) {
+		assert.match(text, /partition bounded units/i, `${name} requires bounded partition`);
+		assert.match(text, /no concurrent writer overlap/i, `${name} forbids concurrent mutable overlap`);
+		assert.match(text, /serialize or isolate/i, `${name} requires serialization or isolation`);
+		assert.match(text, /\.worktrees\/<slug>/i, `${name} names linked worktrees`);
+		assert.match(text, /bin\/pi-agent-dir --print/i, `${name} names the per-checkout agent dir`);
+		assert.match(text, /PI_CODING_AGENT_DIR/, `${name} names the per-checkout env var`);
+		assert.match(text, /duplicate tool/i, `${name} rejects duplicate tool registration`);
+		assert.match(text, /dependsOn/i, `${name} uses dependency edges for ordering`);
+		assert.match(text, /read-only roles/i, `${name} allows shared read-only paths`);
+		assert.match(text, /advisory only/i, `${name} keeps reservations advisory`);
+		assert.match(text, /not isolation\/proof\/security boundaries/i, `${name} refuses reservation-as-isolation`);
+		assert.match(text, /changed files vs declared ownership/i, `${name} checks changed files against declared ownership`);
+		assert.match(text, /out-of-scope edits/i, `${name} surfaces out-of-scope edits`);
+		assert.match(text, /reconcile before completion/i, `${name} reconciles before completion`);
+	}
+	// Both ownership carriers remain unapproved/open; no schema field or default is chosen.
+	for (const [name, text] of [
+		["subagents.md", docs],
+		["delegation-playbook", playbook],
+	] as const) {
+		assert.match(text, /open|unapproved|unselected/i, `${name} records the open ownership-carrier decision`);
+		assert.match(text, /no default|unselected/i, `${name} chooses no ownership default`);
+		assert.match(text, /ownership metadata/i, `${name} notes optional additive metadata remains open`);
+		assert.match(text, /no new ownership metadata|no ownership schema|schema unchanged/i, `${name} keeps schema unchanged`);
+	}
+
+	assert.match(docs, /orchestrator_workspace[^\n]*orchestrator_reserve[^\n]*advisory only/i);
+	assert.match(playbook, /orchestrator_workspace[^\n]*orchestrator_reserve[^\n]*advisory only/i);
 });

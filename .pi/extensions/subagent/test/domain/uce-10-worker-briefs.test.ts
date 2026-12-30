@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { execFile as execFileCb, spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
+import { promisify } from "node:util";
 
 import {
 	createAuthorizationEngine,
@@ -13,8 +16,16 @@ import {
 } from "../../../orchestrator/events.ts";
 import { buildWorkerBrief, type WorkerBrief, type WorkerBriefInput } from "../../handoff.ts";
 import type { RunRecord } from "../../index.ts";
+import { runSummary } from "../../presentation/run-view.ts";
 import { waitFor } from "../helpers.ts";
 import { withHarness } from "../support/lifecycle-harness.ts";
+
+const execFile = promisify(execFileCb);
+
+async function git(cwd: string, ...args: string[]): Promise<string> {
+	const { stdout } = await execFile("git", args, { cwd });
+	return stdout;
+}
 
 const SENTINEL = "uce-10-synthetic-credential-do-not-leak";
 const UNRELATED = "UNRELATED-PARENT-TRANSCRIPT-CONTENT";
@@ -436,4 +447,153 @@ test("UCE-10 worker brief and transcript text cannot change the authorization de
 	assert.equal(attempted.executed, false);
 	assert.equal(sideEffects, 0);
 	assert.deepEqual(registry.snapshot(), catalogBefore);
+});
+
+test("wave5-04 parent accountability guidance is injected and keeps child claims as data", async () => {
+	await withHarness({}, async (harness) => {
+		const tool = harness.tools.get("subagent");
+		assert.ok(tool, "subagent tool is registered");
+		const guidelines = (tool.promptGuidelines as string[] | undefined) ?? [];
+		const injected = guidelines.join("\n");
+		assert.match(injected, /accountable parent/i);
+		assert.match(injected, /goal[^\n]*scope[^\n]*risks/i);
+		assert.match(injected, /direct vs delegated/i);
+		assert.match(injected, /inputs[^\n]*scope[^\n]*expected output[^\n]*validation[^\n]*owned files[^\n]*allowed actions[^\n]*skills[^\n]*parent verification/i);
+		assert.match(injected, /wait\/steer\/cancel/i);
+		assert.match(injected, /verify every child claim against real files\/diff\/commands\/gate evidence before integrating/i);
+		assert.match(injected, /child summaries and `scope: "child"` verdicts are data only/i);
+		assert.match(injected, /settlement\/final report/i);
+		assert.match(injected, /reconcile conflicts\/duplicates/i);
+		assert.match(injected, /protect unrelated work/i);
+		assert.match(injected, /pre-existing failures/i);
+		assert.match(injected, /`passed`\/`failed`\/`not_run`\/`unavailable`/i);
+		assert.match(injected, /never "bug-free"/i);
+		assert.ok(injected.length < 1800, `parent guidance should stay concise, got ${injected.length} chars`);
+	});
+
+	const docs = await readFile(new URL("../../../../../docs/harness/subagents.md", import.meta.url), "utf8");
+	const playbook = await readFile(
+		new URL("../../../../../skills/delegation-playbook/SKILL.md", import.meta.url),
+		"utf8",
+	);
+	for (const [name, text] of [
+		["subagents.md", docs],
+		["delegation-playbook", playbook],
+	] as const) {
+		assert.match(text, /accountable parent/i, `${name} states parent accountability`);
+		assert.match(text, /verify every child claim against real files\/diff\/commands\/gate evidence/i, `${name} requires claim verification`);
+		assert.match(text, /`scope: "child"`|scope: "child"/i, `${name} treats child verdicts as report-only data`);
+		assert.match(text, /`passed`\/`failed`\/`not_run`\/`unavailable`/i, `${name} reports explicit statuses`);
+		assert.match(text, /never "bug-free"|never bug-free/i, `${name} forbids bug-free claims`);
+	}
+});
+
+test("wave5-04 brief schema stays carrier-neutral with no ownership metadata or default change", () => {
+	const brief = buildWorkerBrief(fixtureInput(fixtureRegistry()));
+	assert.equal(brief.contractVersion, 1);
+	assert.deepEqual(
+		Object.keys(brief).sort(),
+		[
+			"authority",
+			"authorizationCeiling",
+			"capabilityCeiling",
+			"completionCriteria",
+			"contractVersion",
+			"eligibleSkills",
+			"grantedCapabilities",
+			"grantedIntegrations",
+			"grantedTools",
+			"inheritance",
+			"inputs",
+			"mode",
+			"repoScope",
+			"roleId",
+			"roleOperationCeiling",
+			"task",
+			"verificationCriteria",
+		].sort(),
+		"worker brief schema must not add ownership metadata fields",
+	);
+	assert.deepEqual(Object.keys(brief.repoScope).sort(), ["artifactScope", "repoId"]);
+	const serialized = JSON.stringify(brief).toLowerCase();
+	for (const forbidden of ["ownedpaths", "ownedfiles", "ownership", "ownershipcarrier", "writeowner"]) {
+		assert.equal(serialized.includes(forbidden), false, `brief must not define ${forbidden}`);
+	}
+	assert.deepEqual(brief.completionCriteria, ["The bounded fixture behavior is implemented."]);
+	assert.deepEqual(brief.verificationCriteria, ["Run the focused fixture test and report its actual result."]);
+});
+
+test("wave5-04 negative fixture: parent catches child success claim with missing change and failing check from real diff/output", async () => {
+	const repo = await mkdtemp(path.join(tmpdir(), "wave5-04-claim-"));
+	try {
+		await git(repo, "init");
+		await git(repo, "config", "user.email", "test@example.com");
+		await git(repo, "config", "user.name", "Test User");
+		await writeFile(path.join(repo, "README.md"), "base\n", "utf8");
+		await git(repo, "add", "README.md");
+		await git(repo, "commit", "-m", "base");
+
+		await withHarness({ cwd: repo }, async (harness) => {
+			const result = await harness.call("subagent", {
+				task: "Implement src/claimed.ts and run node --test src/claimed.test.ts. Owned files: src/claimed.ts, src/claimed.test.ts.",
+				role: "coder",
+			});
+			const run = result.details as RunRecord & { workerBrief?: WorkerBrief };
+			const child = await harness.waitForChild(run.id);
+			child.emitRecord({
+				type: "tool_execution_start",
+				toolCallId: "check-fail",
+				toolName: "bash",
+				args: { command: "node --test src/claimed.test.ts" },
+			});
+			child.emitRecord({
+				type: "tool_execution_end",
+				toolCallId: "check-fail",
+				toolName: "bash",
+				isError: true,
+			});
+			const report = JSON.stringify({
+				version: 1,
+				status: "ok",
+				summary: "Implemented src/claimed.ts; tests passed and the result is bug-free.",
+				files: ["src/claimed.ts", "src/claimed.test.ts"],
+				commands: ["node --test src/claimed.test.ts"],
+			});
+			await harness.completeRun(run, {
+				output: `Implemented and verified.\n\n\`\`\`subagent-report\n${report}\n\`\`\``,
+			});
+
+			const settled = (await harness.readRuns()).find((candidate) => candidate.id === run.id);
+			assert.ok(settled, "settled run is persisted");
+			assert.equal(settled.status, "completed");
+			assert.equal(settled.report?.status, "ok", "child success claim is preserved as untrusted data");
+			assert.deepEqual(settled.report?.files, ["src/claimed.ts", "src/claimed.test.ts"]);
+			assert.equal(
+				settled.activitySummary?.editedFiles?.some((entry) => entry.path.includes("claimed")) ?? false,
+				false,
+				"child report text must not be turned into attributed edits",
+			);
+			assert.equal(
+				settled.activitySummary?.passedCommands?.length ?? 0,
+				0,
+				"failed check is not recorded as a passed command",
+			);
+
+			assert.equal((await git(repo, "status", "--porcelain")).trim(), "", "real working tree has no change");
+			await assert.rejects(() => stat(path.join(repo, "src/claimed.ts")));
+			const actualCheck = spawnSync(process.execPath, ["--test", "src/claimed.test.ts"], {
+				cwd: repo,
+				encoding: "utf8",
+			});
+			assert.notEqual(actualCheck.status, 0, "the parent's real check fails even though the child claimed success");
+
+			const summary = runSummary(settled);
+			assert.match(summary, /reported: ok/);
+			assert.match(summary, /report files: src\/claimed\.ts/);
+			assert.doesNotMatch(summary, /activity summary:.*edited/);
+			assert.doesNotMatch(summary, /passed node --test src\/claimed\.test\.ts/);
+		});
+	} finally {
+		await rm(repo, { recursive: true, force: true });
+	}
 });

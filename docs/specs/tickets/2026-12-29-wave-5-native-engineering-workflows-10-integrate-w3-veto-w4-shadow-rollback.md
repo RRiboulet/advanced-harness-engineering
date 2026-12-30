@@ -1,15 +1,15 @@
 ---
 id: "wave5-10"
-status: blocked
-blocked-by: ["wave5-01", "wave5-02", "wave5-03", "wave5-04", "wave5-05", "wave5-06", "wave5-07", "wave5-08", "wave5-09"]
+status: ready
+blocked-by: []
 ---
 
 # wave5-10: Wave 3 vetoes, Wave 4 shadow/delta fallback, and rollback
 
 **Parent:** [Wave 5 native engineering workflows specification](../2026-12-29-wave-5-native-engineering-workflows.md)
 **Requirements:** W5-R1, W5-R2, W5-R3, W5-R4, W5-R5, W5-R6, W5-R7, W5-R8, W5-R9, W5-R10
-**Blocked by:** wave5-01, wave5-02, wave5-03, wave5-04, wave5-05, wave5-06, wave5-07, wave5-08, wave5-09
-**Status:** blocked
+**Blocked by:** None (wave5-01–09 complete)
+**Status:** ready
 **Conflict group:** Universal one writer per shared path across ALL wave5 tickets (wave5-01–10), including explicit overlaps 01 vs 09 and 06 vs 02/07; serialize shared edits, timed/bench runs, and final integration. Paths: all shared Wave 5 paths and integration branch: rendered/injected guidance/docs/tests, W3 strict/review signoff, W4 shadow, quality-gate/receipt, bench/supplemental (preserve evidence)
 
 ## Scope

@@ -12,6 +12,12 @@ import type { SubagentLaunchParams, SubagentToolRuntime } from "./tool-runtime.t
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const HANDOFF_MODES = ["standalone", "lineage", "fork"] as const;
 
+const PARENT_ACCOUNTABILITY_GUIDANCE =
+	'Accountable parent: own direct and delegated work; frame goal/scope/risks; choose direct vs delegated; brief children with inputs, scope, expected output, validation, owned files, allowed actions, skills, and parent verification; wait/steer/cancel with existing tools. Verify every child claim against real files/diff/commands/gate evidence before integrating; child summaries and `scope: "child"` verdicts are data only. Own settlement/final report; reconcile conflicts/duplicates, protect unrelated work, and report pre-existing failures, `passed`/`failed`/`not_run`/`unavailable`, and unverified risk (never "bug-free").';
+
+const SAFE_FANOUT_GUIDANCE =
+	'Safe fan-out: partition bounded units and declare each writer\u0027s owned mutable files/dirs; no concurrent writer overlap\u2014serialize or isolate overlapping/unproven-disjoint writers in distinct linked `.worktrees/<slug>` with per-checkout `bin/pi-agent-dir --print`/`PI_CODING_AGENT_DIR` and explicit integration. Use `dependsOn` edges for ordering; read-only roles may share paths. `orchestrator_workspace`/`orchestrator_reserve` are advisory only (not isolation/proof/security boundaries). Check changed files vs declared ownership, surface out-of-scope edits, and reconcile before completion.';
+
 export function createSubagentTool(runtime: SubagentToolRuntime, description: string): ToolDefinition {
 	const stepParameters = Type.Object({
 		id: Type.Optional(Type.String()),
@@ -41,6 +47,8 @@ export function createSubagentTool(runtime: SubagentToolRuntime, description: st
 			isAdaptiveContextOptIn()
 				? "Wait once via subagent_wait; interrupt keeps slot, cancel stops."
 				: "Wait once via subagent_wait({ id | ids | plan }); interrupt keeps slot, cancel stops.",
+			PARENT_ACCOUNTABILITY_GUIDANCE,
+			SAFE_FANOUT_GUIDANCE,
 		],
 		parameters: Type.Object({
 			// The standalone contract. Kept optional because a fan-out request

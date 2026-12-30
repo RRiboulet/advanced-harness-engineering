@@ -530,3 +530,99 @@ test("a coder reader searching for quoted redirection text does not claim anothe
 		await rm(repo, { recursive: true, force: true });
 	}
 });
+
+test("wave5-05 parent surfaces out-of-scope edits from git status while a shared read-only explorer stays unattributed", async () => {
+	const repo = await mkdtemp(path.join(os.tmpdir(), "wave5-05-out-of-scope-"));
+	const runDirs: string[] = [];
+	try {
+		await git(repo, "init");
+		await git(repo, "config", "user.email", "test@example.com");
+		await git(repo, "config", "user.name", "Test User");
+		for (const name of ["owned.ts", "out-of-scope.ts"]) {
+			await writeFile(path.join(repo, name), "base\n", "utf8");
+		}
+		await git(repo, "add", "owned.ts", "out-of-scope.ts");
+		await git(repo, "commit", "-m", "base");
+
+		const startWorker = async (role: string) => {
+			const runDir = await mkdtemp(path.join(os.tmpdir(), `wave5-05-${role}-`));
+			runDirs.push(runDir);
+			const { spawnRpc, spawned } = createFakeRpcSpawner();
+			let settled: RpcSettledPayload | undefined;
+			startRpcWorker({
+				runId: `run-wave5-05-${role}`,
+				runDir,
+				command: "pi",
+				args: ["--mode", "rpc"],
+				cwd: repo,
+				env: { PI_SUBAGENT_ROLE: role },
+				role,
+				initialPrompt: "work",
+				spawnRpc,
+				onSettled: (payload) => {
+					settled = payload;
+				},
+			});
+			await waitFor(() => spawned.length === 1 && spawned[0]!.child.commands.length >= 2);
+			return { child: spawned[0]!.child, getSettled: () => settled };
+		};
+
+		const reader = await startWorker("explore");
+		const writer = await startWorker("coder");
+
+		toolPair(reader.child, "read-owned", "read", { path: "owned.ts" }, {
+			content: [{ type: "text", text: "toolName: edit\npath: owned.ts" }],
+		});
+		for (const [id, name] of [
+			["edit-owned", "owned.ts"],
+			["edit-unowned", "out-of-scope.ts"],
+		] as const) {
+			writer.child.emitRecord({
+				type: "tool_execution_start",
+				toolCallId: id,
+				toolName: "edit",
+				args: { path: name, oldText: "base", newText: `${name} edited` },
+			});
+			await writeFile(path.join(repo, name), `${name} edited\n`, "utf8");
+			writer.child.emitRecord({
+				type: "tool_execution_end",
+				toolCallId: id,
+				toolName: "edit",
+				isError: false,
+			});
+		}
+
+		for (const worker of [reader, writer]) {
+			worker.child.emitRecord({
+				type: "agent_end",
+				messages: [{ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }],
+			});
+			worker.child.emitRecord({ type: "agent_settled", aborted: false });
+		}
+		await waitFor(() => reader.getSettled() !== undefined && writer.getSettled() !== undefined);
+
+		assert.deepEqual(
+			(reader.getSettled()?.activitySummary?.editedFiles ?? []).map((entry) => entry.path),
+			[],
+			"a read-only explorer sharing the path must not claim the writer's edit",
+		);
+		assert.deepEqual(
+			(writer.getSettled()?.activitySummary?.editedFiles ?? []).map((entry) => entry.path).sort(),
+			["out-of-scope.ts", "owned.ts"],
+		);
+
+		const declaredOwnership = new Set(["owned.ts"]);
+		const changed = (await git(repo, "status", "--porcelain"))
+			.trimEnd()
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => line.slice(3));
+		const outOfScope = changed.filter((file) => !declaredOwnership.has(file)).sort();
+		assert.deepEqual(outOfScope, ["out-of-scope.ts"], "parent surfaces out-of-scope edits before completion");
+		reader.child.exitWith(0);
+		writer.child.exitWith(0);
+	} finally {
+		for (const dir of runDirs) await rm(dir, { recursive: true, force: true });
+		await rm(repo, { recursive: true, force: true });
+	}
+});

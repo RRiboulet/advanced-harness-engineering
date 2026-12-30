@@ -22,16 +22,17 @@ description: "Verify the real artifact, run the quality gate, inspect the diff. 
 - Follow the repository's own instruction files (`AGENTS.md` or whatever this harness reads) and say which file you took the commands from.
 - Otherwise use the checks the repository itself defines: CI workflows, `Makefile` or task-runner targets, package scripts, `pyproject.toml`, and contributing docs. Say where you found them.
 - A check that is not configured is "not configured". Never substitute a tool the project does not use and report it under that check's name.
-- When the change adds or updates an enforced rule in `AGENTS.md`, suggest the user run `/prevent-recurrence` and run its checker as part of the gate.
+- When the change adds or updates an enforced rule in `AGENTS.md`, suggest the user run `/skill:prevent-recurrence` and run its checker as part of the gate. Suggest only; never read or auto-invoke its locked files.
 
 ## 3. Run it
 
 - While iterating, run the narrowest relevant checks: focused tests, and lint or type checks on the changed files.
 - After the last edit, run the full gate plus every required check it does not cover. Any later edit makes earlier results stale.
 - On failure, fix the root cause (load the `diagnosing-bugs` skill if it is not obvious) and re-run the affected checks.
-- Classify each failure as caused by the change, pre-existing, or environmental. When unsure, check the base revision in a separate worktree; never stash or discard the user's work to find out. Pre-existing failures are reported, never hidden, and never excuse a new regression.
+- Classify each failure as caused by the change, pre-existing, or environmental. When unsure, check the base revision in a separate worktree; never stash or discard the user's work to find out. Pre-existing failures are reported honestly without leaking secrets, never hidden, and never excuse a new regression.
 - Never delete, skip, or weaken a valid test, lower a threshold, or add a suppression to get green.
-- **Prove the change is covered, not just green.** For behavioral changes, confirm the covering test can actually fail when the new behavior is reverted or absent, then restore and re-run; report the test name and failure. A change with no test that can fail is `not_run` with the reason, never `passed`.
+- **Prove the change is covered, not just green.** For behavioral changes, confirm the covering test can actually fail when the new behavior is reverted or absent, then restore and re-run; report the test name and failure. Revert-fails is required where practical; otherwise report `not_run` with the reason. Already-passing, unrelated, mock-only, weak, zero-test, truncated, timed-out, unavailable, or fail-open results are never green.
+- Record the revision, command/observation, failing-before, and passing-after; redact secrets from commands, output, and artifacts. Trivial non-behavioral edits get proportional checks without forced red/revert ceremony.
 
 ## 4. Review the final diff — hygiene, not an independent review
 
@@ -51,8 +52,9 @@ Keep it proportional to the change. Each status means exactly this: `passed` ran
 
 ```text
 Outcome: <what now works, in the user's terms>
+Revision: <revision; redact secrets>
 Evidence:
-- <claim>: <command, test, or observation> → <result>
+- <claim>: <command/observation; failing-before → passing-after> → <result>
 Artifacts: <visual captures, recordings, rendered output, or `stateDiagram-v2` for UI/multi-state flows; omit if N/A>
 Checks:
 - <name>: passed | failed | not_run | unavailable (<one-line detail>)

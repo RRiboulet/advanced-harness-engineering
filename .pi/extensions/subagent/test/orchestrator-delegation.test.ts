@@ -3634,6 +3634,53 @@ test("wave21-01 enforce: full rendered adaptive enforce prompts keep enforcement
 	assert.equal(rendered.size, 24, "all six modes x two role states x bypass states must render distinctly under enforce");
 });
 
+test("wave5-09 standalone R9: adaptive guidance includes compact advisory proportionality without forced delegation", () => {
+	const warnCfg: DelegationConfig = { ...DEFAULT_DELEGATION_CONFIG, mode: "warn", adaptiveGuidance: true };
+	const section = formatDelegationSection(warnCfg);
+
+	// Concise workflow proportionality guidance is advisory and preserves safety gates.
+	assert.match(section, /Comments\/docs: direct\./);
+	assert.match(section, /Bounded bug: diagnosing-bugs\/tdd\/prove-it-works\./);
+	assert.match(section, /Persisted format: blast-radius\/design; disjoint delegation optional\./);
+	assert.match(section, /Sensitive: security-reviewer required\./);
+	assert.match(section, /Reassess; simplify as risk falls\./);
+	assert.doesNotMatch(section, /always delegate|must delegate|Delegate by default|classifier selects workflow is authority/i);
+	assert.doesNotMatch(section, /for larger edits\/review\/security/);
+	assert.match(section, /delegate only for concrete benefit \(e\.g\. `subagent\(\{ role: "coder" \}\)` for larger code edits\)/);
+	assert.ok(section.length <= MAX_ADAPTIVE_DELEGATION_SECTION_CHARS);
+
+	const disabledSection = formatDelegationSection({
+		...warnCfg,
+		roles: {
+			...warnCfg.roles,
+			coder: { ...warnCfg.roles.coder!, enabled: false },
+			reviewer: { ...warnCfg.roles.reviewer!, enabled: false },
+			"security-reviewer": { ...warnCfg.roles["security-reviewer"]!, enabled: false },
+		},
+	});
+	assert.equal((disabledSection.match(/\/gate override <reason>/g) ?? []).length, 3, "disabled roles keep valid /gate override <reason> syntax");
+	assert.ok(disabledSection.length <= MAX_ADAPTIVE_DELEGATION_SECTION_CHARS);
+
+	// Advisory sentence is omitted under enforce, while off stays advisory.
+	assert.match(formatDelegationSection({ ...warnCfg, mode: "off" }), /Comments\/docs: direct\./);
+	const enforceSection = formatDelegationSection({ ...warnCfg, mode: "enforce" });
+	assert.match(enforceSection, /Enforced guidance \(not optional strategy\)/);
+	assert.doesNotMatch(enforceSection, /Comments\/docs: direct\./);
+
+	// Reassessment lowers the advisory turn mode/budget without rewriting static guidance.
+	const state = createDelegationState();
+	resetTurnState(state, classifyTurn("Implement persisted format migration across modules", warnCfg));
+	assert.equal(state.turnMode, "implement");
+	const reassessed = reclassifyTurn(state, warnCfg, classifyTurn("Quick fix: typo in comment", warnCfg));
+	assert.equal(reassessed.changed, true);
+	assert.equal(state.turnMode, "quick-fix");
+	assert.match(
+		formatTurnDirective(state, warnCfg),
+		/^Mode: quick-fix \(direct discovery budget: \d+; advisory only — model judgment decides\)\./,
+	);
+	assert.equal(formatDelegationSection(warnCfg), section);
+});
+
 // --- Ticket #07: main-model recordMainModelReview & unconditional post-review dirty reset ---
 
 test("Ticket 07 (RB-6): recordMainModelReview validates inputs, enforces inspection precondition, and applies verdict rules", () => {

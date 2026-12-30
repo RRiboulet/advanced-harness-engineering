@@ -38,6 +38,10 @@ import {
 } from "../../../.pi/extensions/orchestrator/strict-evidence.ts";
 import { DEFAULT_DELEGATION_CONFIG } from "../../../.pi/extensions/orchestrator/delegation.ts";
 
+// Keep the W5-R8 offline blind-protocol fixture tests in the focused supplemental
+// run used by ticket validation.
+import "../blind-protocol.test.mjs";
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const TASKS_DIR = path.join(HERE, "tasks");
 const ORACLES_DIR = path.join(HERE, "oracles");

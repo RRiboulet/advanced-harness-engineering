@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1, "kind": "bench-blind-preregistration", "id": "wave5-08-offline-protocol", "status": "offline-fixture", "offlineOnly": true,
+  "design": {
+    "arms": [
+      { "id": "vanilla", "variant": "vanilla", "guidance": "none", "blindLabel": "blind-arm-a" },
+      { "id": "current-warn", "variant": "harness", "guidance": "warn", "blindLabel": "blind-arm-b" },
+      { "id": "candidate", "variant": "candidate", "guidance": "adaptive", "blindLabel": "blind-arm-c" }
+    ],
+    "variants": ["vanilla", "harness", "candidate"], "model": "offline-model", "runner": "pi",
+    "versions": { "preregistrationSchema": 1, "benchProtocol": 1, "supplementalTimeoutProtocol": 2 },
+    "scoring": {
+      "order": ["acceptance", "efficiency"], "acceptanceFirst": true, "retainNonAccepted": true,
+      "retainStatuses": ["accepted", "failed", "timeout", "blocked", "unknown", "unrun"],
+      "unknownStaysNull": true, "freshCachedSimulatedSeparate": true, "defaultPromotion": false,
+      "efficiencyMetrics": ["wallS", "freshTokens", "cachedTokens", "cacheWriteTokens", "outputTokens", "totalTokens", "cost", "workerLaunches", "toolCalls", "humanInterventions", "rework"]
+    }
+  },
+  "tasks": {
+    "offlineFixture": {
+      "taskId": "supplemental-retry-bug", "tasksDir": "tools/bench/supplemental/tasks", "fixture": "supplemental-retry-bug",
+      "snapshotTreeHash": "477e68477d49c19e56b834548f748d6c95e7a286",
+      "promptSha256": "ecc197711c21903563237cc561139cca30e11e0c4922786c83d41d1b6cb445be",
+      "checkSha256": "8519b739dd3196c44028970a720d0913f6af15e94ce1825f943b6b4d56d94e8f"
+    },
+    "firstClaimTasks": { "status": "open", "selected": false, "value": null, "question": "Which first-claim tasks, if any, should a future authorized blind evaluation use? Not chosen by wave5-08." }
+  },
+  "candidateVisible": {
+    "promptPath": "tools/bench/fixtures/blind-protocol/candidate-prompt.txt",
+    "promptSha256": "ecc197711c21903563237cc561139cca30e11e0c4922786c83d41d1b6cb445be",
+    "labels": ["blind-arm-a", "blind-arm-b", "blind-arm-c"],
+    "allowedFiles": ["src/config.mjs", "src/backoff.mjs", "src/scheduler.mjs", "test/scheduler.test.mjs"]
+  },
+  "captures": { "parent": "captures/parent-clean.jsonl", "cleanWorker": "captures/worker-clean.jsonl", "leakWorker": "captures/worker-leak.jsonl" },
+  "hiddenGrading": {
+    "candidateVisible": false,
+    "rubric": "Hidden acceptance-first blind evaluation rubric: acceptance before efficiency; retain every failed/timeout/blocked/unknown/unrun cell; unknown stays null; separate fresh/cached/simulated; never claim default promotion.",
+    "taskChecks": [
+      { "taskId": "supplemental-retry-bug", "checkSha256": "8519b739dd3196c44028970a720d0913f6af15e94ce1825f943b6b4d56d94e8f", "oracleRef": "tools/bench/supplemental/oracles/supplemental-retry-bug" }
+    ]
+  },
+  "exclusions": ["unblinded-arm-labeled", "leaked-grading", "post-hoc-cherry-pick", "mismatched-protocol", "efficiency-first", "hidden-failed-timeout-blocked", "live-unauthorized", "audit-as-isolation", "cached-as-fresh", "shadow-as-proof", "no-cache-write-free", "unverified-delta-cache", "supplemental-covered", "default-promotion", "open-decision-chosen"],
+  "sampleCount": { "status": "open", "selected": false, "value": null, "question": "How many samples/cells per arm and task? Not chosen by wave5-08." },
+  "thresholds": {
+    "stop": { "status": "open", "selected": false, "value": null, "question": "What stop threshold applies to a future authorized evaluation? Not chosen by wave5-08." },
+    "promote": { "status": "open", "selected": false, "value": null, "question": "What promote threshold applies to a future authorized evaluation? Not chosen by wave5-08." },
+    "acceptance": { "status": "open", "selected": false, "value": null, "question": "What acceptance threshold applies to a future authorized evaluation? Not chosen by wave5-08." }
+  },
+  "preregistrationLocation": { "status": "open", "selected": false, "value": null, "question": "Where should a future live blind preregistration be recorded? Not chosen by wave5-08." },
+  "liveAuthorization": {
+    "owner": { "status": "open", "selected": false, "value": null, "question": "Who owns recording new explicit live-spend authorization via the bench authorization gate? Not chosen by wave5-08." },
+    "created": false, "record": null, "network": false, "credentials": false
+  },
+  "boundaries": {
+    "w4": { "mode": "shadow-only", "fullUncachedGateAuthoritative": true, "shadowDecidesVerdict": false, "reuseEnabled": false, "selectionEnabled": false, "writeApprovals": false, "noCacheWriteFree": false, "fullFallbackWhenUnverified": true, "verifiedDeltaRequires": ["w4-closure", "security-closure", "separate-approval"] },
+    "supplemental": { "separateFromFinalGate": true, "coveredByFinalGate": false },
+    "isolation": { "envFilterIsSandbox": false, "scopeAuditIsAdvisory": true, "scopeAuditIsSandbox": false, "limitations": ["env filtering and advisory scope-audit are not an OS sandbox or filesystem isolation", "scope-audit classifies supplied captured tool metadata only and is never proof of absence or isolation"] },
+    "claims": { "verifiedDelta": false, "cacheReuse": false, "cachedAsFresh": false, "shadowAsProof": false, "noCacheWriteFree": false, "supplementalCoveredByFinalGate": false, "defaultPromotion": false, "envFilterAsIsolation": false, "scopeAuditAsIsolation": false, "auditAsIsolation": false, "liveAuthorizationCreated": false, "liveCellCreated": false }
+  }
+}

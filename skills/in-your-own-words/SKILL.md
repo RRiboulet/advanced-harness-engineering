@@ -28,4 +28,4 @@ First read what the request depends on: earlier messages, the linked issue or sp
 - The request is really several tasks: say so and propose an order.
 - When the task involves state-changing operations that may be retried, re-run, or partially fail, load `idempotent-operations` as well (and include it when delegating implementation).
 
-The playback is the reference used when checking the result (load the `review-change` skill or load the `prove-it-works` skill), so keep it visible in the conversation or the spec.
+The playback is the reference used when checking the result (load the `review-change` skill or load the `prove-it-works` skill), so keep it in the existing conversation, spec, ticket, or workflow record; do not create a separate design file. Trivial edits skip the playback and produce no design artifact.

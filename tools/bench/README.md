@@ -607,3 +607,26 @@ The first covers workspace resolution, the 12-category catalog/fixture
 preflight, dirty-fixture refusal, protocol recording, and paired comparison
 scoring through the CLI with `--list` and `--dry-run`, so it spends no tokens;
 the second covers the task loader, the event summariser and the suite parser.
+
+### Offline blind-evaluation protocol fixture (wave5-08 / W5-R8)
+
+`fixtures/blind-protocol/preregistration.json` is a compact offline
+preregistration template reusing the existing bench task/fixture manifest,
+accounting result fixtures, and supplemental `scope-audit.mjs`. It records
+arms/variants, candidate prompt/labels/allowlist, hidden check/oracle rubric,
+exclusions, model/runner/versions, and acceptance-first scoring while keeping
+first-claim tasks, sample sizes, stop/promote/acceptance thresholds,
+preregistration location, and live-authorization owner as explicit open,
+unselected placeholders. W4 remains shadow-only with the full uncached gate
+authoritative, supplemental stays separate from `final_gate`, and no live
+authorization, result cell, network call, credential, default promotion, or
+proof/cache/isolation claim is created. The focused fixture tests live in
+`tools/bench/blind-protocol.test.mjs` and are imported by the supplemental
+suite; they build a sanitized temporary candidate workspace from the clean
+manifest snapshot with a changed-file allowlist, reject real leaks and negative
+synthetic captures via `scope-audit.mjs` (advisory metadata only, never
+isolation), and exercise matched accounting via `lib/verified-cost.mjs`.
+
+```bash
+node --test tools/bench/blind-protocol.test.mjs
+```
