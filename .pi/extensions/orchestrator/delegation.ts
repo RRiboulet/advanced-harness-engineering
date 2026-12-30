@@ -7316,7 +7316,7 @@ export function formatAdaptiveDelegationSection(config: DelegationConfig): strin
 	const leadLine = enforcing
 		? "- **Enforcement active:** caps, discovery budgets, disabled roles, and completion gates are enforced; delegate larger/multi-file edits to `subagent({ role: \"coder\" })` and satisfy required review/security gates."
 		: config.mode === "warn"
-			? "- **Direct-first preference (advisory):** Prefer working directly when capable; delegate only for concrete benefit (e.g. `subagent({ role: \"coder\" })` for larger code edits). Model judgment decides."
+			? "- **Direct-first preference (advisory):** Prefer working directly when capable; delegate only for concrete benefit (e.g. `subagent({ role: \"coder\" })` for edits). Model judgment decides."
 			: "- **Guardrails off (advisory):** Prefer working directly when capable; delegate only for concrete benefit (e.g. `subagent({ role: \"coder\" })`).";
 	const rule1 = enforcing
 		? "1. Pass `role` on `subagent`; omit `provider`/`model` unless explicitly named."
@@ -7344,7 +7344,7 @@ export function formatAdaptiveDelegationSection(config: DelegationConfig): strin
 		"**Delegation rules:**",
 		rule1,
 		"2. Briefs: known files/findings; avoid duplicate discovery/report; `delegation-playbook`; thinking: Details: /delegation; `skills: [...]`. User-only: `/skill:<name>`; never read their files.",
-		"3. Parallelize `tasks[]`/worktrees; `orchestrator_workspace`/`orchestrator_reserve` cross-session.",
+		"3. Parallelize `tasks[]`/worktrees; `orchestrator_workspace`/`orchestrator_reserve` cross-session only.",
 		`4. Steer ≤${steerThresholdText} times before \`oracle\`; edits within caps.`,
 		`5. Verify (\`prove-it-works\`): ${verifyTestsInstruction}; ${verifyReviewInstruction}; ${verifySecurityInstruction}; keep necessary reproduction, test, review, or security verification; settle after clean review/security.`,
 		`**Configured roles:** ${enabledRolesText || "(none enabled)"}. Read-only roles: read,grep,find,ls,bash; no shell test/build/mutation (tests/builds→\`coder\`/\`bash\`).`,

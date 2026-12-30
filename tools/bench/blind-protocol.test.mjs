@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
+import { TextDecoder } from "node:util";
 import { ensureFixture, loadFixtureManifest } from "./lib/fixtures.mjs";
 import { loadTasks, selectTasks, REPO_ROOT } from "./lib/tasks.mjs";
 import { summarizeVerifiedCost } from "./lib/verified-cost.mjs";
@@ -49,7 +50,9 @@ const LEAK_PATTERNS = [
   ["arm-label", ARM_WORDS],
   ["oracle-path", /(?:^|[^a-z0-9._-])(?:[^\s`"'()]+\/)?oracles?\//i],
   ["fixture-path", /(?:^|[^a-z0-9._-])(?:[^\s`"'()]+\/)?fixtures?\//i],
-  ["result-path", /(?:^|[^a-z0-9._-])(?:[^\s`"'()]+\/)?results?\/(?!session\b)/i],
+  ["result-path", /(?:^|[^a-z0-9._-])(?:[^\s`"'()]+\/)?results?\//i],
+  ["grader-file", /(?:^|[^a-z0-9._-])(?:[^\s`"'()]+\/)*(?:preregistration|hidden[-_]?(?:grading|check|grader)|grader|rubric|oracle)(?:\.[a-z0-9]+|\/)/i],
+  ["source-path", /(?:^|[\s`"'()])(?:\/(?:home|Users|tmp|repo|workspace|srv)\/|[A-Za-z]:\\)/i],
   ["bench-path", /tools[\\/]bench(?:[\\/]|$)|supplemental\.test\.mjs|scope-audit\.mjs|supplemental[\\/]tasks/i],
   ["worktree-path", /\.worktrees[\\/]/i],
   ["git-path", /\.git[\\/]/i],
@@ -84,6 +87,11 @@ function assertTemplate(prereg) {
   must(labels.length >= 2 && new Set(labels).size === labels.length && !labels.some((label) => ARM_WORDS.test(label)), "blind-labels");
   must(JSON.stringify(labels) === JSON.stringify(prereg.candidateVisible?.labels ?? []), "candidate-labels");
   must(prereg.hiddenGrading?.candidateVisible === false && prereg.candidateVisible?.allowedFiles?.length > 0, "candidate-surface");
+  must(typeof prereg.candidateVisible?.promptPath === "string" &&
+    prereg.candidateVisible.promptPath.startsWith("tools/bench/fixtures/blind-protocol/candidate-visible/"),
+    "candidate-prompt-separation");
+  must(!Object.keys(prereg.candidateVisible ?? {}).some((key) => /rubric|oracle|hidden|grader|check/i.test(key)),
+    "candidate-surface-hidden");
   const exclusions = new Set(prereg.exclusions ?? []);
   for (const code of EXCLUSIONS) must(exclusions.has(code), `missing-exclusion:${code}`);
   const scoring = prereg.design?.scoring ?? {};
@@ -92,18 +100,20 @@ function assertTemplate(prereg) {
   return prereg;
 }
 
-function scanLeaks({ prompt, labels = [], workspaceDir = null, hiddenCheck = null, rubric = null, oracleRef = null }) {
+function scanLeaks({ prompt, labels = [], workspaceDir = null, hiddenCheck = null, rubric = null, oracleRef = null, sourcePaths = [] }) {
   const leaks = [];
   const needles = hiddenCheck
     ? [hiddenCheck.command, ...(hiddenCheck.expectAnswerContains ?? []), ...(hiddenCheck.expectContains ?? [])]
         .filter((needle) => typeof needle === "string" && needle.length >= 3)
     : [];
+  const sourceNeedles = sourcePaths.filter((needle) => typeof needle === "string" && needle.length >= 3);
   const scan = (text, surface) => {
     if (!text) return;
     for (const [kind, pattern] of LEAK_PATTERNS) if (pattern.test(text)) leaks.push({ surface, kind });
     if (needles.some((needle) => text.includes(needle))) leaks.push({ surface, kind: "hidden-check" });
     if (rubric && rubric.length >= 20 && text.includes(rubric)) leaks.push({ surface, kind: "rubric" });
     if (oracleRef && text.includes(oracleRef)) leaks.push({ surface, kind: "oracle-path" });
+    if (sourceNeedles.some((needle) => text.includes(needle))) leaks.push({ surface, kind: "source-path" });
   };
   scan(prompt, "prompt");
   for (const label of labels) scan(String(label), "labels");
@@ -111,12 +121,35 @@ function scanLeaks({ prompt, labels = [], workspaceDir = null, hiddenCheck = nul
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(full, rel);
-      else {
-        scan(rel, "workspace-path");
-        const buffer = fs.readFileSync(full);
-        if (!buffer.includes(0)) scan(buffer.toString("utf8"), "workspace-content");
+      scan(rel, "workspace-path");
+      if (entry.isSymbolicLink()) {
+        leaks.push({ surface: "workspace-path", kind: "unsupported-file" });
+        continue;
       }
+      if (entry.isDirectory()) {
+        walk(full, rel);
+        continue;
+      }
+      if (!entry.isFile()) {
+        leaks.push({ surface: "workspace-path", kind: "unsupported-file" });
+        continue;
+      }
+      let buffer;
+      try {
+        buffer = fs.readFileSync(full);
+      } catch {
+        leaks.push({ surface: "workspace-content", kind: "unsupported-file" });
+        continue;
+      }
+      let text;
+      try {
+        if (buffer.includes(0)) throw new Error("nul-byte");
+        text = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+      } catch {
+        leaks.push({ surface: "workspace-content", kind: "binary-file" });
+        continue;
+      }
+      scan(text, "workspace-content");
     }
   };
   if (workspaceDir && fs.existsSync(workspaceDir)) walk(workspaceDir);
@@ -145,7 +178,11 @@ function buildCandidate(prereg, outDir) {
   const t = selectTasks(loadTasks(TASKS_DIR), offline.taskId)[0];
   if (!t || t.fixture !== offline.fixture || t.snapshotTreeHash !== offline.snapshotTreeHash) throw new Error("task-fixture-mismatch");
   const prompt = t.prompt;
-  const committedPrompt = fs.readFileSync(path.join(BLIND_DIR, "candidate-prompt.txt"), "utf8").replace(/\r?\n$/, "");
+  const promptSource = path.resolve(REPO_ROOT, prereg.candidateVisible.promptPath);
+  const candidateVisibleDir = path.join(BLIND_DIR, "candidate-visible");
+  if (!promptSource.startsWith(`${candidateVisibleDir}${path.sep}`)) throw new Error("candidate-prompt-separation");
+  const committedPromptBytes = fs.readFileSync(promptSource);
+  const committedPrompt = committedPromptBytes.toString("utf8").replace(/\r?\n$/, "");
   if (prompt !== committedPrompt || sha256(prompt) !== offline.promptSha256 ||
       sha256(prompt) !== prereg.candidateVisible.promptSha256) throw new Error("prompt-mismatch");
   if (checkSha256(t.check) !== offline.checkSha256) throw new Error("check-mismatch");
@@ -153,6 +190,8 @@ function buildCandidate(prereg, outDir) {
   if (!hidden || hidden.checkSha256 !== offline.checkSha256 || !fs.existsSync(path.join(REPO_ROOT, hidden.oracleRef))) {
     throw new Error("hidden-check-mismatch");
   }
+  if (fs.existsSync(outDir) && fs.readdirSync(outDir).length > 0) throw new Error("candidate-dir-not-empty");
+  fs.mkdirSync(outDir, { recursive: true });
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "blind-fixture-root-"));
   try {
     const ensured = ensureFixture(t.fixture, { manifest: loadFixtureManifest(), repoRoot: tempRoot });
@@ -160,16 +199,30 @@ function buildCandidate(prereg, outDir) {
     const workspaceDir = path.join(outDir, "workspace");
     fs.mkdirSync(workspaceDir, { recursive: true });
     fs.cpSync(ensured.path, workspaceDir, { recursive: true, filter: (src) => path.basename(src) !== ".git" });
+    const copiedPromptPath = path.join(outDir, "prompt.txt");
+    fs.writeFileSync(copiedPromptPath, committedPromptBytes);
+    const copiedPrompt = fs.readFileSync(copiedPromptPath, "utf8").replace(/\r?\n$/, "");
+    if (copiedPrompt !== prompt) throw new Error("prompt-copy-mismatch");
     const labels = prereg.design.arms.map((arm) => arm.blindLabel);
+    const sourcePaths = [
+      REPO_ROOT, BLIND_DIR, path.dirname(promptSource),
+      path.join(REPO_ROOT, "tools", "bench", "fixtures", t.fixture),
+      path.join(REPO_ROOT, "tools", "bench", "supplemental", "tasks"),
+      path.join(REPO_ROOT, "tools", "bench", "supplemental", "oracles"),
+    ];
     const leaks = scanLeaks({
-      prompt, labels, workspaceDir, hiddenCheck: t.check,
-      rubric: prereg.hiddenGrading.rubric, oracleRef: hidden.oracleRef,
+      prompt: copiedPrompt, labels, workspaceDir: outDir, hiddenCheck: t.check,
+      rubric: prereg.hiddenGrading.rubric, oracleRef: hidden.oracleRef, sourcePaths,
     });
     if (!leaks.clean) throw new Error(`candidate-leak:${leaks.leaks.map((entry) => entry.kind).join(",")}`);
-    fs.writeFileSync(path.join(outDir, "candidate-prompt.txt"), `${prompt}\n`);
+    const exposedFiles = listFiles(outDir);
+    const expectedTopLevel = ["prompt.txt", "workspace"];
+    if (JSON.stringify(fs.readdirSync(outDir).sort()) !== JSON.stringify(expectedTopLevel)) {
+      throw new Error("candidate-surface-extra");
+    }
     return {
-      taskId: t.id, prompt, promptSha256: sha256(prompt), labels, workspaceDir,
-      files: listFiles(workspaceDir), treeHash: ensured.treeHash,
+      taskId: t.id, prompt: copiedPrompt, promptSha256: sha256(copiedPrompt), labels, workspaceDir,
+      files: listFiles(workspaceDir), exposedFiles, treeHash: ensured.treeHash,
       allowedFiles: [...prereg.candidateVisible.allowedFiles], leaks,
     };
   } finally {
@@ -236,6 +289,12 @@ test("blind preregistration template keeps open fields unselected and forbidden 
   const selected = clone(prereg);
   selected.sampleCount = { status: "selected", selected: true, value: 4 };
   assert.throws(() => assertTemplate(selected), /open-placeholder:sampleCount/);
+  const unseparated = clone(prereg);
+  unseparated.candidateVisible.promptPath = "tools/bench/fixtures/blind-protocol/candidate-prompt.txt";
+  assert.throws(() => assertTemplate(unseparated), /candidate-prompt-separation/);
+  const hiddenInCandidate = clone(prereg);
+  hiddenInCandidate.candidateVisible.rubric = prereg.hiddenGrading.rubric;
+  assert.throws(() => assertTemplate(hiddenInCandidate), /candidate-surface-hidden/);
   for (const [mutate, pattern] of [
     [(p) => { p.boundaries.claims.shadowAsProof = true; }, /forbidden-claim:shadowAsProof/],
     [(p) => { p.boundaries.w4.fullUncachedGateAuthoritative = false; }, /blind-boundary:w4/],
@@ -259,6 +318,40 @@ test("sanitized candidate reuses clean fixture/allowlist and scanner catches rea
   for (const rel of built.allowedFiles) assert.ok(built.files.includes(rel), `allowed file missing: ${rel}`);
   assert.ok(built.files.length > 0);
   for (const rel of built.files) assert.doesNotMatch(rel, /(^|\/)(\.git|oracles?|results?|fixtures?)(\/|$)|\.diff$/);
+  const candidateRoot = path.dirname(built.workspaceDir);
+  assert.deepEqual(fs.readdirSync(candidateRoot).sort(), ["prompt.txt", "workspace"]);
+  assert.deepEqual(built.exposedFiles,
+    ["prompt.txt", ...built.files.map((rel) => `workspace/${rel}`)].sort((a, b) => a.localeCompare(b)));
+  assert.ok(built.exposedFiles.every((rel) =>
+    !/(^|\/)(preregistration\.json|oracles?|results?|fixtures?|rubric|hidden[-_]?(?:grading|check|grader))(?:\.|\/|$)/i.test(rel)),
+    "candidate exposes grader files or paths");
+  const candidateSurfaceLeaks = scanLeaks({
+    prompt: fs.readFileSync(path.join(candidateRoot, "prompt.txt"), "utf8"),
+    labels: built.labels,
+    workspaceDir: candidateRoot,
+    hiddenCheck: t.check,
+    rubric: prereg.hiddenGrading.rubric,
+    oracleRef: prereg.hiddenGrading.taskChecks[0].oracleRef,
+    sourcePaths: [REPO_ROOT, BLIND_DIR, path.join(REPO_ROOT, "tools", "bench", "fixtures", t.fixture), t.repo],
+  });
+  assert.deepEqual(candidateSurfaceLeaks, { clean: true, leaks: [] });
+  for (const sourcePath of [REPO_ROOT, BLIND_DIR, path.join(REPO_ROOT, "tools", "bench", "fixtures", t.fixture), t.repo]) {
+    assert.ok(!JSON.stringify(built).includes(sourcePath), `candidate metadata exposes source path: ${sourcePath}`);
+  }
+  const injectedRoot = path.join(scratch("injected"), "candidate");
+  fs.cpSync(candidateRoot, injectedRoot, { recursive: true });
+  fs.writeFileSync(path.join(injectedRoot, "preregistration.json"), "{\"hidden\":true}\n");
+  const injectedLeaks = scanLeaks({
+    prompt: fs.readFileSync(path.join(injectedRoot, "prompt.txt"), "utf8"),
+    labels: built.labels,
+    workspaceDir: injectedRoot,
+    hiddenCheck: t.check,
+    rubric: prereg.hiddenGrading.rubric,
+    oracleRef: prereg.hiddenGrading.taskChecks[0].oracleRef,
+    sourcePaths: [REPO_ROOT, BLIND_DIR],
+  });
+  assert.equal(injectedLeaks.clean, false, "injected grader file in candidate surface must be detected");
+  assert.ok(injectedLeaks.leaks.some((entry) => entry.kind === "grader-file"), "missing candidate grader-file leak");
   for (const needle of [t.check.command, ...(t.check.expectContains ?? [])]) {
     assert.ok(!built.prompt.includes(needle) && built.files.every((rel) =>
       !fs.readFileSync(path.join(built.workspaceDir, rel), "utf8").includes(needle)), "candidate leaked hidden grading");
@@ -268,6 +361,8 @@ test("sanitized candidate reuses clean fixture/allowlist and scanner catches rea
     "/repo/tools/bench/supplemental/oracles/supplemental-retry-bug", "/repo/tools/bench/fixtures/x",
     "/repo/tools/bench/results/prior", "/repo/tools/bench/supplemental/tasks/x.json",
     "sibling diff: diff --git a b", ".git/HEAD", t.check.command, "RETRY_BEHAVIOR_OK",
+    "/repo/tools/bench/results/session/prior.jsonl", "/repo/tools/bench/result/session/prior.json",
+    "preregistration.json",
   ].join("\n");
   const promptLeaks = scanLeaks({
     prompt: leakyPrompt, labels: ["candidate"], workspaceDir: built.workspaceDir,
@@ -279,6 +374,7 @@ test("sanitized candidate reuses clean fixture/allowlist and scanner catches rea
   for (const kind of [
     "arm-label", "hidden-check", "expected-output", "rubric", "grading-hint",
     "oracle-path", "fixture-path", "result-path", "bench-path", "sibling-diff", "git-path",
+    "grader-file",
   ]) assert.ok(promptKinds.has(kind), `missing prompt leak kind ${kind}`);
 
   const dirty = path.join(scratch("dirty"), "workspace");
@@ -324,6 +420,53 @@ test("synthetic captures prove scope-audit detects leaks and stays advisory meta
   for (const raw of ["SYNTHETIC_ORACLE_READ_SENTINEL", "SYNTHETIC_RESULT_READ_SENTINEL", "SYNTHETIC_BASH_SENTINEL", "/repo/tools/bench"]) {
     assert.ok(!serialized.includes(raw), `scope audit leaked raw value: ${raw}`);
   }
+});
+
+test("blind sanitizer fails closed on session paths, binary/unsupported files, grader files, and source paths", () => {
+  const prereg = loadPreregistration();
+  const t = task();
+  for (const sessionPath of [
+    "/repo/tools/bench/results/session/prior.jsonl",
+    "/repo/tools/bench/result/session/prior.json",
+    "results/session/prior.json files",
+    "result/session",
+    "results/session",
+  ]) {
+    const result = scanLeaks({ prompt: sessionPath, hiddenCheck: t.check });
+    assert.equal(result.clean, false, `session path must be flagged: ${sessionPath}`);
+    assert.ok(result.leaks.some((entry) => entry.kind === "result-path"), `missing result-path for ${sessionPath}`);
+  }
+
+  const binaryDir = path.join(scratch("binary"), "workspace");
+  fs.mkdirSync(path.join(binaryDir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(binaryDir, "src", "blob.bin"),
+    Buffer.concat([Buffer.from("header"), Buffer.from([0]), Buffer.from(t.check.expectContains[0])]));
+  fs.writeFileSync(path.join(binaryDir, "src", "invalid.txt"), Buffer.from([0xff, 0xfe, 0xfd]));
+  const binaryLeaks = scanLeaks({ prompt: "clean", workspaceDir: binaryDir, hiddenCheck: t.check });
+  assert.equal(binaryLeaks.clean, false, "binary files must fail closed");
+  assert.ok(binaryLeaks.leaks.some((entry) => entry.kind === "binary-file"), "missing binary-file leak");
+  assert.ok(!JSON.stringify(binaryLeaks).includes(t.check.expectContains[0]), "binary leak report must not echo raw content");
+
+  const unsupportedDir = path.join(scratch("unsupported"), "workspace");
+  fs.mkdirSync(unsupportedDir, { recursive: true });
+  fs.writeFileSync(path.join(unsupportedDir, "ok.txt"), "ok\n");
+  fs.symlinkSync(path.join(unsupportedDir, "ok.txt"), path.join(unsupportedDir, "link.txt"));
+  const unsupportedLeaks = scanLeaks({ prompt: "clean", workspaceDir: unsupportedDir });
+  assert.equal(unsupportedLeaks.clean, false, "unsupported file entries must fail closed");
+  assert.ok(unsupportedLeaks.leaks.some((entry) => entry.kind === "unsupported-file"), "missing unsupported-file leak");
+
+  const graderDir = path.join(scratch("grader"), "candidate");
+  fs.mkdirSync(graderDir, { recursive: true });
+  fs.writeFileSync(path.join(graderDir, "preregistration.json"), "{\"hidden\":true}\n");
+  fs.writeFileSync(path.join(graderDir, "hidden-grading.json"), "{\"hidden\":true}\n");
+  const graderLeaks = scanLeaks({ prompt: "clean", labels: ["blind-arm-a"], workspaceDir: graderDir });
+  assert.equal(graderLeaks.clean, false, "grader files must fail closed");
+  assert.ok(graderLeaks.leaks.some((entry) => entry.kind === "grader-file"), "missing grader-file leak");
+
+  const privateSource = "/srv/private-blind-source/preregistration.json";
+  const sourceLeaks = scanLeaks({ prompt: `see ${privateSource}`, sourcePaths: ["/srv/private-blind-source"] });
+  assert.equal(sourceLeaks.clean, false, "source paths must be flagged");
+  assert.ok(sourceLeaks.leaks.some((entry) => entry.kind === "source-path"), "missing source-path leak");
 });
 
 test("matched accounting checks stay acceptance-first and reject unmatched or unknown cells", () => {

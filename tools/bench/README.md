@@ -617,15 +617,24 @@ arms/variants, candidate prompt/labels/allowlist, hidden check/oracle rubric,
 exclusions, model/runner/versions, and acceptance-first scoring while keeping
 first-claim tasks, sample sizes, stop/promote/acceptance thresholds,
 preregistration location, and live-authorization owner as explicit open,
-unselected placeholders. W4 remains shadow-only with the full uncached gate
-authoritative, supplemental stays separate from `final_gate`, and no live
-authorization, result cell, network call, credential, default promotion, or
+unselected placeholders. Candidate-visible prompt bytes live separately under
+`fixtures/blind-protocol/candidate-visible/prompt.txt`; hidden
+preregistration/rubric/oracle data stays outside that directory and outside the
+standalone temporary candidate, which exposes only the copied `prompt.txt`,
+the clean workspace snapshot, and blind labels (no source paths or grader
+files). W4 remains shadow-only with the full uncached gate authoritative,
+supplemental stays separate from `final_gate`, and no live authorization,
+result cell, network call, credential, default promotion, or
 proof/cache/isolation claim is created. The focused fixture tests live in
 `tools/bench/blind-protocol.test.mjs` and are imported by the supplemental
 suite; they build a sanitized temporary candidate workspace from the clean
-manifest snapshot with a changed-file allowlist, reject real leaks and negative
-synthetic captures via `scope-audit.mjs` (advisory metadata only, never
-isolation), and exercise matched accounting via `lib/verified-cost.mjs`.
+manifest snapshot with a changed-file allowlist, scan the entire exposed
+candidate surface (prompt bytes, workspace paths/content, and labels), fail
+closed on results/session paths (including singular/plural result session
+paths), binary or non-UTF-8 files, and unsupported/symlink entries, reject real
+leaks and negative synthetic captures via `scope-audit.mjs` (advisory metadata
+only, never isolation), and exercise matched accounting via
+`lib/verified-cost.mjs`.
 
 ```bash
 node --test tools/bench/blind-protocol.test.mjs

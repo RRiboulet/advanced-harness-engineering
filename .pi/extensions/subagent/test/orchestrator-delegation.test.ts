@@ -3646,7 +3646,8 @@ test("wave5-09 standalone R9: adaptive guidance includes compact advisory propor
 	assert.match(section, /Reassess; simplify as risk falls\./);
 	assert.doesNotMatch(section, /always delegate|must delegate|Delegate by default|classifier selects workflow is authority/i);
 	assert.doesNotMatch(section, /for larger edits\/review\/security/);
-	assert.match(section, /delegate only for concrete benefit \(e\.g\. `subagent\(\{ role: "coder" \}\)` for larger code edits\)/);
+	assert.match(section, /delegate only for concrete benefit \(e\.g\. `subagent\(\{ role: "coder" \}\)` for edits\)/);
+	assert.match(section, /`orchestrator_workspace`\/`orchestrator_reserve` cross-session only\./);
 	assert.ok(section.length <= MAX_ADAPTIVE_DELEGATION_SECTION_CHARS);
 
 	const disabledSection = formatDelegationSection({

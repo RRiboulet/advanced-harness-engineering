@@ -546,7 +546,14 @@ test("wave5-05 carrier-neutral safe fanout guidance is injected and records the 
 		assert.match(text, /\.worktrees\/<slug>/i, `${name} names linked worktrees`);
 		assert.match(text, /bin\/pi-agent-dir --print/i, `${name} names the per-checkout agent dir`);
 		assert.match(text, /PI_CODING_AGENT_DIR/, `${name} names the per-checkout env var`);
-		assert.match(text, /duplicate tool/i, `${name} rejects duplicate tool registration`);
+		assert.match(text, /launcher does not check/i, `${name} states the launcher does not check`);
+		assert.match(text, /duplicate tool/i, `${name} names duplicate tool registration`);
+		assert.match(text, /parent must stop before launch/i, `${name} assigns the pre-launch check to the parent`);
+		assert.doesNotMatch(
+			text,
+			/rejected before launch|per-checkout agent dir[^\n]*is rejected|registering duplicate tools is rejected/i,
+			`${name} does not claim automatic pre-launch rejection`,
+		);
 		assert.match(text, /dependsOn/i, `${name} uses dependency edges for ordering`);
 		assert.match(text, /read-only roles/i, `${name} allows shared read-only paths`);
 		assert.match(text, /advisory only/i, `${name} keeps reservations advisory`);
