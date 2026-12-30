@@ -26,6 +26,7 @@ import {
 	redactDisplayText,
 } from "../../presentation/human-progress.ts";
 import { createNotificationView } from "../../presentation/notification-view.ts";
+import { boundDisplayLines, boundDisplayText } from "../../presentation/redaction.ts";
 import { runSummary, listRow } from "../../presentation/run-view.ts";
 import { createStatusState, observeStatus, classifyStatus, statusDetail } from "../../status.ts";
 import { renderStatusRows, type StatusRow } from "../../widget.ts";
@@ -1280,4 +1281,144 @@ test("W3-R4 invalid or missing explicit user budgets fail closed", () => {
 		/budget-not-user-authorized/,
 	);
 	assert.throws(() => createStrictProgressController({}), /budget-missing/);
+});
+
+const W7_REDACTION_SPLIT_SECRET = "sk-live-secret1234567890abcdef";
+const W7_REDACTION_GH_BODY = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+function assertNoLoneSurrogate(text: string, label: string): void {
+	for (let index = 0; index < text.length; index += 1) {
+		const code = text.charCodeAt(index);
+		if (code >= 0xd800 && code <= 0xdbff) {
+			const next = text.charCodeAt(index + 1);
+			assert.ok(next >= 0xdc00 && next <= 0xdfff, `${label} contains a lone high surrogate at ${index}`);
+			index += 1;
+		} else {
+			assert.equal(code >= 0xdc00 && code <= 0xdfff, false, `${label} contains a lone low surrogate at ${index}`);
+		}
+	}
+}
+
+function assertPresentationSafe(text: string, label: string, fragments: readonly string[]): void {
+	const stripped = text.replace(/\x1b\[[0-9;:]*m/g, "");
+	assert.equal(stripped.includes("\x1b"), false, `${label} leaked non-SGR ANSI: ${JSON.stringify(text)}`);
+	assert.doesNotMatch(stripped, /[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f]/, `${label} leaked a control character: ${JSON.stringify(text)}`);
+	assertNoLoneSurrogate(text, label);
+	for (const fragment of fragments) {
+		assert.equal(stripped.includes(fragment), false, `${label} leaked secret fragment ${fragment}: ${JSON.stringify(text)}`);
+	}
+}
+
+test("W7-R3 presentation redaction corpus handles partial/split markers, controls and unicode safely", () => {
+	const corpus = [
+		{ name: "incomplete sk", input: "detail sk-live- end", fragments: ["sk-live-"] },
+		{ name: "incomplete gh", input: "detail ghp_end", fragments: ["ghp_end"] },
+		{ name: "incomplete pat", input: "detail github_pat_short", fragments: ["github_pat_short"] },
+		{ name: "incomplete aws", input: "detail AKIA1234", fragments: ["AKIA1234"] },
+		{ name: "incomplete slack", input: "detail xoxb-1234-abc", fragments: ["xoxb-1234-abc"] },
+		{ name: "bearer and basic", input: `Authorization: Bearer ${W7_REDACTION_GH_BODY} and Basic dXNlcjpwYXNz`, fragments: [W7_REDACTION_GH_BODY, "dXNlcjpwYXNz"] },
+		{ name: "url userinfo", input: "clone https://alice:supersecret@example.com/repo.git", fragments: ["supersecret"] },
+		{ name: "url incomplete userinfo", input: "clone https://alice:supersecret", fragments: ["supersecret"] },
+		{ name: "sgr split marker", input: `value sk-live-\x1b[31msecret1234567890abcdef end`, fragments: [W7_REDACTION_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "sgr split gh marker", input: `value ghp_\x1b[1m${W7_REDACTION_GH_BODY} end`, fragments: [`ghp_${W7_REDACTION_GH_BODY}`, W7_REDACTION_GH_BODY] },
+		{ name: "sgr split bearer", input: `Authorization: Bearer \x1b[31m${W7_REDACTION_GH_BODY}`, fragments: [W7_REDACTION_GH_BODY] },
+		{ name: "osc split marker", input: `value ghp_\x1b]0;title\x07${W7_REDACTION_GH_BODY} end`, fragments: [`ghp_${W7_REDACTION_GH_BODY}`, W7_REDACTION_GH_BODY] },
+		{ name: "c0 split marker", input: `value sk-live-\x08secret1234567890abcdef end`, fragments: [W7_REDACTION_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "c1 csi split marker", input: `value sk-live-\u009b31msecret1234567890abcdef end`, fragments: [W7_REDACTION_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "c1 osc split marker", input: `value ghp_\u009d0;title\u009c${W7_REDACTION_GH_BODY} end`, fragments: [`ghp_${W7_REDACTION_GH_BODY}`, W7_REDACTION_GH_BODY] },
+		{ name: "c1 csi swallowed marker prefix", input: `value \u009bsk-live-secret1234567890abcdef end`, fragments: [W7_REDACTION_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "esc csi swallowed marker prefix", input: `value \x1b[sk-live-secret1234567890abcdef end`, fragments: [W7_REDACTION_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "c0 word boundary lost", input: `word\x08sk-live-secret1234567890abcdef end`, fragments: [W7_REDACTION_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "styled prefix c1 ambiguous marker", input: `\x1b[31mvalue \u009bsk-live-secret1234567890abcdef end\x1b[0m`, fragments: [W7_REDACTION_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "styled prefix c0 ambiguous marker", input: `\x1b[31mword\x08sk-live-secret1234567890abcdef end\x1b[0m`, fragments: [W7_REDACTION_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "c1 controls", input: "hello \u009b2J\u009d0;evil\u0007world\u009b31m red", fragments: ["evil"] },
+		{ name: "unterminated control", input: "value sk-live-\x1b]0;unterminated", fragments: ["unterminated"] },
+		{ name: "ansi and osc", input: "hello \x1b]0;evil\x07\x1b[2Jworld\x1b[31m red", fragments: ["evil"] },
+		{ name: "combining", input: `note ${'e\u0301'.repeat(20)}`, fragments: [] },
+		{ name: "emoji", input: `note ${'👩‍👩‍👧‍👦😀'.repeat(8)}`, fragments: [] },
+	];
+	for (const entry of corpus) {
+		const redacted = redactDisplayText(entry.input);
+		assertPresentationSafe(redacted, `redactDisplayText ${entry.name}`, entry.fragments);
+		if (entry.fragments.length > 0 && entry.name !== "ansi and osc" && entry.name !== "c1 controls") assert.match(redacted, /redacted/i, `${entry.name} keeps a redaction marker`);
+
+		const bounded = boundDisplayText(entry.input, 240);
+		assert.ok(bounded.length <= 240, `${entry.name} bounded length`);
+		assertPresentationSafe(bounded, `boundDisplayText ${entry.name}`, entry.fragments);
+
+		const lines = boundDisplayLines(entry.input, { maxLines: 4, maxChars: 240 });
+		for (const line of lines.lines) {
+			assert.ok(line.length <= 240, `${entry.name} line bounded`);
+			assertPresentationSafe(line, `boundDisplayLines ${entry.name}`, entry.fragments);
+		}
+	}
+
+	// Ambiguous control interpretations fail closed to a fixed marker, while
+	// ordinary split-marker redaction and benign visible text stay intact.
+	for (const input of [
+		"value \u009bsk-live-secret1234567890abcdef end",
+		"word\x08sk-live-secret1234567890abcdef end",
+		"value \x1b[sk-live-secret1234567890abcdef end",
+		"\x1b[31mvalue \u009bsk-live-secret1234567890abcdef end\x1b[0m",
+	]) {
+		assert.equal(redactDisplayText(input), "[redacted]", `ambiguous input must fail closed: ${JSON.stringify(input)}`);
+	}
+	assert.equal(redactDisplayText("value sk-live-\x1b[31msecret1234567890abcdef end"), "value [redacted] end");
+	assert.equal(redactDisplayText("value ordinary visible text end"), "value ordinary visible text end");
+
+	// Intentional styling difference: safe strict SGR is preserved by the
+	// presentation helper (the public cards test relies on it) while secrets
+	// split by SGR are still detected on the joined plain-text view.
+	const safeStyled = "safe \x1b[31mstyled\x1b[0m";
+	assert.equal(redactDisplayText(safeStyled), safeStyled);
+	assert.equal(redactDisplayText(safeStyled).includes(W7_REDACTION_SPLIT_SECRET), false);
+});
+
+test("W7-R3 presentation truncation is grapheme-safe and keeps documented bounds", () => {
+	assert.equal(boundDisplayText("a😀😀😀", 3), "a…");
+	assert.equal(boundDisplayText("ae\u0301e\u0301", 3), "a…");
+	assert.equal(boundDisplayText("x".repeat(20), 10).length, 10);
+	assert.equal(boundDisplayText("x".repeat(20), 0), "");
+	assert.equal(boundDisplayText("x".repeat(20), 1), "…");
+
+	// Truncating styled text must not leave an open SGR style past the ellipsis.
+	const longStyled = `\x1b[31m${"x".repeat(60)}\x1b[0m`;
+	for (const maxChars of [10, 32]) {
+		const styledBounded = boundDisplayText(longStyled, maxChars);
+		assert.ok(styledBounded.length <= maxChars, `styled bounded length: ${styledBounded.length}`);
+		assert.equal(
+			styledBounded.includes("\x1b[31m") && !styledBounded.slice(styledBounded.indexOf("\x1b[31m")).includes("\x1b[0m"),
+			false,
+			`styled truncation left open SGR at ${maxChars}: ${JSON.stringify(styledBounded)}`,
+		);
+		assert.equal(styledBounded.replace(/\x1b\[[0-9;:]*m/g, ""), `${"x".repeat(maxChars - 1)}…`);
+	}
+	const styledLines = boundDisplayLines(longStyled, { maxLines: 2, maxChars: 12 });
+	assert.equal(styledLines.lines.length, 1);
+	assert.equal(styledLines.lines[0]!.includes("\x1b[31m") && !styledLines.lines[0]!.includes("\x1b[0m"), false);
+
+	const bounded = boundDisplayLines("a😀😀😀😀😀\nae\u0301e\u0301e\u0301", { maxLines: 5, maxChars: 5 });
+	for (const line of bounded.lines) {
+		assert.ok(line.length <= 5, `bounded line too long: ${JSON.stringify(line)}`);
+		assertNoLoneSurrogate(line, "boundDisplayLines");
+		assert.equal(line.includes("ae…"), false, `combining cluster was split: ${JSON.stringify(line)}`);
+	}
+
+	const progress = humanProgressForRun(
+		makeRun({
+			task: `Fix ${W7_REDACTION_SPLIT_SECRET} with ${'👩‍👩‍👧‍👦😀'.repeat(10)} ${'e\u0301'.repeat(30)}`,
+			error: `failed sk-live-\x1b[31msecret1234567890abcdef \x1b]0;evil\x07`,
+			attachCommand: `pi --attach-subagent token=${W7_REDACTION_SPLIT_SECRET}`,
+			status: "failed",
+			finishedAt: NOW,
+		}),
+		{ now: NOW },
+	);
+	const rendered = [progress.headline, ...progress.details].join("\n");
+	assertPresentationSafe(rendered, "human progress", [W7_REDACTION_SPLIT_SECRET, "secret1234567890abcdef", "evil"]);
+	assert.ok(progress.headline.length <= MAX_HUMAN_PROGRESS_HEADLINE_CHARS);
+	for (const line of progress.details) {
+		assert.ok(line.length <= MAX_HUMAN_PROGRESS_DETAIL_CHARS, `detail line exceeds documented bound: ${line.length}`);
+		assertNoLoneSurrogate(line, "human progress detail");
+	}
 });

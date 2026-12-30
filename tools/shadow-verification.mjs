@@ -21,6 +21,9 @@ import {
 } from "./quality-gate.mjs";
 import { FULL_FALLBACK_TARGET, computeShadowImpact } from "./shadow-impact.mjs";
 import {
+	FAILURE_ASSERTION_CODES,
+	FAILURE_ASSERTION_OPERATORS,
+	FAILURE_DIAGNOSTIC_PREFIX,
 	SHADOW_CAPTURE_KIND,
 	SHADOW_CAPTURE_SCHEMA_VERSION,
 } from "./shadow-reporter.mjs";
@@ -565,6 +568,65 @@ function parseLauncherCaptures(captures, expectedSteps) {
 	return { payloads, issues };
 }
 
+const SHADOW_FAILURE_DIAGNOSTIC_PREFIX = "[shadow-launcher-diagnostic]";
+const REPORTER_FAILURE_LINE_RE =
+	/^\[subagent-test-failure\] v=2 order=1 file_ref=([0-9a-f]{16}) test_ref=([0-9a-f]{16}|none) test=([1-9]\d{0,6}):([1-9]\d{0,6}) code=([A-Za-z0-9_]{1,40}) operator=([A-Za-z0-9_=!<>+-]{1,40}) frames=(none|(?:[1-9]\d{0,6}:[1-9]\d{0,6})(?:;[1-9]\d{0,6}:[1-9]\d{0,6}){0,2})$/;
+
+function parseReporterFailureLine(line) {
+	const m = REPORTER_FAILURE_LINE_RE.exec(line);
+	if (!m) return null;
+	const [fileRef, testRef, testLine, testColumn, code, operator, framesRaw] = m.slice(1);
+	if ((code === "none") !== (operator === "none")) return null;
+	if (code !== "none" && !FAILURE_ASSERTION_CODES.has(code)) return null;
+	if (operator !== "none" && !FAILURE_ASSERTION_OPERATORS.has(operator)) return null;
+	return {
+		fileRef,
+		testRef,
+		testLine: Number(testLine),
+		testColumn: Number(testColumn),
+		code,
+		operator,
+		frames: framesRaw === "none" ? [] : framesRaw.split(";"),
+	};
+}
+
+function failureDiagnosticLine(reason, hint) {
+	const fields = hint
+		? ` order=1 file_ref=${hint.fileRef} test_ref=${hint.testRef} test_at=${hint.testLine}:${hint.testColumn} assertion=${hint.code}/${hint.operator} frames=${hint.frames.length > 0 ? hint.frames.join(";") : "none"}`
+		: "";
+	const line = `${SHADOW_FAILURE_DIAGNOSTIC_PREFIX} complete=false reason=${reason}${fields}\n`;
+	return Buffer.byteLength(line, "utf8") <= 800
+		? line
+		: `${SHADOW_FAILURE_DIAGNOSTIC_PREFIX} complete=false reason=diagnostic-too-large\n`;
+}
+
+// Stderr is untrusted candidate-writable transport. These fields are hints for
+// offline correlation only: never read source files, never emit raw paths,
+// test names, step names, or complete=true.
+export function buildShadowLauncherFailureDiagnostic(results, { launcherStepNames = [] } = {}) {
+	if (!Array.isArray(results)) return null;
+	const allowedSteps = new Set(Array.isArray(launcherStepNames) ? launcherStepNames : []);
+	if (allowedSteps.size === 0) return null;
+	const result = results.find((entry) =>
+		entry && allowedSteps.has(entry.name) &&
+		(entry.status === "failed" || entry.status === "fail" || entry.outcome === "fail" ||
+			(Number.isInteger(entry.exitCode) && entry.exitCode !== 0))
+	);
+	if (!result) return null;
+	const lines = (typeof result.stderr === "string" ? result.stderr : "")
+		.split(/\r?\n/)
+		.filter((line) => line.startsWith(FAILURE_DIAGNOSTIC_PREFIX));
+	const hint = lines.length === 1 ? parseReporterFailureLine(lines[0]) : null;
+	let reason = "untrusted-hint";
+	if (result.stderrTruncated === true) reason = "stderr-truncated";
+	else if (lines.length === 0) reason = "missing";
+	else if (lines.length > 1) reason = "multiple";
+	else if (!hint) reason = "malformed";
+	else if (hint.testRef === "none") reason = "test-reference-unavailable";
+	else if (hint.code === "none" || hint.operator === "none") reason = "assertion-unavailable";
+	return failureDiagnosticLine(reason, lines.length === 1 ? hint : null);
+}
+
 function reconcileCapturedGroupsWithGate(groupPlan, groupResults, gateStep) {
 	const preliminary = buildExactGroupCounts({ plan: groupPlan, results: groupResults });
 	if (!preliminary.complete || !preliminary.reconciliation.ok) {
@@ -626,6 +688,7 @@ export async function runShadowVerification(options = {}) {
 		hostLoadReader = readHostLoad,
 		redactValues = [],
 		impactPlanner = computeShadowImpact,
+		onLauncherFailureDiagnostic = null,
 	} = options;
 	if (afterPlan !== null && typeof afterPlan !== "function") {
 		throw new Error("afterPlan must be a function when provided");
@@ -1106,6 +1169,21 @@ export async function runShadowVerification(options = {}) {
 	const cancellation = gate.cancellation
 		? { signal: gate.cancellation.signal, exitCode: fullExitStatus }
 		: null;
+	if (
+		!gate.ok &&
+		liveLauncherCapture &&
+		launcherStepNames.length > 0 &&
+		typeof onLauncherFailureDiagnostic === "function"
+	) {
+		try {
+			const failureDiagnostic = buildShadowLauncherFailureDiagnostic(gate.results, {
+				launcherStepNames,
+			});
+			if (failureDiagnostic) onLauncherFailureDiagnostic(failureDiagnostic);
+		} catch {
+			// Diagnostic output must never affect the gate verdict or exit status.
+		}
+	}
 
 	return {
 		schemaVersion: SHADOW_REPORT_SCHEMA_VERSION,
@@ -1275,6 +1353,7 @@ async function main() {
 		check: args.checks,
 		keepGoing: args.keepGoing,
 		wrapperTimeoutMs: args.wrapperTimeoutMs,
+		onLauncherFailureDiagnostic: (line) => process.stderr.write(line),
 	});
 	if (args.json) {
 		console.log(JSON.stringify(report, null, 2));

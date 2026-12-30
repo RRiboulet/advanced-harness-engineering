@@ -318,6 +318,172 @@ test("readDelegationConfig supports explicit config path env and survives malfor
 	});
 });
 
+test("W7-R1 malformed and unreadable delegation layers keep contents, paths, and parser details private", async () => {
+	await withTempDir(async (root) => {
+		const completeMarker = "INERT_7F3A";
+		const partialMarker = "PARTIAL_9C2D";
+		const agentDir = path.join(root, `agent-${completeMarker}`);
+		const projectDir = path.join(root, `project-${partialMarker}`);
+		await mkdir(agentDir, { recursive: true });
+		await mkdir(path.join(projectDir, ".pi"), { recursive: true });
+
+		await writeFile(
+			path.join(agentDir, DELEGATION_CONFIG_BASENAME),
+			`{"mode":"warn","probe":${completeMarker}}`,
+			"utf8",
+		);
+		await writeFile(
+			path.join(projectDir, ".pi", "orchestrator.json"),
+			`{"version":1,"delegation":{"mode":${partialMarker}}}`,
+			"utf8",
+		);
+
+		const malformed = readDelegationConfig(projectDir, { trusted: true, agentDir, env: {} });
+		assert.equal(malformed.config.mode, "warn");
+		assert.equal(malformed.warnings.length, 2);
+		assert.match(malformed.warnings[0] ?? "", /global orchestrator-delegation\.json/);
+		assert.match(malformed.warnings[0] ?? "", /invalid JSON/);
+		assert.match(malformed.warnings[1] ?? "", /project \.pi\/orchestrator\.json/);
+		assert.match(malformed.warnings[1] ?? "", /invalid JSON/);
+		const malformedText = malformed.warnings.join("\n");
+		for (const exposed of [
+			completeMarker,
+			partialMarker,
+			"INERT_7F",
+			"PARTIAL_9C",
+			root,
+			agentDir,
+			projectDir,
+			"Unexpected token",
+			"position",
+			"line 1",
+		]) {
+			assert.equal(malformedText.includes(exposed), false, `warning must not expose ${exposed}`);
+		}
+
+		// A valid global layer survives a malformed trusted project layer.
+		await writeFile(
+			path.join(agentDir, DELEGATION_CONFIG_BASENAME),
+			JSON.stringify({ maxEditLines: 17 }),
+			"utf8",
+		);
+		const preserved = readDelegationConfig(projectDir, { trusted: true, agentDir, env: {} });
+		assert.equal(preserved.config.maxEditLines, 17);
+		assert.match(preserved.warnings.join(" "), /project \.pi\/orchestrator\.json.*invalid JSON/);
+		assert.equal(preserved.warnings.join("\n").includes(partialMarker), false);
+
+		// An untrusted project malformed file is never read or warned about.
+		const untrusted = readDelegationConfig(projectDir, { trusted: false, agentDir, env: {} });
+		assert.equal(untrusted.config.maxEditLines, 17);
+		assert.deepEqual(untrusted.warnings, []);
+
+		// A valid trusted project layer still applies after the malformed one is fixed.
+		await writeFile(
+			path.join(projectDir, ".pi", "orchestrator.json"),
+			JSON.stringify({ version: 1, delegation: { maxEditLines: 23 } }),
+			"utf8",
+		);
+		const validProject = readDelegationConfig(projectDir, { trusted: true, agentDir, env: {} });
+		assert.equal(validProject.config.maxEditLines, 23);
+		assert.deepEqual(validProject.warnings, []);
+
+		// Explicit malformed env override with markers in both path and contents.
+		const customDir = path.join(root, `custom-${completeMarker}`);
+		const customPath = path.join(customDir, `delegation-${partialMarker}.json`);
+		await mkdir(customDir, { recursive: true });
+		await writeFile(customPath, `{"maxEditLines":11,"probe":${completeMarker}}`, "utf8");
+		const explicitBad = readDelegationConfig(projectDir, {
+			trusted: false,
+			agentDir,
+			env: { [DELEGATION_CONFIG_ENV]: customPath },
+		});
+		const explicitText = explicitBad.warnings.join("\n");
+		assert.match(explicitText, /global delegation config \(PI_ORCHESTRATOR_DELEGATION_CONFIG\)/);
+		assert.match(explicitText, /invalid JSON/);
+		for (const exposed of [completeMarker, partialMarker, "INERT_7F", "PARTIAL_9C", customPath, customDir, root]) {
+			assert.equal(explicitText.includes(exposed), false, `explicit warning must not expose ${exposed}`);
+		}
+
+		// Controlled read error: a directory at the explicit override path.
+		const unreadablePath = path.join(customDir, `unreadable-${completeMarker}`);
+		await mkdir(unreadablePath, { recursive: true });
+		const unreadable = readDelegationConfig(projectDir, {
+			trusted: false,
+			agentDir,
+			env: { [DELEGATION_CONFIG_ENV]: unreadablePath },
+		});
+		const unreadableText = unreadable.warnings.join("\n");
+		assert.match(unreadableText, /PI_ORCHESTRATOR_DELEGATION_CONFIG/);
+		assert.match(unreadableText, /unreadable file/);
+		for (const exposed of [completeMarker, "INERT_7F", unreadablePath, customDir, root, "EISDIR", "illegal operation"]) {
+			assert.equal(unreadableText.includes(exposed), false, `read-error warning must not expose ${exposed}`);
+		}
+
+		// Trusted project read error preserves valid global values and leaks nothing.
+		const readErrorProject = path.join(root, `project-read-error-${completeMarker}`);
+		await mkdir(path.join(readErrorProject, ".pi", "orchestrator.json"), { recursive: true });
+		const projectUnreadable = readDelegationConfig(readErrorProject, { trusted: true, agentDir, env: {} });
+		assert.equal(projectUnreadable.config.maxEditLines, 17);
+		assert.match(projectUnreadable.warnings.join(" "), /project \.pi\/orchestrator\.json.*unreadable file/);
+		assert.equal(projectUnreadable.warnings.join("\n").includes(completeMarker), false);
+
+		// Missing optional files stay silent; a missing explicit override stays actionable.
+		const emptyAgent = path.join(root, "empty-agent");
+		const emptyProject = path.join(root, "empty-project");
+		await mkdir(emptyAgent, { recursive: true });
+		await mkdir(emptyProject, { recursive: true });
+		assert.deepEqual(readDelegationConfig(emptyProject, { trusted: true, agentDir: emptyAgent, env: {} }).warnings, []);
+		const missingPath = path.join(customDir, `missing-${completeMarker}.json`);
+		const missing = readDelegationConfig(emptyProject, {
+			trusted: true,
+			agentDir: emptyAgent,
+			env: { [DELEGATION_CONFIG_ENV]: missingPath },
+		});
+		const missingText = missing.warnings.join("\n");
+		assert.match(missingText, /PI_ORCHESTRATOR_DELEGATION_CONFIG/);
+		assert.match(missingText, /missing file/);
+		assert.equal(missingText.includes(completeMarker), false);
+	});
+});
+
+test("W7-R1 config reload notifications keep malformed markers private and deduplicate repeated reloads", async () => {
+	await withTempDir(async (root) => {
+		const completeMarker = "INERT_7F3A";
+		const partialMarker = "PARTIAL_9C2D";
+		const agentDir = path.join(root, ".test-agent-dir");
+		const projectDir = path.join(root, `project-${completeMarker}`);
+		await mkdir(agentDir, { recursive: true });
+		await mkdir(path.join(projectDir, ".pi"), { recursive: true });
+		await writeFile(
+			path.join(agentDir, "orchestrator-delegation.json"),
+			`{"mode":"warn","probe":${completeMarker}}`,
+			"utf8",
+		);
+		await writeFile(
+			path.join(projectDir, ".pi", "orchestrator.json"),
+			`{"version":1,"delegation":{"mode":${partialMarker}}}`,
+			"utf8",
+		);
+
+		const host = await startOrchestrator(projectDir);
+		const configWarnings = () =>
+			host.notifications.filter((n) => n.type === "warning" && /(Failed to read|invalid JSON|unreadable file)/i.test(n.message));
+		assert.equal(configWarnings().length, 2);
+		assert.match(configWarnings()[0]!.message, /global orchestrator-delegation\.json/);
+		assert.match(configWarnings()[1]!.message, /project \.pi\/orchestrator\.json/);
+		const initialText = host.notifications.map((n) => n.message).join("\n");
+		for (const exposed of [completeMarker, partialMarker, "INERT_7F", "PARTIAL_9C", root, projectDir]) {
+			assert.equal(initialText.includes(exposed), false, `notification must not expose ${exposed}`);
+		}
+
+		await host.runCommand("delegation");
+		await host.runCommand("delegation");
+		assert.equal(configWarnings().length, 2, "repeated reloads deduplicate identical config warnings");
+		assert.equal(host.notifications.map((n) => n.message).join("\n").includes(completeMarker), false);
+		assert.equal(host.notifications.map((n) => n.message).join("\n").includes(partialMarker), false);
+	});
+});
+
 test("readDelegationConfig layers the roundtrip-reduction knobs (softFirstOffense, maxEditedFilesPerTurn, discoveryReclassifyRefill); `block` is NOT a delegation key — the gate config's top-level block is the single effective path (ticket 08 / F4)", async () => {
 	await withTempDir(async (root) => {
 		const agentDir = path.join(root, "agent");

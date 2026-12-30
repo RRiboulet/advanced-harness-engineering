@@ -817,12 +817,19 @@ function mergeDelegationLayer(
 }
 
 function readJsonSafe(filePath: string, sourceLabel: string, warnings: string[]): unknown | undefined {
+	let raw: string;
 	try {
-		const raw = readFileSync(filePath, "utf8");
+		raw = readFileSync(filePath, "utf8");
+	} catch {
+		// Fixed warning only: no path, raw exception, or user value.
+		warnings.push(`${sourceLabel}: unreadable file`);
+		return undefined;
+	}
+	try {
 		return JSON.parse(raw) as unknown;
-	} catch (err) {
-		const detail = (err instanceof Error ? err.message : String(err)).split(filePath).join(sourceLabel);
-		warnings.push(`Failed to read ${sourceLabel}: ${detail}`);
+	} catch {
+		// Fixed warning only: JSON.parse messages can include input excerpts.
+		warnings.push(`${sourceLabel}: invalid JSON`);
 		return undefined;
 	}
 }
