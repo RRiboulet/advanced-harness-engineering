@@ -202,7 +202,9 @@ export interface StrictReadinessPresentation {
 	profile: ReadinessProfilePresentation | null;
 	artifact: ReadinessArtifactPresentation | null;
 	gates: ReadinessGatePresentation[];
+	gatesTruncated: boolean;
 	vetoes: ReadinessVetoPresentation[];
+	vetoesTruncated: boolean;
 	commands: ReadinessCommandPresentation[];
 	attestations: ReadinessAttestationPresentation[];
 	coverage: ReadinessCoveragePresentation | null;
@@ -240,11 +242,17 @@ export interface ReviewFindingPresentationOptions {
 export interface ReviewFindingsPresentation {
 	findings: PresentedReviewFinding[];
 	blockingCount: number;
+	totalCount: number;
+	omittedCount: number;
 	truncated: boolean;
 }
 
 const VALID_SEVERITIES = new Set(["P0", "P1", "P2", "P3"]);
 const VALID_DISPOSITIONS = new Set(["open", "fixed", "disproved", "deferred"]);
+
+function vetoKey(veto: ReadinessVetoPresentation): string {
+	return [veto.gate, veto.code, veto.summary, veto.findingId ?? "", veto.artifactDigest ?? ""].join("\u0000");
+}
 
 function verdictLabel(status: ReadinessStatus): string {
 	if (status === "ready") return "READY";
@@ -286,8 +294,8 @@ function projectVeto(raw: unknown, fallbackGate = "unknown"): ReadinessVetoPrese
 	};
 }
 
-function projectGates(value: unknown): ReadinessGatePresentation[] {
-	const { items } = listOfRecords(value, 12);
+function projectGates(value: unknown): { items: ReadinessGatePresentation[]; truncated: boolean } {
+	const { items, truncated } = listOfRecords(value, 12);
 	const gates = items.map((gate, index) => {
 		const vetoes = Array.isArray(gate.vetoes)
 			? gate.vetoes.map((veto) => projectVeto(veto, text(gate.id, 64)))
@@ -302,7 +310,7 @@ function projectGates(value: unknown): ReadinessGatePresentation[] {
 			vetoes,
 		};
 	});
-	return gates.sort((first, second) => first.order - second.order);
+	return { items: gates.sort((first, second) => first.order - second.order), truncated };
 }
 
 function projectCommands(value: unknown): { items: ReadinessCommandPresentation[]; truncated: boolean } {
@@ -589,14 +597,32 @@ export function presentReviewFindings(
 	input: unknown,
 	options: ReviewFindingPresentationOptions & { maxItems?: number; candidateId?: unknown } = {},
 ): ReviewFindingsPresentation {
-	if (!Array.isArray(input)) return { findings: [], blockingCount: 0, truncated: false };
-	const maxItems = Math.max(0, Math.trunc(options.maxItems ?? MAX_ITEMS));
-	const selected = input.slice(0, maxItems);
-	const findings = selected.map((finding) => presentReviewFinding(finding, options));
+	if (!Array.isArray(input)) {
+		return { findings: [], blockingCount: 0, totalCount: 0, omittedCount: 0, truncated: false };
+	}
+	const requestedMax = options.maxItems ?? MAX_ITEMS;
+	const maxItems =
+		typeof requestedMax === "number" && Number.isFinite(requestedMax)
+			? Math.max(0, Math.trunc(requestedMax))
+			: MAX_ITEMS;
+	const allFindings = input.map((finding) => presentReviewFinding(finding, options));
+	const blockingFindings = allFindings.filter((finding) => finding.blocking);
+	const nonBlockingFindings = allFindings.filter((finding) => !finding.blocking);
+	const selected = new Set<PresentedReviewFinding>();
+	for (const group of [blockingFindings, nonBlockingFindings]) {
+		for (const finding of group) {
+			if (selected.size >= maxItems) break;
+			selected.add(finding);
+		}
+	}
+	const findings = allFindings.filter((finding) => selected.has(finding));
+	const omittedCount = allFindings.length - findings.length;
 	return {
 		findings,
-		blockingCount: findings.filter((finding) => finding.blocking).length,
-		truncated: input.length > selected.length,
+		blockingCount: blockingFindings.length,
+		totalCount: allFindings.length,
+		omittedCount,
+		truncated: omittedCount > 0,
 	};
 }
 
@@ -685,7 +711,8 @@ export function presentStrictReadiness(
 	const commands = projectCommands(detailsRecord.commands);
 	const attestations = projectAttestations(detailsRecord.attestations);
 	const limitations = boundedList(detailsRecord.limitations, 10);
-	const vetoes = Array.isArray(detailsRecord.vetoes) ? detailsRecord.vetoes.slice(0, MAX_ITEMS).map((veto) => projectVeto(veto)) : [];
+	const vetoesResult = listOfRecords(detailsRecord.vetoes, MAX_ITEMS);
+	const vetoes = vetoesResult.items.map((veto) => projectVeto(veto));
 	const artifactDigest = optionalText(detailsRecord.artifactDigest, MAX_FIELD_CHARS);
 
 	const scopeRaw = detailsRecord.scope;
@@ -701,8 +728,10 @@ export function presentStrictReadiness(
 		currentCandidateMatched: projection.currentCandidateMatched,
 		profile: projectProfile(detailsRecord.profile),
 		artifact: projectArtifact(detailsRecord.artifact),
-		gates,
+		gates: gates.items,
+		gatesTruncated: gates.truncated,
 		vetoes,
+		vetoesTruncated: vetoesResult.truncated,
 		commands: commands.items,
 		attestations: attestations.items,
 		coverage: projectCoverage(detailsRecord.coverage),
@@ -774,16 +803,30 @@ export function formatStrictReadinessPresentation(
 	if (view.gates.length === 0) {
 		pushLine(lines, "Gates: unavailable");
 	}
+	const displayedVetoes = new Set<string>();
 	for (const gate of view.gates) {
 		const gateState = gate.passed === true ? "PASSED" : gate.passed === false ? "VETOED" : "UNKNOWN";
 		pushLine(lines, `Gate ${gate.order} ${gate.id}: ${gateState} - ${gate.summary}${gate.advisory ? " (advisory)" : ""}`);
 		for (const veto of gate.vetoes) {
+			const key = vetoKey(veto);
+			displayedVetoes.add(key);
 			pushLine(
 				lines,
 				`  VETO ${veto.code}: ${veto.summary}${veto.findingId ? ` (finding ${veto.findingId})` : ""}${veto.artifactDigest ? ` [artifact ${veto.artifactDigest}]` : ""}`,
 			);
 		}
 	}
+	if (view.gatesTruncated) {
+		pushLine(lines, `Gates truncated: showing ${view.gates.length}; remaining gate vetoes are listed from report vetoes below.`);
+	}
+	const additionalVetoes = view.vetoes.filter((veto) => !displayedVetoes.has(vetoKey(veto)));
+	for (const veto of additionalVetoes) {
+		pushLine(
+			lines,
+			`  VETO ${veto.code}: ${veto.summary}${veto.findingId ? ` (finding ${veto.findingId})` : ""}${veto.artifactDigest ? ` [artifact ${veto.artifactDigest}]` : ""}`,
+		);
+	}
+	if (view.vetoesTruncated) pushLine(lines, "Vetoes truncated: additional report vetoes were not shown.");
 	if (view.status === "ready") {
 		pushLine(lines, "Efficiency: eligible for offline BENCH-03 reporting after all absolute gates passed (rankings omitted from readiness report).");
 	} else if (view.status === "not-ready") {
@@ -818,6 +861,12 @@ export function formatStrictReadinessPresentation(
 		);
 	}
 	pushLine(lines, `Unresolved P3 findings: ${view.unresolvedP3.length} (non-blocking)`);
+	if (view.findingsTruncated) {
+		pushLine(
+			lines,
+			"Findings/proof lists truncated: additional entries were omitted; blocking findings are prioritized in display but may be omitted past the display cap (counts stay full).",
+		);
+	}
 	const rawReport = isRecord(extractReport(input).report) ? (extractReport(input).report as JsonRecord) : {};
 	const findingsOptions = {
 		owner: STRICT_READINESS_OWNER,
@@ -841,15 +890,31 @@ export function formatStrictReadinessPresentation(
 	for (const limitation of view.limitations) pushLine(lines, `  - ${limitation}`);
 	if (view.limitationsTruncated) pushLine(lines, "  - … limitations truncated");
 	if (view.scope) {
+		const releaseValid = view.scope.release.approved === false && view.scope.release.status === "not-approved";
 		pushLine(
 			lines,
-			`Release approval: ${view.scope.release.status === "not-approved" ? "not approved" : view.scope.release.status} (approved: ${String(view.scope.release.approved)}, status: ${view.scope.release.status})`,
+			releaseValid
+				? `Release approval: not approved (approved: ${String(view.scope.release.approved)}, status: ${view.scope.release.status})`
+				: "Release approval: not approved (readiness never grants release approval; reported release scope contradicts the contract and is not honored)",
+		);
+		const promotion = view.scope.promotion;
+		const promotionValid =
+			promotion.granted === false &&
+			promotion.status === "not-promoted" &&
+			promotion.defaultMode === "warn" &&
+			promotion.adaptiveGuidance === false;
+		pushLine(
+			lines,
+			promotionValid
+				? `Default promotion: not granted (status: ${promotion.status}, mode: ${promotion.defaultMode}, adaptiveGuidance: ${String(promotion.adaptiveGuidance)})`
+				: "Default promotion: not granted (readiness never grants default promotion; reported promotion scope contradicts the contract and is not honored)",
 		);
 		pushLine(
 			lines,
-			`Default promotion: ${view.scope.promotion.status === "not-promoted" ? "not granted" : view.scope.promotion.status} (status: ${view.scope.promotion.status}, mode: ${view.scope.promotion.defaultMode}, adaptiveGuidance: ${String(view.scope.promotion.adaptiveGuidance)})`,
+			view.scope.strictProfile === "opt-in-only"
+				? `Strict profile: ${view.scope.strictProfile}`
+				: "Strict profile: opt-in-only (reported profile contradicts the opt-in-only contract and is not honored)",
 		);
-		pushLine(lines, `Strict profile: ${view.scope.strictProfile}`);
 	} else {
 		pushLine(lines, "Release approval: unavailable");
 		pushLine(lines, "Default promotion: unavailable");
@@ -873,11 +938,18 @@ export function formatReviewFindingsPresentation(
 	const view = presentReviewFindings(input, options);
 	const lines: string[] = [];
 	if (options.omitHeader !== true) {
-		pushLine(lines, `Review findings: ${view.findings.length}${view.truncated ? " (truncated)" : ""} · blocking: ${view.blockingCount}`);
+		pushLine(
+			lines,
+			view.truncated
+				? `Review findings: ${view.findings.length} of ${view.totalCount} shown (truncated; ${view.omittedCount} omitted) · blocking: ${view.blockingCount}`
+				: `Review findings: ${view.findings.length} · blocking: ${view.blockingCount}`,
+		);
 	}
 	const width = typeof options.width === "number" && Number.isFinite(options.width) ? options.width : undefined;
 	if (view.findings.length === 0) {
-		if (options.omitHeader !== true) pushLine(lines, "  - none or unavailable");
+		if (options.omitHeader !== true) {
+			pushLine(lines, view.truncated ? "  - all findings omitted from display" : "  - none or unavailable");
+		}
 		return (width ? wrapDisplayLines(lines, width) : lines).join("\n");
 	}
 	for (const finding of view.findings) {

@@ -334,11 +334,15 @@ export function projectRecoveryMessage(input: RecoveryMessageInput): RecoveryMes
 	const status = typeof input.status === "string" ? input.status.trim().toLowerCase() : "";
 	const fromStatus = statusCategory(status);
 	const classification = validClassification(input.classification ?? input.recovery?.classification);
-	const category: RecoveryCategory | null =
-		fromStatus ??
-		(classification
-			? classification.kind
-			: status === "failed" || input.recovery || input.failure
+	// A concrete lifecycle status must not hide a stricter failure classification.
+	// Only a retryable launch-unavailable classification yields to a supplied
+	// non-retryable status; every other classification is the stricter owner.
+	const category: RecoveryCategory | null = classification
+		? fromStatus && classification.kind === "launch-unavailable"
+			? fromStatus
+			: classification.kind
+		: fromStatus ??
+			(status === "failed" || input.recovery || input.failure
 				? "unknown"
 				: null);
 	if (!category) return null;
@@ -357,7 +361,9 @@ export function projectRecoveryMessage(input: RecoveryMessageInput): RecoveryMes
 	// retry/takeover flags on every other category are clamped off.
 	const retryable = category === "launch-unavailable" && activeClassification?.retryable === true;
 	const takeoverAllowed = retryable && activeClassification?.takeoverAllowed === true;
-	const takeover = validTakeover(input.recovery?.takeover);
+	// A structurally valid takeover object is still not owner consent unless the
+	// classified launch-unavailable outcome actually allows takeover.
+	const takeover = takeoverAllowed ? validTakeover(input.recovery?.takeover) : null;
 
 	let retryState: string;
 	let awaitingConsent = false;
@@ -418,7 +424,9 @@ export function projectRecoveryMessage(input: RecoveryMessageInput): RecoveryMes
 		source,
 		scope: input.planId ? "plan-step" : input.role ? `role:${input.role}` : "single-step",
 		revision: input.revision ?? "unknown",
-		freshness: activeClassification ? "fresh" : "unknown",
+		// Supplied records are projected read-only and never re-observed here, so
+		// even a valid classification is not evidence of freshness.
+		freshness: "unknown",
 	});
 
 	return {

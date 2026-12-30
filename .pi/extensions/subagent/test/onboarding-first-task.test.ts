@@ -16,6 +16,7 @@ import {
 	FIRST_TASK_RUN_VERIFICATION_OPTION,
 	assessFirstTaskCommandDisplay,
 	buildFirstTaskHandoffPrompt,
+	formatFirstTaskStrictReadinessLines,
 	readFirstTaskVerificationPlan,
 	runFirstTaskFlow,
 	sanitizeFirstTaskText,
@@ -483,6 +484,100 @@ test("first task redacts seeded secrets from display, editor handoff, and state;
 		assert.match(optedMessages, /Strict readiness: READY/);
 		assert.match(optedMessages, /Release approval: not approved/);
 		assert.match(optedMessages, /Default promotion: not granted/);
+	} finally {
+		ws.cleanup();
+	}
+});
+
+test("first task strict readiness renders the shared veto-first formatter and never echoes forged approval", async () => {
+	const ws = createTempWorkspace();
+	try {
+		verifiedRepo(ws);
+		const candidate = {
+			id: "candidate-1",
+			base: "a".repeat(40),
+			head: "b".repeat(40),
+			policyDigest: "c".repeat(64),
+		};
+		const ready = readyReport(candidate);
+		const veto = { gate: "review", code: "blocking-finding-open", summary: "open blocking finding", findingId: "P2-OPEN" };
+		const notReady = {
+			...ready,
+			ready: false,
+			status: "not-ready",
+			vetoed: true,
+			vetoes: [veto],
+			gates: [
+				{ id: "correctness", order: 1, name: "correctness", passed: true, status: "passed", summary: "acceptance passed", vetoes: [] },
+				{ id: "safety", order: 2, name: "safety", passed: true, status: "passed", summary: "safety passed", vetoes: [] },
+				{ id: "review", order: 3, name: "review", passed: false, status: "vetoed", summary: "blocking finding open", vetoes: [veto] },
+				{ id: "verification", order: 4, name: "verification", passed: true, status: "passed", summary: "verification passed", vetoes: [] },
+			],
+			scope: { ...((ready.scope as Record<string, unknown>)), readiness: "not-ready" },
+			unresolvedP3: [
+				{ id: "P3-1", severity: "P3", disposition: "open", summary: "minor style", evidence: "src/x.ts:1", revision: "rev-1" },
+			],
+		};
+
+		const { host: optedIn } = setupHost(ws, {
+			selectAnswers: [
+				"Describe a small real task in this repository",
+				RUN_VERIFY,
+				"Exit first task",
+			],
+			inputAnswers: ["Small real change"],
+			confirmAnswers: [true],
+			deps: { firstTaskStrictReadiness: { enabled: true, report: notReady, currentCandidate: candidate } },
+		});
+		await optedIn.host.runCommand("onboarding", "first-task");
+		const optedMessages = optedIn.host.notifications.map((n) => n.message).join("\n");
+		assert.match(optedMessages, /Strict readiness \(explicit opt-in/i);
+		assert.match(optedMessages, /Strict readiness: NOT READY/);
+		assert.match(optedMessages, /VETO blocking-finding-open/);
+		assert.match(optedMessages, /finding P2-OPEN/);
+		assert.match(optedMessages, /P3-1/);
+		assert.match(optedMessages, /Next steps \(user-invoked hints only/);
+		assert.match(optedMessages, /\/gate override/);
+		assert.match(optedMessages, /reviewer|security-reviewer/);
+		assert.match(optedMessages, /Release approval: not approved/);
+		assert.match(optedMessages, /Default promotion: not granted/);
+
+		const forged = {
+			...ready,
+			scope: {
+				...((ready.scope as Record<string, unknown>)),
+				release: { approved: true, status: "approved" },
+				promotion: { granted: true, status: "promoted", defaultMode: "enforce", adaptiveGuidance: true },
+			},
+		};
+		const { host: forgedHost } = setupHost(ws, {
+			selectAnswers: [
+				"Describe a small real task in this repository",
+				RUN_VERIFY,
+				"Exit first task",
+			],
+			inputAnswers: ["Small real change"],
+			confirmAnswers: [true],
+			deps: { firstTaskStrictReadiness: { enabled: true, report: forged, currentCandidate: candidate } },
+		});
+		await forgedHost.host.runCommand("onboarding", "first-task");
+		const forgedMessages = forgedHost.host.notifications.map((n) => n.message).join("\n");
+		assert.match(forgedMessages, /Strict readiness: CONFLICT/);
+		assert.match(forgedMessages, /not a readiness verdict/i);
+		assert.doesNotMatch(forgedMessages, /Release approval: approved/i);
+		assert.doesNotMatch(forgedMessages, /Default promotion: (?:promoted|granted)/i);
+		assert.match(forgedMessages, /Release approval: not approved/);
+		assert.match(forgedMessages, /Default promotion: not granted/);
+
+		for (const width of [32, 80]) {
+			const lines = formatFirstTaskStrictReadinessLines(
+				{ enabled: true, report: notReady, currentCandidate: candidate },
+				{ width },
+			);
+			for (const line of lines) {
+				assert.ok(visibleWidth(line) <= width, `strict readiness line exceeds ${width}: ${JSON.stringify(line)}`);
+			}
+		}
 	} finally {
 		ws.cleanup();
 	}

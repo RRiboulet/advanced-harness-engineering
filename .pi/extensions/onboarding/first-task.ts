@@ -17,8 +17,7 @@ import type { ExecResult, ExtensionAPI, ExtensionContext } from "@earendil-works
 
 import {
 	boundDisplayText,
-	formatProvenance,
-	projectReadiness,
+	formatStrictReadinessPresentation,
 	readGateConfig,
 	redactSecrets,
 	runVerification,
@@ -518,56 +517,16 @@ export function formatFirstTaskStrictReadinessLines(
 	options: { width?: number } = {},
 ): string[] {
 	if (!input || input.enabled !== true) return [];
-	const projection = projectReadiness(input.report ?? null, {
+	const width = typeof options.width === "number" && Number.isFinite(options.width) ? options.width : undefined;
+	const rendered = formatStrictReadinessPresentation(input.report ?? null, {
 		...(input.currentCandidate !== undefined ? { currentCandidate: input.currentCandidate } : {}),
+		...(width !== undefined ? { width } : {}),
 	});
-	const statusText =
-		projection.status === "ready"
-			? "READY"
-			: projection.status === "not-ready"
-				? "NOT READY"
-				: projection.status.toUpperCase();
 	const lines = [
 		bound("Strict readiness (explicit opt-in; separate from onboarding completion and from the configured command outcome):"),
-		bound(`Strict readiness: ${statusText}${projection.verdict ? "" : " — not a readiness verdict"}`),
-		bound(`Reason: ${projection.reason}`),
-		bound(`Provenance: ${formatProvenance(projection.provenance)}`),
-		bound(
-			projection.candidate
-				? `Candidate: ${projection.candidate.id} (base ${projection.candidate.base}, head ${projection.candidate.head})`
-				: "Candidate: unavailable",
-		),
-		bound(
-			projection.currentCandidateMatched === true
-				? "Current candidate: matches report candidate (owner-supplied identity)"
-				: projection.currentCandidateMatched === false
-					? "Current candidate: mismatch (report is stale; ready is never transferred)"
-					: "Current candidate: unknown (report candidate labelled; not verified as current)",
-		),
+		...rendered.split("\n").map((line) => bound(line)),
 	];
-	const report = isRecord(input.report) ? input.report : undefined;
-	const scope = report && isRecord(report.scope) ? report.scope : undefined;
-	if (scope) {
-		const release = isRecord(scope.release) ? scope.release : {};
-		const promotion = isRecord(scope.promotion) ? scope.promotion : {};
-		lines.push(
-			bound(
-				`Release approval: ${release.approved === true ? "approved" : release.approved === false ? "not approved" : "unknown"} (${bound(String(release.status ?? "unknown"), 120)})`,
-			),
-		);
-		lines.push(
-			bound(
-				`Default promotion: ${promotion.granted === true ? "granted" : promotion.granted === false ? "not granted" : "unknown"} (${bound(String(promotion.status ?? "unknown"), 120)})`,
-			),
-		);
-	}
-	if (lines.length > 28) {
-		return fittedLines(
-			[...lines.slice(0, 27), bound("… strict readiness lines truncated; run the owning readiness flow for full detail")],
-			options.width,
-		);
-	}
-	return fittedLines(lines, options.width);
+	return fittedLines(lines, width);
 }
 
 const PROGRESS_LABELS: Record<string, string> = {

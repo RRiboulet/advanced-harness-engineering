@@ -127,6 +127,7 @@ function emptyCategory() {
 		steps: null,
 		names: [],
 		totals: nullCountTotals(),
+		observedSubtotal: nullCountTotals(),
 		observed: false,
 		statusCounts: {},
 	};
@@ -256,11 +257,63 @@ function projectSteps(resultsRaw, redactValues, issues) {
 	return steps;
 }
 
-function readCategory(exactCategory, names, { emptyAsUnknown = false, contaminated = false } = {}) {
+function hasFiniteCounts(counts) {
+	return isRecord(counts) && COUNT_FIELDS.some((field) => Number.isFinite(counts[field]));
+}
+
+function categoryHasObservedCounts(names, steps) {
+	if (!Array.isArray(names) || names.length === 0) return false;
+	const nameSet = new Set(names);
+	return steps.some(
+		(step) => nameSet.has(step.name) && step.countsObserved === true && hasFiniteCounts(step.counts),
+	);
+}
+
+function fallbackHasObservedCounts(fallback) {
+	if (!hasFiniteCounts(fallback)) return false;
+	if (Number.isFinite(fallback.steps)) return fallback.steps > 0;
+	return COUNT_FIELDS.some((field) => Number.isFinite(fallback[field]) && fallback[field] !== 0);
+}
+
+function observedSubtotalFor(exactCategory, fallback, hasObservedCounts) {
+	// shadow-counts initializes observedSubtotal to zero even when no step
+	// counts were observed. Keep the subtotal unknown unless counts evidence
+	// exists, so all-unknown lint-only runs never show tests=0; genuinely
+	// observed zero counts stay zero.
+	if (!hasObservedCounts && exactCategory?.observed !== true) {
+		return fallbackHasObservedCounts(fallback) ? sanitizeCounts(fallback) : nullCountTotals();
+	}
+	if (hasFiniteCounts(exactCategory?.observedSubtotal)) return sanitizeCounts(exactCategory.observedSubtotal);
+	if (hasFiniteCounts(fallback)) return sanitizeCounts(fallback);
+	if (hasFiniteCounts(exactCategory?.totals)) return sanitizeCounts(exactCategory.totals);
+	if (isRecord(exactCategory?.observedSubtotal)) return sanitizeCounts(exactCategory.observedSubtotal);
+	return nullCountTotals();
+}
+
+function readCategory(
+	exactCategory,
+	names,
+	{
+		emptyAsUnknown = false,
+		contaminated = false,
+		observedSubtotalFallback = null,
+		hasObservedCounts = false,
+	} = {},
+) {
 	if (emptyAsUnknown && names.length === 0) {
-		return { steps: 0, names, totals: nullCountTotals(), observed: false, statusCounts: {} };
+		return {
+			steps: 0,
+			names,
+			totals: nullCountTotals(),
+			observedSubtotal: nullCountTotals(),
+			observed: false,
+			statusCounts: {},
+		};
 	}
 	const totals = contaminated ? nullCountTotals() : sanitizeCounts(exactCategory?.totals) ?? nullCountTotals();
+	const observedSubtotal = contaminated
+		? nullCountTotals()
+		: observedSubtotalFor(exactCategory, observedSubtotalFallback, hasObservedCounts);
 	const statusCounts = isRecord(exactCategory?.statusCounts)
 		? Object.fromEntries(
 				Object.entries(exactCategory.statusCounts)
@@ -268,7 +321,14 @@ function readCategory(exactCategory, names, { emptyAsUnknown = false, contaminat
 					.map(([key, value]) => [sanitizeToken(key, [], 30, "unknown"), value]),
 			)
 		: {};
-	return { steps: names.length, names, totals, observed: exactCategory?.observed === true && !contaminated, statusCounts };
+	return {
+		steps: names.length,
+		names,
+		totals,
+		observedSubtotal,
+		observed: exactCategory?.observed === true && !contaminated,
+		statusCounts,
+	};
 }
 
 function projectGroups(rawGroups, redactValues) {
@@ -380,11 +440,19 @@ function rejectedCachedHits(steps) {
 	return steps.filter((step) => isCachedStep(step) && step.accepted === false);
 }
 
-function cachedCategory(category, cachedNames, contaminated) {
+function cachedCategory(category, cachedNames, contaminated, observedSubtotalFallback = null, hasObservedCounts = false) {
 	return {
 		...(cachedNames.length === 0
-			? { ...emptyCategory(), steps: 0, names: [], totals: zeroCountTotals(), observed: true, statusCounts: {} }
-			: readCategory(category, cachedNames, { contaminated })),
+			? {
+					...emptyCategory(),
+					steps: 0,
+					names: [],
+					totals: zeroCountTotals(),
+					observedSubtotal: zeroCountTotals(),
+					observed: true,
+					statusCounts: {},
+				}
+			: readCategory(category, cachedNames, { contaminated, observedSubtotalFallback, hasObservedCounts })),
 		hits: cachedNames.length,
 	};
 }
@@ -466,8 +534,16 @@ function projectGate(input, options = {}) {
 	const fresh = readCategory(exact?.fresh, freshNames, {
 		emptyAsUnknown: freshNames.length === 0 && (hasUnobservableSteps || rejectedHits > 0),
 		contaminated: freshContaminated || issues.has("duplicate-step-name") || issues.has("fresh-step-count-mismatch"),
+		observedSubtotalFallback: summary?.counts?.executed,
+		hasObservedCounts: categoryHasObservedCounts(freshNames, steps),
 	});
-	const cached = cachedCategory(exact?.cached, cachedNames, cachedContaminated);
+	const cached = cachedCategory(
+		exact?.cached,
+		cachedNames,
+		cachedContaminated,
+		summary?.counts?.cached,
+		categoryHasObservedCounts(cachedNames, steps),
+	);
 	const statuses = deriveStatuses(steps, exact, summary, redactValues);
 	const groups = projectGroups(exact?.groups ?? input.groups ?? null, redactValues);
 	const ok = boolOrNull(input.ok) ?? boolOrNull(summary.ok);
@@ -602,8 +678,16 @@ function projectShadow(input, options = {}) {
 	const fresh = readCategory(exact?.fresh, freshNames, {
 		emptyAsUnknown: freshNames.length === 0,
 		contaminated: freshContaminated,
+		observedSubtotalFallback: full.summary?.counts?.executed,
+		hasObservedCounts: categoryHasObservedCounts(freshNames, steps),
 	});
-	const cached = cachedCategory(exact?.cached, cachedNames, issues.has("cached-receipt-rejected"));
+	const cached = cachedCategory(
+		exact?.cached,
+		cachedNames,
+		issues.has("cached-receipt-rejected"),
+		full.summary?.counts?.cached,
+		categoryHasObservedCounts(cachedNames, steps),
+	);
 	const statuses = deriveStatuses(steps, exact, full.summary, redactValues);
 	const rawFallback = isRecord(input.fallback) ? input.fallback : null;
 	const rawStop = isRecord(input.stop) ? input.stop : {};
@@ -785,6 +869,13 @@ function categoryCountsLine(label, category, { cached = false } = {}) {
 	return `${label}:${cached ? ` hits=${formatCount(category?.hits)}` : ""} steps=${formatCount(category?.steps)} tests=${formatCount(totals.tests)}${reused} pass=${formatCount(totals.pass)} fail=${formatCount(totals.fail)} cancelled=${formatCount(totals.cancelled)} skipped=${formatCount(totals.skipped)} todo=${formatCount(totals.todo)} names=${formatList(category?.names)}`;
 }
 
+function categoryObservedSubtotalLine(label, category) {
+	const totals = isRecord(category?.totals) ? category.totals : nullCountTotals();
+	const observed = isRecord(category?.observedSubtotal) ? category.observedSubtotal : nullCountTotals();
+	if (!COUNT_FIELDS.some((field) => observed[field] !== totals[field])) return null;
+	return `${label} observed_subtotal: tests=${formatCount(observed.tests)} pass=${formatCount(observed.pass)} fail=${formatCount(observed.fail)} cancelled=${formatCount(observed.cancelled)} skipped=${formatCount(observed.skipped)} todo=${formatCount(observed.todo)} suites=${formatCount(observed.suites)}`;
+}
+
 function stepTests(step) {
 	const unavailable = ["cancelled", "not_run", "timeout", "wrapper_timeout"].includes(step.honestStatus);
 	return unavailable || step.countsStatus !== "complete" || !isRecord(step.counts) ? "unknown" : formatCount(step.counts.tests);
@@ -843,8 +934,10 @@ function provenanceLine(view) {
 function categoryLines(view) {
 	return [
 		categoryCountsLine("fresh", view.fresh),
+		categoryObservedSubtotalLine("fresh", view.fresh),
 		categoryCountsLine("cached", view.cached, { cached: true }),
-	];
+		categoryObservedSubtotalLine("cached", view.cached),
+	].filter(Boolean);
 }
 
 function detailLines(view) {

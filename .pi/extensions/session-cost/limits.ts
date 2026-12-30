@@ -198,19 +198,6 @@ function delegationLimitValues(
 	];
 }
 
-function delegationLimitSelection(config: DelegationConfig) {
-	return {
-		discoveryBudgets: { ...config.discoveryBudgets },
-		maxEditLines: config.maxEditLines,
-		maxEditedFilesPerTurn: config.maxEditedFilesPerTurn,
-		settleAttemptCap: config.settleAttemptCap,
-	};
-}
-
-function sameLimitSelection(left: DelegationConfig, right: DelegationConfig): boolean {
-	return JSON.stringify(delegationLimitSelection(left)) === JSON.stringify(delegationLimitSelection(right));
-}
-
 function readDelegationGroup(options: ReadConfiguredLimitsOptions): ConfiguredLimitGroup {
 	try {
 		const readOptions = {
@@ -219,25 +206,23 @@ function readDelegationGroup(options: ReadConfiguredLimitsOptions): ConfiguredLi
 			...(options.agentDir ? { agentDir: options.agentDir } : {}),
 		};
 		const effective = readDelegationConfig(options.cwd, readOptions);
-		// Read the global/default layer with the same owner reader only to label
-		// the effective source truthfully. This is read-only and writes nothing.
-		const lower = options.trusted === true
-			? readDelegationConfig(options.cwd, { ...readOptions, trusted: false })
-			: effective;
-		const projectOverrides = !sameLimitSelection(lower.config, effective.config);
-		const differsFromDefault = !sameLimitSelection(DEFAULT_DELEGATION_CONFIG, effective.config);
-		const source = projectOverrides
+		// Use the owner's applied-layer metadata so explicit same-value layers keep
+		// their true source and custom paths are never exposed in display text.
+		const layer = effective.source.layer;
+		const source = layer === "project"
 			? `project .pi/${GATE_CONFIG_BASENAME}#${DELEGATION_SECTION}`
-			: differsFromDefault
-				? `global ${DELEGATION_CONFIG_BASENAME}`
+			: layer === "global"
+				? effective.source.globalKind === "env"
+					? "global delegation config (PI_ORCHESTRATOR_DELEGATION_CONFIG)"
+					: `global ${DELEGATION_CONFIG_BASENAME}`
 				: "default";
-		const scope = projectOverrides ? "project" : differsFromDefault ? "global" : "defaults";
-		const state: LimitValueState = source === "default" ? "default" : "configured";
+		const scope = layer === "project" ? "project" : layer === "global" ? "global" : "defaults";
+		const state: LimitValueState = layer === "defaults" ? "default" : "configured";
 		return sanitizeGroup({
 			owner: "orchestrator.delegation",
 			source,
 			scope,
-			status: source === "default" ? "default" : "configured",
+			status: layer === "defaults" ? "default" : "configured",
 			limits: delegationLimitValues(effective.config, state),
 			degraded: boundedWarnings(effective.warnings),
 		});

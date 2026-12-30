@@ -67,7 +67,7 @@ function git(cwd, ...args) {
 	return res.stdout.trim();
 }
 
-function createTinyRepo(prefix) {
+function createTinyRepo(prefix, { betaNoCounts = false } = {}) {
 	const repo = scratchDir(prefix);
 	git(repo, "init", "-q");
 	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
@@ -98,9 +98,45 @@ function createTinyRepo(prefix) {
 		"",
 	].join("\n");
 	fs.writeFileSync(path.join(repo, "alpha.mjs"), counts);
-	fs.writeFileSync(path.join(repo, "beta.mjs"), counts);
+	fs.writeFileSync(path.join(repo, "beta.mjs"), betaNoCounts ? "" : counts);
 	git(repo, "add", ".");
 	git(repo, "commit", "-q", "-m", "verification view tiny fixture");
+	return repo;
+}
+
+function createLintRepo(prefix, { alphaZeroCounts = false } = {}) {
+	const repo = scratchDir(prefix);
+	git(repo, "init", "-q");
+	fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+	fs.writeFileSync(path.join(repo, "README.md"), "# verification view lint fixture\n");
+	fs.writeFileSync(
+		path.join(repo, ".agent", "quality.yaml"),
+		[
+			'schema: "reusable-coding-quality"',
+			"version: 1",
+			"commands:",
+			"  wave6:",
+			"    - name: lint-a",
+			"      command: node lint-a.mjs",
+			"    - name: lint-b",
+			"      command: node lint-b.mjs",
+			"",
+		].join("\n"),
+	);
+	const zeroCounts = [
+		'console.log("# tests 0");',
+		'console.log("# pass 0");',
+		'console.log("# fail 0");',
+		'console.log("# cancelled 0");',
+		'console.log("# skipped 0");',
+		'console.log("# todo 0");',
+		'console.log("# suites 0");',
+		"",
+	].join("\n");
+	fs.writeFileSync(path.join(repo, "lint-a.mjs"), alphaZeroCounts ? zeroCounts : 'console.log("lint ok");\n');
+	fs.writeFileSync(path.join(repo, "lint-b.mjs"), 'console.log("lint ok");\n');
+	git(repo, "add", ".");
+	git(repo, "commit", "-q", "-m", "verification view lint fixture");
 	return repo;
 }
 
@@ -491,6 +527,76 @@ test("W6-R2 real isolated temp repo gate fresh/cached and shadow views reconcile
 	const shadowAgainView = readVerificationView(shadowAgain);
 	assert.equal(shadowAgainView.cached.steps, 0);
 	assert.deepEqual(fs.readFileSync(receiptsPath), receiptsBefore, "shadow lane leaves receipts unchanged");
+});
+
+test("W6-R2 incomplete fresh totals stay unknown while observed subtotal reconciles with real gate and shadow output", async () => {
+	const repo = createTinyRepo("mixed-counts", { betaNoCounts: true });
+	const gate = await runQualityGate({ cwd: repo, stage: "wave6", noCache: true, json: true });
+	assert.equal(gate.summary.complete, true);
+	assert.equal(gate.summary.counts.executed.tests, 2);
+	const view = readVerificationView(gate);
+	assert.equal(view.fresh.steps, 2);
+	assert.equal(view.fresh.totals.tests, null, "incomplete fresh totals stay unknown");
+	assert.equal(view.fresh.observedSubtotal.tests, 2);
+	assert.equal(view.fresh.observedSubtotal.pass, 2);
+	assert.equal(view.fresh.observedSubtotal.fail, 0);
+	const gateText = renderVerificationSummary(gate, { width: 240 });
+	assert.match(gateText, /fresh:.*tests=unknown/);
+	assert.match(gateText, /fresh observed_subtotal:.*tests=2.*pass=2.*fail=0/);
+
+	const shadowReport = await runShadowVerification({ cwd: repo, stage: "wave6" });
+	const shadowView = readVerificationView(shadowReport);
+	assert.equal(shadowView.fresh.totals.tests, null, "incomplete shadow fresh totals stay unknown");
+	assert.equal(shadowView.fresh.observedSubtotal.tests, 2);
+	assert.match(renderVerificationSummary(shadowReport, { width: 240 }), /fresh observed_subtotal:.*tests=2/);
+
+	const synthetic = makeFixture("unknown");
+	synthetic.summary.counts.executed = { tests: 2, pass: 2, fail: 0, cancelled: 0, skipped: 0, todo: 0, suites: 0, steps: 1 };
+	const syntheticView = readVerificationView(synthetic);
+	assert.equal(syntheticView.fresh.totals.tests, null);
+	assert.equal(syntheticView.fresh.observedSubtotal.tests, 2);
+});
+
+test("W6-R2 all-unknown lint-only run never shows observed_subtotal tests=0 while genuinely observed zero stays visible", async () => {
+	const repo = createLintRepo("lint-only");
+	const gate = await runQualityGate({ cwd: repo, stage: "wave6", noCache: true, json: true });
+	assert.equal(gate.summary.exact.fresh.totals.tests, null);
+	const view = readVerificationView(gate);
+	assert.equal(view.fresh.totals.tests, null, "all-unknown lint totals stay unknown");
+	assert.equal(view.fresh.observedSubtotal.tests, null, "no observed counts means no observed subtotal");
+	const gateText = renderVerificationSummary(gate, { width: 240 });
+	assert.doesNotMatch(gateText, /fresh observed_subtotal:/);
+	assert.doesNotMatch(gateText, /observed_subtotal:.*tests=0/);
+
+	const shadowReport = await runShadowVerification({ cwd: repo, stage: "wave6" });
+	const shadowView = readVerificationView(shadowReport);
+	assert.equal(shadowView.fresh.totals.tests, null);
+	assert.equal(shadowView.fresh.observedSubtotal.tests, null);
+	assert.doesNotMatch(renderVerificationSummary(shadowReport, { width: 240 }), /fresh observed_subtotal:/);
+
+	const zeroRepo = createLintRepo("observed-zero", { alphaZeroCounts: true });
+	const zeroGate = await runQualityGate({ cwd: zeroRepo, stage: "wave6", noCache: true, json: true });
+	const zeroView = readVerificationView(zeroGate);
+	assert.equal(zeroView.fresh.totals.tests, null, "mixed complete-zero + unknown totals stay unknown");
+	assert.equal(zeroView.fresh.observedSubtotal.tests, 0, "genuinely observed zero stays observed");
+	assert.equal(zeroView.steps.find((step) => step.name === "lint-a").countsObserved, true);
+	assert.match(
+		renderVerificationSummary(zeroGate, { width: 240 }),
+		/fresh observed_subtotal:.*tests=0.*pass=0.*fail=0/,
+	);
+});
+
+test("W6-R2 real shadow report preserves require_executed_tests enforcement through the view", async () => {
+	const repo = createTinyRepo("shadow-require");
+	const report = await runShadowVerification({ cwd: repo, stage: "wave6" });
+	const alpha = report.full.results.find((result) => result.name === "alpha");
+	assert.equal(alpha.requireExecutedTests, true);
+	const view = readVerificationView(report);
+	assert.equal(view.requireExecutedTests.enforcedSteps, 1);
+	assert.equal(view.steps.find((step) => step.name === "alpha").requireExecutedTests, true);
+	const text = renderVerificationSummary(report, { width: 240 });
+	assert.match(text, /require_executed_tests:.*enforced=1/);
+	assert.match(text, /step alpha:.*require_executed_tests=true/);
 });
 
 test("W6-R2 CLI keeps default output and JSON unchanged; verification view is opt-in", () => {

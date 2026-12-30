@@ -204,6 +204,225 @@ test("W6-R4 configured limits use real owner readers, source/scope, effective va
 	});
 });
 
+test("W6-R4 explicit same-value delegation layers use owner attribution instead of value diffs", async () => {
+	await withTempDir(async (root) => {
+		const cwd = path.join(root, "repo");
+		const agentDir = path.join(root, "agent");
+		const globalPath = path.join(agentDir, "orchestrator-delegation.json");
+		await mkdir(path.join(cwd, ".pi"), { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		// Restates built-in defaults exactly; still an explicit global owner layer.
+		await writeFile(globalPath, JSON.stringify({ maxEditLines: 60, maxEditedFilesPerTurn: 3 }), "utf8");
+		const globalLimits = readConfiguredLimits({
+			cwd,
+			trusted: true,
+			env: { PI_CODING_AGENT_DIR: agentDir },
+			agentDir,
+		});
+		assert.equal(globalLimits.delegation.source, "global orchestrator-delegation.json");
+		assert.equal(globalLimits.delegation.scope, "global");
+		assert.equal(globalLimits.delegation.status, "configured");
+		const globalMaxEditLines = globalLimits.delegation.limits.find((limit) => limit.key === "maxEditLines");
+		assert.equal(globalMaxEditLines?.value, 60);
+		assert.equal(globalMaxEditLines?.state, "configured");
+
+		// Project section restates the lower layer exactly; owner attribution stays project.
+		await writeFile(
+			path.join(cwd, ".pi", "orchestrator.json"),
+			JSON.stringify({ version: 1, delegation: { maxEditLines: 60, maxEditedFilesPerTurn: 3 } }),
+			"utf8",
+		);
+		const projectLimits = readConfiguredLimits({
+			cwd,
+			trusted: true,
+			env: { PI_CODING_AGENT_DIR: agentDir },
+			agentDir,
+		});
+		assert.equal(projectLimits.delegation.source, "project .pi/orchestrator.json#delegation");
+		assert.equal(projectLimits.delegation.scope, "project");
+		assert.equal(projectLimits.delegation.status, "configured");
+		const projectMaxEditLines = projectLimits.delegation.limits.find((limit) => limit.key === "maxEditLines");
+		assert.equal(projectMaxEditLines?.value, 60);
+		assert.equal(projectMaxEditLines?.state, "configured");
+
+		// Even with no lower global file, an explicit project restatement is not a default.
+		await rm(globalPath);
+		const defaultGlobalLimits = readConfiguredLimits({
+			cwd,
+			trusted: true,
+			env: { PI_CODING_AGENT_DIR: agentDir },
+			agentDir,
+		});
+		assert.equal(defaultGlobalLimits.delegation.source, "project .pi/orchestrator.json#delegation");
+		assert.equal(defaultGlobalLimits.delegation.scope, "project");
+	});
+});
+
+test("W6-R4 empty, invalid, or unrelated delegation layers do not claim limit attribution", async () => {
+	await withTempDir(async (root) => {
+		const cwd = path.join(root, "repo");
+		const agentDir = path.join(root, "agent");
+		const globalPath = path.join(agentDir, "orchestrator-delegation.json");
+		const projectPath = path.join(cwd, ".pi", "orchestrator.json");
+		await mkdir(path.join(cwd, ".pi"), { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		const read = () => readConfiguredLimits({
+			cwd,
+			trusted: true,
+			env: { PI_CODING_AGENT_DIR: agentDir },
+			agentDir,
+		});
+
+		// Empty global and mode-only project objects claim no limits and stay defaults.
+		await writeFile(globalPath, JSON.stringify({}), "utf8");
+		await writeFile(projectPath, JSON.stringify({ version: 1, delegation: { mode: "enforce" } }), "utf8");
+		let limits = read();
+		assert.equal(limits.delegation.source, "default");
+		assert.equal(limits.delegation.scope, "defaults");
+		assert.equal(limits.delegation.status, "default");
+		assert.equal(limits.delegation.limits.find((limit) => limit.key === "maxEditLines")?.state, "default");
+
+		// Valid global limits survive an empty, mode-only, invalid, or non-limit project section.
+		await writeFile(globalPath, JSON.stringify({ maxEditLines: 99 }), "utf8");
+		for (const projectDelegation of [
+			{},
+			{ mode: "enforce" },
+			{ maxEditLines: "invalid" },
+			{ discoveryBudgets: { implement: -1 } },
+			{ roles: { coder: { model: "example" } } },
+		]) {
+			await writeFile(projectPath, JSON.stringify({ version: 1, delegation: projectDelegation }), "utf8");
+			limits = read();
+			assert.equal(limits.delegation.source, "global orchestrator-delegation.json", JSON.stringify(projectDelegation));
+			assert.equal(limits.delegation.scope, "global");
+			assert.equal(limits.delegation.status, "configured");
+			const maxEditLines = limits.delegation.limits.find((limit) => limit.key === "maxEditLines");
+			assert.equal(maxEditLines?.value, 99);
+			assert.equal(maxEditLines?.state, "configured");
+		}
+
+		// Invalid or unrelated global objects do not claim global limits.
+		await rm(projectPath);
+		for (const globalConfig of [
+			{},
+			{ mode: "enforce" },
+			{ maxEditLines: 0 },
+			{ discoveryBudgets: { implement: "invalid" } },
+			{ roles: { coder: { model: "example" } } },
+		]) {
+			await writeFile(globalPath, JSON.stringify(globalConfig), "utf8");
+			limits = read();
+			assert.equal(limits.delegation.source, "default", JSON.stringify(globalConfig));
+			assert.equal(limits.delegation.scope, "defaults");
+			assert.equal(limits.delegation.status, "default");
+			assert.equal(limits.delegation.limits.find((limit) => limit.key === "maxEditLines")?.state, "default");
+		}
+	});
+});
+
+test("W6-R4 custom delegation path without applied limits does not claim custom source", async () => {
+	await withTempDir(async (root) => {
+		const cwd = path.join(root, "repo");
+		const agentDir = path.join(root, "agent");
+		const customDir = path.join(root, "private-home", "profiles");
+		const customPath = path.join(customDir, "custom-delegation.json");
+		await mkdir(path.join(cwd, ".pi"), { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		await mkdir(customDir, { recursive: true });
+		const read = () => readConfiguredLimits({
+			cwd,
+			trusted: true,
+			env: {
+				PI_CODING_AGENT_DIR: agentDir,
+				PI_ORCHESTRATOR_DELEGATION_CONFIG: customPath,
+			},
+			agentDir,
+		});
+
+		for (const customConfig of [{}, { mode: "off" }, { maxEditLines: "invalid" }]) {
+			await writeFile(customPath, JSON.stringify(customConfig), "utf8");
+			const limits = read();
+			assert.equal(limits.delegation.source, "default", JSON.stringify(customConfig));
+			assert.equal(limits.delegation.scope, "defaults");
+			assert.equal(limits.delegation.status, "default");
+		}
+
+		// Same-value valid custom limit keeps the truthful custom source label.
+		await writeFile(customPath, JSON.stringify({ maxEditLines: 60 }), "utf8");
+		const limits = read();
+		assert.equal(limits.delegation.source, "global delegation config (PI_ORCHESTRATOR_DELEGATION_CONFIG)");
+		assert.equal(limits.delegation.scope, "global");
+		assert.equal(limits.delegation.status, "configured");
+		const maxEditLines = limits.delegation.limits.find((limit) => limit.key === "maxEditLines");
+		assert.equal(maxEditLines?.value, 60);
+		assert.equal(maxEditLines?.state, "configured");
+	});
+});
+
+test("W6-R4 explicit custom delegation paths are attributed without exposing user paths", async () => {
+	await withTempDir(async (root) => {
+		const cwd = path.join(root, "repo");
+		const agentDir = path.join(root, "agent");
+		const customDir = path.join(root, "private-home", "profiles");
+		const customPath = path.join(customDir, "custom-delegation.json");
+		await mkdir(path.join(cwd, ".pi"), { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		await mkdir(customDir, { recursive: true });
+		await writeFile(customPath, JSON.stringify({ maxEditLines: 11 }), "utf8");
+		const limits = readConfiguredLimits({
+			cwd,
+			trusted: true,
+			env: {
+				PI_CODING_AGENT_DIR: agentDir,
+				PI_ORCHESTRATOR_DELEGATION_CONFIG: customPath,
+			},
+			agentDir,
+		});
+		const maxEditLines = limits.delegation.limits.find((limit) => limit.key === "maxEditLines");
+		assert.equal(limits.delegation.source, "global delegation config (PI_ORCHESTRATOR_DELEGATION_CONFIG)");
+		assert.equal(limits.delegation.scope, "global");
+		assert.equal(limits.delegation.status, "configured");
+		assert.equal(maxEditLines?.value, 11);
+		assert.equal(maxEditLines?.state, "configured");
+		const details = formatSessionCostDetails({
+			mainCost: 0,
+			subagentCost: 0,
+			runCount: 0,
+			limits,
+		}).join("\n");
+		assert.match(details, /source global delegation config \(PI_ORCHESTRATOR_DELEGATION_CONFIG\)/);
+		const rendered = [
+			details,
+			formatSessionCostStatus({ mainCost: 0, subagentCost: 0, runCount: 0, limits }),
+			compactConfiguredLimits(limits),
+		].join("\n");
+		for (const exposed of [root, customPath, "private-home", "custom-delegation.json"]) {
+			assert.equal(rendered.includes(exposed), false, `must not expose ${exposed}`);
+		}
+
+		// Missing custom path remains an honest degradation without leaking the path.
+		await rm(customPath);
+		const missing = readConfiguredLimits({
+			cwd,
+			trusted: true,
+			env: {
+				PI_CODING_AGENT_DIR: agentDir,
+				PI_ORCHESTRATOR_DELEGATION_CONFIG: customPath,
+			},
+			agentDir,
+		});
+		assert.ok(missing.degraded.length > 0);
+		assert.match(missing.degraded.join(" "), /PI_ORCHESTRATOR_DELEGATION_CONFIG/);
+		const missingRendered = [
+			formatSessionCostDetails({ mainCost: 0, subagentCost: 0, runCount: 0, limits: missing }).join("\n"),
+			formatSessionCostStatus({ mainCost: 0, subagentCost: 0, runCount: 0, limits: missing }),
+		].join("\n");
+		for (const exposed of [root, customPath, "private-home", "custom-delegation.json"]) {
+			assert.equal(missingRendered.includes(exposed), false, `must not expose ${exposed}`);
+		}
+	});
+});
+
 test("W6-R4 missing owner shows not configured/unknown, never zero/unlimited; unavailable read stays unknown", () => {
 	const unavailable = createUnavailableConfiguredLimits(`read failed ${SECRET_SK}`);
 	const group = unavailable.advisor;

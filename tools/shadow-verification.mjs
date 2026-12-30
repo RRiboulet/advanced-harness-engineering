@@ -278,6 +278,7 @@ function sanitizeResult(result) {
 		exitCode: result.exitCode,
 		countsStatus: result.countsStatus,
 		counts: safeCounts(result.counts),
+		...(result.requireExecutedTests === true ? { requireExecutedTests: true } : {}),
 		outputTruncated: Boolean(result.outputTruncated),
 	};
 }

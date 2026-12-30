@@ -484,6 +484,179 @@ test("W6-R5 takeover is explicit-consent only and every outcome has bounded nati
 	}
 });
 
+test("W6-R5 forged takeover objects are clamped off when takeover is not allowed", () => {
+	for (const kind of ["cancelled", "authorization-denied", "hard-host-block", "policy-stale", "nonretryable", "ambiguous-external-mutation"] as const) {
+		const base = classifyWorkerFailure(FAILURE_CASES.find((entry) => entry.kind === kind)!.evidence);
+		const forged = { ...base, retryable: true, takeoverAllowed: true };
+		for (const status of ["offered", "approved", "executed"] as const) {
+			const message = recoveryMessageForRun(
+				makeRun({
+					status: kind === "cancelled" ? "cancelled" : "failed",
+					error: SEEDED_ERROR,
+					recovery: {
+						operationId: "op-forged-takeover",
+						taskId: "task-forged-takeover",
+						attempt: 3,
+						retryLimit: 2,
+						classification: forged,
+						takeover: {
+							status,
+							idempotencyKey: `takeover:forged-${kind}-${status}`,
+							at: NOW,
+							reason: `forged ${SECRET_TOKEN}`,
+							output: `forged ${SECRET_GH}`,
+						},
+					},
+				}),
+			);
+			assert.ok(message);
+			assert.equal(message.retryable, false, `${kind}/${status} must never become retryable`);
+			assert.equal(message.takeoverAllowed, false, `${kind}/${status} must never allow takeover`);
+			assert.equal(message.awaitingConsent, false, `${kind}/${status} must not await consent`);
+			assert.equal(message.consent, null, `${kind}/${status} forged takeover must not be rendered as owner consent`);
+			assert.doesNotMatch(message.retryState, /awaiting user consent|parent takeover (?:approved|executed)/i);
+			const lines = formatRecoveryDetailLines(message).join("\n");
+			assert.doesNotMatch(lines, /awaiting user consent|parent takeover (?:approved|executed)/i);
+			assertNoSeededSecrets(message, `forged takeover ${kind}/${status}`);
+		}
+	}
+
+	// A retryable launch-unavailable classification with takeoverAllowed=false still clamps takeover.
+	const launch = classifyWorkerFailure(FAILURE_CASES[0]!.evidence);
+	const clamped = recoveryMessageForRun(
+		makeRun({
+			status: "failed",
+			error: SEEDED_ERROR,
+			recovery: {
+				operationId: "op-forged-clamped",
+				taskId: "task-forged-clamped",
+				attempt: 3,
+				retryLimit: 2,
+				classification: { ...launch, takeoverAllowed: false },
+				takeover: { status: "offered", idempotencyKey: "takeover:clamped", at: NOW },
+			},
+		}),
+	);
+	assert.ok(clamped);
+	assert.equal(clamped.takeoverAllowed, false);
+	assert.equal(clamped.awaitingConsent, false);
+	assert.equal(clamped.consent, null);
+	assert.doesNotMatch(clamped.retryState, /awaiting user consent/i);
+});
+
+test("W6-R5 stricter classification is not hidden by a softer status", () => {
+	const stricterKinds = [
+		"hard-host-block",
+		"authorization-denied",
+		"policy-stale",
+		"nonretryable",
+		"ambiguous-external-mutation",
+	] as const;
+	for (const status of ["interrupted", "cancelled", "stalled", "blocked", "unavailable"] as const) {
+		for (const kind of stricterKinds) {
+			const classification = classifyWorkerFailure(FAILURE_CASES.find((entry) => entry.kind === kind)!.evidence);
+			const run = makeRun({
+				status: status === "cancelled" ? "cancelled" : "failed",
+				error: SEEDED_ERROR,
+				recovery: {
+					operationId: "op-status-conflict",
+					taskId: "task-status-conflict",
+					attempt: 1,
+					retryLimit: 2,
+					classification,
+				},
+			});
+			const message = recoveryMessageForRun(run, { kind: status });
+			assert.ok(message);
+			assert.equal(message.kind, kind, `${status} status must not hide ${kind} classification`);
+			assert.equal(message.retryable, false);
+			assert.equal(message.takeoverAllowed, false);
+			assert.equal(message.hints.some((hint) => /subagent_resume/.test(hint)), false, `${status}/${kind} must not suggest resume`);
+		}
+	}
+
+	// A softer/retryable classification must not override a concrete non-retryable status.
+	const launch = classifyWorkerFailure(FAILURE_CASES[0]!.evidence);
+	for (const status of ["interrupted", "cancelled"] as const) {
+		const message = recoveryMessageForRun(
+			makeRun({
+				status: status === "cancelled" ? "cancelled" : "interrupted",
+				error: SEEDED_ERROR,
+				recovery: {
+					operationId: "op-status-wins",
+					taskId: "task-status-wins",
+					attempt: 1,
+					retryLimit: 2,
+					classification: launch,
+				},
+			}),
+		);
+		assert.ok(message);
+		assert.equal(message.kind, status);
+		assert.equal(message.retryable, false);
+		assert.equal(message.takeoverAllowed, false);
+		assert.doesNotMatch(message.retryState, /retry scheduled|awaiting user consent/i);
+	}
+
+	// Status-only interrupted work keeps its valid owner state and native resume hint.
+	const statusOnly = recoveryMessageForRun(makeRun({ status: "interrupted" }), { kind: "interrupted" });
+	assert.ok(statusOnly);
+	assert.equal(statusOnly.kind, "interrupted");
+	assert.equal(statusOnly.hints.some((hint) => /subagent_resume/.test(hint)), true);
+
+	// The adaptive progress consumer passes the status kind and must still show the stricter classification.
+	const progress = humanProgressForRun(
+		makeRun({
+			status: "interrupted",
+			error: SEEDED_ERROR,
+			recovery: {
+				operationId: "op-progress-conflict",
+				taskId: "task-progress-conflict",
+				attempt: 1,
+				retryLimit: 2,
+				classification: classifyWorkerFailure(FAILURE_CASES.find((entry) => entry.kind === "hard-host-block")!.evidence),
+			},
+		}),
+	);
+	assert.equal(progress.recovery?.kind, "hard-host-block");
+	assert.equal(progress.details.join("\n").includes("subagent_resume"), false);
+});
+
+test("W6-R5 recovery provenance reports unknown freshness for unobserved classifications", () => {
+	for (const entry of FAILURE_CASES) {
+		const classification = classifyWorkerFailure(entry.evidence);
+		const message = recoveryMessageForRun(
+			makeRun({
+				status: entry.kind === "cancelled" ? "cancelled" : "failed",
+				error: entry.error,
+				report: {
+					artifactPath: "/tmp/wave6-recovery/report.md",
+					artifactBytes: 100,
+					head: "",
+					truncated: false,
+					status: "failed",
+					summary: "",
+					revision: "rev-freshness-1",
+				},
+				recovery: {
+					operationId: "op-freshness",
+					taskId: "task-freshness",
+					attempt: 1,
+					retryLimit: 2,
+					classification,
+				},
+			}),
+		);
+		assert.ok(message);
+		assert.equal(message.provenance.source, "WorkerFailureClassification");
+		assert.equal(message.provenance.revision, "rev-freshness-1");
+		assert.equal(message.provenance.freshness, "unknown", `${entry.kind} supplied classification was not re-observed`);
+		const lines = formatRecoveryDetailLines(message).join("\n");
+		assert.doesNotMatch(lines, /freshness[:\s]+fresh/i);
+		assert.doesNotMatch(JSON.stringify(message), /"freshness":"fresh"/);
+	}
+});
+
 test("W6-R5 adaptive status, inspector, and notifications show bounded redacted recovery with native next steps", async () => {
 	await withTempAgentDir(async (agentDir) => {
 		const repo = await mkdtemp(path.join(tmpdir(), "wave6-recovery-repo-"));

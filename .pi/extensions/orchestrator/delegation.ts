@@ -151,9 +151,20 @@ export interface DelegationConfig {
 	roles: Record<string, RoleSpec>;
 }
 
+export interface DelegationConfigSource {
+	/** Highest-precedence valid layer that applied at least one limit setting. */
+	layer: "defaults" | "global" | "project";
+	/** Which global limit source was applied; never a filesystem path. */
+	globalKind: "none" | "agent" | "env";
+	/** True when a trusted project `.pi/orchestrator.json` delegation section applied at least one limit setting. */
+	projectSection: boolean;
+}
+
 export interface DelegationConfigRead {
 	config: DelegationConfig;
 	warnings: string[];
+	/** Read-only owner attribution for display; never exposes user paths. */
+	source: DelegationConfigSource;
 }
 
 export interface ConfiguredModelCandidate {
@@ -646,11 +657,12 @@ function mergeDelegationLayer(
 	rawLayer: unknown,
 	sourceLabel: string,
 	warnings: string[],
-): void {
+): boolean {
 	if (!isRecord(rawLayer)) {
 		warnings.push(`${sourceLabel}: delegation config must be a JSON object`);
-		return;
+		return false;
 	}
+	let appliedLimit = false;
 
 	if (rawLayer.mode !== undefined) {
 		if (typeof rawLayer.mode === "string" && rawLayer.mode.trim().toLowerCase() === "autonomous-frontier") {
@@ -684,20 +696,29 @@ function mergeDelegationLayer(
 					`${sourceLabel}: discoveryBudgets.${mode}`,
 					warnings,
 				);
-				if (v !== undefined) target.discoveryBudgets[mode] = v;
+				if (v !== undefined) {
+					target.discoveryBudgets[mode] = v;
+					appliedLimit = true;
+				}
 			}
 		}
 	}
 
 	const maxEditLines = mergePositiveInt(rawLayer.maxEditLines, `${sourceLabel}: maxEditLines`, warnings);
-	if (maxEditLines !== undefined) target.maxEditLines = maxEditLines;
+	if (maxEditLines !== undefined) {
+		target.maxEditLines = maxEditLines;
+		appliedLimit = true;
+	}
 
 	const maxEditedFiles = mergePositiveInt(
 		rawLayer.maxEditedFilesPerTurn,
 		`${sourceLabel}: maxEditedFilesPerTurn`,
 		warnings,
 	);
-	if (maxEditedFiles !== undefined) target.maxEditedFilesPerTurn = maxEditedFiles;
+	if (maxEditedFiles !== undefined) {
+		target.maxEditedFilesPerTurn = maxEditedFiles;
+		appliedLimit = true;
+	}
 
 	const softFirstOffense = mergeBoolean(rawLayer.softFirstOffense, `${sourceLabel}: softFirstOffense`, warnings);
 	if (softFirstOffense !== undefined) target.softFirstOffense = softFirstOffense;
@@ -727,7 +748,10 @@ function mergeDelegationLayer(
 	if (steerThreshold !== undefined) target.steerUnlockThreshold = steerThreshold;
 
 	const settleCap = mergeNonNegativeInt(rawLayer.settleAttemptCap, `${sourceLabel}: settleAttemptCap`, warnings);
-	if (settleCap !== undefined) target.settleAttemptCap = settleCap;
+	if (settleCap !== undefined) {
+		target.settleAttemptCap = settleCap;
+		appliedLimit = true;
+	}
 
 	const revFiles = mergePositiveInt(rawLayer.reviewThresholdFiles, `${sourceLabel}: reviewThresholdFiles`, warnings);
 	if (revFiles !== undefined) target.reviewThresholdFiles = revFiles;
@@ -789,14 +813,16 @@ function mergeDelegationLayer(
 	if (mentionPatterns) target.modelMentionPatterns = mentionPatterns;
 
 	mergeRoleOverride(target.roles, rawLayer.roles, sourceLabel, warnings);
+	return appliedLimit;
 }
 
-function readJsonSafe(filePath: string, warnings: string[]): unknown | undefined {
+function readJsonSafe(filePath: string, sourceLabel: string, warnings: string[]): unknown | undefined {
 	try {
 		const raw = readFileSync(filePath, "utf8");
 		return JSON.parse(raw) as unknown;
 	} catch (err) {
-		warnings.push(`Failed to read ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+		const detail = (err instanceof Error ? err.message : String(err)).split(filePath).join(sourceLabel);
+		warnings.push(`Failed to read ${sourceLabel}: ${detail}`);
 		return undefined;
 	}
 }
@@ -812,29 +838,42 @@ export function readDelegationConfig(
 	const agentDir = options.agentDir ?? (env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent"));
 	const explicitGlobalPath = env[DELEGATION_CONFIG_ENV]?.trim();
 	const globalPath = explicitGlobalPath || path.join(agentDir, DELEGATION_CONFIG_BASENAME);
+	const globalLabel = explicitGlobalPath
+		? `global delegation config (${DELEGATION_CONFIG_ENV})`
+		: `global ${DELEGATION_CONFIG_BASENAME}`;
+	let globalKind: DelegationConfigSource["globalKind"] = "none";
 
 	if (existsSync(globalPath)) {
-		const parsed = readJsonSafe(globalPath, warnings);
-		if (parsed !== undefined) mergeDelegationLayer(config, parsed, globalPath, warnings);
+		const parsed = readJsonSafe(globalPath, globalLabel, warnings);
+		if (parsed !== undefined) {
+			const appliedLimit = mergeDelegationLayer(config, parsed, globalLabel, warnings);
+			if (appliedLimit) globalKind = explicitGlobalPath ? "env" : "agent";
+		}
 	} else if (explicitGlobalPath) {
-		warnings.push(`${DELEGATION_CONFIG_ENV} points to missing file: ${explicitGlobalPath}`);
+		warnings.push(`${DELEGATION_CONFIG_ENV} points to a missing file`);
 	}
 
+	let projectSection = false;
 	if (options.trusted === true) {
 		const projectPath = path.join(cwd, ".pi", GATE_CONFIG_BASENAME);
+		const projectLabel = `project .pi/${GATE_CONFIG_BASENAME}`;
 		if (existsSync(projectPath)) {
-			const parsed = readJsonSafe(projectPath, warnings);
+			const parsed = readJsonSafe(projectPath, projectLabel, warnings);
 			if (parsed !== undefined) {
 				if (!isRecord(parsed)) {
-					warnings.push(`${projectPath}: expected top-level JSON object`);
-				} else {
-					if (parsed[DELEGATION_SECTION] !== undefined) {
-						mergeDelegationLayer(config, parsed[DELEGATION_SECTION], `${projectPath}#${DELEGATION_SECTION}`, warnings);
-					}
-					// The project file's top-level `block` is deliberately NOT merged
-					// here (ticket 08 / F4): the gate config (config.ts) owns it, so
-					// that top-level block is the single effective path.
+					warnings.push(`${projectLabel}: expected top-level JSON object`);
+				} else if (parsed[DELEGATION_SECTION] !== undefined) {
+					const appliedLimit = mergeDelegationLayer(
+						config,
+						parsed[DELEGATION_SECTION],
+						`${projectLabel}#${DELEGATION_SECTION}`,
+						warnings,
+					);
+					if (appliedLimit) projectSection = true;
 				}
+				// The project file's top-level `block` is deliberately NOT merged
+				// here (ticket 08 / F4): the gate config (config.ts) owns it, so
+				// that top-level block is the single effective path.
 			}
 		}
 	}
@@ -855,7 +894,15 @@ export function readDelegationConfig(
 	// advisory prompt wording; every other/unset value keeps current guidance.
 	config.adaptiveGuidance = env[ADAPTIVE_GUIDANCE_ENV]?.trim() === "1";
 
-	return { config, warnings };
+	return {
+		config,
+		warnings,
+		source: {
+			layer: projectSection ? "project" : globalKind !== "none" ? "global" : "defaults",
+			globalKind,
+			projectSection,
+		},
+	};
 }
 
 // --- Turn classifier -------------------------------------------------------

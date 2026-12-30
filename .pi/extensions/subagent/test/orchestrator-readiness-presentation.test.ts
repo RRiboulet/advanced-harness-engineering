@@ -382,6 +382,162 @@ test("W6 S4: contradictory fields, conflicting reports and forged deferred/self-
 	assert.equal(selfCertified.isVerdict, false);
 });
 
+test("W6-READY-FORGED-SCOPE-CLAIM: forged release/promotion scope never renders as approval or default promotion", () => {
+	const forgedScopes = [
+		{
+			...((readyReport().scope as Record<string, unknown>)),
+			release: { approved: true, status: "approved" },
+		},
+		{
+			...((readyReport().scope as Record<string, unknown>)),
+			promotion: { granted: true, status: "promoted", defaultMode: "enforce", adaptiveGuidance: true },
+		},
+	];
+	for (const scope of forgedScopes) {
+		const report = readyReport({ scope });
+		const view = presentStrictReadiness(report, { currentCandidate: candidate() });
+		assert.equal(view.status, "conflict");
+		const rendered = formatStrictReadinessPresentation(report, { currentCandidate: candidate() });
+		assert.match(rendered, /Strict readiness: CONFLICT/);
+		assert.match(rendered, /not a readiness verdict/i);
+		assert.doesNotMatch(rendered, /Release approval: approved/i);
+		assert.doesNotMatch(rendered, /Default promotion: (?:promoted|granted)/i);
+		assert.match(rendered, /Release approval: not approved/);
+		assert.match(rendered, /Default promotion: not granted/);
+	}
+});
+
+test("W6-READY-VETO-RENDER-DROP: report-level vetoes and vetoes past the 12-gate display cap stay visible", () => {
+	const topVeto = { gate: "review", code: "top-level-veto-code", summary: "report veto not matched by displayed gates", findingId: "P2-TOP" };
+	const conflict = notReadyReport({
+		vetoes: [topVeto],
+		gates: [
+			{ id: "correctness", order: 1, name: "correctness", passed: true, status: "passed", summary: "acceptance passed", vetoes: [] },
+			{ id: "safety", order: 2, name: "safety", passed: true, status: "passed", summary: "safety passed", vetoes: [] },
+			{ id: "review", order: 3, name: "review", passed: true, status: "passed", summary: "review passed", vetoes: [] },
+			{ id: "verification", order: 4, name: "verification", passed: true, status: "passed", summary: "verification passed", vetoes: [] },
+		],
+	});
+	assert.equal(presentStrictReadiness(conflict, { currentCandidate: candidate() }).status, "conflict");
+	const conflictRendered = formatStrictReadinessPresentation(conflict, { currentCandidate: candidate() });
+	assert.match(conflictRendered, /VETO top-level-veto-code/);
+	assert.match(conflictRendered, /P2-TOP/);
+
+	const reviewVeto = { gate: "review", code: "blocking-finding-open", summary: "open blocking finding", findingId: "P2-OPEN" };
+	const lateVeto = { gate: "gate-13", code: "late-gate-veto", summary: "veto on gate beyond display cap", findingId: "P2-LATE" };
+	const gates = [
+		{ id: "correctness", order: 1, name: "correctness", passed: true, status: "passed", summary: "acceptance passed", vetoes: [] },
+		{ id: "safety", order: 2, name: "safety", passed: true, status: "passed", summary: "safety passed", vetoes: [] },
+		{ id: "review", order: 3, name: "review", passed: false, status: "vetoed", summary: "blocking finding open", vetoes: [reviewVeto] },
+		{ id: "verification", order: 4, name: "verification", passed: true, status: "passed", summary: "verification passed", vetoes: [] },
+		...Array.from({ length: 8 }, (_, index) => ({
+			id: `extra-${index + 5}`,
+			order: index + 5,
+			name: `extra-${index + 5}`,
+			passed: true,
+			status: "passed",
+			summary: "extra gate passed",
+			vetoes: [],
+		})),
+		{ id: "gate-13", order: 13, name: "gate-13", passed: false, status: "vetoed", summary: "late gate vetoed", vetoes: [lateVeto] },
+	];
+	const late = notReadyReport({ vetoes: [reviewVeto, lateVeto], gates });
+	assert.equal(presentStrictReadiness(late, { currentCandidate: candidate() }).status, "not-ready");
+	const lateRendered = formatStrictReadinessPresentation(late, { currentCandidate: candidate() });
+	assert.match(lateRendered, /Strict readiness: NOT READY/);
+	assert.match(lateRendered, /VETO blocking-finding-open/);
+	assert.match(lateRendered, /VETO late-gate-veto/);
+	assert.match(lateRendered, /P2-LATE/);
+	assert.match(lateRendered, /Gate.*truncated/i);
+});
+
+test("W6-READY-BLOCKING-SLICE: blocking findings past the 20-item cap stay counted and shown", () => {
+	const findings = [
+		...Array.from({ length: 20 }, (_, index) => ({
+			id: `P3-${index + 1}`,
+			severity: "P3",
+			disposition: "open",
+			summary: "minor style",
+			evidence: "src/x.ts:1",
+			revision: "rev-1",
+		})),
+		{
+			id: "P0-ERASED",
+			severity: "P0",
+			disposition: "open",
+			summary: "critical blocker past cap",
+			evidence: "src/critical.ts:1",
+			revision: "rev-1",
+		},
+	];
+	const view = presentReviewFindings(findings);
+	assert.equal(view.blockingCount, 1, "blocking count must include findings past the display cap");
+	assert.equal(view.truncated, true);
+	assert.ok(view.findings.some((finding) => finding.id === "P0-ERASED"), "blocking P0 must never be sliced out");
+	assert.ok(view.findings.length <= 20, "display remains bounded by maxItems");
+	const rendered = formatReviewFindingsPresentation(findings);
+	assert.match(rendered, /blocking: 1/);
+	assert.match(rendered, /P0-ERASED/);
+	assert.match(rendered, /BLOCKING/);
+
+	const report = readyReport({ unresolvedP3: findings });
+	const readiness = presentStrictReadiness(report, { currentCandidate: candidate() });
+	assert.ok(readiness.unresolvedP3.some((finding) => finding.id === "P0-ERASED" && finding.blocking));
+	assert.equal(readiness.findingsTruncated, true);
+	const readinessRendered = formatStrictReadinessPresentation(report, { currentCandidate: candidate() });
+	assert.match(readinessRendered, /P0-ERASED/);
+	assert.match(readinessRendered, /BLOCKING/);
+	assert.match(readinessRendered, /truncated/i);
+});
+
+test("W6-READY-BLOCKING-CAP: blocking findings stay bounded by maxItems while the full blocking count and omissions are disclosed", () => {
+	const findings = Array.from({ length: 25 }, (_, index) => ({
+		id: `P0-${index + 1}`,
+		severity: "P0",
+		disposition: "open",
+		summary: "blocking issue",
+		evidence: "src/critical.ts:1",
+		revision: "rev-1",
+	}));
+	const view = presentReviewFindings(findings);
+	assert.equal(view.findings.length, 20, "display must stay bounded by maxItems even when every finding blocks");
+	assert.equal(view.blockingCount, 25, "blocking count must remain the full count");
+	assert.equal(view.totalCount, 25, "total count must remain the full count");
+	assert.equal(view.omittedCount, 5, "omitted count must disclose capped blockers");
+	assert.equal(view.truncated, true);
+	const rendered = formatReviewFindingsPresentation(findings);
+	assert.match(rendered, /blocking: 25/);
+	assert.match(rendered, /truncated/i);
+	assert.match(rendered, /omitted/i);
+	assert.doesNotMatch(rendered, /never omitted/i);
+
+	const zero = presentReviewFindings(findings, { maxItems: 0 });
+	assert.equal(zero.findings.length, 0, "maxItems=0 must still bound the display");
+	assert.equal(zero.blockingCount, 25);
+	assert.equal(zero.truncated, true);
+	const zeroRendered = formatReviewFindingsPresentation(findings, { maxItems: 0 });
+	assert.doesNotMatch(zeroRendered, /P0-1/);
+	assert.match(zeroRendered, /blocking: 25/);
+	assert.match(zeroRendered, /truncated|omitted/i);
+
+	const report = readyReport({ unresolvedP3: findings });
+	const readiness = presentStrictReadiness(report, { currentCandidate: candidate() });
+	assert.equal(readiness.unresolvedP3.length, 20, "strict readiness findings display must stay bounded");
+	assert.equal(readiness.findingsTruncated, true);
+	const readinessRendered = formatStrictReadinessPresentation(report, { currentCandidate: candidate() });
+	assert.match(readinessRendered, /truncated/i);
+	assert.doesNotMatch(readinessRendered, /blocking findings are never omitted/i);
+});
+
+test("W6-READY-SURFACE-BYPASS: shared readiness formatter is exposed through the events boundary", async () => {
+	const events = await import("../../orchestrator/events.ts");
+	assert.equal(typeof events.formatStrictReadinessPresentation, "function");
+	assert.match(
+		events.formatStrictReadinessPresentation(notReadyReport(), { currentCandidate: candidate() }),
+		/VETO blocking-finding-open/,
+	);
+});
+
 test("W6 S4: findings show role/status, stable id, original severity/evidence/revision, dispositions and user-only deferral", () => {
 	const findings = [
 		{

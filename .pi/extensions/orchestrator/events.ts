@@ -427,6 +427,29 @@ export {
 	type VerificationProjection,
 	type VerificationProjectionFreshness,
 } from "./provenance.ts";
+export {
+	READINESS_PRESENTATION_CONTRACT,
+	formatReviewFindingsPresentation,
+	formatStrictReadinessPresentation,
+	presentReviewFinding,
+	presentReviewFindings,
+	presentStrictReadiness,
+	readinessRemediationHints,
+	type PresentedReviewFinding,
+	type ReadinessArtifactPresentation,
+	type ReadinessAttestationPresentation,
+	type ReadinessCommandPresentation,
+	type ReadinessCoveragePresentation,
+	type ReadinessGatePresentation,
+	type ReadinessPresentationOptions,
+	type ReadinessProfilePresentation,
+	type ReadinessProgressPresentation,
+	type ReadinessScopePresentation,
+	type ReadinessVetoPresentation,
+	type ReviewFindingPresentationOptions,
+	type ReviewFindingsPresentation,
+	type StrictReadinessPresentation,
+} from "./readiness-presentation.ts";
 export { isWorkerSecretKey, redactWorkerText, sanitizeWorkerText } from "./worker-redaction.ts";
 export { CapabilityRegistry, createCapabilityRegistry, isCanonicalExactId } from "./capability-registry.ts";
 export {
