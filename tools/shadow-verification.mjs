@@ -32,6 +32,7 @@ import {
 	sanitizeCommand,
 	sanitizeEvidenceValue,
 } from "./shadow-counts.mjs";
+import { formatVerificationLines } from "./verification-view.mjs";
 
 export const SHADOW_REPORT_SCHEMA_VERSION = 1;
 export const SIMULATED_HIT_LABEL = "simulated-proposed-hit";
@@ -1211,6 +1212,7 @@ prints a proposal-only shadow report; the full gate alone sets the exit status.
   --config <path>    path to quality.yaml
   --keep-going       continue running remaining checks after a failure
   --wrapper-timeout <seconds>  overall gate deadline (wrapper timeout)
+  --verification-view  print the concise read-only fresh/cached verification view
   --json             emit machine-readable JSON report
   -h, --help         show this help
 `;
@@ -1222,6 +1224,7 @@ function parseCliArgs(argv) {
 		cwd: process.cwd(),
 		keepGoing: false,
 		wrapperTimeoutMs: null,
+		verificationView: false,
 		json: false,
 		help: false,
 	};
@@ -1247,6 +1250,7 @@ function parseCliArgs(argv) {
 				args.wrapperTimeoutMs = seconds * 1000;
 				break;
 			}
+			case "--verification-view": args.verificationView = true; break;
 			case "--json": args.json = true; break;
 			case "-h":
 			case "--help": args.help = true; break;
@@ -1286,6 +1290,11 @@ async function main() {
 		console.log(
 			`[drift] detected=${report.drift.detected} wall_ms=${report.timing.wallTimeMs} host_load=${report.timing.hostLoadBefore.loadavg?.join(",") ?? "unknown"}`,
 		);
+		if (args.verificationView) {
+			for (const line of formatVerificationLines(report, { prefix: "[view] " })) {
+				console.log(line);
+			}
+		}
 	}
 	if (report.full.exitStatus !== 0) process.exitCode = report.full.exitStatus;
 }

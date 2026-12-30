@@ -540,9 +540,10 @@ export function createInspectorComponent(options: {
 		const width = Math.max(10, innerWidth);
 		const progress = run ? humanProgressForRun(run as never) : undefined;
 		if (!showDetails) {
-			// Short work stays brief: `d details` in the footer still opens the same
-			// bounded panel, without spending a subheader row on a hint.
-			if (progress?.short) return [];
+			// Short single-step work stays brief: `d details` in the footer still
+			// opens the same bounded panel, without spending a subheader row on a
+			// hint. Delegated/non-trivial work keeps the one-step drilldown visible.
+			if (progress?.short && !progress.delegated) return [];
 			return [safeFg(theme, "muted", "▸ details (press d to expand)")];
 		}
 		const details = progress?.details ?? ["status: unknown"];
@@ -698,28 +699,34 @@ export function createInspectorComponent(options: {
 			const subHeaderLines = subHeaderLinesFor(run, innerWidth);
 
 			const { lines: bodyLines } = buildWrappedBody(innerWidth, now);
-			const bodyHeight = bodyHeightForTerminal(subHeaderLines.length);
-			const maxScroll = Math.max(0, bodyLines.length - bodyHeight);
-			if (autoFollow) {
-				scrollOffset = maxScroll;
-			} else {
-				scrollOffset = Math.max(0, Math.min(scrollOffset, maxScroll));
-			}
-
-			const visible = bodyLines.slice(scrollOffset, scrollOffset + bodyHeight);
-			while (visible.length < bodyHeight) visible.push("");
-
 			const isLive = run ? LIVE_STATUSES.has(run.status) : false;
-			const rangeText = `[${bodyLines.length === 0 ? 0 : scrollOffset + 1}-${Math.min(bodyLines.length, scrollOffset + bodyHeight)}/${bodyLines.length}]`;
 			const switchHint = orderedIds.length > 1 ? " · Tab/[] run" : "";
 			const detailsHint = adaptive ? ` · d ${showDetails ? "hide" : "details"}` : "";
-			const footerText = steerMode
-				? `Steer> ${inspectorText(steerBuffer)}█  (Enter send · Esc cancel)`
-				: statusBanner
-					? inspectorText(statusBanner)
-					: isLive
-						? `↑/↓${switchHint} · p task · t think · o tools · e err · n tool${detailsHint} · s steer · K abort · Esc  ${rangeText}`
-						: `↑/↓${switchHint} · p task · t think · o tools · e err · n tool${detailsHint} · Esc  ${rangeText}`;
+			const footerTextFor = (bodyHeight: number, offset: number): string => {
+				const rangeText = `[${bodyLines.length === 0 ? 0 : offset + 1}-${Math.min(bodyLines.length, offset + bodyHeight)}/${bodyLines.length}]`;
+				return steerMode
+					? `Steer> ${inspectorText(steerBuffer)}█  (Enter send · Esc cancel)`
+					: statusBanner
+						? inspectorText(statusBanner)
+						: isLive
+							? `↑/↓${switchHint} · p task · t think · o tools · e err · n tool${detailsHint} · s steer · K abort · Esc  ${rangeText}`
+							: `↑/↓${switchHint} · p task · t think · o tools · e err · n tool${detailsHint} · Esc  ${rangeText}`;
+			};
+			let bodyHeight = bodyHeightForTerminal(subHeaderLines.length);
+			let footerLines = wrapTextWithAnsi(footerTextFor(bodyHeight, scrollOffset), innerWidth);
+			for (let attempt = 0; attempt < 2; attempt += 1) {
+				const extraFooterRows = Math.max(0, footerLines.length - 1);
+				bodyHeight = Math.max(4, bodyHeightForTerminal(subHeaderLines.length) - extraFooterRows);
+				const maxScroll = Math.max(0, bodyLines.length - bodyHeight);
+				if (autoFollow) scrollOffset = maxScroll;
+				else scrollOffset = Math.max(0, Math.min(scrollOffset, maxScroll));
+				footerLines = wrapTextWithAnsi(footerTextFor(bodyHeight, scrollOffset), innerWidth);
+			}
+			const maxScroll = Math.max(0, bodyLines.length - bodyHeight);
+			if (autoFollow) scrollOffset = maxScroll;
+			else scrollOffset = Math.max(0, Math.min(scrollOffset, maxScroll));
+			const visible = bodyLines.slice(scrollOffset, scrollOffset + bodyHeight);
+			while (visible.length < bodyHeight) visible.push("");
 
 			const borderColor = (text: string): string => safeFg(theme, "borderAccent", text);
 			const mutedBorder = (text: string): string => safeFg(theme, "borderMuted", text);
@@ -756,7 +763,9 @@ export function createInspectorComponent(options: {
 				return `${leftBorder} ${padded}${scrollChar}${rightBorder}`;
 			});
 
-			const footerLine = `${leftBorder} ${padToWidth(safeFg(theme, "accent", footerText), innerWidth)} ${rightBorder}`;
+			const footerRows = footerLines.map(
+				(line) => `${leftBorder} ${padToWidth(safeFg(theme, "accent", line), innerWidth)} ${rightBorder}`,
+			);
 			const borderBottom = borderColor(`╰${"─".repeat(Math.max(1, width - 2))}╯`);
 
 			cachedLines = [
@@ -765,7 +774,7 @@ export function createInspectorComponent(options: {
 				truncateToWidth(divider, width),
 				...bodyFramed.map((l) => truncateToWidth(l, width)),
 				truncateToWidth(divider, width),
-				truncateToWidth(footerLine, width),
+				...footerRows.map((l) => truncateToWidth(l, width)),
 				truncateToWidth(borderBottom, width),
 			];
 			return cachedLines;

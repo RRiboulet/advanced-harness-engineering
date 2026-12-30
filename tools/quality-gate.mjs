@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 
 import { buildExactGroupCounts, computeExactCounts, validateReceiptForReuse } from "./shadow-counts.mjs";
 import { MAX_SHADOW_CAPTURE_BYTES, SHADOW_CAPTURE_FD_ENV } from "./shadow-reporter.mjs";
+import { formatVerificationLines } from "./verification-view.mjs";
 
 export const RECEIPTS_FILENAME = "quality-gate-receipts.json";
 export const ENV_KEY_FILENAME = "quality-gate-env-key";
@@ -2686,6 +2687,19 @@ export async function runQualityGate(options = {}) {
 		console.log(
 			`[counts] executed ${formatCountTotals(summary.counts.executed)} | cached ${formatCountTotals(summary.counts.cached)} | unknown=${summary.counts.unknownSteps.join(",") || "none"} partial=${summary.counts.partialSteps.join(",") || "none"} truncated=${summary.counts.truncatedSteps.join(",") || "none"}`,
 		);
+		if (options.verificationView === true) {
+			for (const line of formatVerificationLines(
+				{ ok, treeHash: tree?.hash ?? null, shortHash: tree?.shortHash ?? null, results, summary },
+				{
+					prefix: "[view] ",
+					fullUncachedReason: noCache
+						? "--no-cache requested: full uncached execution (not write-free)"
+						: null,
+				},
+			)) {
+				console.log(line);
+			}
+		}
 	}
 
 	return {
@@ -2719,6 +2733,7 @@ function usage() {
   --cwd <dir>        working directory (default: current directory)
   --config <path>    path to quality.yaml (default: <cwd>/.agent/quality.yaml)
   --no-cache         ignore cached receipts and force re-run
+  --verification-view  print the concise read-only fresh/cached verification view
   --keep-going       continue running remaining checks after a failure
   --wrapper-timeout <seconds>  overall gate deadline; reports wrapper expiry separately from per-suite timeouts
   --status           print passing checks/stages for the current tree hash
@@ -2733,6 +2748,7 @@ function parseCliArgs(argv) {
 		checks: [],
 		cwd: process.cwd(),
 		noCache: false,
+		verificationView: false,
 		keepGoing: false,
 		wrapperTimeoutMs: null,
 		status: false,
@@ -2753,6 +2769,7 @@ function parseCliArgs(argv) {
 			case "--cwd": args.cwd = path.resolve(next()); break;
 			case "--config": args.configPath = next(); break;
 			case "--no-cache": args.noCache = true; break;
+			case "--verification-view": args.verificationView = true; break;
 			case "--keep-going": args.keepGoing = true; break;
 			case "--wrapper-timeout": {
 				const raw = next();
@@ -2826,6 +2843,7 @@ async function main() {
 		cwd: args.cwd,
 		configPath: args.configPath,
 		noCache: args.noCache,
+		verificationView: args.verificationView,
 		keepGoing: args.keepGoing,
 		json: args.json,
 		wrapperTimeoutMs: args.wrapperTimeoutMs,

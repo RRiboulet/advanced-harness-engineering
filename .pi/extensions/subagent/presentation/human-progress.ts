@@ -14,7 +14,13 @@ import {
 	type StatusSnapshot,
 	type SubagentStatusKind,
 } from "../status.ts";
+import { projectProvenance, type Provenance } from "./provenance.ts";
 import { boundDisplayText, redactDisplayText } from "./redaction.ts";
+import {
+	formatRecoveryDetailLines,
+	recoveryMessageForRun,
+	type RecoveryMessage,
+} from "./recovery-message.ts";
 
 export { isAdaptiveHumanProgressEnabled } from "../status.ts";
 export { redactDisplayText } from "./redaction.ts";
@@ -36,8 +42,38 @@ export interface HumanProgress {
 	label: string;
 	headline: string;
 	short: boolean;
+	delegated: boolean;
 	details: string[];
 	truncated: boolean;
+	provenance: Provenance;
+	/** Read-only recovery presentation for failed/cancelled/interrupted/stalled work. */
+	recovery?: RecoveryMessage;
+}
+
+/** Read-only provenance for a RunRecord without inventing unavailable fields. */
+export function runProvenance(run: RunRecord): Provenance {
+	const revision = typeof run.report?.revision === "string" ? run.report.revision : undefined;
+	return projectProvenance({
+		owner: "subagent.run",
+		source: run.source ? `run:${run.source}` : run.report ? "RunReport" : "RunRecord",
+		scope: run.planId ? "plan-step" : run.role ? `role:${run.role}` : "single-step",
+		revision,
+		freshness: "fresh",
+	});
+}
+
+function snapshotProvenance(snapshot: StatusSnapshot): Provenance {
+	return projectProvenance({
+		owner: "subagent.status",
+		source: "StatusSnapshot",
+		scope: "status",
+		revision: "unknown",
+		freshness: "fresh",
+	});
+}
+
+function provenanceSummary(provenance: Provenance): string {
+	return `owner ${provenance.owner} · source ${provenance.source} · freshness ${provenance.freshness} · revision ${provenance.revision}`;
 }
 
 function kindForRun(run: RunRecord): SubagentStatusKind {
@@ -84,8 +120,18 @@ function boundedDetail(prefix: string, value: string, maxChars: number): string 
 	return boundDisplayText(`${prefix}${value}`, maxChars);
 }
 
-function buildDetails(run: RunRecord, options: HumanProgressOptions, kind: SubagentStatusKind, elapsed: string): string[] {
-	const maxChars = Math.max(40, Math.trunc(options.maxDetailChars ?? MAX_HUMAN_PROGRESS_DETAIL_CHARS));
+function buildDetails(
+	run: RunRecord,
+	options: HumanProgressOptions,
+	kind: SubagentStatusKind,
+	elapsed: string,
+	recovery: RecoveryMessage | null,
+	maxLines: number,
+): string[] {
+	const maxChars = Math.min(
+		MAX_HUMAN_PROGRESS_DETAIL_CHARS,
+		Math.max(40, Math.trunc(options.maxDetailChars ?? MAX_HUMAN_PROGRESS_DETAIL_CHARS)),
+	);
 	const snapshot = options.snapshot;
 	const phase = snapshot?.snapshotState === "present" || run.activity?.phase ? run.activity?.phase ?? "unknown" : "unknown";
 	const toolName = snapshot?.toolName ?? run.activity?.toolName;
@@ -98,10 +144,22 @@ function buildDetails(run: RunRecord, options: HumanProgressOptions, kind: Subag
 	const turns = usage && Number.isFinite(usage.turns) ? String(usage.turns) : "unknown";
 	const tokens = usage ? unknownMetric(usage.totalTokens) : "unknown";
 	const cost = usage ? costMetric(usage.cost) : "unknown";
+	const resume = run.resumeOf
+		? `resumed from ${run.resumeOf}${run.attempt && run.attempt > 1 ? ` (attempt ${run.attempt})` : ""}`
+		: run.attempt && run.attempt > 1
+			? `attempt ${run.attempt}`
+			: undefined;
+	const mode = run.mode && run.mode !== "standalone" ? `mode ${run.mode}` : undefined;
+	const runParts = [
+		run.id || "unknown",
+		...(resume ? [resume] : []),
+		...(mode ? [mode] : []),
+		provenanceSummary(runProvenance(run)),
+	];
 
 	const lines: string[] = [
 		boundedDetail("status: ", `${humanStatusLabel(kind)} · ${phasePart} · elapsed ${elapsed}`, maxChars),
-		boundedDetail("run: ", run.id || "unknown", maxChars),
+		boundedDetail("run: ", runParts.join(" · "), maxChars),
 		boundedDetail("role: ", run.role?.trim() || "default", maxChars),
 		boundedDetail("worker: ", `${provider}/${model} (${thinking})`, maxChars),
 		boundedDetail(
@@ -113,6 +171,25 @@ function buildDetails(run: RunRecord, options: HumanProgressOptions, kind: Subag
 		),
 		boundedDetail("usage: ", `turns ${turns} · tokens ${tokens} · cost ${cost}`, maxChars),
 	];
+	const attachLine = boundedDetail("attach: ", run.attachCommand || "unknown", maxChars);
+	if (recovery) {
+		// Recovery details and the attach route are prioritized inside the 10-line
+		// panel budget; optional report/activity lines return when they fit.
+		const panel = [...lines, ...formatRecoveryDetailLines(recovery, { maxChars }), attachLine];
+		if (panel.length < maxLines) {
+			const report = run.report as { status?: unknown; summary?: unknown } | undefined;
+			if (report && typeof report === "object") {
+				const summary = typeof report.summary === "string" ? report.summary.trim() : undefined;
+				const status = typeof report.status === "string" ? report.status : "unknown";
+				panel.splice(
+					panel.length - 1,
+					0,
+					boundedDetail("report: ", `${status}${summary ? ` — ${redactDisplayText(summary)}` : ""}`, maxChars),
+				);
+			}
+		}
+		return panel;
+	}
 	const report = run.report as { status?: unknown; summary?: unknown } | undefined;
 	if (report && typeof report === "object") {
 		const summary = typeof report.summary === "string" ? report.summary.trim() : undefined;
@@ -143,7 +220,7 @@ function buildDetails(run: RunRecord, options: HumanProgressOptions, kind: Subag
 		if (parts.length > 0) lines.push(boundedDetail("activity: ", parts.join(" · "), maxChars));
 	}
 	if (run.error?.trim()) lines.push(boundedDetail("error: ", run.error, maxChars));
-	lines.push(boundedDetail("attach: ", run.attachCommand || "unknown", maxChars));
+	lines.push(attachLine);
 	return lines;
 }
 
@@ -166,17 +243,33 @@ export function humanProgressForRun(run: RunRecord, options: HumanProgressOption
 		`${capitalize(label)}: ${taskText} · ${elapsed}${stepSuffix}`,
 		MAX_HUMAN_PROGRESS_HEADLINE_CHARS,
 	);
+	const nonTrivial = Boolean(
+		run.planId ||
+			run.resumeOf ||
+			(run.mode && run.mode !== "standalone") ||
+			(run.activitySummary &&
+				(run.activitySummary.editedFiles.length > 1 || run.activitySummary.passedCommands.length > 1)),
+	);
+	const delegated = Boolean(run.role || run.planId || run.resumeOf || (run.mode && run.mode !== "standalone"));
+	const maxLines = Math.min(
+		MAX_HUMAN_PROGRESS_DETAIL_LINES,
+		Math.max(1, Math.trunc(options.maxDetailLines ?? MAX_HUMAN_PROGRESS_DETAIL_LINES)),
+	);
+	const recovery = recoveryMessageForRun(run, { kind });
 	const { details, truncated } = finalizeDetails(
-		buildDetails(run, options, kind, elapsed),
-		options.maxDetailLines ?? MAX_HUMAN_PROGRESS_DETAIL_LINES,
+		buildDetails(run, options, kind, elapsed, recovery, maxLines),
+		maxLines,
 	);
 	return {
 		kind,
 		label,
 		headline,
-		short: taskText.length <= 60 && !run.planId,
+		short: taskText.length <= 60 && !nonTrivial,
+		delegated,
 		details,
 		truncated,
+		provenance: runProvenance(run),
+		...(recovery ? { recovery } : {}),
 	};
 }
 
@@ -200,16 +293,20 @@ export function humanProgressForSnapshot(
 		`${capitalize(label)} · ${snapshot.elapsedText}${step ? ` — ${step}` : ""}`,
 		MAX_HUMAN_PROGRESS_HEADLINE_CHARS,
 	);
+	const provenance = snapshotProvenance(snapshot);
 	const details = [
 		boundDisplayText(`status: ${label} · elapsed ${snapshot.elapsedText}`, MAX_HUMAN_PROGRESS_DETAIL_CHARS),
 		...(step ? [boundDisplayText(`step: ${step}`, MAX_HUMAN_PROGRESS_DETAIL_CHARS)] : []),
+		boundDisplayText(`provenance: ${provenanceSummary(provenance)}`, MAX_HUMAN_PROGRESS_DETAIL_CHARS),
 	];
 	return {
 		kind: snapshot.kind,
 		label,
 		headline,
 		short: true,
+		delegated: false,
 		details,
 		truncated: false,
+		provenance,
 	};
 }

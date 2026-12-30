@@ -21,6 +21,7 @@ import { createSubagentExtension, type RunRecord } from "../../index.ts";
 import { createRunLifecycleService } from "../../lifecycle.ts";
 import { LIST_DETAIL_BUDGET } from "../../listview.ts";
 import { createNotificationOwner } from "../../notifications.ts";
+import { createNotificationView } from "../../presentation/notification-view.ts";
 import { createRunRegistry } from "../../registry.ts";
 import { createRunLaunchExecutor } from "../../runtime/run-launch-executor.ts";
 import { createRunLaunchService } from "../../runtime/run-launch-service.ts";
@@ -590,7 +591,7 @@ test("SUB17-SEC-06 review launch pins the branch before async preparation and se
 				isWaitComplete: () => false,
 				getSessionContext: () => undefined,
 				sanitizeText: (value) => value,
-				reportSummaryDigestChars: 40,
+				notificationView: createNotificationView({ reportSummaryDigestChars: 40 }),
 				sendMessage: () => undefined,
 				appendEntry: () => undefined,
 			});

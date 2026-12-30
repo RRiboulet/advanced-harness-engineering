@@ -23,6 +23,7 @@ import { createRunLifecycleService } from "../lifecycle.ts";
 import { createNotificationOwner } from "../notifications.ts";
 import { createPersistenceCoordinator } from "../persistence/coordinator.ts";
 import { createPlanExecution } from "../planning-execution.ts";
+import { createNotificationView } from "../presentation/notification-view.ts";
 import { createStatusWidgetController } from "../presentation/status-widget-controller.ts";
 import { isAdaptiveContextOptIn } from "../../orchestrator/events.ts";
 import { REPORT_SUMMARY_DIGEST_CHARS } from "../presentation/run-view.ts";
@@ -102,7 +103,7 @@ export function registerParentExtension(
 		isWaitComplete: (run) => lifecycle.isWaitComplete(run),
 		getSessionContext: () => session.getContext(),
 		sanitizeText: sanitizeRunText,
-		reportSummaryDigestChars: REPORT_SUMMARY_DIGEST_CHARS,
+		notificationView: createNotificationView({ reportSummaryDigestChars: REPORT_SUMMARY_DIGEST_CHARS }),
 		sendMessage: (message, messageOptions) => pi.sendMessage(message as never, messageOptions as never),
 		appendEntry: (customType, data) => pi.appendEntry(customType, data),
 	});

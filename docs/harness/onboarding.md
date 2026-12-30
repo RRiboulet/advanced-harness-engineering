@@ -71,9 +71,18 @@ Progress is stored only in `<active-agent-directory>/onboarding.json` using a sa
 /onboarding delegation            # native prompts: mode and per-role model/thinking/enabled/tools
 /onboarding integrations          # guided local checks + consent-gated actions
 /onboarding preferences           # edit supported Pi settings in the selected scope
+/onboarding first-task            # guided session-only real first task (consent-bound; command outcome only)
 ```
 
 `status` and `doctor` are read-only and work outside the TUI. Modification commands use native prompts and require an interactive UI; non-interactive `integrations` prints local check results only. An unknown subcommand prints usage.
+
+### Guided first task (`/onboarding first-task`)
+
+`first-task` is a session-only guided path for one small real change in the current repository; task text and results are never written to `onboarding.json` or any store, and no active route or default changes. It offers review/edit/editor handoff through existing Pi controls and asks before any action; handoff only places text in the editor and never sends it.
+
+Running the project's configured verification command requires explicit consent that names the exact trusted working directory, exact command, and exact config (`timeoutMs`, `maxOutputBytes`, `successPattern`). The trust, working directory, command, and config are rechecked after the confirmation awaits; any change cancels execution. A command the confirmation would truncate, redact, normalize, or that contains control characters is declined without prompting or executing, and the user is routed to manual safe controls (for example inspect `.pi/orchestrator.json#verification`, `/gate`, or their own terminal; trust fails closed).
+
+Reported results are configured command outcomes only (exit code, timeout/truncation, bounded redacted excerpt, and evidence `unknown (not provided)` when absent). Exit code 0 does not prove the command ran fresh, bypassed a cache, or completed the task. Stale outcomes are cleared on task edits and on new/cancelled/failed attempts. Strict readiness renders only when explicitly opted in and is separate from onboarding completion and command outcomes.
 
 ### Guided dashboard
 

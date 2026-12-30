@@ -18,6 +18,7 @@ import { holdsChild, isAdaptiveHumanProgressEnabled, showsPane } from "../status
 import { formatUsage } from "../usage.ts";
 import { humanProgressForRun } from "./human-progress.ts";
 import { redactDisplayText } from "./redaction.ts";
+import { formatRecoveryDetailLines } from "./recovery-message.ts";
 
 const FALLBACK_TAIL_LINES = 12;
 const FALLBACK_TAIL_BYTES = 1_200;
@@ -244,6 +245,7 @@ export function runSummary(run: RunRecord, options: { pane?: boolean; output?: b
 		// shared so the two cannot drift apart (see runHeadline).
 		runHeadline({ id: run.id, status: run.status, ...(duration === undefined ? {} : { durationText: duration }), ...(usage === undefined ? {} : { usageText: usage }) }),
 		...(progress ? [`  progress: ${progress.headline}`] : []),
+		...(progress?.recovery ? formatRecoveryDetailLines(progress.recovery).map((line) => `  ${line}`) : []),
 		`  task: ${safeText(run.task).split("\n", 1)[0]?.slice(0, 100) ?? safeText(run.task)}`,
 		...(run.role ? [`  role: ${safeText(run.role)}`] : []),
 		`  model: ${safeText(`${run.provider}/${run.model} (${run.thinking})`)}`,

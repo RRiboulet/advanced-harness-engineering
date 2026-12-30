@@ -29,6 +29,7 @@ import "./shadow-invariance.test.mjs";
 import "./shadow-isolation.test.mjs";
 import "./shadow-mutations.test.mjs";
 import "./shadow-verification.test.mjs";
+import "./verification-view.test.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "..");

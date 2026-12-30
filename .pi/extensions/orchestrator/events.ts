@@ -343,6 +343,9 @@ export {
 	type UsageAccumulator,
 } from "../subagent/usage.ts";
 export {
+	DEFAULT_DELEGATION_CONFIG,
+	DELEGATION_CONFIG_BASENAME,
+	DELEGATION_SECTION,
 	READ_ONLY_WORKER_BASH_ROLES,
 	READ_ONLY_WORKER_TOOLS,
 	READ_ONLY_WORKER_TOOL_ROLES,
@@ -353,6 +356,8 @@ export {
 	isReadOnlyWorkerBashRole,
 	isReadOnlyWorkerToolAllowed,
 	isReadOnlyWorkerToolRole,
+	readDelegationConfig,
+	type DelegationConfig,
 } from "./delegation.ts";
 export * from "./worker-authorization.ts";
 export {
@@ -371,7 +376,57 @@ export {
 	type PolicySessionOptions,
 	type PolicyToolCallResult,
 } from "./policy.ts";
-export { ADVISOR_ENTRY_TYPE, redactSecrets, sanitizeStructuredValue } from "./advisor.ts";
+export { ADVISOR_ENTRY_TYPE, readAdvisorState, redactSecrets, sanitizeStructuredValue } from "./advisor.ts";
+export { DEFAULT_GATE_CONFIG, GATE_CONFIG_BASENAME, readGateConfig } from "./config.ts";
+export { reconstructGateState } from "./gate.ts";
+export {
+	STRICT_PROGRESS_CONTRACT_VERSION,
+	STRICT_PROGRESS_LEDGER_KIND,
+	validateStrictBudget,
+} from "./strict-progress.ts";
+export {
+	COMPLETENESS_STATES,
+	ENFORCEMENT_MODES,
+	GUIDANCE_CLASSIFICATIONS,
+	PROVENANCE_FRESHNESS,
+	READINESS_NON_VERDICTS,
+	READINESS_VERDICTS,
+	STRICT_READINESS_KIND,
+	STRICT_READINESS_OWNER,
+	STRICT_READINESS_SOURCE,
+	STRICT_READINESS_VERSION,
+	VERIFICATION_FRESHNESS,
+	boundDisplayText,
+	formatProvenance,
+	projectBoundedLines,
+	projectEnforcementMode,
+	projectGuidance,
+	projectHints,
+	projectMetric,
+	projectProvenance,
+	projectReadiness,
+	projectRolloutState,
+	projectVerification,
+	wrapDisplayLines,
+	type CompletenessState,
+	type EnforcementMode,
+	type EnforcementProjection,
+	type GuidanceClassification,
+	type GuidanceProjection,
+	type Provenance,
+	type ProvenanceFreshness,
+	type ProvenanceInput,
+	type ReadinessCandidate,
+	type ReadinessNonVerdict,
+	type ReadinessOptions,
+	type ReadinessProjection,
+	type ReadinessStatus,
+	type ReadinessVerdict,
+	type RolloutState,
+	type VerificationFreshness,
+	type VerificationProjection,
+	type VerificationProjectionFreshness,
+} from "./provenance.ts";
 export { isWorkerSecretKey, redactWorkerText, sanitizeWorkerText } from "./worker-redaction.ts";
 export { CapabilityRegistry, createCapabilityRegistry, isCanonicalExactId } from "./capability-registry.ts";
 export {

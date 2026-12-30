@@ -77,6 +77,7 @@ import {
 	type StrictIsolationInfo,
 	type StrictVerificationAttestation,
 } from "./strict-verifier.ts";
+import { redactSecrets } from "./advisor.ts";
 
 export const STRICT_READINESS_REPORT_VERSION = 1;
 export const STRICT_READINESS_REPORT_KIND = "wave3-r5-strict-readiness-report";
@@ -1602,5 +1603,5 @@ export function formatStrictReadinessReport(report: StrictReadinessReport): stri
 	lines.push(
 		`Default promotion: not granted (mode: ${report.scope.promotion.defaultMode}, adaptiveGuidance: ${report.scope.promotion.adaptiveGuidance})`,
 	);
-	return lines.join("\n");
+	return redactSecrets(lines.join("\n"));
 }

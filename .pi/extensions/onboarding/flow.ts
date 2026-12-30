@@ -91,6 +91,7 @@ import {
 	isAdaptivePreferencesEnabled,
 	proposePreferences,
 } from "./preferences.ts";
+import { runFirstTaskFlow, type FirstTaskDeps } from "./first-task.ts";
 import {
 	createOnboardingDashboardComponent,
 	type DashboardEnvironment,
@@ -105,6 +106,9 @@ export interface OnboardingDeps {
 	agentDir?: () => string;
 	fetchImpl?: typeof fetch;
 	execImpl?: IntegrationExec;
+	firstTaskExec?: FirstTaskDeps["firstTaskExec"];
+	firstTaskProgress?: FirstTaskDeps["firstTaskProgress"];
+	firstTaskStrictReadiness?: FirstTaskDeps["firstTaskStrictReadiness"];
 }
 
 function resolveAgentDir(deps: OnboardingDeps): string {
@@ -344,6 +348,7 @@ function requestStatusLines(
 export function usageText(): string {
 	return [
 		`Usage: /${ONBOARDING_COMMAND} [status|doctor|models|delegation|integrations|preferences]`,
+		`- ${ONBOARDING_COMMAND} first-task: guided real first task in your repository (session-only; asks before any action; reports command outcome only)`,
 		"- no argument: open the guided onboarding dashboard (TUI)",
 		"- status: show onboarding state and progress",
 		"- doctor: validate config/model/integration readiness without changing anything",
@@ -581,6 +586,8 @@ function completionGuidance(target: ConfigTarget, healthLines: readonly string[]
 		"Example workflow:",
 		"  - Ask Pi to inspect a small project, run /onboarding doctor if anything looks off, then use /review before committing.",
 		"",
+		"First real task (optional): run /onboarding first-task to choose one small change in your own repository, with consent before any handoff or verification; a labeled example never satisfies ONB-03.",
+		"",
 		"Revisit any section without repeating installation: /onboarding (dashboard) or /onboarding <section>.",
 	];
 }
@@ -640,6 +647,8 @@ export async function runOnboardingWizard(
 			lastCompletedStep,
 			trusted,
 			agentDir,
+			adaptiveProgress: deps.firstTaskProgress,
+			adaptiveEnv: env,
 			projectDir: path.join(ctx.cwd, ".pi"),
 			modelGroups,
 			modelWarnings: modelReport.warnings,
@@ -740,6 +749,11 @@ export async function runOnboardingWizard(
 				// progress persistence is best effort here
 			}
 			startStep = "integrations";
+			continue;
+		}
+		if (result.type === "first-task") {
+			await runFirstTaskFlow(pi, ctx, deps);
+			startStep = "welcome";
 			continue;
 		}
 		if (result.type === "apply") {
@@ -1649,6 +1663,9 @@ export async function runOnboardingCommand(
 			return;
 		case "integrations":
 			await runIntegrationsCommand(pi, ctx, deps);
+			return;
+		case "first-task":
+			await runFirstTaskFlow(pi, ctx, deps);
 			return;
 		default:
 			notify(ctx, `Unknown /${ONBOARDING_COMMAND} subcommand "${command}".\n\n${usageText()}`, "warning");

@@ -480,7 +480,7 @@ test("manifest and discovery expose one onboarding command with completions and 
 		};
 		assert.deepEqual(
 			command.getArgumentCompletions?.("")?.map((item) => item.value),
-			["status", "doctor", "models", "delegation", "integrations", "preferences"],
+			["status", "doctor", "models", "delegation", "integrations", "preferences", "first-task"],
 		);
 		assert.deepEqual(
 			command.getArgumentCompletions?.("mod")?.map((item) => item.value),

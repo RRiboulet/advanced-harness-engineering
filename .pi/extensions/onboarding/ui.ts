@@ -41,6 +41,7 @@ import {
 	type StepId,
 } from "./draft.ts";
 import type { ProviderModelGroup } from "./models.ts";
+import { firstTaskProgressFor, type FirstTaskProgressInput } from "./first-task.ts";
 
 export interface ThemeLike {
 	fg?: (color: string, text: string) => string;
@@ -95,11 +96,14 @@ export interface DashboardEnvironment extends DashboardScopeBaselines {
 	onProgress?: (step: StepId, lastCompletedStep: string | null, draft: OnboardingDraft) => void;
 	/** Reload effective settings/role/delegation baselines for the selected scope. */
 	loadScopeBaselines?: (scope: OnboardingScope) => DashboardScopeBaselines;
+	/** Optional read-only run/status progress rendered only with adaptive opt-in. */
+	adaptiveProgress?: FirstTaskProgressInput;
+	adaptiveEnv?: NodeJS.ProcessEnv;
 }
 
 export type DashboardResult =
 	| {
-			type: "apply" | "cancel" | "skip" | "refresh-models";
+			type: "apply" | "cancel" | "skip" | "refresh-models" | "first-task";
 			draft: OnboardingDraft;
 			step: StepId;
 			lastCompletedStep: string | null;
@@ -210,6 +214,7 @@ export function createOnboardingDashboardComponent(
 	let helpReturnView: View | undefined;
 	let completedStep = env.lastCompletedStep;
 	let selected = 0;
+	let progressExpanded = false;
 	let cachedWidth: number | undefined;
 	let cachedLines: string[] | undefined;
 	let closed = false;
@@ -558,6 +563,12 @@ export function createOnboardingDashboardComponent(
 						label: "Help & what is saved",
 						description: "Controls, saved progress, skip vs reset, and re-entry notes.",
 					},
+					{
+						value: "first-task",
+						label: "Start a small real task in this repository",
+						description:
+							"Guided session-only first task with plain review/edit/editor handoff and consent before any action; labeled examples never satisfy ONB-03.",
+					},
 				],
 				isSubview: false,
 			};
@@ -784,6 +795,7 @@ export function createOnboardingDashboardComponent(
 				],
 				options: [
 					{ value: "continue", label: "Continue to review" },
+					{ value: "first-task", label: "Start a small real task in this repository" },
 					{ value: "back", label: "Back" },
 					{ value: "quit", label: "Quit and resume later" },
 				],
@@ -1065,6 +1077,14 @@ export function createOnboardingDashboardComponent(
 			if (option.value === "skip") finish(baseResult("skip"));
 			else if (option.value === "quit") finish(baseResult("cancel"));
 			else if (option.value === "help") openHelp();
+			else if (option.value === "first-task") {
+				finish({
+					type: "first-task",
+					draft: cloneDraft(draft),
+					step: currentTopStep(),
+					lastCompletedStep: completedStep,
+				});
+			}
 			return;
 		}
 		if (step === "scope") {
@@ -1145,7 +1165,14 @@ export function createOnboardingDashboardComponent(
 		}
 		if (step === "guide") {
 			if (option.value === "continue") progressAndAdvance("guide");
-			else if (option.value === "back") {
+			else if (option.value === "first-task") {
+				finish({
+					type: "first-task",
+					draft: cloneDraft(draft),
+					step: currentTopStep(),
+					lastCompletedStep: completedStep,
+				});
+			} else if (option.value === "back") {
 				const steps = stepsForMode(draft.mode);
 				const prev = previousStep(steps, "guide");
 				if (prev) setView({ kind: "step", step: prev });
@@ -1214,6 +1241,11 @@ export function createOnboardingDashboardComponent(
 			moveSelection(1);
 			return;
 		}
+		if (data === "d" && firstTaskProgressFor(env.adaptiveProgress, env.adaptiveEnv ?? process.env)) {
+			progressExpanded = !progressExpanded;
+			touch();
+			return;
+		}
 		if (data === "s") {
 			skipStep();
 			return;
@@ -1278,6 +1310,18 @@ export function createOnboardingDashboardComponent(
 			renderWidth,
 		);
 		addWrapped(safeLines, fg(theme, "accent", data.title), renderWidth);
+		const adaptiveProgress = firstTaskProgressFor(env.adaptiveProgress, env.adaptiveEnv ?? process.env);
+		if (adaptiveProgress) {
+			addWrapped(safeLines, fg(theme, "accent", bold(theme, adaptiveProgress.headline)), renderWidth);
+			if (progressExpanded) {
+				for (const detail of adaptiveProgress.details.slice(0, 10)) {
+					addWrapped(safeLines, fg(theme, "dim", detail), renderWidth, "  ");
+				}
+				if (adaptiveProgress.truncated) {
+					addWrapped(safeLines, fg(theme, "dim", "… details truncated"), renderWidth, "  ");
+				}
+			}
+		}
 		if (data.contentLines.length > 0) {
 			safeLines.push("");
 			let contentCount = 0;
@@ -1344,9 +1388,12 @@ export function createOnboardingDashboardComponent(
 		}
 
 		safeLines.push("");
-		const hint = data.isSubview
-			? "↑/↓ move · enter select · esc/← back · ? help · q pause"
-			: "↑/↓ move · enter select · ←/→ or b/n revisit · s skip step · ? help · esc/q pause & resume later";
+		const progressHint = adaptiveProgress ? (progressExpanded ? " · d hide details" : " · d details") : "";
+		const hint =
+			(data.isSubview
+				? "↑/↓ move · enter select · esc/← back · ? help · q pause"
+				: "↑/↓ move · enter select · ←/→ or b/n revisit · s skip step · ? help · esc/q pause & resume later") +
+			progressHint;
 		addWrapped(safeLines, fg(theme, "dim", hint), renderWidth);
 
 		cachedWidth = width;
