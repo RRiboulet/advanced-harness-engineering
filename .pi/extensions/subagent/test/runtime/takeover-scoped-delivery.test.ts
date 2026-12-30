@@ -19,6 +19,8 @@ import {
 	subscribeOrchestrationEvent,
 } from "../../../orchestrator/events.ts";
 import type { RunRecord } from "../../index.ts";
+import type { WorkerFailureClassification } from "../../recovery.ts";
+import { createParentTakeoverOwner, type ParentTakeoverTarget } from "../../runtime/parent-takeover.ts";
 import { SESSION_ID, withHarness, type Harness } from "../support/lifecycle-harness.ts";
 import { createFakeHost } from "../fake-pi.ts";
 import { waitFor } from "../helpers.ts";
@@ -274,4 +276,238 @@ test("orchestrator binds takeover scope when the approved message enters an acti
 	assert.equal(allowed, undefined);
 	await host.fire("agent_settled", { aborted: false });
 	assert.equal(completions.length, 1, "the active-run scope completes at settlement");
+});
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+	let resolve!: () => void;
+	const promise = new Promise<void>((done) => {
+		resolve = done;
+	});
+	return { promise, resolve };
+}
+
+function takeoverRaceRun(): RunRecord {
+	return {
+		id: "run-takeover-persist-race",
+		task: "takeover persist race fixture",
+		cwd: process.cwd(),
+		provider: "example",
+		model: "fast",
+		thinking: "medium",
+		tmuxSession: "pi-agent-run-takeover-persist-race",
+		tmuxTarget: "pi-agent-run-takeover-persist-race:0.0",
+		attachCommand: "",
+		runDir: "/tmp/run-takeover-persist-race",
+		resultPath: "/tmp/run-takeover-persist-race/result.json",
+		trusted: true,
+		status: "failed",
+		role: "coder",
+		tools: ["read"],
+		createdAt: 1,
+	};
+}
+
+const raceClassification: WorkerFailureClassification = {
+	contractVersion: 1,
+	kind: "launch-unavailable",
+	retryable: true,
+	takeoverAllowed: true,
+	reason: "spawn EAGAIN: worker unavailable",
+	remedy: "Retry or approve parent takeover.",
+	equivalenceKey: "launch-unavailable:v1",
+};
+
+function raceTarget(run: RunRecord): ParentTakeoverTarget {
+	return {
+		run,
+		classification: raceClassification,
+		operationId: run.id,
+		attempts: 1,
+		maxAttempts: 2,
+	};
+}
+
+test("approval persist race: lifecycle invalidation fails closed once without executing or early publishing", async () => {
+	const host = createFakeHost({
+		sessionId: SESSION_ID,
+		hasUI: true,
+		trusted: true,
+		cwd: process.cwd(),
+	});
+	Object.assign(host.ctx.ui, { select: async () => "Allow parent takeover" });
+	const run = takeoverRaceRun();
+	const target = raceTarget(run);
+	const completions: unknown[] = [];
+	subscribeOrchestrationEvent(host.pi, ORCHESTRATION_EVENTS.parentTakeoverCompleted, (payload) => completions.push(payload));
+
+	const persistEntered = deferred();
+	const releasePersist = deferred();
+	const persistedStates: string[] = [];
+	let persistCalls = 0;
+	let handlerCalls = 0;
+	const owner = createParentTakeoverOwner({
+		pi: host.pi,
+		handler: async () => {
+			handlerCalls += 1;
+			return { executed: true, output: "must never execute after invalidation" };
+		},
+		getRuns: () => [run],
+		getPlan: () => undefined,
+		getSessionContext: () => host.ctx,
+		getPersistenceSessionId: () => SESSION_ID,
+		isShuttingDown: () => false,
+		persist: async () => {
+			persistCalls += 1;
+			persistedStates.push(run.recovery?.takeover?.status ?? "none");
+			if (persistCalls === 2) {
+				persistEntered.resolve();
+				await releasePersist.promise;
+			}
+		},
+		refreshStatusWidget: () => undefined,
+	});
+
+	const offer = owner.offerParentTakeover(target);
+	await persistEntered.promise;
+	assert.equal(run.recovery?.takeover?.status, "approved", "approval is the state being persisted");
+	owner.failPendingDeliveries(
+		"Parent takeover was not delivered because the parent session switched before a distinct scoped run could start.",
+	);
+	assert.equal(run.recovery?.takeover?.status, "approved");
+	assert.equal(completions.length, 0, "in-flight invalidation publishes no completion before persistence resolves");
+	assert.equal(handlerCalls, 0);
+
+	releasePersist.resolve();
+	const finalState = await offer;
+	assert.equal(finalState.status, "failed");
+	assert.match(finalState.reason ?? "", /parent session switched/i);
+	assert.equal(handlerCalls, 0, "invalidated approval never invokes the takeover handler");
+	assert.deepEqual(persistedStates, ["offered", "approved", "failed"]);
+	assert.equal(completions.length, 1, "the failed approval is completed once");
+	const completion = completions[0] as {
+		parentSessionId?: string;
+		idempotencyKey?: string;
+		executed?: boolean;
+		error?: string;
+	};
+	assert.equal(completion.parentSessionId, SESSION_ID);
+	assert.equal(completion.idempotencyKey, finalState.idempotencyKey);
+	assert.equal(completion.executed, false);
+	assert.match(completion.error ?? "", /parent session switched/i);
+
+	owner.flushPendingDeliveries();
+	owner.failPendingDeliveries("late duplicate invalidation");
+	assert.equal(completions.length, 1, "late flush or repeated invalidation neither publishes nor replays");
+	assert.equal(handlerCalls, 0);
+	const replay = await owner.offerParentTakeover(target);
+	assert.equal(replay.status, "failed");
+	assert.equal(handlerCalls, 0, "the failed takeover stays consumed");
+	assert.equal(persistCalls, 3, "no extra persistence or replay after cleanup");
+});
+
+test("approval persist race: a valid approval still defers and flushes exactly once after persistence", async () => {
+	const host = createFakeHost({
+		sessionId: SESSION_ID,
+		hasUI: true,
+		trusted: true,
+		cwd: process.cwd(),
+	});
+	Object.assign(host.ctx.ui, { select: async () => "Allow parent takeover" });
+	Object.assign(host.ctx, {
+		isIdle: () => false,
+		hasPendingMessages: () => false,
+	});
+	const run = takeoverRaceRun();
+	const target = raceTarget(run);
+	const persistEntered = deferred();
+	const releasePersist = deferred();
+	const persistedStates: string[] = [];
+	let persistCalls = 0;
+	const owner = createParentTakeoverOwner({
+		pi: host.pi,
+		getRuns: () => [run],
+		getPlan: () => undefined,
+		getSessionContext: () => host.ctx,
+		getPersistenceSessionId: () => SESSION_ID,
+		isShuttingDown: () => false,
+		persist: async () => {
+			persistCalls += 1;
+			persistedStates.push(run.recovery?.takeover?.status ?? "none");
+			if (persistCalls === 2) {
+				persistEntered.resolve();
+				await releasePersist.promise;
+			}
+		},
+		refreshStatusWidget: () => undefined,
+	});
+
+	const offer = owner.offerParentTakeover(target);
+	await persistEntered.promise;
+	owner.flushPendingDeliveries();
+	assert.equal(host.messages.length, 0, "flush during approval persistence delivers nothing");
+	releasePersist.resolve();
+	const approved = await offer;
+	assert.equal(approved.status, "approved");
+	assert.match(approved.output ?? "", /deferred/i);
+	assert.deepEqual(persistedStates, ["offered", "approved", "approved"]);
+	assert.equal(host.messages.length, 0, "the active parent receives no takeover before settlement");
+
+	Object.assign(host.ctx, { isIdle: () => true });
+	owner.flushPendingDeliveries();
+	assert.equal(host.messages.length, 1, "settling the parent flushes the deferred takeover once");
+	assert.equal(host.messages[0]?.message.customType, PARENT_TAKEOVER_MESSAGE_TYPE);
+	owner.flushPendingDeliveries();
+	owner.failPendingDeliveries("late invalidation after flush");
+	assert.equal(host.messages.length, 1, "flush and late invalidation never replay a delivered takeover");
+});
+
+test("approval persist race: a stale parent session fails closed after the approval await", async () => {
+	const host = createFakeHost({
+		sessionId: SESSION_ID,
+		hasUI: true,
+		trusted: true,
+		cwd: process.cwd(),
+	});
+	Object.assign(host.ctx.ui, { select: async () => "Allow parent takeover" });
+	Object.assign(host.ctx, {
+		isIdle: () => true,
+		hasPendingMessages: () => false,
+	});
+	let currentSessionId = SESSION_ID;
+	Object.assign(host.ctx.sessionManager, { getSessionId: () => currentSessionId });
+	const run = takeoverRaceRun();
+	const target = raceTarget(run);
+	const persistEntered = deferred();
+	const releasePersist = deferred();
+	const persistedStates: string[] = [];
+	let persistCalls = 0;
+	const owner = createParentTakeoverOwner({
+		pi: host.pi,
+		getRuns: () => [run],
+		getPlan: () => undefined,
+		getSessionContext: () => host.ctx,
+		getPersistenceSessionId: () => SESSION_ID,
+		isShuttingDown: () => false,
+		persist: async () => {
+			persistCalls += 1;
+			persistedStates.push(run.recovery?.takeover?.status ?? "none");
+			if (persistCalls === 2) {
+				persistEntered.resolve();
+				await releasePersist.promise;
+			}
+		},
+		refreshStatusWidget: () => undefined,
+	});
+
+	const offer = owner.offerParentTakeover(target);
+	await persistEntered.promise;
+	currentSessionId = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff";
+	releasePersist.resolve();
+	const failed = await offer;
+	assert.equal(failed.status, "failed");
+	assert.match(failed.reason ?? "", /parent session changed/i);
+	assert.deepEqual(persistedStates, ["offered", "approved", "failed"]);
+	assert.equal(host.messages.length, 0, "a stale session receives no takeover instructions");
+	owner.flushPendingDeliveries();
+	assert.equal(host.messages.length, 0, "no stale delivery is retried or replayed");
 });

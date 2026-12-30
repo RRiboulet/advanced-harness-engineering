@@ -119,7 +119,7 @@ can be low risk. Route by both, not by line count alone.
 | **Bounded** | One clear behavior or fix in one context | `in-your-own-words` when needed → `tdd` or `diagnosing-bugs` → `prove-it-works` | Add `architect`/`blast-radius` if a boundary is involved |
 | **Design** | Ambiguous requirements, competing abstractions, public contract, schema, concurrency, or cross-module change | Playback → `architect` → `blast-radius` → `/skill:to-spec` if the contract is large → `/skill:implement` | Resolve risky decisions before code |
 | **Project** | Three or more units, real dependency edges, parallel work, or more than one context window | `/skill:to-spec` → `/skill:to-tickets` → `/skill:implement` **or** `/skill:implement-spec <folder>` | Ticket graph, frontier execution, isolated writes, per-ticket proof |
-| **Unattended** | The user explicitly wants one objective pursued across turns, possibly for hours | `todo` → `show-me-your-work` when a decision trail is warranted | Explicit stop conditions, usage budget if requested, periodic proof |
+| **Unattended** | The user explicitly wants one objective pursued across turns, possibly for hours | `todo` → `/skill:show-me-your-work` when a decision trail is warranted | Explicit stop conditions, usage budget if requested, periodic proof |
 
 ### Specialist overlays
 
@@ -130,13 +130,13 @@ An overlay modifies the route; it does not replace it.
 | Failure, crash, flake, regression, unexplained slowness | `diagnosing-bugs` | Reproduce and confirm root cause before fixing |
 | Module/service/API/schema/config boundary; persistence, cache, retries, concurrency | `blast-radius` | Enumerate consumers, compatibility, and failure modes |
 | Retry, queue, webhook, job, command, setup script, migration | `idempotent-operations` | Design restart/replay convergence and its test |
-| Benchmark, speedup, latency or regression claim | `benchmark-checklist` | Vet comparability, load, workload, and measurement |
-| Same correction class happens twice | `prevent-recurrence` | Encode the lesson at the highest effective level |
+| Benchmark, speedup, latency or regression claim | `/skill:benchmark-checklist` | Vet comparability, load, workload, and measurement |
+| Same correction class happens twice | `/skill:prevent-recurrence` | Encode the lesson at the highest effective level |
 | Remote repository used as reference | `librarian` | Cache a stable local reference checkout |
 | Persistent interactive CLI | `tmux` | Use an isolated socket instead of a one-shot shell |
-| Devcontainer build, server, database, or host execution | `devcontainer` | Use safe non-interactive devcontainer workflows |
-| Skill, `AGENTS.md`, or agent-facing pointer document | `writing-for-agents` | Keep triggers, hierarchy, and completion criteria precise |
-| Changelog or release preparation | `update-changelog` | Use the repository's release-note and retention rules |
+| Devcontainer build, server, database, or host execution | `/skill:devcontainer` | Use safe non-interactive devcontainer workflows |
+| Skill, `AGENTS.md`, or agent-facing pointer document | `/skill:writing-for-agents` | Keep triggers, hierarchy, and completion criteria precise |
+| Changelog or release preparation | `/skill:update-changelog` | Use the repository's release-note and retention rules |
 
 ## 4. Phase contracts
 
@@ -151,9 +151,9 @@ artifact exists and is checkable, not because work "feels done."
 | **Contract** | `/skill:to-spec`; `/skill:to-tickets` for several units | Spec or ticket graph | Acceptance criteria and validation are observable |
 | **Execute** | `/skill:implement` or `/skill:implement-spec` (routing code edits/tests via `coder` under `/delegation`); `tdd`; focused checks | Verified diff and test evidence | Current unit is green; no unit starts on red |
 | **Prove** | `prove-it-works`; real-artifact exercise; repository quality gate; revert check | Verification report | Every acceptance criterion has evidence or an honest `not_run` |
-| **Review** | Only on request (or auto-gated at `>= 2` files / `>= 50` lines): `/review` or `subagent({ role: "reviewer" })` | One review result | Requested findings are addressed and re-proven |
+| **Review** | Only on request (or auto-gated in opt-in `enforce` mode at `>= 3` files / `>= 80` lines): `/review` or `subagent({ role: "reviewer" })` | One review result | Requested findings are addressed and re-proven |
 | **Land** | `commit`; `github`; branch-base check; CI | Commit and/or PR | Requested delivery action is complete and checks are known |
-| **Release** | `update-changelog`; release PR; merge; tag; fast-forward `dev` | Release PR, tag, synchronized branches | `main` and `dev` agree and the tag points at the release merge |
+| **Release** | `/skill:update-changelog`; release PR; merge; tag; fast-forward `dev` | Release PR, tag, synchronized branches | `main` and `dev` agree and the tag points at the release merge |
 
 Two transitions are deliberately strict:
 
@@ -162,6 +162,8 @@ Two transitions are deliberately strict:
   makes earlier proof stale.
 
 ## 5. Route recipes
+
+Recipes B and D are descriptive guidance only: they add no edit-before-red-test blocker or classifier, and trivial edits stay proportional.
 
 ### A. Trivial edit
 
@@ -177,12 +179,12 @@ that reason.
 ### B. Bounded behavior or bug
 
 1. Play back goal, scope, and done-when if the request is not already precise.
-2. For a bug, reproduce it and rank hypotheses before editing.
-3. For new behavior, write one failing test at the highest useful public seam.
+2. For a bug, observe the symptom and reproduce it deterministically before editing, then rank falsifiable hypotheses.
+3. For new behavior, write one failing test at the highest useful public seam and watch it fail for the asserted reason.
 4. Make the smallest change that passes; widen to surrounding tests.
-5. Exercise the real behavior and run the repository gate after the last edit.
+5. Exercise the real behavior and run the repository gate after the last edit. Record the revision, command/observation, failing-before, and passing-after; redact secrets.
 6. Revert the behavior in one edit, watch the covering test fail, restore, and
-   re-run. Report the test and observed failure.
+   re-run; report the test and observed failure, or `not_run` with the reason where a revert check is impractical.
 7. Commit or open a PR only if asked.
 
 ### C. Design-heavy change
@@ -191,8 +193,10 @@ that reason.
    decisions remain.
 2. Load `architect` and sketch two genuinely different shapes.
 3. Load `blast-radius` before settling a public contract or cross-boundary shape.
-4. Record the chosen shape, why the alternative lost, and the load-bearing
-   assumption.
+4. Record the chosen shape, why the rejected alternative lost, one owner per
+   mutable state, and the safe-because fact with its evidence-ladder level in
+   the existing workflow record; contract/schema/persistence/wire/config/
+   concurrency/migration changes need real consumer/compat proof, not callers alone.
 5. Use `/skill:to-spec` when another session or reviewer needs a stable contract.
 6. Use `/skill:implement` to build verifiable units, or create tickets if the
    work has expanded into a project.
@@ -200,11 +204,11 @@ that reason.
 ### D. Bug or regression
 
 1. Load `diagnosing-bugs` before changing code.
-2. Establish the smallest reproducible feedback loop.
-3. Separate cause from coincidence with ranked hypotheses and instrumentation.
-4. Add a regression test that fails for the confirmed root cause.
-5. Fix the root, widen checks, and use `prove-it-works`.
-6. If the same mistake class has appeared twice, load `prevent-recurrence`.
+2. Observe the symptom before editing and establish the smallest deterministic red feedback loop.
+3. Minimize the repro, then separate cause from coincidence with ranked falsifiable hypotheses and instrumentation.
+4. Add a regression test at a real seam that fails for the confirmed root cause.
+5. Fix the root, widen checks, record revision/command-observation/failing-before/passing-after (redact secrets), and use `prove-it-works`.
+6. If the same mistake class has appeared twice, suggest `/skill:prevent-recurrence` to the user.
 
 ### E. Ticket project
 
@@ -235,7 +239,7 @@ The orchestrator inspects the ticket graph, dispatches isolated `coder` subagent
 
 1. Create todos for remaining work (`todo` / `/todos`) and keep explicit stop
    conditions agreed with the user.
-2. Use `show-me-your-work` when hours of unattended decisions need an audit
+2. Use `/skill:show-me-your-work` when hours of unattended decisions need an audit
    trail. Do not duplicate the todo list in the trail.
 3. Recover after compaction from todos, live runs, and artifacts—not
    from memory alone.
@@ -248,7 +252,7 @@ The orchestrator inspects the ticket graph, dispatches isolated `coder` subagent
 | Need | Path |
 |---|---|
 | Repeated reference to a remote repository | `librarian`, then read the cached checkout |
-| Work inside a project container | `devcontainer` skill (`@devcontainers/cli`, Docker, or `devc` if installed); never an attaching command |
+| Work inside a project container | `/skill:devcontainer` (`@devcontainers/cli`, Docker, or `devc` if installed); never an attaching command |
 
 ## 6. Extension map
 
@@ -259,7 +263,7 @@ Extensions supply capabilities; they do not decide that a capability is needed.
 | **Todos** | `todo`, `/todos` | Track remaining work, ownership, and closure | Not a spec or decision history |
 | **Subagent** | `subagent`, management tools, `--attach-subagent` | Isolated research, implementation, fan-out, dependency plans | Pass canonical `role`; parent verifies results |
 | **Orchestrator** | `/gate`, `/delegation`, workspace tools, `orchestrator_worklog` | Settlement evidence, delegation guardrails, loop control, write coordination, ephemeral intra-run worklog | This repo's ordinary gate is report-only; delegation defaults to `warn`; authorization ceilings are normative in the [UCE spec](../specs/2026-12-22-unified-capability-execution-and-context-architecture.md) |
-| **Review** | `/review` | Isolated `reviewer` subagent dispatch (`REVIEW_GUIDELINES.md`) | Ad-hoc when requested or automatic delegation-gated review; one structured multi-axis fan-out with a single deduplicating verifier allowed, never redundant re-reviews |
+| **Review** | `/review` | Isolated `reviewer` subagent dispatch (`REVIEW_GUIDELINES.md`) | Ad-hoc when requested; automatic `reviewer` gate only in opt-in `enforce` mode at `>= 3` files / `>= 80` lines; one structured multi-axis fan-out with a single deduplicating verifier allowed, never redundant re-reviews |
 
 `codemode` and `tool_search` are harness capabilities configured in settings, not
 additional extensions. Use codemode to batch independent calls and filter large
@@ -274,7 +278,7 @@ output; use direct tools for one-step work.
 | Dependency graph and per-ticket status | Ticket frontmatter (`status`, `blocked-by`) |
 | Child execution and results | Subagent run/plan records |
 | Intra-run discoveries, dead ends, blockers, and interface changes (`pi`) | Ephemeral worklog (`orchestrator_worklog` under `<git-common-dir>/pi-agents/worklog/`) |
-| Why an unattended decision was made | `show-me-your-work` trail |
+| Why an unattended decision was made | `/skill:show-me-your-work` trail |
 | Fresh-session continuation | `/skill:handoff` document |
 | Verification evidence | Test/command output and `prove-it-works` report |
 
@@ -282,30 +286,43 @@ output; use direct tools for one-step work.
 
 ### User-invoked entry points
 
-Only the user starts these, by typing `/skill:<name>`. A user-invoked skill may
-load model-invoked skills; it does not silently start another user-invoked entry
-point.
+The 15 user-invoked skills are locked with `disable-model-invocation: true`
+(eight are also in `DEFAULT_USER_ONLY_SKILLS`; the other seven are discovered
+from frontmatter by `discoverUserOnlySkills`). Only the user starts these, by
+typing `/skill:<name>`; guidance suggests `/skill:<name>` rather than reading
+locked files. A user-invoked skill may load model-invoked skills; it does not
+silently start another user-invoked entry point.
 
 | Skill | Use at | Output |
 |---|---|---|
-| `recall` | Recover | Source-cited status brief reconciled with live state |
-| `to-spec` | Contract | Spec with test seams and acceptance criteria |
-| `to-tickets` | Decompose | Vertical-slice ticket graph with blocked-by edges |
-| `implement` | Execute | Verified implementation in small units |
-| `handoff` | Transfer | Fresh-session continuation document |
+| `/skill:arena` | Parallel comparison | Competing implementations in isolated worktrees and a verified winner |
+| `/skill:benchmark-checklist` | Benchmark claim | Vetted comparability, load, workload, and measurement |
+| `/skill:devcontainer` | Environment | Safe non-interactive devcontainer workflow |
+| `/skill:handoff` | Transfer | Fresh-session continuation document |
+| `/skill:implement` | Execute | Verified implementation in small units |
+| `/skill:implement-spec` | Execute (project) | Parallel frontier ticket implementation and per-ticket verification |
+| `/skill:prevent-recurrence` | Improve | Durable check at the highest effective level plus rule-table row |
+| `/skill:recall` | Recover | Source-cited status brief reconciled with live state |
+| `/skill:retro` | Closeout | Retrospective of lessons and follow-ups |
+| `/skill:show-me-your-work` | Unattended record | Decision trail for multi-turn unattended work |
+| `/skill:to-spec` | Contract | Spec with test seams and acceptance criteria |
+| `/skill:to-tickets` | Decompose | Vertical-slice ticket graph with blocked-by edges |
+| `/skill:update-changelog` | Release | Repository release-note and retention update |
+| `/skill:verify-app` | Prove | Real running-app verification evidence |
+| `/skill:writing-for-agents` | Author guidance | Precise skill/`AGENTS.md` triggers, hierarchy, and completion criteria |
 
 ### Model-invoked disciplines
 
-The agent loads these when their trigger matches; the user may also type them.
+The 16 model-invoked skills are loaded by the agent when their trigger matches;
+the user may also invoke them.
 
 | Phase | Skills |
 |---|---|
 | Frame and shape | `in-your-own-words`, `grilling`, `architect`, `blast-radius` |
 | Build and diagnose | `tdd`, `diagnosing-bugs`, `idempotent-operations` |
-| Prove and improve | `prove-it-works`, `benchmark-checklist`, `prevent-recurrence` |
-| Coordinate and record | `show-me-your-work`, `worktree`, `commit`, `github` |
-| Research and environment | `librarian`, `tmux`, `devcontainer` |
-| Specialized maintenance | `update-changelog`, `writing-for-agents` |
+| Prove and improve | `prove-it-works`, `review-change`, `interrogate` |
+| Coordinate and record | `worktree`, `commit`, `github`, `delegation-playbook` |
+| Research and environment | `librarian`, `tmux` |
 
 The generated skill index in `README.md` carries every trigger description. Keep
 that index and the workflow tables here consistent when skills are added.
@@ -346,7 +363,7 @@ Capability authorization, policy precedence, execution modes, `WorkerGrant` ceil
 | Repository quality gate | After last relevant edit | Configured commands succeed | `AGENTS.md` and project config |
 | Branch base | Before commit in this repo | `node tools/branch-base.mjs` exits 0 | `commit` skill |
 | Settlement | Session attempts to finish | Gate verdict allows settlement | `.pi/orchestrator.json` when trusted |
-| Independent review | User requests one (or auto-gated) | One `reviewer` result | `/review` or `subagent({ role: "reviewer" })` |
+| Independent review | User requests one (or auto-gated in opt-in `enforce` mode at `>= 3` files / `>= 80` lines) | One `reviewer` result | `/review` or `subagent({ role: "reviewer" })` |
 | CI | PR pushed | Required checks pass | GitHub |
 | Release | `dev` to `main` | Release PR merged, tag pushed, `dev` fast-forwarded | `AGENTS.md` release workflow |
 
@@ -383,7 +400,7 @@ that same reviewer.
 
 ### Release delivery
 
-Use `update-changelog` and the release workflow in `AGENTS.md`: release PR from
+Use `/skill:update-changelog` and the release workflow in `AGENTS.md`: release PR from
 `dev` to `main`, non-squash merge without `--delete-branch`, annotated tag on the
 merge commit, then fast-forward `dev` to `main`.
 
@@ -392,8 +409,8 @@ merge commit, then fast-forward `dev` to `main`.
 ### Documentation typo
 
 - Route: **trivial**.
-- Skills: `prove-it-works` proportionally; `writing-for-agents` if the text is an
-  agent-facing pointer.
+- Skills: `prove-it-works` proportionally; suggest `/skill:writing-for-agents`
+  if the text is an agent-facing pointer.
 - Extensions: none required.
 - Gate: inspect diff and validate affected links/content.
 - Delivery: only if asked.
@@ -449,7 +466,8 @@ its authoritative source. Keep these checks true:
 
 - every `package.json` skill and extension entry has a role in this document;
 - every command/tool name matches the implementation or README;
-- the six user-invoked skills remain distinct from model-invoked disciplines;
+- the 15 user-invoked (locked) skills remain distinct from the 16 model-invoked
+  disciplines, matching frontmatter and policy locks;
 - review, branch, and release boundaries match `AGENTS.md`;
 - no table becomes a second copy of model lists, provider prices, or test timing;
 - links resolve and the generated README skill index remains current.

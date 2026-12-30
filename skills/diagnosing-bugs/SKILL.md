@@ -15,7 +15,7 @@ You will show commands, outputs, and captured artifacts. Replace every secret wi
 
 ## Phase 1: Build a feedback loop
 
-**This is the skill.** With a tight pass/fail signal that goes red on *this* bug, bisection, hypothesis testing, and instrumentation are mechanical. Without one, reading code will not save you. Spend disproportionate effort here.
+**This is the skill.** Observe the symptom and capture its command/observation before editing production code. With a tight pass/fail signal that goes red on *this* bug, bisection, hypothesis testing, and instrumentation are mechanical. Without one, reading code will not save you. Spend disproportionate effort here.
 
 Ways to build one, roughly in order:
 
@@ -82,14 +82,14 @@ The root cause is the first place the system did something it should not, or fai
 
 Guards, retries, sleeps, swallowed exceptions, clamped values, and special-casing the test input are the usual ways to hide a bug. A workaround that needs a paragraph of comment to justify it means the code is wrong.
 
-Write the regression test before the fix, at a **correct seam**: one where the test exercises the real bug pattern as it happens at the call site. If only a too-shallow seam exists, note that as a finding rather than writing a test that gives false confidence. Then:
+Write the regression test before the fix, at a **real seam**: one where the test exercises the real bug pattern as it happens at the call site. If only a too-shallow seam exists, note that as a finding rather than writing a test that gives false confidence. Then:
 
 1. Turn the minimised repro into a failing test at that seam and watch it fail.
 2. Apply the smallest fix at the root cause.
 3. Watch the test pass, then re-run the original, un-minimised Phase 1 loop.
 4. Search for the same faulty pattern elsewhere and fix every instance.
 
-When the same mistake class has now been corrected twice, the second fix is evidence of a repeat rather than another one-off instance: suggest the user run `/prevent-recurrence` to turn the class into an enforced check at the highest durable level (the regression test proves one bug; the enforced check prevents the class).
+When the same mistake class has now been corrected twice, the second fix is evidence of a repeat rather than another one-off instance: suggest the user run `/skill:prevent-recurrence` to turn the class into an enforced check at the highest durable level (the regression test proves one bug; the enforced check prevents the class). Suggest only; never read or auto-invoke its locked files.
 
 ## Phase 6: Clean up
 
@@ -99,6 +99,10 @@ When the same mistake class has now been corrected twice, the second fix is evid
 - [ ] Throwaway harnesses are deleted or moved somewhere clearly marked.
 - [ ] The confirmed hypothesis is stated in the commit or PR message.
 - [ ] If the deciding fact took a deep dig, propose the cheap, always-on signal (log, metric, assertion) that would have shown it at first look.
+
+## Report
+
+Record the revision, command/observation, failing-before, and passing-after. Redact secrets as `<REDACTED>`. Trivial non-behavioral edits get proportional checks, not a forced red loop.
 
 ## Stuck
 

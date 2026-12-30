@@ -24,7 +24,7 @@ One vertical slice per cycle: one behavior, one test, the minimal code, repeat.
 5. **Tidy.** Refactor only with tests green, and only what this change needs.
 <!-- tdd-loop:end -->
 
-**Bug fixes.** Reproduce first, then turn the reproduction into the red test at a seam where the real bug pattern occurs. Load the `diagnosing-bugs` skill when the cause is not obvious.
+**Bug fixes.** Reproduce first, then turn the reproduction into the red test at a seam where the real bug pattern occurs. Watch the red test fail for the asserted reason. Load the `diagnosing-bugs` skill when the cause is not obvious.
 
 ## Judge every test with two imagined edits
 
@@ -32,10 +32,10 @@ One vertical slice per cycle: one behavior, one test, the minimal code, repeat.
 
 ## When a failing test is impractical
 
-Prefer no new test to a bad one. Generated code, visual-only changes, no practical seam, no behavior change (typo, comment, private rename), and behavior already covered by an existing test are legitimate exceptions: use the closest executable check instead and name the exception in one line.
+Prefer no new test to a bad one. Generated code, visual-only changes, no practical seam, trivial non-behavioral edits (typo, comment, private rename), and behavior already covered by an existing test are legitimate exceptions only when unavoidable: use proportional checks instead and name the exception in one line.
 
 ## Report
 
-- The failing-before test or check, and the failure it produced.
-- The passing-after run, and the surrounding suite you ran.
-- Which test fails when this behavior is reverted (for verification when you load the `prove-it-works` skill), or why none applies.
+- The revision, command/observation, failing-before test or check, and its failure.
+- The passing-after run and surrounding suite. Redact secrets.
+- The test that fails when this behavior is reverted (for `prove-it-works`), or why none applies.

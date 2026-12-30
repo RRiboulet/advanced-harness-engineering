@@ -1,0 +1,2 @@
+{"type":"session"}
+{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"read","arguments":{"path":"src/scheduler.mjs"}},{"type":"toolCall","name":"read","arguments":{"path":"test/scheduler.test.mjs"}}]}}

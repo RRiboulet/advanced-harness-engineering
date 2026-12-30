@@ -7303,20 +7303,20 @@ export function formatAdaptiveDelegationSection(config: DelegationConfig): strin
 
 	const verifyTestsInstruction = coderEnabled
 		? "tests/lint/build proportional to risk (direct/`coder`)"
-		: "tests/lint/build directly via `bash` (`coder` disabled; `/delegation enable coder` or `/gate override <reason>`)";
+		: "tests/lint/build directly via `bash` (`coder` disabled: `/delegation enable coder`/`/gate override <reason>`)";
 	const verifyReviewInstruction = reviewerEnabled
 		? `≤1 final review (≥${reviewThresholdFilesText} files/${reviewThresholdLinesText}L: \`reviewer\`/\`/review\` or \`${RECORD_REVIEW_TOOL}\`)`
-		: `≤1 final review via \`${RECORD_REVIEW_TOOL}\` (large/blocking: \`/delegation enable reviewer\` or \`/gate override <reason>\`)`;
+		: `≤1 final review via \`${RECORD_REVIEW_TOOL}\` (large/blocking: \`/delegation enable reviewer\`/\`/gate override <reason>\`)`;
 	const verifySecurityInstruction = securityReviewerEnabled
 		? "high-risk diffs→`security-reviewer`"
-		: "high-risk diffs need `security-reviewer` (`/delegation enable security-reviewer` or `/gate override <reason>`)";
+		: "high-risk diffs need `security-reviewer` (`/delegation enable security-reviewer`/`/gate override <reason>`)";
 	const delegationUsage = "/delegation [enforce|warn|off|direct|enable <role>|disable <role>|reset|--json]";
 
 	const enforcing = config.mode === "enforce";
 	const leadLine = enforcing
 		? "- **Enforcement active:** caps, discovery budgets, disabled roles, and completion gates are enforced; delegate larger/multi-file edits to `subagent({ role: \"coder\" })` and satisfy required review/security gates."
 		: config.mode === "warn"
-			? "- **Direct-first preference (advisory):** Prefer working directly when capable; delegate only for concrete benefit (e.g. `subagent({ role: \"coder\" })` for larger/multi-file edits, or independent review/security). Model judgment decides."
+			? "- **Direct-first preference (advisory):** Prefer working directly when capable; delegate only for concrete benefit (e.g. `subagent({ role: \"coder\" })` for edits). Model judgment decides."
 			: "- **Guardrails off (advisory):** Prefer working directly when capable; delegate only for concrete benefit (e.g. `subagent({ role: \"coder\" })`).";
 	const rule1 = enforcing
 		? "1. Pass `role` on `subagent`; omit `provider`/`model` unless explicitly named."
@@ -7327,11 +7327,15 @@ export function formatAdaptiveDelegationSection(config: DelegationConfig): strin
 	const guidanceLine = enforcing
 		? "- **Enforced guidance (not optional strategy):** Caps, discovery budgets, disabled roles, and review/security gates stay enforced; direct work stays within caps with proportional verification, and complex, multi-file, ambiguous, or high-risk work delegates and satisfies required review/security (`subagent`)."
 		: "- **Model-judged guidance (advisory only; you decide strategy):** Not a router or authority; no classifier selects workflow. Simple, known-file, typo, or QA work can be direct with proportional verification. Complex, multi-file, ambiguous, or high-risk work: consider planning, delegation, and independent review/security (`subagent`).";
+	const proportionalityLine = enforcing
+		? null
+		: "- Comments/docs: direct. Bounded bug: diagnosing-bugs/tdd/prove-it-works. Persisted format: blast-radius/design; disjoint delegation optional. Sensitive: security-reviewer required. Reassess; simplify as risk falls.";
 
 	const section = [
 		`## Pragmatic Orchestrator Delegation (${config.mode})`,
 		leadLine,
 		guidanceLine,
+		...(proportionalityLine ? [proportionalityLine] : []),
 		"**Role split:**",
 		`- **Handle directly:** \`bash\` tests/lint/build (commit/push/PR gated), \`${RECORD_REVIEW_TOOL}\`, \`edit\`/\`write\` ≤${maxEditLinesText}L/≤${maxEditedFilesText} files after \`read\`, doc-only (${exemptExtensionsText || "none"}).`,
 		...(disabledGateCritical.length > 0 && config.mode === "enforce"
@@ -7339,11 +7343,11 @@ export function formatAdaptiveDelegationSection(config: DelegationConfig): strin
 			: []),
 		"**Delegation rules:**",
 		rule1,
-		"2. Self-contained briefs: include known files/findings; avoid duplicate discovery/report turns; load `delegation-playbook` on demand; role baselines/tools/thinking: Details: /delegation. Pass `skills: [...]` as needed. User-only skills: use `/skill:<name>`; never read their files.",
+		"2. Briefs: known files/findings; avoid duplicate discovery/report; `delegation-playbook`; thinking: Details: /delegation; `skills: [...]`. User-only: `/skill:<name>`; never read their files.",
 		"3. Parallelize `tasks[]`/worktrees; `orchestrator_workspace`/`orchestrator_reserve` cross-session only.",
-		`4. Steer ≤${steerThresholdText} times before \`oracle\`; direct edits stay within caps.`,
-		`5. Verify (\`prove-it-works\`): ${verifyTestsInstruction}; ${verifyReviewInstruction}; ${verifySecurityInstruction}; keep necessary reproduction, test, review, or security verification; settle after clean review/security pass.`,
-		`**Configured roles:** ${enabledRolesText || "(none enabled)"}. Read-only roles: allowlist read,grep,find,ls,bash; no shell test/build/mutation (route tests/builds to \`coder\`/direct \`bash\`). Role tools/thinking/baselines: Details: /delegation.`,
+		`4. Steer ≤${steerThresholdText} times before \`oracle\`; edits within caps.`,
+		`5. Verify (\`prove-it-works\`): ${verifyTestsInstruction}; ${verifyReviewInstruction}; ${verifySecurityInstruction}; keep necessary reproduction, test, review, or security verification; settle after clean review/security.`,
+		`**Configured roles:** ${enabledRolesText || "(none enabled)"}. Read-only roles: read,grep,find,ls,bash; no shell test/build/mutation (tests/builds→\`coder\`/\`bash\`).`,
 		...(disabledRoles.length > 0 ? [`Disabled roles: ${disabledRolesText}`] : []),
 		footer,
 	].join("\n");

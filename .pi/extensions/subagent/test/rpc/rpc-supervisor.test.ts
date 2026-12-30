@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import test from "node:test";
@@ -11,6 +13,129 @@ import { createFakeRpcSpawner } from "../support/rpc-harness.ts";
 import { waitFor, withEnv, withTempAgentDir } from "../helpers.ts";
 
 const SESSION_ID = "11111111-2222-4333-8444-555555555555";
+
+type TerminationObservation =
+	| { kind: "absent"; detail: string }
+	| { kind: "zombie"; detail: string }
+	| { kind: "present"; detail: string; state?: string }
+	| { kind: "unknown"; detail: string };
+
+interface TerminationProbeIo {
+	platform: NodeJS.Platform;
+	signalZero(pid: number): { ok: true } | { ok: false; code: string };
+	readProcStat(pid: number): { ok: true; content: string } | { ok: false; code: string };
+}
+
+const defaultTerminationProbeIo: TerminationProbeIo = {
+	platform: process.platform,
+	signalZero(pid) {
+		try {
+			process.kill(pid, 0);
+			return { ok: true };
+		} catch (error) {
+			return { ok: false, code: (error as NodeJS.ErrnoException).code ?? "UNKNOWN" };
+		}
+	},
+	readProcStat(pid) {
+		try {
+			return { ok: true, content: readFileSync(`/proc/${pid}/stat`, "utf8") };
+		} catch (error) {
+			return { ok: false, code: (error as NodeJS.ErrnoException).code ?? "UNKNOWN" };
+		}
+	},
+};
+
+function isValidFixturePid(pid: number): boolean {
+	return Number.isInteger(pid) && pid > 1 && pid <= 2_147_483_647;
+}
+
+const knownProcStates = new Set("RSDTtZXxKWP".split(""));
+const signedInt = /^[+-]?\d+$/;
+
+function parseLinuxProcStat(pid: number, raw: string): { state: string } | { error: string } {
+	const open = raw.indexOf("(");
+	const close = raw.lastIndexOf(")");
+	if (open <= 0 || close <= open) return { error: "missing command delimiters" };
+	if (raw.slice(0, open) !== `${pid} `) return { error: "pid prefix mismatch" };
+	const tail = raw.slice(close + 1);
+	if (!/^\s/.test(tail)) return { error: "missing whitespace after command delimiter" };
+	const fields = tail.trim().split(/\s+/);
+	if (fields.length !== 50) return { error: `expected 50 fields after command, got ${fields.length}` };
+	const state = fields[0]!;
+	if (!knownProcStates.has(state)) return { error: "invalid state" };
+	if (!fields.slice(1).every((field) => signedInt.test(field))) return { error: "non-numeric tail field" };
+	return { state };
+}
+
+function observeTermination(pid: number, io: TerminationProbeIo = defaultTerminationProbeIo): TerminationObservation {
+	if (!isValidFixturePid(pid)) return { kind: "unknown", detail: `invalid pid ${String(pid)}` };
+	if (io.platform === "win32") return { kind: "unknown", detail: "POSIX termination probe unavailable on win32" };
+	const signal = io.signalZero(pid);
+	if (!signal.ok) {
+		if (signal.code === "ESRCH") return { kind: "absent", detail: "signal 0 returned ESRCH" };
+		return { kind: "unknown", detail: `signal 0 failed: ${signal.code}` };
+	}
+	if (io.platform !== "linux") {
+		return { kind: "present", detail: "signal 0 succeeded on non-Linux POSIX" };
+	}
+	const stat = io.readProcStat(pid);
+	if (!stat.ok) {
+		if (stat.code === "ENOENT") {
+			const confirm = io.signalZero(pid);
+			if (!confirm.ok && confirm.code === "ESRCH") {
+				return { kind: "absent", detail: "proc stat disappeared and signal 0 returned ESRCH" };
+			}
+			return {
+				kind: "unknown",
+				detail: `proc stat disappeared (ENOENT); confirmation signal 0 ${
+					confirm.ok ? "succeeded" : `failed: ${confirm.code}`
+				}`,
+			};
+		}
+		return { kind: "unknown", detail: `proc stat unreadable: ${stat.code}` };
+	}
+	const parsed = parseLinuxProcStat(pid, stat.content);
+	if ("error" in parsed) return { kind: "unknown", detail: `malformed proc stat: ${parsed.error}` };
+	if (parsed.state === "Z") return { kind: "zombie", detail: "proc stat state Z" };
+	return { kind: "present", state: parsed.state, detail: `proc stat state ${parsed.state}` };
+}
+
+function isTerminationProven(observation: TerminationObservation): boolean {
+	return observation.kind === "absent" || observation.kind === "zombie";
+}
+
+function linuxProcStat(pid: number, state: string, comm = "fixture"): string {
+	const fields = [state, "1", String(pid), ...Array(47).fill("0")];
+	return `${pid} (${comm}) ${fields.join(" ")}\n`;
+}
+
+async function waitForTermination(
+	pid: number,
+	timeoutMs: number,
+	io: TerminationProbeIo = defaultTerminationProbeIo,
+): Promise<TerminationObservation> {
+	const deadline = Date.now() + timeoutMs;
+	let last = observeTermination(pid, io);
+	while (!isTerminationProven(last) && Date.now() < deadline) {
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		last = observeTermination(pid, io);
+	}
+	if (isTerminationProven(last)) return last;
+	throw new Error(
+		`process ${pid} was not proven terminated within ${timeoutMs}ms; last observation: ${last.kind} (${last.detail})`,
+	);
+}
+
+async function killSpawnedSleeper(child: ChildProcess): Promise<void> {
+	if (child.exitCode !== null || child.signalCode !== null) return;
+	const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+	try {
+		child.kill("SIGKILL");
+	} catch {
+		// already gone
+	}
+	await exited;
+}
 
 interface RpcHostOptions {
 	hasUI?: boolean;
@@ -156,6 +281,168 @@ async function createRpcHost(
 		shutdown: () => fire("session_shutdown"),
 	};
 }
+
+test("termination probe classifies POSIX termination and fails closed on uncertain observations", () => {
+	const baseIo = (overrides: Partial<TerminationProbeIo>): TerminationProbeIo => ({
+		platform: "linux",
+		signalZero: () => ({ ok: true }),
+		readProcStat: () => ({ ok: true, content: linuxProcStat(4242, "S") }),
+		...overrides,
+	});
+
+	for (const invalidPid of [0, 1, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+		let probed = false;
+		const observation = observeTermination(
+			invalidPid,
+			baseIo({
+				signalZero: () => {
+					probed = true;
+					return { ok: true };
+				},
+			}),
+		);
+		assert.equal(observation.kind, "unknown", `invalid pid ${String(invalidPid)} must not be proven terminated`);
+		assert.equal(isTerminationProven(observation), false);
+		assert.equal(probed, false, `invalid pid ${String(invalidPid)} must not be signaled`);
+	}
+
+	const absent = observeTermination(4242, baseIo({ signalZero: () => ({ ok: false, code: "ESRCH" }) }));
+	assert.equal(absent.kind, "absent");
+	assert.equal(isTerminationProven(absent), true);
+
+	const deniedSignal = observeTermination(4242, baseIo({ signalZero: () => ({ ok: false, code: "EPERM" }) }));
+	assert.equal(deniedSignal.kind, "unknown");
+	assert.equal(isTerminationProven(deniedSignal), false);
+
+	const deniedStat = observeTermination(
+		4242,
+		baseIo({ readProcStat: () => ({ ok: false, code: "EACCES" }) }),
+	);
+	assert.equal(deniedStat.kind, "unknown");
+	assert.equal(isTerminationProven(deniedStat), false);
+
+	let signalCalls = 0;
+	const disappearedThenGone = observeTermination(
+		4242,
+		baseIo({
+			signalZero: () => {
+				signalCalls += 1;
+				return signalCalls === 1 ? { ok: true } : { ok: false, code: "ESRCH" };
+			},
+			readProcStat: () => ({ ok: false, code: "ENOENT" }),
+		}),
+	);
+	assert.equal(signalCalls, 2);
+	assert.equal(disappearedThenGone.kind, "absent");
+	assert.equal(isTerminationProven(disappearedThenGone), true);
+
+	const disappearedButStillPresent = observeTermination(
+		4242,
+		baseIo({ readProcStat: () => ({ ok: false, code: "ENOENT" }) }),
+	);
+	assert.equal(disappearedButStillPresent.kind, "unknown");
+	assert.equal(isTerminationProven(disappearedButStillPresent), false);
+
+	let darwinStatReads = 0;
+	const darwinLive = observeTermination(
+		4242,
+		baseIo({
+			platform: "darwin",
+			readProcStat: () => {
+				darwinStatReads += 1;
+				return { ok: true, content: linuxProcStat(4242, "Z") };
+			},
+		}),
+	);
+	assert.equal(darwinStatReads, 0, "non-Linux POSIX must not rely on synthetic Linux proc data");
+	assert.equal(darwinLive.kind, "present");
+	assert.equal(isTerminationProven(darwinLive), false);
+
+	const windows = observeTermination(4242, baseIo({ platform: "win32" }));
+	assert.equal(windows.kind, "unknown");
+	assert.equal(isTerminationProven(windows), false);
+});
+
+test("termination probe accepts only a matching Linux zombie record after a successful signal 0", () => {
+	const statIo = (content: string, platform: NodeJS.Platform = "linux"): TerminationProbeIo => ({
+		platform,
+		signalZero: () => ({ ok: true }),
+		readProcStat: () => ({ ok: true, content }),
+	});
+
+	for (const state of ["R", "S", "T"]) {
+		const observation = observeTermination(4242, statIo(linuxProcStat(4242, state)));
+		assert.equal(observation.kind, "present", `state ${state} must not be proven terminated`);
+		assert.equal(isTerminationProven(observation), false);
+	}
+
+	for (const comm of ["worker with spaces", "worker) with (parens)"]) {
+		const zombie = observeTermination(4242, statIo(linuxProcStat(4242, "Z", comm)));
+		assert.equal(zombie.kind, "zombie", `comm ${comm} must parse after the final command delimiter`);
+		assert.equal(isTerminationProven(zombie), true);
+	}
+
+	const signedZombie = observeTermination(
+		4242,
+		statIo(linuxProcStat(4242, "Z").replace(/ 0 0\n$/, " -1 +42\n")),
+	);
+	assert.equal(signedZombie.kind, "zombie", "signed numeric tail fields must be accepted");
+	assert.equal(isTerminationProven(signedZombie), true);
+
+	const mismatchedPid = observeTermination(4242, statIo(linuxProcStat(9999, "Z")));
+	assert.equal(mismatchedPid.kind, "unknown");
+	assert.equal(isTerminationProven(mismatchedPid), false);
+
+	for (const malformed of [
+		"",
+		"not a proc stat record",
+		"4242 fixture Z 1 4242",
+		"4242 (unclosed Z 1 4242",
+		"4242 (fixture)Z 1 4242",
+		"4242 (fixture) Z",
+		"4242 (fixture) Z 1 4242",
+		"4242 (fixture) Z not-a-number 4242",
+		"4242 (fixture) ? 1 4242",
+		"4242 (fixture) Z 1 4242 garbage",
+		`${linuxProcStat(4242, "Z").trim()} 0`,
+		linuxProcStat(4242, "Z").replace(/ 0\n$/, "\n"),
+		linuxProcStat(4242, "Z").replace(/ 0\n$/, " garbage\n"),
+	]) {
+		const observation = observeTermination(4242, statIo(malformed));
+		assert.equal(observation.kind, "unknown", `malformed stat ${JSON.stringify(malformed)} must not be proof`);
+		assert.equal(isTerminationProven(observation), false);
+	}
+});
+
+test("termination probe rejects a real live sleeper and reports its last observation at deadline", async (t) => {
+	if (process.platform === "win32") {
+		t.skip("POSIX process-group termination probe test");
+		return;
+	}
+	const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], { stdio: "ignore" });
+	try {
+		const pid = sleeper.pid;
+		assert.ok(pid && pid > 1, "expected live sleeper PID");
+		let observation = observeTermination(pid);
+		await waitFor(() => {
+			observation = observeTermination(pid);
+			return observation.kind === "present";
+		}, 1_000);
+		assert.equal(isTerminationProven(observation), false, "a live sleeper must not satisfy termination");
+
+		await assert.rejects(
+			() => waitForTermination(pid, 50),
+			(error: unknown) => {
+				const message = error instanceof Error ? error.message : String(error);
+				assert.match(message, new RegExp(String(pid)));
+				assert.match(message, /last observation: (present|unknown)/);
+				return true;
+			},
+		);
+	} finally {
+		await killSpawnedSleeper(sleeper);
+	}
+});
 
 test("buildChildRpcPiArgs builds --mode rpc args without positional @promptPath", () => {
 	const standaloneArgs = buildChildRpcPiArgs({
@@ -792,15 +1079,7 @@ test("unexpected child exit cleans up detached grandchildren via SIGTERM and SIG
 
 			assert.ok(grandchildPid, "expected grandchild PID to be recorded");
 			await waitFor(() => !worker.alive && unexpectedExitCode === 1, 5_000);
-
-			await waitFor(() => {
-				try {
-					process.kill(grandchildPid!, 0);
-					return false;
-				} catch (err) {
-					return (err as NodeJS.ErrnoException).code === "ESRCH";
-				}
-			}, 3_000);
+			await waitForTermination(grandchildPid, 3_000);
 		} finally {
 			if (grandchildPid) {
 				try {
@@ -901,18 +1180,10 @@ test("unexpected child exit kills detached grandchild holding inherited stdio an
 
 			assert.ok(grandchildPid, "expected grandchild PID to be recorded");
 
-			// Wait for child to exit, grandchild to be killed, stdio to close, and onUnexpectedExit to fire
+			// Wait for child to exit, grandchild to be terminated, stdio to close, and onUnexpectedExit to fire
+			const deadline = Date.now() + 2_000;
 			await waitFor(() => !worker.alive && unexpectedExitCode === 1, 2_000);
-
-			let grandchildAlive = true;
-			try {
-				process.kill(grandchildPid, 0);
-			} catch (err) {
-				if ((err as NodeJS.ErrnoException).code === "ESRCH") {
-					grandchildAlive = false;
-				}
-			}
-			assert.equal(grandchildAlive, false, `expected grandchild ${grandchildPid} holding inherited stdio to be killed`);
+			await waitForTermination(grandchildPid, Math.max(0, deadline - Date.now()));
 		} finally {
 			if (grandchildPid) {
 				try {

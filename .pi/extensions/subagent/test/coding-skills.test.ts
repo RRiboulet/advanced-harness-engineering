@@ -61,7 +61,40 @@ const OURS = ["arena", "prevent-recurrence"];
 
 const ALL = [...ADAPTED, ...PORTED, ...OURS];
 
-// pi honors `disable-model-invocation`; these nine are entry points only the
+// Remaining canonical skills outside the three lists above.
+const EXTRA_CANONICAL = [
+	"commit",
+	"delegation-playbook",
+	"devcontainer",
+	"github",
+	"librarian",
+	"tmux",
+	"update-changelog",
+	"worktree",
+];
+
+const CANONICAL = [...ALL, ...EXTRA_CANONICAL];
+
+// The 14 adapted pstack skills reused by name: nine model-invoked and five
+// user-only locked.
+const PSTACK_ADAPTED = [
+	"architect",
+	"benchmark-checklist",
+	"blast-radius",
+	"diagnosing-bugs",
+	"in-your-own-words",
+	"idempotent-operations",
+	"interrogate",
+	"prevent-recurrence",
+	"prove-it-works",
+	"recall",
+	"review-change",
+	"show-me-your-work",
+	"tdd",
+	"verify-app",
+];
+
+// pi honors `disable-model-invocation`; these fifteen are entry points only the
 // user starts, and AGENTS.md says so.
 const USER_INVOKED = [
 	"arena",
@@ -111,7 +144,7 @@ function frontmatter(dir: string): Record<string, string> {
 test("every skill is classified in this test", () => {
 	// A new skill added to the tree without updating this test would otherwise
 	// escape the frontmatter assertions below.
-	const known = new Set([...ALL, "commit", "delegation-playbook", "devcontainer", "github", "librarian", "prevent-recurrence", "tmux", "update-changelog", "worktree"]);
+	const known = new Set(CANONICAL);
 	for (const dir of skillDirs()) {
 		assert.ok(known.has(dir), `unclassified skill skills/${dir}: add it to this test`);
 	}
@@ -458,4 +491,277 @@ test("instructions/AGENTS.md retires mandatory prose permission preambles", () =
 	const text = readFileSync(path.join(REPO_ROOT, "instructions", "AGENTS.md"), "utf8");
 	assert.doesNotMatch(text, /## Explaining permission requests/);
 	assert.doesNotMatch(text, /\*\*About to run:\*\*/);
+});
+
+test("canonical skill inventory keeps 31 total, 15/16 invocation split, and 9/5 adapted split", () => {
+	assert.equal(new Set(CANONICAL).size, 31);
+	assert.equal(skillDirs().length, 31);
+	const locked = CANONICAL.filter((name) => DISABLE_MODEL_INVOCATION.has(name));
+	const modelInvoked = CANONICAL.filter((name) => !DISABLE_MODEL_INVOCATION.has(name));
+	assert.equal(locked.length, 15, "15 user-invoked locked skills");
+	assert.equal(modelInvoked.length, 16, "16 model-invoked skills");
+	assert.equal(PSTACK_ADAPTED.length, 14, "14 adapted pstack skills");
+	for (const name of PSTACK_ADAPTED) {
+		assert.ok(CANONICAL.includes(name), `adapted pstack skill ${name} is canonical`);
+	}
+	assert.deepEqual(
+		PSTACK_ADAPTED.filter((name) => DISABLE_MODEL_INVOCATION.has(name)).sort(),
+		["benchmark-checklist", "prevent-recurrence", "recall", "show-me-your-work", "verify-app"],
+		"five adapted user-only locks",
+	);
+	assert.equal(PSTACK_ADAPTED.filter((name) => !DISABLE_MODEL_INVOCATION.has(name)).length, 9);
+});
+
+test("docs lock and invocation prose matches real locks and counts", () => {
+	const skillsDoc = readFileSync(path.join(REPO_ROOT, "docs", "harness", "skills.md"), "utf8");
+	assert.match(skillsDoc, /31 canonical skills/i);
+	assert.match(skillsDoc, /15 user-invoked/i);
+	assert.match(skillsDoc, /16 model-invoked/i);
+	assert.match(skillsDoc, /14 adapted/i);
+	for (const name of ["writing-for-agents", "prevent-recurrence"]) {
+		const lines = skillsDoc.split("\n").filter((line) => line.includes(`\`${name}\``));
+		assert.ok(lines.length > 0, `skills.md mentions ${name}`);
+		const calledModel = lines.some((line) =>
+			new RegExp(`\`${name}\`[^\\n]*model-invoked`, "i").test(line),
+		);
+		assert.equal(calledModel, false, `skills.md must not call locked ${name} model-invoked`);
+		assert.ok(
+			lines.some((line) =>
+				new RegExp(`/skill:${name}(?![A-Za-z0-9-])`).test(line) && /user-invoked|user-only/i.test(line),
+			),
+			`skills.md routes ${name} through its user-only /skill:<name> entry point`,
+		);
+	}
+});
+
+test("workflow-schema review thresholds match enforce-mode defaults", () => {
+	const schema = readFileSync(path.join(REPO_ROOT, "docs", "harness", "workflow-schema.md"), "utf8");
+	assert.doesNotMatch(schema, /`>=\s*2`\s*files/i, "stale 2-file review threshold");
+	assert.doesNotMatch(schema, /`>=\s*50`\s*lines/i, "stale 50-line review threshold");
+	assert.match(schema, /`>=\s*3`\s*files/i);
+	assert.match(schema, /`>=\s*80`\s*lines/i);
+	const autoGateLines = schema
+		.split("\n")
+		.filter((line) => /auto-gated|delegation-gated review|automatic `reviewer` gate/i.test(line));
+	assert.ok(autoGateLines.length >= 3, "workflow-schema documents automatic review gates");
+	for (const line of autoGateLines) {
+		assert.match(line, /enforce/, `automatic review gate must be enforce-mode only: ${line}`);
+		assert.match(line, /`>=\s*3`\s*files/i, `automatic review gate needs 3-file threshold: ${line}`);
+		assert.match(line, /`>=\s*80`\s*lines/i, `automatic review gate needs 80-line threshold: ${line}`);
+	}
+});
+
+test("workflow-schema skill map keeps locked skills out of model-invoked disciplines", () => {
+	const schema = readFileSync(path.join(REPO_ROOT, "docs", "harness", "workflow-schema.md"), "utf8");
+	const locked = CANONICAL.filter((name) => DISABLE_MODEL_INVOCATION.has(name));
+	const modelInvoked = CANONICAL.filter((name) => !DISABLE_MODEL_INVOCATION.has(name));
+	const userStart = schema.indexOf("### User-invoked entry points");
+	const modelStart = schema.indexOf("### Model-invoked disciplines");
+	const nextSection = schema.indexOf("## 8.");
+	assert.ok(userStart !== -1 && modelStart > userStart && nextSection > modelStart, "skill map sections exist");
+	const userSection = schema.slice(userStart, modelStart);
+	const modelSection = schema.slice(modelStart, nextSection);
+	for (const name of locked) {
+		assert.ok(userSection.includes(`/skill:${name}`), `user-invoked map must route /skill:${name}`);
+		const inModel = new RegExp(`(?<![A-Za-z0-9-])${name}(?![A-Za-z0-9-])`).test(modelSection);
+		assert.equal(inModel, false, `locked ${name} must not be listed as model-invoked`);
+	}
+	for (const name of modelInvoked) {
+		assert.ok(modelSection.includes(`\`${name}\``), `model-invoked map must list ${name}`);
+	}
+	assert.doesNotMatch(schema, /six user-invoked/i, "stale six user-invoked count");
+	assert.match(schema, /15 user-invoked/i);
+	assert.match(schema, /16 model-invoked/i);
+});
+
+// --- Wave 5 native engineering workflows (R2, R3, R7) ----------------------
+//
+// These checks are class-level invariants, not wording snapshots for one
+// incident: every model-invoked skill and injected guidance source must keep
+// the evidence-first, design, and recurrence contracts, and the repository's
+// own rule-table checks must stay configured.
+
+function repoText(...parts: string[]): string {
+	return readFileSync(path.join(REPO_ROOT, ...parts), "utf8");
+}
+
+test("evidence-first guidance keeps red repro, recorded evidence, and proportional checks", () => {
+	const bugs = repoText("skills", "diagnosing-bugs", "SKILL.md");
+	const tdd = repoText("skills", "tdd", "SKILL.md");
+	const proof = repoText("skills", "prove-it-works", "SKILL.md");
+
+	for (const [name, text] of [["diagnosing-bugs", bugs], ["tdd", tdd], ["prove-it-works", proof]] as const) {
+		assert.match(text, /revision/i, `${name} records the revision`);
+		assert.match(text, /command\/observation/i, `${name} records command/observation`);
+		assert.match(text, /failing-before/i, `${name} records failing-before`);
+		assert.match(text, /passing-after/i, `${name} records passing-after`);
+		assert.match(text, /redact/i, `${name} requires secret redaction`);
+		assert.match(text, /proportional/i, `${name} keeps trivial edits proportional`);
+	}
+
+	assert.match(bugs, /observe[^\n]*before editing|pre-edit observation/i);
+	assert.match(bugs, /red-capable/i);
+	assert.match(bugs, /deterministic/i);
+	assert.match(bugs, /minimi[sz]e/i);
+	assert.match(bugs, /falsifiable/i);
+	assert.match(bugs, /real seam/i);
+	assert.match(bugs, /stop and (say so|report)|stop\. report/i);
+	assert.match(bugs, /prevent-recurrence/i);
+
+	assert.match(tdd, /\*\*Red\.\*\*/);
+	assert.match(tdd, /Watch it fail for the right reason/i);
+	assert.match(tdd, /fail for the asserted reason/i);
+	assert.match(tdd, /\*\*Green\.\*\*/);
+	assert.match(tdd, /\*\*Widen\.\*\*/);
+	assert.match(tdd, /unavoidable/i);
+	assert.match(tdd, /trivial|non-behavioral|no behavior change/i);
+
+	assert.match(proof, /revert/i);
+	assert.match(proof, /`not_run`/);
+	assert.match(proof, /reason/i);
+	assert.match(proof, /already-passing/i);
+	assert.match(proof, /unrelated/i);
+	assert.match(proof, /weak/i);
+	assert.match(proof, /truncated/i);
+	assert.match(proof, /timed-out|timeout/i);
+	assert.match(proof, /unavailable/i);
+	assert.match(proof, /pre-existing/i);
+	assert.match(proof, /never (green|`passed`)/i);
+	assert.match(proof, /prevent-recurrence/i);
+
+	for (const file of [["AGENTS.md"], ["instructions", "AGENTS.md"]] as const) {
+		const guidance = repoText(...file);
+		const label = file.join("/");
+		for (const skill of ["diagnosing-bugs", "tdd", "prove-it-works"]) {
+			assert.ok(guidance.includes(skill), `${label} routes ${skill}`);
+		}
+		assert.match(guidance, /red (repro|loop)|red-for/i, `${label} states the red loop`);
+		assert.match(guidance, /revert/i, `${label} states revert proof`);
+		assert.match(guidance, /`not_run`/, `${label} states not_run + reason`);
+		assert.match(guidance, /revision/i, `${label} records revision`);
+		assert.match(guidance, /command\/observation/i, `${label} records command/observation`);
+		assert.match(guidance, /failing-before/i, `${label} records failing-before`);
+		assert.match(guidance, /passing-after/i, `${label} records passing-after`);
+		assert.match(guidance, /redact/i, `${label} redacts secrets`);
+		assert.match(guidance, /trivial/i, `${label} names trivial edits`);
+		assert.match(guidance, /proportional/i, `${label} keeps checks proportional`);
+		assert.match(guidance, /no (design or )?red-test ceremony|without (forced )?ceremony/i, `${label} forbids ceremony`);
+		assert.match(guidance, /prevent-recurrence/i, `${label} points at /skill:prevent-recurrence`);
+	}
+});
+
+test("design guidance records playback, blast radius, boundary shapes, and consumer proof", () => {
+	const playback = repoText("skills", "in-your-own-words", "SKILL.md");
+	const blast = repoText("skills", "blast-radius", "SKILL.md");
+	const architect = repoText("skills", "architect", "SKILL.md");
+
+	for (const [name, text] of [["in-your-own-words", playback], ["blast-radius", blast], ["architect", architect]] as const) {
+		assert.match(text, /trivial/i, `${name} skips trivial edits`);
+		assert.match(text, /existing[^\n]*(conversation|spec|ticket|record)|conversation[^\n]*record/i, `${name} uses existing records`);
+	}
+	assert.match(playback, /Goal/);
+	assert.match(playback, /Done when/);
+	assert.match(playback, /Out of scope|scope/i);
+	assert.match(playback, /Assumptions/);
+
+	for (const token of [
+		/safe-because|safe because/i,
+		/evidence-ladder level|ladder level/i,
+		/search stops/i,
+		/`file:line`|\bfile:line\b/i,
+		/cleared/i,
+		/likely[^\n]*files|files[^\n]*likely/i,
+		/validation/i,
+		/consumer\/compat|consumer[^\n]*compat/i,
+		/callers alone/i,
+		/invented caller/i,
+		/schema/i,
+		/persistence/i,
+		/wire/i,
+		/config/i,
+		/concurrency/i,
+		/migration/i,
+	]) {
+		assert.match(blast, token, `blast-radius states ${token}`);
+	}
+
+	assert.match(architect, /two genuinely different designs|two distinct shapes/i);
+	assert.match(architect, /one owner|single owner/i);
+	assert.match(architect, /mutable state/i);
+	assert.match(architect, /alternative lost|rejected-alt|rejected alternative/i);
+	assert.match(architect, /boundary/i);
+	assert.match(architect, /bounded/i);
+	assert.match(architect, /escalat|grilling/i);
+
+	for (const file of [["AGENTS.md"], ["instructions", "AGENTS.md"]] as const) {
+		const guidance = repoText(...file);
+		const label = file.join("/");
+		for (const skill of ["in-your-own-words", "blast-radius", "architect"]) {
+			assert.ok(guidance.includes(skill), `${label} routes ${skill}`);
+		}
+		assert.match(guidance, /safe-because/i, `${label} states safe-because fact`);
+		assert.match(guidance, /ladder level/i, `${label} states evidence-ladder level`);
+		assert.match(guidance, /file:line/i, `${label} names file:line risks`);
+		assert.match(guidance, /cleared/i, `${label} names cleared search stops`);
+		assert.match(guidance, /consumer\/compat|consumer[^\n]*compat/i, `${label} requires consumer/compat proof`);
+		assert.match(guidance, /not callers alone|callers alone/i, `${label} rejects callers alone`);
+		assert.match(guidance, /two distinct shapes|two genuinely different/i, `${label} requires two shapes`);
+		assert.match(guidance, /one owner|single owner/i, `${label} requires one state owner`);
+		assert.match(guidance, /mutable state/i, `${label} names mutable state`);
+		assert.match(guidance, /rejected-alt|rejected alternative/i, `${label} requires rejected-alt reason`);
+		assert.match(guidance, /trivial/i, `${label} skips trivial design`);
+		assert.match(guidance, /existing[^\n]*(conversation|spec|ticket|record)/i, `${label} records in existing records`);
+		assert.match(guidance, /escalat/i, `${label} escalates ambiguous/irreversible tradeoffs`);
+	}
+
+	const schema = repoText("docs", "harness", "workflow-schema.md");
+	assert.match(schema, /descriptive/i);
+	assert.match(schema, /not auto-loaded|does not replace/i);
+	assert.match(schema, /no edit-before-red-test blocker or classifier/i);
+});
+
+test("recurrence guidance keeps prevent-recurrence locked, user-suggested, and rule-table enforced", () => {
+	assert.equal(frontmatter("prevent-recurrence")["disable-model-invocation"], "true");
+	const defaults = new Set<string>(DEFAULT_USER_ONLY_SKILLS);
+	assert.equal(defaults.has("prevent-recurrence"), false, "prevent-recurrence relies on frontmatter discovery, not defaults");
+
+	const guidanceFiles: readonly (readonly string[])[] = [
+		["AGENTS.md"],
+		["instructions", "AGENTS.md"],
+		["skills", "diagnosing-bugs", "SKILL.md"],
+		["skills", "prove-it-works", "SKILL.md"],
+	];
+	for (const file of guidanceFiles) {
+		const text = repoText(...file);
+		const label = file.join("/");
+		assert.ok(text.includes("/skill:prevent-recurrence"), `${label} suggests /skill:prevent-recurrence`);
+		assert.doesNotMatch(text, /Load the `prevent-recurrence` skill/i, `${label} must not load locked skill`);
+		assert.doesNotMatch(text, /read `prevent-recurrence`|auto-invoke `prevent-recurrence`/i, `${label} must not read or auto-invoke`);
+	}
+
+	for (const file of [["AGENTS.md"], ["instructions", "AGENTS.md"]] as const) {
+		const text = repoText(...file);
+		const label = file.join("/");
+		assert.match(text, /highest[^\n]*(durable|effective)[^\n]*check/i, `${label} prefers highest durable check`);
+		for (const layer of ["architecture", "type", "lint", "test", "prose"]) {
+			assert.match(text, new RegExp(`\\b${layer}\\b`, "i"), `${label} names the ${layer} layer`);
+		}
+		assert.match(text, /fail[-\s]?then[-\s]?pass|fail[^\n]*pass/i, `${label} requires fail-then-pass proof`);
+		assert.match(text, /rule row|rule-table/i, `${label} requires rule ownership when enforced`);
+		assert.match(text, /checker/i, `${label} runs configured checker`);
+		assert.match(text, /no extra review|stop[^\n]*review|without[^\n]*review/i, `${label} stops without extra review/commit`);
+		assert.match(text, /twice|recurring/i, `${label} triggers on repeated class/finding`);
+	}
+
+	const agents = repoText("AGENTS.md");
+	assert.match(
+		agents,
+		/\| Skills and guidance follow naming, invocation, evidence and design contracts, byte-cap, and reference-link contracts \| test \| `node --test \.pi\/extensions\/subagent\/test\/coding-skills\.test\.ts` \|/,
+		"AGENTS.md rule row owns the enforced coding-skills contract",
+	);
+	const quality = repoText(".agent", "quality.yaml");
+	assert.match(quality, /name:\s*"rule-table"/);
+	assert.match(quality, /rule-table\.mjs check AGENTS\.md/);
+	assert.match(quality, /name:\s*"rule-table-tests"/);
+	assert.match(quality, /skills\/prevent-recurrence\/scripts\/test\/\*\.test\.mjs/);
 });

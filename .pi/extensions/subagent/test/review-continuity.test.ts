@@ -8,6 +8,7 @@ import { test } from "node:test";
 
 import { captureCandidate, materializeCandidate } from "../../orchestrator/candidate.ts";
 
+import { DEFAULT_GATE_CONFIG } from "../../orchestrator/config.ts";
 import {
 	DEFAULT_DELEGATION_CONFIG,
 	clearDirtyState,
@@ -17,17 +18,21 @@ import {
 	recordRunStarted,
 } from "../../orchestrator/delegation.ts";
 import {
+	REVIEW_FINDINGS_CONTRACT,
 	REVIEW_FINDINGS_ENTRY_TYPE,
 	REVIEW_FINDINGS_VERSION,
 	acceptReviewFindingsByUser,
 	formatReviewContinuityPrompt,
 	hasUnaccountedBlockingFindings,
 	mergeReviewFindings,
+	mergeStrictReviewFindings,
 	restoreReviewFindings,
 	reviewChangeKey,
+	reviewRevision,
 	serializeReviewFindings,
 	summarizeOpenFindings,
 } from "../../orchestrator/review-findings.ts";
+import { buildPlan } from "../plan.ts";
 import { buildChildTaskPrompt } from "../report.ts";
 
 const finding = (id: string, overrides: Record<string, unknown> = {}) => ({
@@ -1489,4 +1494,184 @@ test("R1: candidate capture/materialize reject unsupported, unsafe and tampered 
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}
+});
+
+test("W5-R6: review continuity prompt requires independent read-only proof, separate unverified leads, and fail-closed findings", () => {
+	assert.match(REVIEW_FINDINGS_CONTRACT, /stable `id`/);
+	assert.match(REVIEW_FINDINGS_CONTRACT, /`severity`/);
+	assert.match(REVIEW_FINDINGS_CONTRACT, /original `evidence`/);
+	assert.match(REVIEW_FINDINGS_CONTRACT, /`revision`/);
+	assert.match(REVIEW_FINDINGS_CONTRACT, /`disposition`/);
+	assert.match(REVIEW_FINDINGS_CONTRACT, /--accept-findings <id>\.\.\. -- <reason>/);
+	assert.match(REVIEW_FINDINGS_CONTRACT, /independent read-only/i);
+	assert.match(REVIEW_FINDINGS_CONTRACT, /unverified leads/i);
+	assert.match(REVIEW_FINDINGS_CONTRACT, /spawn (?:further|additional) reviewers/i);
+	assert.match(REVIEW_FINDINGS_CONTRACT, /unchanged diff/i);
+	assert.match(REVIEW_FINDINGS_CONTRACT, /timeout[\s\S]*truncation[\s\S]*unavailability|unavailable/i);
+	assert.match(REVIEW_FINDINGS_CONTRACT, /never clear/i);
+	const prompt = formatReviewContinuityPrompt([finding("R2")], { maxChars: 2500 });
+	assert.match(prompt, /Earlier findings for this change/);
+	assert.match(prompt, /R2/);
+});
+
+test("W5-R6: legacy reviewRevision omits untracked bytes while strict candidate identity binds and invalidates stale closures", async () => {
+	const repo = await mkdtemp(path.join(tmpdir(), "review-revision-gap-"));
+	try {
+		await mkdir(repo, { recursive: true });
+		candidateGit(repo, "init", "-q");
+		candidateGit(repo, "config", "user.email", "test@example.com");
+		candidateGit(repo, "config", "user.name", "Test");
+		await writeFile(path.join(repo, "tracked.txt"), "base\n");
+		candidateGit(repo, "add", "tracked.txt");
+		candidateGit(repo, "commit", "-qm", "base");
+		const base = candidateGit(repo, "rev-parse", "HEAD");
+
+		await writeFile(path.join(repo, "untracked.txt"), "bytes-A\n");
+		const revisionA = reviewRevision(repo);
+		const candidateA = captureCandidate(repo, base, "policy-v1").id;
+		assert.match(revisionA, /\+dirty-/);
+
+		// Changing only untracked bytes leaves the legacy reviewRevision unchanged.
+		await writeFile(path.join(repo, "untracked.txt"), "bytes-B\n");
+		const revisionB = reviewRevision(repo);
+		const candidateB = captureCandidate(repo, base, "policy-v1").id;
+		assert.equal(revisionB, revisionA, "legacy reviewRevision omits untracked bytes (documented gap)");
+		assert.notEqual(candidateB, candidateA, "strict candidate identity binds untracked bytes");
+
+		await writeFile(path.join(repo, "tracked.txt"), "changed\n");
+		assert.notEqual(reviewRevision(repo), revisionB, "tracked edits still move legacy reviewRevision");
+
+		const provenanceA = {
+			source: "strict-controller" as const,
+			runId: "r1",
+			candidateId: candidateA,
+			role: "reviewer" as const,
+			reviewer: "independent-reviewer",
+			independent: true as const,
+		};
+		const seeded = mergeStrictReviewFindings([], {
+			status: "ok",
+			findings: [finding("F1", {
+				disposition: "fixed",
+				supportingEvidence: "regression test passed",
+				revision: revisionA,
+			})],
+		}, {
+			changeKey: "strict-gap",
+			candidateId: candidateA,
+			provenance: provenanceA,
+			revision: revisionA,
+			now: 1,
+			settlementStatus: "completed",
+			reportComplete: true,
+		});
+		assert.equal(seeded.ready, true);
+		assert.equal(seeded.findings[0]?.disposition, "fixed");
+
+		const stale = mergeStrictReviewFindings(seeded.findings, { status: "ok", findings: [] }, {
+			changeKey: "strict-gap",
+			candidateId: candidateB,
+			provenance: { ...provenanceA, runId: "r2", candidateId: candidateB },
+			revision: revisionB,
+			now: 2,
+			settlementStatus: "completed",
+			reportComplete: true,
+		});
+		assert.equal(stale.ready, false);
+		assert.equal(stale.blocking, true);
+		assert.deepEqual(stale.invalidatedFindingIds, ["F1"]);
+		const reopened = stale.findings.find((item) => item.id === "F1");
+		assert.equal(reopened?.disposition, "open");
+		assert.equal(reopened?.evidence, "original evidence for F1");
+		assert.equal(reopened?.revision, revisionA);
+		assert.equal(reopened?.supportingEvidence, undefined);
+	} finally {
+		await rm(repo, { recursive: true, force: true });
+	}
+});
+
+test("W5-R6: strict closure timeouts, truncation, unavailability and attempt caps keep remaining findings and evidence", () => {
+	const changeKey = "strict-r6";
+	const candidateId = "candidate-r6";
+	const provenance = {
+		source: "strict-controller" as const,
+		runId: "seed",
+		candidateId,
+		role: "reviewer" as const,
+		reviewer: "independent-reviewer",
+		independent: true as const,
+	};
+	const seeded = mergeStrictReviewFindings([], {
+		status: "blocked",
+		findings: [finding("F1", { evidence: "failing repro output at src/app.ts:10", revision: "rev-1" })],
+	}, {
+		changeKey,
+		candidateId,
+		provenance,
+		revision: "rev-1",
+		now: 1,
+		settlementStatus: "completed",
+		reportComplete: true,
+	});
+	assert.equal(seeded.blocking, true);
+	assert.deepEqual(seeded.openBlocking.map((item) => item.id), ["F1"]);
+
+	const fixedReport = {
+		status: "ok",
+		findings: [finding("F1", {
+			disposition: "fixed",
+			supportingEvidence: "regression test passes",
+			revision: "rev-2",
+		})],
+	};
+	const failCases: Array<[string, Record<string, unknown>, RegExp]> = [
+		["incomplete report", { reportComplete: false }, /incomplete/],
+		["timed out", { timedOut: true }, /incomplete/],
+		["truncated", { truncated: true }, /incomplete/],
+		["unavailable", { unavailable: true }, /incomplete/],
+		["attempt cap exhausted flag", { attemptCapExhausted: true }, /incomplete/],
+		["attempt over cap", { attempt: 2, maxAttempts: 1 }, /cap/],
+	];
+	for (const [index, [label, extra, reasonPattern]] of failCases.entries()) {
+		const result = mergeStrictReviewFindings(seeded.findings, fixedReport, {
+			changeKey,
+			candidateId,
+			provenance,
+			revision: "rev-2",
+			now: 10 + index,
+			settlementStatus: "completed",
+			reportComplete: true,
+			...extra,
+		});
+		assert.equal(result.accepted, false, `${label} must fail closed`);
+		assert.equal(result.ready, false, `${label} must not be ready`);
+		assert.equal(result.blocking, true, `${label} must block`);
+		assert.match(result.reason ?? "", reasonPattern, `${label} must report its stop reason`);
+		assert.deepEqual(result.closedFindingIds, [], `${label} must not close findings`);
+		assert.deepEqual(result.openBlocking.map((item) => item.id), ["F1"], `${label} must keep remaining blocking findings`);
+		const remaining = result.findings.find((item) => item.id === "F1");
+		assert.equal(remaining?.disposition, "open", `${label} must keep the finding open`);
+		assert.equal(remaining?.evidence, "failing repro output at src/app.ts:10");
+		assert.equal(remaining?.revision, "rev-1");
+		assert.equal(remaining?.supportingEvidence, undefined);
+	}
+});
+
+test("W5-R6: review and gate caps keep their bounded defaults", () => {
+	assert.equal(DEFAULT_GATE_CONFIG.attemptCap, 3);
+	assert.equal(DEFAULT_GATE_CONFIG.loopAttemptCap, 3);
+	assert.equal(DEFAULT_DELEGATION_CONFIG.settleAttemptCap, 2);
+	const built = buildPlan("plan-r6", [{
+		id: "review",
+		task: "review the change",
+		cwd: "/tmp",
+		provider: "p",
+		model: "m",
+		thinking: "off",
+		handoff: "standalone",
+		trusted: false,
+		retries: 1,
+	}], {}, 1);
+	assert.equal(built.ok, true);
+	if (built.ok) assert.equal(built.plan.steps[0]?.retries, 1);
 });

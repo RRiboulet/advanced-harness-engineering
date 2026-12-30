@@ -76,10 +76,15 @@ interface PendingParentTakeoverDelivery {
 	};
 }
 
+interface InFlightParentTakeoverApproval {
+	invalidationError?: string;
+}
+
 export function createParentTakeoverOwner(options: ParentTakeoverOwnerOptions): ParentTakeoverOwner {
 	const { pi, getRuns, getPlan, getSessionContext, getPersistenceSessionId, isShuttingDown, persist } = options;
 	const takeoverClaims = new Map<string, Promise<ParentTakeoverState>>();
 	const pendingParentTakeoverDeliveries = new Map<string, PendingParentTakeoverDelivery>();
+	const inFlightParentTakeoverApprovals = new Map<string, InFlightParentTakeoverApproval>();
 
 	const parentTakeoverDeliveryState = (
 		ctx: ExtensionContext,
@@ -103,7 +108,10 @@ export function createParentTakeoverOwner(options: ParentTakeoverOwnerOptions): 
 	};
 	const pendingTakeoverKey = (parentSessionId: string, idempotencyKey: string): string =>
 		`${parentSessionId}\u0000${idempotencyKey}`;
-	const publishPendingTakeoverFailure = (delivery: PendingParentTakeoverDelivery, error: string): void => {
+	const publishPendingTakeoverFailure = (
+		delivery: { parentSessionId: string; idempotencyKey: string },
+		error: string,
+	): void => {
 		publishOrchestrationEvent(pi, ORCHESTRATION_EVENTS.parentTakeoverCompleted, {
 			parentSessionId: delivery.parentSessionId,
 			idempotencyKey: delivery.idempotencyKey,
@@ -115,6 +123,12 @@ export function createParentTakeoverOwner(options: ParentTakeoverOwnerOptions): 
 		const pending = [...pendingParentTakeoverDeliveries.values()];
 		pendingParentTakeoverDeliveries.clear();
 		for (const delivery of pending) publishPendingTakeoverFailure(delivery, error);
+		for (const approval of inFlightParentTakeoverApprovals.values()) {
+			// Invalidate the in-flight approval while its approved state is being
+			// persisted; the offer continuation fails closed and publishes once the
+			// persistence await settles instead of broadcasting ahead of the state.
+			if (approval.invalidationError === undefined) approval.invalidationError = error;
+		}
 	};
 	const flushPendingParentTakeoverDeliveries = (): void => {
 		if (isShuttingDown() || pendingParentTakeoverDeliveries.size === 0) return;
@@ -375,7 +389,30 @@ export function createParentTakeoverOwner(options: ParentTakeoverOwnerOptions): 
 			// Persist the exact approved request before execution so a crash or
 			// duplicate settlement never silently replays the operation.
 			setTakeoverState(target, approved);
-			await persist();
+			const approvalKey = pendingTakeoverKey(request.parentSessionId, request.idempotencyKey);
+			const approval: InFlightParentTakeoverApproval = {};
+			inFlightParentTakeoverApprovals.set(approvalKey, approval);
+			try {
+				await persist();
+				if (approval.invalidationError !== undefined) {
+					const failed: ParentTakeoverState = {
+						status: "failed",
+						idempotencyKey: request.idempotencyKey,
+						at: Date.now(),
+						reason: sanitizeRunText(approval.invalidationError),
+					};
+					setTakeoverState(target, failed);
+					await persist();
+					publishPendingTakeoverFailure(
+						{ parentSessionId: request.parentSessionId, idempotencyKey: request.idempotencyKey },
+						approval.invalidationError,
+					);
+					options.refreshStatusWidget();
+					return failed;
+				}
+			} finally {
+				inFlightParentTakeoverApprovals.delete(approvalKey);
+			}
 			let result: ParentTakeoverResult;
 			try {
 				const handler = options.handler ?? defaultParentTakeover;

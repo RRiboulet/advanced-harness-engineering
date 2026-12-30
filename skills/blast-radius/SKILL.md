@@ -5,7 +5,7 @@ description: "Prove what breaks beyond a diff. Use when: touching public APIs, s
 
 # Blast radius
 
-Find what a change breaks somewhere else before it ships. Run it before editing to bound the work, or on a finished diff you do not trust yet.
+Find what a change breaks somewhere else before it ships. Run it before editing to bound the work, or on a finished diff you do not trust yet. Skip for trivial edits or bounded changes with no boundary.
 
 Listing callers is not the job; a search does that in seconds. The job is the breakage a symbol search will not show, backed by proof rather than a convincing writeup. A writeup that sounds right reads the same whether or not it is true.
 
@@ -23,6 +23,7 @@ Listing callers is not the job; a search does that in seconds. The job is the br
    - Dependencies: read the library source at its pinned version when behavior depends on it.
    - Operations: logs and metrics others alert on, rollout order, rollback.
 4. **Rate each risk honestly.** For each: how it breaks, `file:line`, likelihood, and cost. Keep confirmed risks; list what you checked and cleared separately. A search that finds nothing is a valid answer. Never invent a caller or an API.
+   **Callers are not proof.** A contract, schema, persistence, wire, config, concurrency, or migration change needs consumer/compat proof from real code or a run; callers alone, invented callers, or a safe-because fact without its ladder level are unproven.
 5. **Prove the one fact.** Write a small script or test that calls the real code and fails loudly if you are wrong. Run it and keep the output.
 
 ## How sure are you
@@ -38,10 +39,10 @@ Push each load-bearing fact as far down this ladder as is cheap, and say where i
 ## Hand back
 
 - **What changes**, including the non-obvious part.
-- **Safe because**: the fact, the ladder level reached, and the proof, or "unproven".
+- **Safe because**: the fact, its evidence-ladder level, and the proof, or "unproven".
 - **Risks**: how each breaks, `file:line`, likelihood and cost, how to check.
-- **Cleared**: what you checked and why it is fine.
+- **Cleared**: the search stops you checked and why they are fine.
 - **Files**: likely to change, and inspected but not expected to change.
 - **Validation**: the cheapest commands or tests that would catch the real bug, including any script you wrote.
 
-Strip secrets and private data before the writeup goes anywhere shared.
+Keep the writeup in the existing conversation, spec, ticket, or workflow record; do not create a design store. Strip secrets and private data before the writeup goes anywhere shared.

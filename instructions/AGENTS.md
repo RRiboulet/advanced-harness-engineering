@@ -1,11 +1,13 @@
 ## Coding skills
 
-Load matching skills (`SKILL.md` in this harness's skills directory) without waiting to be asked; trivial, unambiguous edits need no ceremony.
+Load matching skills (`SKILL.md` in this harness's skills directory) without waiting to be asked; trivial, unambiguous, non-behavioral edits get proportional checks with no design or red-test ceremony.
 
-- Design: non-trivial/ambiguous/multi-step (`in-your-own-words`); grill plans (`grilling`); module/boundary shape (`architect`); cross-boundary impact (`blast-radius`).
-- Debug & test: failures/flakes (`diagnosing-bugs`); behavior with a testable seam (`tdd`).
+- Design: ambiguous/multi-file/cross-boundary work uses `in-your-own-words` (goal/scope/done-when/assumptions), `blast-radius` (changed contracts, safe-because fact + evidence-ladder level, `file:line` risks, cleared search stops, likely files, validation commands, consumer/compat proof for schema/persistence/wire/config/concurrency/migration changes, never callers alone), and `architect` before a boundary (two distinct shapes, one owner per mutable state, chosen shape + rejected-alt reason, escalate ambiguous/irreversible tradeoffs with `grilling`); record output in the existing conversation/spec/ticket/workflow record only, and drop the design artifact for trivial edits.
+- Debug & test: bugs/flakes/regressions use `diagnosing-bugs` (observe pre-edit, deterministic red repro, minimize, falsifiable hypotheses, root-cause fix or stop/report, real-seam regression); behavior changes use `tdd` (smallest failing public-seam test red for the asserted reason, minimal green, widen; impractical seam only when unavoidable).
+- Prove: `prove-it-works` records revision, command/observation, failing-before, passing-after with secrets redacted; revert-fails where practical else `not_run` + reason; fail-open, weak/zero-test, already-passing, unrelated, truncated, timed-out, and unavailable results are never green; report pre-existing failures honestly.
+- Recurrence: a repeated mistake class (twice) or recurring review/retro finding triggers the highest durable check first (architecture, type, lint, test, prose last) with fail-then-pass class-seam proof; suggest `/skill:prevent-recurrence` only and never read/auto-invoke/unlock it; if enforced, update the `AGENTS.md` rule row and run its configured checker, then stop with no extra review/commit.
 - Safety & ops: retries/jobs/migrations (`idempotent-operations`); high-risk auth/security/concurrency/redaction/migration or stress-testing a diff (`interrogate`, route to security review); worktrees (`worktree`); persistent interactive TTY (`tmux`); caching remote reference repos (`librarian`); multi-ticket waves & worker tuning (`delegation-playbook`).
-- Review & git: diff review (`review-change`); prove done (`prove-it-works`); commits (`commit`); GitHub (`github`).
+- Review & git: diff review (`review-change`); commits (`commit`); GitHub (`github`).
 - Delivery: commit logical units (branch if detached) and report `git status`.
 
 User-only: `/to-spec`, `/to-tickets`, `/implement`, `/implement-spec`, `/arena`, `/verify-app`, `/recall`, `/handoff`, `/prevent-recurrence`, `/retro`, `/writing-for-agents`, `/update-changelog`, `/benchmark-checklist`, `/show-me-your-work`, `/devcontainer` (`/skill:name`). Suggest only; never start.

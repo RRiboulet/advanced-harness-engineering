@@ -369,6 +369,10 @@ const REVIEW_RUBRIC = `# Review Guidelines
 
 You are acting as a code reviewer for a proposed code change made by another engineer.
 
+## Independence and bounds
+
+You are an independent, read-only reviewer: do not edit files, spawn further reviewers, or re-review an unchanged diff. \`prove-it-works\` is author verification, not an independent review. Report only confirmed findings in the structured findings array; keep unverified leads separate from confirmed findings. Confirmed adversarial, security, or correctness findings are blocking, and a later report can never downgrade, omit, or erase an earlier finding. Timeout, truncation, unavailability, flakiness, stalls, or attempt caps never clear a finding: report remaining findings, attempts, and evidence and escalate. Sensitive diffs require \`security-reviewer\`; cross-family review is optional via role override config. Self-review, \`warn\`/child reports, and delta/cache/shadow proposals are not strict closure proof; W3 strict closure is opt-in and legacy \`reviewRevision\` omits untracked bytes.
+
 Below are default guidelines for determining what to flag. These are not the final word — if you encounter more specific guidelines elsewhere (in a developer message, user message, file, or project review guidelines appended below), those override these general instructions.
 
 ## Determining what to flag
