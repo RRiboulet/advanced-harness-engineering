@@ -7343,7 +7343,7 @@ export function formatAdaptiveDelegationSection(config: DelegationConfig): strin
 			: []),
 		"**Delegation rules:**",
 		rule1,
-		"2. Self-contained briefs: known files/findings; avoid duplicate discovery/report; `delegation-playbook`; Details: /delegation; `skills: [...]`. User-only: `/skill:<name>`; never read their files.",
+		"2. Briefs: known files/findings; avoid duplicate discovery/report; `delegation-playbook`; thinking: Details: /delegation; `skills: [...]`. User-only: `/skill:<name>`; never read their files.",
 		"3. Parallelize `tasks[]`/worktrees; `orchestrator_workspace`/`orchestrator_reserve` cross-session.",
 		`4. Steer ≤${steerThresholdText} times before \`oracle\`; edits within caps.`,
 		`5. Verify (\`prove-it-works\`): ${verifyTestsInstruction}; ${verifyReviewInstruction}; ${verifySecurityInstruction}; keep necessary reproduction, test, review, or security verification; settle after clean review/security.`,
