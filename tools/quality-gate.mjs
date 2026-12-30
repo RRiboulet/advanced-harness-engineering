@@ -12,6 +12,9 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { buildExactGroupCounts, computeExactCounts, validateReceiptForReuse } from "./shadow-counts.mjs";
+import { MAX_SHADOW_CAPTURE_BYTES, SHADOW_CAPTURE_FD_ENV } from "./shadow-reporter.mjs";
+
 export const RECEIPTS_FILENAME = "quality-gate-receipts.json";
 export const ENV_KEY_FILENAME = "quality-gate-env-key";
 export const MAX_RECEIPTS = 64;
@@ -1788,11 +1791,13 @@ export function getReceiptStatus(cwd = process.cwd(), { configPath } = {}) {
 				continue;
 			}
 			if (r.commandHash !== expectedHash) continue;
-			if (fields.requireExecutedTests) {
-				if (r.countsStatus !== "complete" || !r.counts || typeof r.counts !== "object") continue;
-				const contract = evaluateExecutedTestContract("complete", normalizeCounts(r.counts));
-				if (!contract.ok) continue;
-			}
+			const validation = validateReceiptForReuse(r, {
+				treeHash: tree.hash,
+				checkName: r.checkName,
+				commandHash: expectedHash,
+				requireExecutedTests: Boolean(fields.requireExecutedTests),
+			});
+			if (!validation.reusable) continue;
 			passedChecksSet.add(r.checkName);
 		}
 	}
@@ -1983,6 +1988,10 @@ function createCountsParser() {
 	return { push, finish };
 }
 
+function isLauncherStepCommand(command) {
+	return typeof command === "string" && command.includes("run-subagent-tests.mjs");
+}
+
 function killProcessTree(child, signal) {
 	if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
 		try {
@@ -1999,7 +2008,7 @@ function killProcessTree(child, signal) {
 	}
 }
 
-function executeShellCommand(command, { cwd, env, timeoutMs, wrapperDeadlineMs = null }) {
+function executeShellCommand(command, { cwd, env, timeoutMs, wrapperDeadlineMs = null, isCancelled = null, captureLauncher = false }) {
 	return new Promise((resolve) => {
 		const start = Date.now();
 		let timedOut = false;
@@ -2008,6 +2017,8 @@ function executeShellCommand(command, { cwd, env, timeoutMs, wrapperDeadlineMs =
 		let stderr = "";
 		let stdoutTruncated = false;
 		let stderrTruncated = false;
+		let launcherCapture = "";
+		let launcherCaptureTruncated = false;
 		const parser = createCountsParser();
 		let parserFinished = false;
 
@@ -2017,26 +2028,53 @@ function executeShellCommand(command, { cwd, env, timeoutMs, wrapperDeadlineMs =
 				parserFinished = true;
 				parsed = parser.finish();
 			}
+			const cancelSignal = typeof isCancelled === "function" ? isCancelled() : null;
+			const cancelExitCode =
+				cancelSignal === "SIGINT" ? 130 : cancelSignal === "SIGTERM" ? 143 : cancelSignal ? 1 : null;
 			resolve({
 				...payload,
+				...(cancelSignal
+					? {
+						cancelled: true,
+						cancelSignal,
+						exitCode: payload.timedOut ? 124 : (payload.exitCode ?? cancelExitCode),
+					}
+					: { cancelled: false, cancelSignal: null }),
 				timeoutKind,
 				stdoutTruncated,
 				stderrTruncated,
 				outputTruncated: stdoutTruncated || stderrTruncated,
 				counts: parsed.counts,
 				countsStatus: parsed.countsStatus,
+				...(captureLauncher
+					? { launcherCapture: { raw: launcherCapture, truncated: launcherCaptureTruncated } }
+					: {}),
 			});
 		};
 
 		const spawnWithShell = (shellBin, shellArgs) => {
 			let settled = false;
+			const childEnv = effectiveEnvironment(env);
+			if (captureLauncher) childEnv[SHADOW_CAPTURE_FD_ENV] = "3";
+			else delete childEnv[SHADOW_CAPTURE_FD_ENV];
 			const child = spawn(shellBin, shellArgs, {
 				cwd,
-				env: effectiveEnvironment(env),
+				env: childEnv,
 				detached: process.platform !== "win32",
-				stdio: ["ignore", "pipe", "pipe"],
+				stdio: captureLauncher ? ["ignore", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
 			});
 			activeChildren.add(child);
+			if (captureLauncher) {
+				child.stdio[3]?.on("data", (chunk) => {
+					const text = chunk.toString("utf8");
+					if (Buffer.byteLength(launcherCapture, "utf8") + Buffer.byteLength(text, "utf8") > MAX_SHADOW_CAPTURE_BYTES) {
+						launcherCaptureTruncated = true;
+						return;
+					}
+					launcherCapture += text;
+				});
+				child.stdio[3]?.on("error", () => {});
+			}
 
 			let suiteTimer = null;
 			let wrapperTimer = null;
@@ -2128,7 +2166,7 @@ function addCountTotals(totals, counts) {
 	totals.steps += 1;
 }
 
-function buildGateSummary(results, { ok, stepCount, wrapperExpired }) {
+function buildGateSummary(results, { ok, stepCount, wrapperExpired, groupPlan = null, groupResults = null }) {
 	const steps = {
 		total: results.length,
 		required: 0,
@@ -2146,21 +2184,41 @@ function buildGateSummary(results, { ok, stepCount, wrapperExpired }) {
 		unknownSteps: [],
 		partialSteps: [],
 		truncatedSteps: [],
+		cancelledSteps: [],
 	};
+	const cancelledNames = [];
+	const cancelledSignals = new Set();
+	let cancelledCount = 0;
 	const seen = new Set();
 	for (const result of results) {
 		if (seen.has(result.name)) continue;
 		seen.add(result.name);
 		if (result.required !== false) steps.required += 1;
+		const isCancelled =
+			result.execution === "cancelled" ||
+			result.status === "cancelled" ||
+			result.outcome === "cancelled" ||
+			result.cancelled === true;
 		if (result.execution === "executed") steps.executed += 1;
 		else if (result.execution === "cached") steps.cached += 1;
 		else if (result.execution === "not_run") steps.notRun += 1;
+		else if (isCancelled) cancelledCount += 1;
+		if (isCancelled) {
+			cancelledNames.push(result.name);
+			if (typeof result.cancelSignal === "string" && result.cancelSignal) {
+				cancelledSignals.add(result.cancelSignal);
+			}
+		}
 		if (result.outcome === "pass") steps.passed += 1;
 		else if (result.outcome === "fail") steps.failed += 1;
 		else if (result.status === "timeout") steps.timeout += 1;
 		else if (result.status === "wrapper_timeout") steps.wrapperTimeout += 1;
 		if (result.outputTruncated) counts.truncatedSteps.push(result.name);
 		if (result.execution === "not_run") continue;
+		if (isCancelled) {
+			counts.cancelledSteps.push(result.name);
+			continue;
+		}
 		if (result.countsStatus === "complete" && result.counts) {
 			addCountTotals(result.execution === "cached" ? counts.cached : counts.executed, result.counts);
 		} else if (result.countsStatus === "partial") {
@@ -2169,16 +2227,18 @@ function buildGateSummary(results, { ok, stepCount, wrapperExpired }) {
 			counts.unknownSteps.push(result.name);
 		}
 	}
+	if (cancelledCount > 0) steps.cancelled = cancelledCount;
 	const outputTruncated = results.some((result) => result.outputTruncated);
 	const incompleteTruncated = results.some(
 		(result) => result.outputTruncated && result.countsStatus !== "complete",
 	);
 	const unresolvedWrapper =
 		wrapperExpired || results.some((result) => result.status === "wrapper_timeout" || result.reason === "wrapper_expired");
-	return {
+	const legacy = {
 		ok,
 		complete:
 			!unresolvedWrapper &&
+			cancelledCount === 0 &&
 			!incompleteTruncated &&
 			results.length === stepCount &&
 			steps.notRun === 0 &&
@@ -2188,9 +2248,19 @@ function buildGateSummary(results, { ok, stepCount, wrapperExpired }) {
 		wrapperExpired,
 		steps,
 		counts,
+		cancelled: {
+			steps: cancelledCount,
+			names: cancelledNames,
+			signals: [...cancelledSignals].sort(),
+		},
 	};
+	const hasGroupEvidence = groupPlan !== null || groupResults !== null;
+	const groupCounts = hasGroupEvidence
+		? buildExactGroupCounts({ plan: groupPlan, results: groupResults })
+		: null;
+	legacy.exact = computeExactCounts({ results, groups: groupCounts, summary: legacy });
+	return legacy;
 }
-
 function formatCountTotals(totals) {
 	return `tests=${totals.tests} pass=${totals.pass} fail=${totals.fail} cancelled=${totals.cancelled} skipped=${totals.skipped} todo=${totals.todo} steps=${totals.steps}`;
 }
@@ -2205,6 +2275,10 @@ export async function runQualityGate(options = {}) {
 		keepGoing = false,
 		json = false,
 		wrapperTimeoutMs = null,
+		writeFree = false,
+		groupPlan = null,
+		groupResults = null,
+		captureLauncher = false,
 	} = options;
 	if (
 		wrapperTimeoutMs !== null &&
@@ -2218,8 +2292,11 @@ export async function runQualityGate(options = {}) {
 	const config = loadQualityConfig(cwd, configPath);
 	const steps = resolveSteps(config, { stage, check });
 	let tree = computeTreeHash(cwd);
-	const receipts = tree ? readReceipts(tree.gitDir) : [];
-	const loadedEnvKey = tree ? loadOrCreateEnvKey(tree.gitDir) : null;
+	// writeFree is the explicit shadow/experiment boundary: no receipt/env-key
+	// reads, no ephemeral key persistence, and no key/receipt/lock/quarantine
+	// writes anywhere in gitDir. --no-cache alone is not write-free.
+	const receipts = tree && !writeFree ? readReceipts(tree.gitDir) : [];
+	const loadedEnvKey = tree && !writeFree ? loadOrCreateEnvKey(tree.gitDir) : null;
 	const envKey = loadedEnvKey ?? crypto.randomBytes(ENV_KEY_BYTES);
 	const runCwd = tree?.repoRoot ?? path.resolve(cwd || process.cwd());
 
@@ -2229,16 +2306,28 @@ export async function runQualityGate(options = {}) {
 		resolvedStepCwds.set(step.name, resolveWorkingDirectory(runCwd, step.workingDirectory, step.name));
 	}
 
+	let cancelledSignal = null;
+	let cancelKillTimer = null;
+	const cancellationExitCode = (signal) => (signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 1);
 	const onSignal = (signal) => {
+		if (cancelledSignal === null) cancelledSignal = signal;
 		for (const child of activeChildren) {
 			killProcessTree(child, "SIGTERM");
 		}
-		process.exit(signal === "SIGINT" ? 130 : 143);
+		if (!cancelKillTimer) {
+			cancelKillTimer = setTimeout(() => {
+				for (const child of activeChildren) {
+					killProcessTree(child, "SIGKILL");
+				}
+			}, 1500);
+			cancelKillTimer.unref?.();
+		}
 	};
 	process.on("SIGINT", onSignal);
 	process.on("SIGTERM", onSignal);
 
 	const results = [];
+	const launcherCaptures = [];
 	let ok = true;
 	let wrapperExpired = false;
 	const wrapperHasExpired = () => wrapperDeadline !== null && Date.now() >= wrapperDeadline;
@@ -2273,13 +2362,20 @@ export async function runQualityGate(options = {}) {
 	try {
 		for (let index = 0; index < steps.length; index++) {
 			const step = steps[index];
+			if (cancelledSignal !== null) {
+				ok = false;
+				pushNotRun(index, "cancelled");
+				break;
+			}
 			if (wrapperHasExpired()) {
 				expireWrapper();
 				pushNotRun(index, "wrapper_expired");
 				break;
 			}
 			const commandHash = computeCheckHash({ ...step, envKey });
-			let hit = !noCache && tree ? findMatchingReceipt(receipts, tree.hash, step.name, commandHash) : null;
+			let hit = !writeFree && !noCache && tree
+				? findMatchingReceipt(receipts, tree.hash, step.name, commandHash)
+				: null;
 			let rejectedHitReason = null;
 			let hitContract = null;
 
@@ -2304,6 +2400,22 @@ export async function runQualityGate(options = {}) {
 					hitContract = evaluateExecutedTestContract(explicitStatus, hitCounts);
 					if (!hitContract.ok) {
 						rejectedHitReason = hitContract.condition;
+						hit = null;
+					}
+				}
+				if (hit) {
+					const validation = validateReceiptForReuse(
+						{ ...hit, counts: hitCounts, countsStatus: hitCountsStatus },
+						{
+							treeHash: tree.hash,
+							checkName: step.name,
+							commandHash,
+							requireExecutedTests: Boolean(step.requireExecutedTests),
+							contract: hitContract,
+						},
+					);
+					if (!validation.reusable) {
+						rejectedHitReason = validation.reason;
 						hit = null;
 					}
 				}
@@ -2340,25 +2452,73 @@ export async function runQualityGate(options = {}) {
 
 			if (rejectedHitReason) {
 				if (!json) {
-					console.log(
-						`[receipt MISS] ${step.name} (tree ${tree.shortHash}) — cached receipt failed require_executed_tests (${rejectedHitReason}); re-running`,
-					);
+					const detail =
+						hitContract && !hitContract.ok
+							? `cached receipt failed require_executed_tests (${rejectedHitReason})`
+							: `cached receipt rejected (${rejectedHitReason})`;
+					console.log(`[receipt MISS] ${step.name} (tree ${tree.shortHash}) — ${detail}; re-running`);
 				}
 			}
 
 			if (!json) {
 				console.log(`[run] ${step.name} (${step.stage})`);
 			}
+			// Only the launcher step may inherit the opt-in capture fd/env; every
+			// other child runs with the same environment/stdio as the normal gate.
+			const captureStepLauncher = captureLauncher && isLauncherStepCommand(step.command);
 			const execRes = await executeShellCommand(step.command, {
 				cwd: resolvedStepCwds.get(step.name),
 				env: step.environment,
 				timeoutMs: step.timeoutSeconds * 1000,
 				wrapperDeadlineMs: wrapperDeadline,
+				isCancelled: () => cancelledSignal,
+				captureLauncher: captureStepLauncher,
 			});
+			if (captureStepLauncher) {
+				launcherCaptures.push({
+					name: step.name,
+					raw: execRes.launcherCapture?.raw ?? "",
+					truncated: execRes.launcherCapture?.truncated === true,
+				});
+			}
 			const contract = step.requireExecutedTests
 				? evaluateExecutedTestContract(execRes.countsStatus, execRes.counts)
 				: { ok: true, executed: null, condition: null };
 			const contractFailed = !contract.ok;
+
+			if (execRes.cancelled || cancelledSignal !== null) {
+				const isRequired = step.required !== false;
+				ok = false;
+				const entry = {
+					name: step.name,
+					stage: step.stage,
+					required: isRequired,
+					status: "cancelled",
+					execution: "cancelled",
+					outcome: "cancelled",
+					cancelled: true,
+					cancelSignal: execRes.cancelSignal ?? cancelledSignal,
+					exitCode: cancellationExitCode(execRes.cancelSignal ?? cancelledSignal),
+					durationMs: execRes.durationMs,
+					timeoutSeconds: step.timeoutSeconds,
+					counts: execRes.countsStatus === "unknown" ? null : execRes.counts,
+					countsStatus: execRes.countsStatus,
+					...(step.requireExecutedTests
+						? { requireExecutedTests: true, executedTests: contract.executed }
+						: {}),
+					outputTruncated: execRes.outputTruncated,
+					stdoutTruncated: execRes.stdoutTruncated,
+					stderrTruncated: execRes.stderrTruncated,
+				};
+				results.push(entry);
+				if (!json) {
+					console.error(
+						`[cancelled] ${step.name} interrupted by ${execRes.cancelSignal ?? cancelledSignal}; remaining steps not run`,
+					);
+				}
+				pushNotRun(index + 1, "cancelled");
+				break;
+			}
 
 			if (execRes.exitCode === 0 && !contractFailed) {
 				const passedResult = {
@@ -2384,36 +2544,39 @@ export async function runQualityGate(options = {}) {
 				if (tree) {
 					const postTree = computeTreeHash(cwd);
 					if (postTree && postTree.hash === tree.hash) {
-						if (!loadedEnvKey) {
-							console.error(
-								"[quality-gate] warning: environment key unavailable; skipping receipt write",
-							);
-						} else {
-							const newReceipt = {
-								treeHash: tree.hash,
-								checkName: step.name,
-								commandHash,
-								stage: step.stage,
-								passedAt: new Date().toISOString(),
-								durationMs: execRes.durationMs,
-								countsStatus: execRes.countsStatus,
-								...(execRes.countsStatus !== "unknown" && execRes.counts
-									? { counts: execRes.counts }
-									: {}),
-								outputTruncated: execRes.outputTruncated,
-								stdoutTruncated: execRes.stdoutTruncated,
-								stderrTruncated: execRes.stderrTruncated,
-							};
-							try {
-								if (
-									(await recordReceipt(tree.gitDir, newReceipt, { deadline: wrapperDeadline })) &&
-									!wrapperHasExpired()
-								) {
-									receipts.push(newReceipt);
+						// Explicit write-free boundary: never touch receipts or env keys.
+						if (!writeFree) {
+							if (!loadedEnvKey) {
+								console.error(
+									"[quality-gate] warning: environment key unavailable; skipping receipt write",
+								);
+							} else {
+								const newReceipt = {
+									treeHash: tree.hash,
+									checkName: step.name,
+									commandHash,
+									stage: step.stage,
+									passedAt: new Date().toISOString(),
+									durationMs: execRes.durationMs,
+									countsStatus: execRes.countsStatus,
+									...(execRes.countsStatus !== "unknown" && execRes.counts
+										? { counts: execRes.counts }
+										: {}),
+									outputTruncated: execRes.outputTruncated,
+									stdoutTruncated: execRes.stdoutTruncated,
+									stderrTruncated: execRes.stderrTruncated,
+								};
+								try {
+									if (
+										(await recordReceipt(tree.gitDir, newReceipt, { deadline: wrapperDeadline })) &&
+										!wrapperHasExpired()
+									) {
+										receipts.push(newReceipt);
+									}
+								} catch (err) {
+									const msg = err instanceof Error ? err.message : String(err);
+									console.error(`[quality-gate] warning: failed to write receipt to ${tree.gitDir}: ${msg}`);
 								}
-							} catch (err) {
-								const msg = err instanceof Error ? err.message : String(err);
-								console.error(`[quality-gate] warning: failed to write receipt to ${tree.gitDir}: ${msg}`);
 							}
 						}
 					} else if (postTree) {
@@ -2503,9 +2666,11 @@ export async function runQualityGate(options = {}) {
 			}
 		}
 	} finally {
+		if (cancelKillTimer) clearTimeout(cancelKillTimer);
 		process.off("SIGINT", onSignal);
 		process.off("SIGTERM", onSignal);
 	}
+	if (cancelledSignal !== null) ok = false;
 
 	if (wrapperHasExpired()) expireWrapper();
 	const wrapper = {
@@ -2513,7 +2678,7 @@ export async function runQualityGate(options = {}) {
 		elapsedMs: Date.now() - gateStartedAt,
 		expired: wrapperExpired,
 	};
-	const summary = buildGateSummary(results, { ok, stepCount: steps.length, wrapperExpired });
+	const summary = buildGateSummary(results, { ok, stepCount: steps.length, wrapperExpired, groupPlan, groupResults });
 	if (!json) {
 		console.log(
 			`[summary] ok=${summary.ok} complete=${summary.complete} wrapper_expired=${summary.wrapperExpired} steps=${summary.steps.total} required=${summary.steps.required} executed=${summary.steps.executed} cached=${summary.steps.cached} not_run=${summary.steps.notRun} passed=${summary.steps.passed} failed=${summary.steps.failed} timeout=${summary.steps.timeout} wrapper_timeout=${summary.steps.wrapperTimeout} elapsed_ms=${wrapper.elapsedMs}${wrapper.budgetMs !== null ? `/${wrapper.budgetMs}` : ""}`,
@@ -2530,6 +2695,15 @@ export async function runQualityGate(options = {}) {
 		results,
 		summary,
 		wrapper,
+		...(captureLauncher ? { launcherCaptures } : {}),
+		...(cancelledSignal !== null
+			? {
+					cancellation: {
+						signal: cancelledSignal,
+						exitCode: cancellationExitCode(cancelledSignal),
+					},
+				}
+			: {}),
 	};
 }
 
@@ -2660,7 +2834,9 @@ async function main() {
 	if (args.json) {
 		console.log(JSON.stringify(summary, null, 2));
 	}
-	if (!summary.ok) {
+	if (summary.cancellation) {
+		process.exitCode = summary.cancellation.exitCode;
+	} else if (!summary.ok) {
 		process.exitCode = 1;
 	}
 }

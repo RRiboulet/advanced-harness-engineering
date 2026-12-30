@@ -18,6 +18,18 @@ import {
 	runQualityGate,
 } from "./quality-gate.mjs";
 
+// Wave 4 shadow verification suites, registered statically so the canonical
+// quality-gate suite runs them without wildcard discovery.
+import "./shadow-closure.test.mjs";
+import "./shadow-counts.test.mjs";
+import "./shadow-groups.test.mjs";
+import "./shadow-impact.test.mjs";
+import "./shadow-integrity.test.mjs";
+import "./shadow-invariance.test.mjs";
+import "./shadow-isolation.test.mjs";
+import "./shadow-mutations.test.mjs";
+import "./shadow-verification.test.mjs";
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "..");
 const CLI = path.join(HERE, "quality-gate.mjs");

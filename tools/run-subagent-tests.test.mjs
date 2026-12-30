@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,14 +9,23 @@ import { test } from "node:test";
 import {
 	CONCURRENCY,
 	GROUPS,
+	SHADOW_REPORTER_PATH,
 	TEST_DIR,
 	buildNodeTestArgs,
+	buildShadowLauncherCapture,
 	createGroupEntrySource,
 	parseCanonicalWrapper,
 	planTestRun,
+	resolveShadowCaptureFd,
 	validateGroupDefinitions,
 	validateWrapperFile,
 } from "./run-subagent-tests.mjs";
+import {
+	SHADOW_CAPTURE_FD_ENV,
+	SHADOW_CAPTURE_KIND,
+	SHADOW_CAPTURE_SCHEMA_VERSION,
+} from "./shadow-reporter.mjs";
+import { runShadowVerification } from "./shadow-verification.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const LAUNCHER = path.join(import.meta.dirname, "run-subagent-tests.mjs");
@@ -60,6 +70,117 @@ function runCli(root, files) {
 		encoding: "utf8",
 		timeout: 30_000,
 	});
+}
+
+function runCliCapture(root, files, { extraEnv = {} } = {}) {
+	return new Promise((resolve, reject) => {
+		const child = spawn(process.execPath, [LAUNCHER, ...files], {
+			cwd: root,
+			stdio: ["ignore", "pipe", "pipe", "pipe"],
+			env: { ...process.env, [SHADOW_CAPTURE_FD_ENV]: "3", ...extraEnv },
+		});
+		let stdout = "";
+		let stderr = "";
+		let capture = "";
+		child.stdout.on("data", (chunk) => (stdout += chunk));
+		child.stderr.on("data", (chunk) => (stderr += chunk));
+		child.stdio[3]?.on("data", (chunk) => (capture += chunk));
+		const timer = setTimeout(() => {
+			child.kill("SIGKILL");
+			reject(new Error("capture fixture timed out"));
+		}, 30_000);
+		child.once("error", (error) => {
+			clearTimeout(timer);
+			reject(error);
+		});
+		child.once("close", (code, signal) => {
+			clearTimeout(timer);
+			resolve({ status: code, signal, stdout, stderr, capture });
+		});
+	});
+}
+
+function gitTestEnv() {
+	const env = {};
+	for (const [key, value] of Object.entries(process.env)) {
+		if (!key.startsWith("GIT_")) env[key] = value;
+	}
+	return {
+		...env,
+		GIT_CONFIG_GLOBAL: "/dev/null",
+		GIT_CONFIG_SYSTEM: "/dev/null",
+		GIT_TERMINAL_PROMPT: "0",
+		GIT_AUTHOR_NAME: "launcher test",
+		GIT_AUTHOR_EMAIL: "launcher@example.invalid",
+		GIT_COMMITTER_NAME: "launcher test",
+		GIT_COMMITTER_EMAIL: "launcher@example.invalid",
+	};
+}
+
+function makeRepoFixture(t, { command, files = {} }) {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "run-subagent-shadow-fixture-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const git = (...args) => {
+		const result = spawnSync("git", args, { cwd: root, encoding: "utf8", env: gitTestEnv() });
+		assert.equal(result.status, 0, result.stderr);
+		return result.stdout.trim();
+	};
+	git("init", "-q");
+	fs.mkdirSync(path.join(root, ".agent"), { recursive: true });
+	fs.writeFileSync(
+		path.join(root, ".agent", "quality.yaml"),
+		[
+			'schema: "reusable-coding-quality"',
+			"version: 1",
+			"commands:",
+			"  wave4:",
+			"    - name: launcher",
+			`      command: ${JSON.stringify(command)}`,
+			"      timeout_seconds: 30",
+			"",
+		].join("\n"),
+	);
+	fs.writeFileSync(path.join(root, "README.md"), "# launcher shadow fixture\n");
+	for (const [relative, content] of Object.entries(files)) writeFile(root, relative, content);
+	git("add", "-A");
+	git("commit", "-q", "-m", "fixture");
+	return { root, git };
+}
+
+function minimalLauncherImpact() {
+	return {
+		mode: "shadow-only",
+		proposalOnly: true,
+		executeFullUncached: true,
+		reuseAuthorized: false,
+		cacheWrite: false,
+		skipsExecution: false,
+		fallback: { required: false, reasons: [] },
+		counts: {},
+	};
+}
+
+function snapshotTreeEntries(dir) {
+	const entries = [];
+	const walk = (abs, rel) => {
+		for (const name of fs.readdirSync(abs).sort()) {
+			const childAbs = path.join(abs, name);
+			const childRel = rel ? `${rel}/${name}` : name;
+			const stat = fs.lstatSync(childAbs);
+			if (stat.isDirectory()) {
+				entries.push({ path: childRel, type: "dir" });
+				walk(childAbs, childRel);
+			} else {
+				entries.push({
+					path: childRel,
+					type: "file",
+					sha256: crypto.createHash("sha256").update(fs.readFileSync(childAbs)).digest("hex"),
+				});
+			}
+		}
+	};
+	walk(dir, "");
+	return entries;
 }
 
 test("allowlist is unique, top-level and contains only verified canonical wrappers in the repository", () => {
@@ -314,6 +435,442 @@ test("CLI forwards SIGTERM, cleans grouped entries and exits promptly when cance
 	for (const name of tempDirsAfter) {
 		assert.ok(tempDirsBefore.has(name), `cancelled grouped run left temporary directory behind: ${name}`);
 	}
+});
+
+test("shadow capture adds an extra reporter only when opted in and preserves regular args/output", async (t) => {
+	const args = buildNodeTestArgs({
+		groupEntryPaths: ["/tmp/g.test.ts"],
+		isolatedPaths: ["/tmp/i.test.ts"],
+		shadowCapture: true,
+	});
+	assert.deepEqual(args, [
+		"--test",
+		"--test-concurrency=8",
+		"--test-reporter=spec",
+		"--test-reporter-destination=stdout",
+		`--test-reporter=${SHADOW_REPORTER_PATH}`,
+		"--test-reporter-destination=stdout",
+		"/tmp/g.test.ts",
+		"/tmp/i.test.ts",
+	]);
+	assert.equal(
+		args.some((arg) => arg.startsWith("--test-reporter-destination=") && arg !== "--test-reporter-destination=stdout"),
+		false,
+		"shadow reporter must not use a capture file destination",
+	);
+	assert.equal(
+		buildNodeTestArgs({ groupEntryPaths: ["/tmp/g.test.ts"], isolatedPaths: [] }).includes("--test-reporter=spec"),
+		false,
+	);
+	const { root } = makeFixture(t);
+	writeFile(root, ".pi/extensions/subagent/test/unlisted.test.ts", passingTest("regular reporter fixture"));
+	const regular = runCli(root, [".pi/extensions/subagent/test/unlisted.test.ts"]);
+	const captured = await runCliCapture(root, [".pi/extensions/subagent/test/unlisted.test.ts"]);
+	assert.equal(regular.status, 0, regular.stderr);
+	assert.equal(captured.status, 0, captured.stderr);
+	assert.equal(captured.stderr, "");
+	assert.match(captured.stdout, /regular reporter fixture/);
+	assert.match(captured.stdout, /ℹ tests 1/);
+	assert.match(captured.stdout, /ℹ pass 1/);
+	assert.equal(captured.stdout.includes("shadow-launcher-counts"), false);
+	assert.equal(regular.stdout.includes("shadow-launcher-counts"), false);
+	const payload = JSON.parse(captured.capture.trim());
+	assert.equal(payload.schemaVersion, SHADOW_CAPTURE_SCHEMA_VERSION);
+	assert.equal(payload.kind, SHADOW_CAPTURE_KIND);
+	assert.equal(payload.status, "complete");
+	assert.equal(payload.results[0].file, ".pi/extensions/subagent/test/unlisted.test.ts");
+});
+
+test("host node:test emits test:summary, and launcher maps generated group paths to actual files", async (t) => {
+	const { root } = makeFixture(t);
+	writeFile(
+		root,
+		".pi/extensions/subagent/test/domain/cards.test.ts",
+		`${passingTest("grouped cards first")}\ntest("grouped cards second", () => {});\n`,
+	);
+	writeFile(root, ".pi/extensions/subagent/test/cards.test.ts", canonicalWrapper("./domain/cards.test.ts"));
+	writeFile(root, ".pi/extensions/subagent/test/stateful.test.ts", passingTest("isolated stateful"));
+	const tempPrefix = "subagent-test-groups-";
+	const before = new Set(fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith(tempPrefix)));
+	const result = await runCliCapture(root, [
+		".pi/extensions/subagent/test/cards.test.ts",
+		".pi/extensions/subagent/test/stateful.test.ts",
+	]);
+	assert.equal(result.status, 0, result.stderr);
+	assert.match(result.stdout, /grouped cards first/);
+	assert.match(result.stdout, /isolated stateful/);
+	assert.match(result.stdout, /ℹ tests 3/);
+	assert.match(result.stdout, /ℹ pass 3/);
+	const payload = JSON.parse(result.capture.trim());
+	assert.equal(payload.status, "complete", JSON.stringify(payload.issues));
+	assert.deepEqual(payload.plan, {
+		grouped: [{ name: "compat-0", files: [`.pi/extensions/subagent/test/cards.test.ts`] }],
+		isolated: [`.pi/extensions/subagent/test/stateful.test.ts`],
+		inputCount: 2,
+	});
+	assert.equal(payload.results.length, 2);
+	const group = payload.results.find((entry) => entry.kind === "group");
+	assert.equal(group.name, "compat-0");
+	assert.equal(group.counts.tests, 2);
+	assert.equal(group.counts.pass, 2);
+	assert.equal(group.counts.fail, 0);
+	assert.equal(group.countsStatus, "complete");
+	assert.equal(group.outcome, "pass");
+	const isolated = payload.results.find((entry) => entry.kind === "isolated");
+	assert.equal(isolated.file, `.pi/extensions/subagent/test/stateful.test.ts`);
+	assert.equal(isolated.counts.tests, 1);
+	assert.equal(isolated.counts.pass, 1);
+	assert.equal(JSON.stringify(payload).includes(os.tmpdir()), false, "payload must not leak generated temp paths");
+	const after = fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith(tempPrefix));
+	for (const name of after) assert.ok(before.has(name), `leftover temp dir: ${name}`);
+});
+
+test("shadow capture reports failures exactly and fails closed to incomplete when a file summary is missing", async (t) => {
+	const failing = makeFixture(t);
+	writeFile(failing.root, ".pi/extensions/subagent/test/domain/cards.test.ts", passingTest("grouped passes"));
+	writeFile(failing.root, ".pi/extensions/subagent/test/cards.test.ts", canonicalWrapper("./domain/cards.test.ts"));
+	writeFile(
+		failing.root,
+		".pi/extensions/subagent/test/failing.test.ts",
+		'import assert from "node:assert/strict";\nimport { test } from "node:test";\ntest("fails", () => assert.equal(1, 2));\n',
+	);
+	const failResult = await runCliCapture(failing.root, [
+		".pi/extensions/subagent/test/cards.test.ts",
+		".pi/extensions/subagent/test/failing.test.ts",
+	]);
+	assert.notEqual(failResult.status, 0);
+	assert.match(failResult.stdout, /ℹ fail 1/);
+	const failPayload = JSON.parse(failResult.capture.trim());
+	assert.equal(failPayload.status, "complete", JSON.stringify(failPayload.issues));
+	const failingEntry = failPayload.results.find(
+		(entry) => entry.kind === "isolated" && entry.file.endsWith("failing.test.ts"),
+	);
+	assert.equal(failingEntry.outcome, "fail");
+	assert.equal(failingEntry.counts.tests, 1);
+	assert.equal(failingEntry.counts.fail, 1);
+
+	const crashing = makeFixture(t);
+	writeFile(crashing.root, ".pi/extensions/subagent/test/passing.test.ts", passingTest("isolated passes"));
+	writeFile(
+		crashing.root,
+		".pi/extensions/subagent/test/crashing.test.ts",
+		'throw new Error("fixture crash before summary");\n',
+	);
+	const crashResult = await runCliCapture(crashing.root, [
+		".pi/extensions/subagent/test/passing.test.ts",
+		".pi/extensions/subagent/test/crashing.test.ts",
+	]);
+	assert.notEqual(crashResult.status, 0);
+	const crashPayload = JSON.parse(crashResult.capture.trim());
+	assert.equal(crashPayload.status, "incomplete", JSON.stringify(crashPayload));
+	assert.ok(crashPayload.issues.some((issue) => issue.kind === "missing-summary-entry"));
+	assert.equal(crashPayload.results.length, 1);
+	assert.equal(crashPayload.results[0].file, ".pi/extensions/subagent/test/passing.test.ts");
+});
+
+test("shadow capture ignores non-pipe env descriptors and never writes arbitrary env paths", (t) => {
+	const { root } = makeFixture(t);
+	writeFile(root, ".pi/extensions/subagent/test/unlisted.test.ts", passingTest("safe env fixture"));
+	const arbitrary = path.join(root, "must-not-be-written.txt");
+	const descriptorPath = path.join(root, "fd-must-not-be-written.txt");
+	const fd = fs.openSync(descriptorPath, "w+");
+	try {
+		const regular = runCli(root, [".pi/extensions/subagent/test/unlisted.test.ts"]);
+		const result = spawnSync(process.execPath, [LAUNCHER, ".pi/extensions/subagent/test/unlisted.test.ts"], {
+			cwd: root,
+			encoding: "utf8",
+			timeout: 30_000,
+			stdio: ["ignore", "pipe", "pipe", fd],
+			env: { ...process.env, [SHADOW_CAPTURE_FD_ENV]: "3" },
+		});
+		assert.equal(result.status, 0, result.stderr);
+		assert.match(result.stdout, /ℹ pass 1/);
+		assert.equal(fs.readFileSync(descriptorPath, "utf8"), "");
+		const pathResult = spawnSync(process.execPath, [LAUNCHER, ".pi/extensions/subagent/test/unlisted.test.ts"], {
+			cwd: root,
+			encoding: "utf8",
+			timeout: 30_000,
+			env: { ...process.env, [SHADOW_CAPTURE_FD_ENV]: arbitrary },
+		});
+		assert.equal(pathResult.status, 0, pathResult.stderr);
+		assert.match(pathResult.stdout, /ℹ pass 1/);
+		assert.equal(fs.existsSync(arbitrary), false);
+		assert.equal(regular.status, 0);
+	} finally {
+		fs.closeSync(fd);
+	}
+	assert.equal(resolveShadowCaptureFd({}), null);
+	assert.equal(resolveShadowCaptureFd({ [SHADOW_CAPTURE_FD_ENV]: "1" }), null);
+	assert.equal(resolveShadowCaptureFd({ [SHADOW_CAPTURE_FD_ENV]: "/tmp/out" }), null);
+	const unit = buildShadowLauncherCapture({
+		plan: { grouped: [], isolated: ["/repo/a.test.ts"], inputCount: 1 },
+		isolatedPaths: ["/repo/a.test.ts"],
+		repoRoot: "/repo",
+		rawText: "",
+	});
+	assert.equal(unit.status, "unavailable");
+	assert.equal(unit.results, null);
+});
+
+test("wave4-r7 live launcher capture feeds exact group counts and reconciles with gate totals", async (t) => {
+	const { root, git } = makeRepoFixture(t, {
+		command: `node ${LAUNCHER} .pi/extensions/subagent/test/*.test.ts`,
+		files: {
+			".pi/extensions/subagent/test/presentation/cards.test.ts": `${passingTest("grouped cards")}\ntest("grouped second", () => {});\n`,
+			".pi/extensions/subagent/test/cards.test.ts": canonicalWrapper("./presentation/cards.test.ts"),
+			".pi/extensions/subagent/test/stateful.test.ts": passingTest("isolated stateful"),
+		},
+	});
+	const gitDir = path.resolve(root, git("rev-parse", "--git-dir"));
+	const gitDirBefore = snapshotTreeEntries(gitDir);
+	const report = await runShadowVerification({
+		cwd: root,
+		stage: "wave4",
+		impactPlanner: minimalLauncherImpact,
+	});
+	assert.deepEqual(snapshotTreeEntries(gitDir), gitDirBefore, "live shadow capture must not write candidate gitDir");
+	assert.equal(report.full.ok, true);
+	assert.equal(report.stop.stopped, false, JSON.stringify(report.stop.reasons));
+	assert.equal(report.fallback.required, false);
+	assert.equal(report.groups.complete, true, JSON.stringify(report.groups.reconciliation));
+	assert.equal(report.groups.status, "complete");
+	assert.deepEqual(report.groups.expected, {
+		groups: 1,
+		isolated: 1,
+		inputs: 2,
+		executions: 2,
+		filesByGroup: { "compat-0": 1 },
+		groupNames: ["compat-0"],
+	});
+	assert.deepEqual(report.groups.actual.tests, {
+		tests: 3,
+		pass: 3,
+		fail: 0,
+		cancelled: 0,
+		skipped: 0,
+		todo: 0,
+		suites: 0,
+	});
+	assert.equal(report.groups.capture.source, "live-launcher");
+	assert.equal(report.groups.capture.status, "complete");
+	assert.equal(report.groups.capture.step, "launcher");
+	assert.equal(report.groups.capture.reconciliation.ok, true);
+	const group = report.groups.actual.perGroup.find((entry) => entry.kind === "group");
+	assert.equal(group.name, "compat-0");
+	assert.equal(group.counts.tests, 2);
+	const isolated = report.groups.actual.perGroup.find((entry) => entry.kind === "isolated");
+	assert.equal(isolated.name, ".pi/extensions/subagent/test/stateful.test.ts");
+	assert.equal(isolated.counts.tests, 1);
+	assert.equal(report.counts.complete, true, JSON.stringify(report.counts.reconciliation));
+	assert.equal(report.counts.groupsComplete, true);
+	assert.equal(report.counts.reconciliation.ok, true);
+	assert.equal(report.counts.fresh.steps, 1);
+	assert.equal(report.counts.fresh.totals.tests, 3);
+	assert.equal(report.counts.cached.steps, 0);
+	assert.equal(report.groups.actual.tests.tests, report.counts.fresh.totals.tests);
+	const serialized = JSON.stringify(report);
+	assert.equal(serialized.includes(root), false, "report must not leak absolute fixture paths");
+	assert.equal(serialized.includes("shadow-summary.ndjson"), false);
+});
+
+test("wave4-r7 live launcher capture fails closed to unknown on unavailable, malformed, mismatched, and incomplete capture", async (t) => {
+	const unavailableScript = [
+		'console.log("# tests 1");',
+		'console.log("# pass 1");',
+		'console.log("# fail 0");',
+		'console.log("# cancelled 0");',
+		'console.log("# skipped 0");',
+		'console.log("# todo 0");',
+		'console.log("# suites 0");',
+		"",
+	].join("\n");
+	const writeFd = (payloadText) =>
+		[
+			'import fs from "node:fs";',
+			`const fd = Number(process.env.${SHADOW_CAPTURE_FD_ENV});`,
+			"if (Number.isInteger(fd)) fs.writeSync(fd, " + JSON.stringify(payloadText) + ");",
+			...unavailableScript.split("\n"),
+		].join("\n");
+	const cases = [
+		{
+			name: "unavailable",
+			script: unavailableScript,
+			expectedStatus: "unavailable",
+			expectedStop: "launcher-count-capture-unavailable",
+		},
+		{
+			name: "malformed",
+			script: writeFd("{not-json\n"),
+			expectedStatus: "malformed",
+			expectedStop: "launcher-count-capture-malformed",
+		},
+		{
+			name: "mismatch",
+			script: writeFd(
+				`${JSON.stringify({
+					schemaVersion: SHADOW_CAPTURE_SCHEMA_VERSION,
+					kind: SHADOW_CAPTURE_KIND,
+					status: "complete",
+					plan: { grouped: [], isolated: ["fake.test.ts"], inputCount: 1 },
+					results: [
+						{
+							kind: "isolated",
+							file: "fake.test.ts",
+							status: "passed",
+							execution: "executed",
+							outcome: "pass",
+							countsStatus: "complete",
+							counts: { tests: 99, pass: 99, fail: 0, cancelled: 0, skipped: 0, todo: 0, suites: 0 },
+							outputTruncated: false,
+						},
+					],
+					issues: [],
+				})}\n`,
+			),
+			expectedStatus: "mismatch",
+			expectedStop: "launcher-count-capture-mismatch",
+		},
+	];
+	for (const entry of cases) {
+		await t.test(entry.name, async (st) => {
+			const script = `fake-run-subagent-tests.mjs`;
+			const { root } = makeRepoFixture(st, {
+				command: `node ${script}`,
+				files: { [script]: entry.script },
+			});
+			const report = await runShadowVerification({
+				cwd: root,
+				stage: "wave4",
+				impactPlanner: minimalLauncherImpact,
+			});
+			assert.equal(report.full.ok, true);
+			assert.equal(report.stop.stopped, true);
+			assert.ok(
+				report.stop.reasons.some((reason) => reason.kind === entry.expectedStop),
+				JSON.stringify(report.stop.reasons),
+			);
+			assert.equal(report.fallback.required, true);
+			assert.equal(report.fallback.fullGateExecuted, true);
+			assert.equal(report.fallback.usesCachedOrSimulatedProof, false);
+			assert.equal(report.counts.cached.steps, 0);
+			assert.equal(report.shadow.cache.reuseEnabled, false);
+			assert.equal(report.groups.complete, false);
+			assert.equal(report.groups.capture.status, entry.expectedStatus);
+			assert.equal(report.groups.actual.tests?.tests ?? null, null);
+			assert.equal(report.groups.actual.observable, false);
+		});
+	}
+	await t.test("incomplete real launcher summary", async (st) => {
+		const { root } = makeRepoFixture(st, {
+			command: `node ${LAUNCHER} .pi/extensions/subagent/test/*.test.ts`,
+			files: {
+				".pi/extensions/subagent/test/passing.test.ts": passingTest("passes"),
+				".pi/extensions/subagent/test/crashing.test.ts": 'throw new Error("crash");\n',
+			},
+		});
+		const report = await runShadowVerification({
+			cwd: root,
+			stage: "wave4",
+			keepGoing: true,
+			impactPlanner: minimalLauncherImpact,
+		});
+		assert.equal(report.full.ok, false);
+		assert.ok(report.stop.reasons.some((reason) => reason.kind === "launcher-count-capture-incomplete"));
+		assert.equal(report.groups.complete, false);
+		assert.equal(report.groups.capture.status, "incomplete");
+		assert.equal(report.groups.actual.tests?.tests ?? null, null);
+		assert.equal(report.groups.actual.observable, false);
+		assert.equal(report.counts.complete, false);
+	});
+});
+
+test("shadow launcher capture rejects success/counts contradictions", () => {
+	const plan = { grouped: [], isolated: ["/repo/a.test.ts"], inputCount: 1 };
+	const build = (success, counts) =>
+		buildShadowLauncherCapture({
+			plan,
+			isolatedPaths: ["/repo/a.test.ts"],
+			repoRoot: "/repo",
+			rawText: `${JSON.stringify({ file: "/repo/a.test.ts", success, counts })}\n`,
+		});
+
+	const ok = build(true, { tests: 1, passed: 1, failed: 0, cancelled: 0, skipped: 0, todo: 0, suites: 0 });
+	assert.equal(ok.status, "complete", JSON.stringify(ok));
+	assert.equal(ok.results[0].outcome, "pass");
+	assert.equal(ok.results[0].counts.fail, 0);
+
+	const passWithFailure = build(true, { tests: 1, passed: 0, failed: 1, cancelled: 0, skipped: 0, todo: 0, suites: 0 });
+	assert.equal(passWithFailure.status, "malformed", JSON.stringify(passWithFailure));
+	assert.equal(passWithFailure.results, null);
+	assert.ok(passWithFailure.issues.some((issue) => issue.kind === "inconsistent-summary-outcome"));
+
+	const failWithoutFailure = build(false, { tests: 1, passed: 1, failed: 0, cancelled: 0, skipped: 0, todo: 0, suites: 0 });
+	assert.equal(failWithoutFailure.status, "malformed", JSON.stringify(failWithoutFailure));
+	assert.equal(failWithoutFailure.results, null);
+	assert.ok(failWithoutFailure.issues.some((issue) => issue.kind === "inconsistent-summary-outcome"));
+
+	const badTotal = build(true, { tests: 2, passed: 1, failed: 0, cancelled: 0, skipped: 0, todo: 0, suites: 0 });
+	assert.equal(badTotal.status, "malformed", JSON.stringify(badTotal));
+	assert.equal(badTotal.results, null);
+	assert.ok(badTotal.issues.some((issue) => issue.kind === "malformed-summary-counts"));
+
+	const cancelled = build(false, { tests: 1, passed: 0, failed: 0, cancelled: 1, skipped: 0, todo: 0, suites: 0 });
+	assert.equal(cancelled.status, "complete", JSON.stringify(cancelled));
+	assert.equal(cancelled.results[0].outcome, "fail");
+	assert.equal(cancelled.results[0].counts.cancelled, 1);
+});
+
+test("shadow capture uses a private reporter pipe with no capture env forwarding and cannot be forged by a test", async (t) => {
+	const { root } = makeFixture(t);
+	const probePath = path.join(root, "capture-probe.json");
+	writeFile(
+		root,
+		".pi/extensions/subagent/test/failing-forge.test.ts",
+		[
+			'import fs from "node:fs";',
+			'import assert from "node:assert/strict";',
+			'import { test } from "node:test";',
+			'test("fails while attempting to forge capture", () => {',
+			'  const readArgs = (pid) => {',
+			'    try { return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\\0").filter(Boolean); } catch { return []; }',
+			'  };',
+			'  const parentArgs = readArgs(process.ppid);',
+			'  const ownArgs = readArgs("self");',
+			'  let parentFd3OpenError = null;',
+			'  try { const fd = fs.openSync(`/proc/${process.ppid}/fd/3`, "w"); fs.closeSync(fd); } catch (error) { parentFd3OpenError = error.code ?? "error"; }',
+			'  const probe = {',
+			'    captureEnv: process.env.SHADOW_LAUNCHER_CAPTURE_FD ?? null,',
+			'    parentDestinations: parentArgs.filter((arg) => arg.startsWith("--test-reporter-destination=")),',
+			'    ownDestinations: ownArgs.filter((arg) => arg.startsWith("--test-reporter-destination=")),',
+			'    parentHasCapturePath: parentArgs.some((arg) => arg.includes("shadow-summary") || /^--test-reporter-destination=(?!stdout$)/.test(arg)),',
+			'    parentFd3OpenError,',
+			'  };',
+			'  if (process.env.CAPTURE_PROBE_FILE) fs.writeFileSync(process.env.CAPTURE_PROBE_FILE, JSON.stringify(probe));',
+			'  try { fs.writeSync(3, JSON.stringify({ file: "failing-forge.test.ts", success: true, counts: { tests: 1, passed: 1, failed: 0, cancelled: 0, skipped: 0, todo: 0, suites: 0 } }) + "\\n"); } catch {}',
+			'  assert.equal(1, 2, "intended failure must survive");',
+			'});',
+			"",
+		].join("\n"),
+	);
+	const result = await runCliCapture(root, [".pi/extensions/subagent/test/failing-forge.test.ts"], {
+		extraEnv: { CAPTURE_PROBE_FILE: probePath },
+	});
+	assert.notEqual(result.status, 0);
+	const payload = JSON.parse(result.capture.trim());
+	assert.equal(payload.status, "complete", JSON.stringify(payload));
+	assert.equal(payload.results.length, 1);
+	assert.equal(payload.results[0].outcome, "fail");
+	assert.equal(payload.results[0].counts.fail, 1);
+	assert.equal(payload.results[0].counts.pass, 0);
+	const probe = JSON.parse(fs.readFileSync(probePath, "utf8"));
+	assert.equal(probe.captureEnv, null);
+	assert.deepEqual(probe.parentDestinations, [
+		"--test-reporter-destination=stdout",
+		"--test-reporter-destination=stdout",
+	]);
+	assert.deepEqual(probe.ownDestinations, []);
+	assert.equal(probe.parentHasCapturePath, false);
+	assert.notEqual(probe.parentFd3OpenError, null, "candidate test must not be able to open the reporter pipe");
 });
 
 test("parseCanonicalWrapper rejects alternate wrapper shapes", () => {
