@@ -36,7 +36,19 @@ Before timing anything, check `cat /proc/loadavg` and `ps`, and record the load 
   - With the flag enabled, a command passes only when it exits 0, the parsed summary has `countsStatus: complete` with all required counts present (missing counts are never defaulted to zero), `tests > 0`, `pass > 0`, `fail == 0`, `cancelled == 0`, and `executed = tests - skipped - todo - cancelled > 0`. Positive `fail` or `cancelled` counts fail even when the command exits 0.
   - Cached receipts are revalidated against the same contract: a compliant hit passes, while a legacy or incomplete cached receipt is treated as a miss and re-run. `--no-cache` also re-runs and re-enforces the contract. Contract failures are never written as passing receipts and report the check name, `countsStatus`, counts, and failed condition in diagnostics (plus `failedCondition` in JSON results).
   - Node's test reporter in this repo (Node 24) prints complete `tests/suites/pass/fail/cancelled/skipped/todo` summaries; shell suites printing `all N tests passed` also parse as complete. `.agent/quality.yaml` opts in only the Node test checks (`pi-subagent-tests`, `worker-startup-smoke`, `rule-table-tests`, `tools-tests`), leaving `self-test` and lint checks untouched until verified separately.
-- **Tests:** `node --test tools/quality-gate.test.mjs`.
+- **Tests:** `node --test tools/quality-gate.test.mjs` (statically registers the Wave 4 `tools/shadow-*.test.mjs` suites, including `shadow-mutations.test.mjs`).
+
+## Opt-in shadow verification experiment (Wave 4)
+
+`tools/shadow-verification.mjs` is an explicitly invoked local experiment, never a default path. It runs the uncached full gate in a write-free boundary (no candidate `<gitDir>` env-key, receipt, lock, or quarantine reads/writes) and prints a proposal-only report; the full gate alone sets verdict and exit status.
+
+- **Usage:** `node tools/shadow-verification.mjs --stage <stage> [--cwd <dir>] [--check <name>] [--config <path>] [--keep-going] [--json]`. `--no-cache` on the normal gate is not write-free and is not a substitute for this CLI.
+- **Report interpretation:** `[full]` is the authoritative outcome, exact executed order, and exit status. `[shadow]` is a deterministic proposed rank (documented risk, relevance, failure history with stable tie-breaks; `selection=enabled:false`, `reuse=false`). `[counts]` separates fresh, simulated proposed hits (never cached or fresh and never skipping execution), unknown, and cancelled. `[drift]` reports candidate drift and wall time.
+- **Comparison limits:** compare wall times only when host load (`cat /proc/loadavg`) is recorded and comparable for both runs; record revision, commands, results, host load, and limitations. Simulated hits are proposals only and do not authorize reuse; real reuse remains blocked on W4-R5/W4-R6 security closure and separate explicit approval.
+- **Fixture-only security inputs:** shadow tests use synthetic fixture environment/version/policy/isolation inputs only; they do not implement or claim sanitized isolation or reuse approval, and require no credentials, network, or live spend.
+- **Rollback:** stop invoking the shadow CLI and ignore/delete only local receipt/env-key cache bytes without deleting evidence or changing defaults; the uncached full gate remains authoritative (clean fixture passes, seeded fault still fails).
+- **Defaults and supplemental:** no default, gate, timeout, or `warn`/`adaptiveGuidance: false` behavior changes. `tools/bench/supplemental/supplemental.test.mjs` stays outside `final_gate` and is verified separately with `node --test tools/bench/supplemental/supplemental.test.mjs`; a green `final_gate` never covers it.
+- **Tests:** focused mutations `node --test --test-name-pattern="wave4-R8|mutation|rollback|fallback" tools/quality-gate.test.mjs` or `node --test tools/shadow-mutations.test.mjs`.
 
 ## Deliberate absence of typechecking
 
