@@ -474,6 +474,56 @@ test("W6 S4: findings show role/status, stable id, original severity/evidence/re
 	assert.match(rendered, /BLOCKING/);
 });
 
+test("W6-READY-CANDIDATE-REWRITE: strict readiness findings never heal an unbound closure by rewriting candidateId", () => {
+	const closure = {
+		source: "strict-controller",
+		runId: "run-closure",
+		candidateId: "candidate-1",
+		role: "security-reviewer",
+		reviewer: "reviewer-b",
+		independent: true,
+	};
+	const baseFinding = {
+		severity: "P2",
+		summary: "claim fixed",
+		evidence: "original evidence",
+		revision: "rev-1",
+		disposition: "fixed",
+		supportingEvidence: "focused tests pass on exact candidate",
+	};
+	const report = readyReport({
+		unresolvedP3: [
+			{ ...baseFinding, id: "F-MISSING-OWN-CANDIDATE", closureProvenance: closure },
+			{ ...baseFinding, id: "F-DIFFERENT-OWN-CANDIDATE", candidateId: "candidate-old", closureProvenance: closure },
+			{ ...baseFinding, id: "F-NO-ANNOTATION" },
+		],
+	});
+	const frozen = JSON.stringify(report);
+	const view = presentStrictReadiness(report, { currentCandidate: candidate() });
+	for (const id of ["F-MISSING-OWN-CANDIDATE", "F-DIFFERENT-OWN-CANDIDATE", "F-NO-ANNOTATION"]) {
+		const finding = view.unresolvedP3.find((entry) => entry.id === id);
+		assert.ok(finding, `${id} must still be shown`);
+		assert.equal(finding.supported, false, `${id} has no own bound closure and must never be supported`);
+		assert.equal(finding.blocking, true, `${id} must stay blocking`);
+		assert.equal(finding.status, "open", `${id} must be treated as open`);
+		assert.match(finding.anomaly ?? "", /not bound/i);
+	}
+	const rendered = formatStrictReadinessPresentation(report, { currentCandidate: candidate() });
+	for (const id of ["F-MISSING-OWN-CANDIDATE", "F-DIFFERENT-OWN-CANDIDATE", "F-NO-ANNOTATION"]) {
+		assert.match(rendered, new RegExp(`${id} \\[P2\\][^\\n]*BLOCKING`));
+	}
+	assert.equal(JSON.stringify(report), frozen, "presentation must not rewrite or mutate report findings");
+
+	// Positive: a naturally bound closure (own candidateId and matching provenance) stays supported.
+	const boundReport = readyReport({
+		unresolvedP3: [{ ...baseFinding, id: "F-BOUND", candidateId: "candidate-1", closureProvenance: closure }],
+	});
+	const boundView = presentStrictReadiness(boundReport, { currentCandidate: candidate() });
+	assert.equal(boundView.unresolvedP3[0]?.supported, true);
+	assert.equal(boundView.unresolvedP3[0]?.blocking, false);
+	assert.equal(boundView.unresolvedP3[0]?.status, "fixed");
+});
+
 test("W6 S4: seeded secrets in evidence, vetoes, commands, limitations and findings are redacted and bounded", () => {
 	const secretCandidate = candidate({ id: `cand-${SECRET_SK}`, base: SECRET_GH, head: SECRET_BEARER, policyDigest: SECRET_URL });
 	const report = readyReport({

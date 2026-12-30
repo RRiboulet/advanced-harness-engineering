@@ -21,7 +21,9 @@ import {
 	projectReadiness,
 	readGateConfig,
 	redactSecrets,
+	runVerification,
 	wrapDisplayLines,
+	type VerificationStatus,
 } from "../orchestrator/events.ts";
 
 export const FIRST_TASK_OWNER = "onboarding.first-task";
@@ -58,7 +60,14 @@ export const FIRST_TASK_PLAIN_PATH_LINES = [
 
 export type FirstTaskSource = "user" | "example";
 
-export type FirstTaskCommandStatus = "exited-0" | "failed" | "timed-out" | "truncated" | "unavailable";
+export type FirstTaskCommandStatus =
+	| "exited-0"
+	| "failed"
+	| "timed-out"
+	| "truncated"
+	| "unavailable"
+	| "weak-command"
+	| "inconclusive";
 
 export interface FirstTaskSessionResult {
 	source: FirstTaskSource | null;
@@ -187,12 +196,19 @@ export interface FirstTaskExactDisplayCheck {
 	reason?: string;
 }
 
+// C0/C1 controls, Unicode format characters (including bidi embeddings,
+// overrides and isolates, zero-width joiners/spaces, BOM), and other invisible
+// control-like code points can make the terminal display differ from the raw
+// command that bash/powershell receives. Reject them before consent.
+const UNSAFE_DISPLAY_UNICODE =
+	/[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufeff\uffa0\ufff9-\ufffb]|\p{Cf}/u;
+
 function assessExactDisplayText(raw: unknown, maxChars: number, label: string): FirstTaskExactDisplayCheck {
 	if (typeof raw !== "string" || raw.length === 0) {
 		return { ok: false, reason: `${label} is empty` };
 	}
-	if (/[\u0000-\u001f\u007f-\u009f]/.test(raw)) {
-		return { ok: false, reason: `${label} contains control characters` };
+	if (UNSAFE_DISPLAY_UNICODE.test(raw)) {
+		return { ok: false, reason: `${label} contains unsafe unicode format, bidi, or invisible control characters` };
 	}
 	if (raw.trim() !== raw) {
 		return { ok: false, reason: `${label} has leading or trailing whitespace that display would trim` };
@@ -355,6 +371,10 @@ function formatFirstTaskOutcomeStatus(status: FirstTaskCommandStatus): string {
 			return "command output was truncated";
 		case "unavailable":
 			return "command outcome unavailable";
+		case "weak-command":
+			return "command discards failures; its exit code is not evidence of a pass";
+		case "inconclusive":
+			return "command reported no tests; nothing was verified";
 	}
 }
 
@@ -447,6 +467,20 @@ function recoveryForStatus(outcome: FirstTaskVerificationOutcome | undefined): {
 				cause: "The configured verification command could not be started or produced no usable result; no success is claimed.",
 				remedy: "Check the configured command and host environment, then run verification again explicitly through safe controls.",
 				hints: ["/onboarding doctor", "/onboarding status", "/checkpoint", "/undo"],
+			};
+		case "weak-command":
+			return {
+				label: "command outcome weak",
+				cause: `The owning verifier classified this command line as weak${outcome.evidence ? ` (${bound(outcome.evidence)})` : ""} because it discards its own failure; its exit code is not evidence of a pass, so no success is claimed.`,
+				remedy: "Replace the configured verification command with one whose exit code reflects the test result (remove failure-swallowing constructs such as || true, ; exit 0, set +e, or trailing 2>/dev/null), then explicitly run verification again.",
+				hints: ["/review", "/gate", "/gate --json", "/onboarding doctor"],
+			};
+		case "inconclusive":
+			return {
+				label: "command outcome inconclusive",
+				cause: `The owning verifier found no tests in the bounded output${outcome.evidence ? ` (${bound(outcome.evidence)})` : ""}; nothing was verified even if the command exited 0, so no success is claimed.`,
+				remedy: "Fix the configured verification command or test selection so it runs the intended tests, then explicitly run verification again.",
+				hints: ["/review", "/gate", "/gate --json", "/onboarding doctor"],
 			};
 		default:
 			return {
@@ -598,53 +632,32 @@ export function formatFirstTaskProgressLines(
 	);
 }
 
-function commandInvocation(commandLine: string, platform: string = process.platform): { command: string; args: string[] } {
-	if (platform === "win32") {
-		return { command: "powershell", args: ["-NoProfile", "-NonInteractive", "-Command", commandLine] };
+function firstTaskStatusFromOwner(status: VerificationStatus): FirstTaskCommandStatus {
+	switch (status) {
+		case "passed":
+			return "exited-0";
+		case "failed":
+			return "failed";
+		case "timed-out":
+			return "timed-out";
+		case "truncated":
+			return "truncated";
+		case "unavailable":
+			return "unavailable";
+		case "weak-command":
+			return "weak-command";
+		case "inconclusive":
+			return "inconclusive";
 	}
-	return { command: "bash", args: ["-lc", commandLine] };
-}
-
-function isExecResult(value: unknown): value is ExecResult {
-	if (value === null || typeof value !== "object") return false;
-	const record = value as Record<string, unknown>;
-	return (
-		typeof record.code === "number" &&
-		Number.isFinite(record.code) &&
-		typeof record.stdout === "string" &&
-		typeof record.stderr === "string" &&
-		typeof record.killed === "boolean" &&
-		typeof record.truncated === "boolean"
-	);
-}
-
-function boundCommandOutput(stdout: string, stderr: string, maxBytes: number): string {
-	const text = [String(stdout ?? "").trim(), String(stderr ?? "").trim()].filter(Boolean).join("\n--- stderr ---\n");
-	const limit = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0;
-	if (limit <= 0) return "";
-	const buf = Buffer.from(text, "utf8");
-	if (buf.length <= limit) return text;
-	const marker = "\n… output truncated …\n";
-	const markerBytes = Buffer.byteLength(marker, "utf8");
-	if (limit <= markerBytes) {
-		return buf.subarray(0, limit).toString("utf8").replace(/\uFFFD+$/u, "");
-	}
-	const budget = limit - markerBytes;
-	const headBudget = Math.floor(budget / 3);
-	const tailBudget = budget - headBudget;
-	const head = buf.subarray(0, headBudget).toString("utf8").replace(/\uFFFD+$/u, "");
-	let tailStart = buf.length - tailBudget;
-	while (tailStart < buf.length && (buf[tailStart]! & 0xc0) === 0x80) tailStart += 1;
-	const tail = buf.subarray(tailStart).toString("utf8").replace(/^\uFFFD+/u, "");
-	return `${head}${marker}${tail}`;
 }
 
 /**
- * Run one configured verification command through the host exec control and
- * report only its command outcome. Never throws; host failures are
- * `unavailable`. Uses the documented `pi.exec` contract: no shell (invoked via
- * bash/powershell), `cwd`/`timeout`/`maxBuffer`, and result fields
- * `code`/`killed`/`truncated`.
+ * Run one configured verification command through the owning verifier
+ * (`orchestrator/verify.ts` via the events boundary) and report its command
+ * outcome. Classification, fail-closed weak-command/zero-test checks, output
+ * bounding and shell invocation are all owned by `runVerification`; nothing is
+ * re-implemented or weakened here. Never throws; host failures are
+ * `unavailable`.
  */
 export async function runFirstTaskConfiguredCommand(
 	spec: {
@@ -656,91 +669,41 @@ export async function runFirstTaskConfiguredCommand(
 	options: { cwd: string; exec: FirstTaskExec },
 ): Promise<FirstTaskVerificationOutcome> {
 	const startedAt = Date.now();
-	const maxOutputBytes = Number.isFinite(spec.maxOutputBytes)
-		? Math.max(0, Math.floor(spec.maxOutputBytes))
-		: 16_000;
-	const base = {
-		exitCode: null as number | null,
-		durationMs: 0,
-		killed: false,
-		truncated: false,
-		output: "",
-		evidence: null as string | null,
-	};
-	const invocation = commandInvocation(spec.command);
-	let result: ExecResult;
 	try {
-		result = await options.exec(invocation.command, invocation.args, {
-			cwd: options.cwd,
-			timeout: spec.timeoutMs,
-			maxBuffer: Math.max(2 * 1024 * 1024, maxOutputBytes * 4),
-		});
+		const owner = await runVerification(
+			{
+				command: spec.command,
+				timeoutMs: Number.isFinite(spec.timeoutMs) ? spec.timeoutMs : 300_000,
+				maxOutputBytes: Number.isFinite(spec.maxOutputBytes)
+					? Math.max(0, Math.floor(spec.maxOutputBytes))
+					: 16_000,
+				successPattern: spec.successPattern ?? null,
+			},
+			{ cwd: options.cwd, exec: options.exec },
+		);
+		return {
+			status: firstTaskStatusFromOwner(owner.status),
+			exitCode: owner.exitCode,
+			durationMs: owner.durationMs,
+			killed: owner.killed,
+			truncated: owner.truncated,
+			summary: owner.summary,
+			output: owner.output,
+			evidence: owner.evidence ?? null,
+		};
 	} catch (error) {
 		const message = bound(error instanceof Error ? error.message : String(error));
 		return {
-			...base,
 			status: "unavailable",
+			exitCode: null,
 			durationMs: Date.now() - startedAt,
-			output: message,
+			killed: false,
+			truncated: false,
 			summary: `configured verification command could not be run: ${message}`,
+			output: message,
+			evidence: null,
 		};
 	}
-	const durationMs = Date.now() - startedAt;
-	if (!isExecResult(result)) {
-		return {
-			...base,
-			status: "unavailable",
-			durationMs,
-			summary: "host exec returned an unrecognized result; command outcome is unavailable",
-		};
-	}
-	const output = boundCommandOutput(result.stdout, result.stderr, maxOutputBytes);
-	let status: FirstTaskCommandStatus;
-	let evidence: string | null = null;
-	if (result.truncated) {
-		status = "truncated";
-	} else if (result.killed) {
-		status = "timed-out";
-	} else if (result.code !== 0) {
-		status = "failed";
-	} else if (spec.successPattern) {
-		let regex: RegExp | null = null;
-		try {
-			regex = new RegExp(spec.successPattern);
-		} catch {
-			regex = null;
-		}
-		if (regex && !regex.test(output)) {
-			status = "failed";
-			evidence = "configured verification.successPattern did not match the bounded output";
-		} else {
-			status = "exited-0";
-		}
-	} else {
-		status = "exited-0";
-	}
-	const summary =
-		status === "exited-0"
-			? `configured verification command exited 0 in ${durationMs} ms (command outcome only)`
-			: status === "failed"
-				? evidence
-					? `configured verification command exited 0 in ${durationMs} ms but its output did not match verification.successPattern (command outcome only)`
-					: `configured verification command exited ${result.code} in ${durationMs} ms (command outcome only)`
-				: status === "timed-out"
-					? `configured verification command was terminated after ${durationMs} ms (timeout or host abort; command outcome only)`
-					: status === "truncated"
-						? `configured verification command output exceeded the capture limit after ${durationMs} ms (command outcome only)`
-						: `configured verification command produced no usable outcome after ${durationMs} ms`;
-	return {
-		status,
-		exitCode: result.code,
-		durationMs,
-		killed: result.killed,
-		truncated: result.truncated,
-		summary,
-		output,
-		evidence,
-	};
 }
 
 function samePinnedPlan(
@@ -1058,6 +1021,21 @@ export async function runFirstTaskFlow(
 				continue;
 			}
 			const recheck = readFirstTaskVerificationPlan(pinnedCwd, { trusted: trustedAfter });
+			const cwdDisplayRecheck = assessExactDisplayText(pinnedCwd, FIRST_TASK_LINE_CHARS, "working directory");
+			const commandDisplayRecheck = assessFirstTaskCommandDisplay(pinned.command);
+			if (!cwdDisplayRecheck.ok || !commandDisplayRecheck.ok) {
+				outcome = undefined;
+				lastPlan = recheck;
+				notify(
+					ctx,
+					[
+						"Verification cancelled before execution: the exact working directory or command is not display-safe. Nothing was executed and no success is claimed.",
+						...formatFirstTaskVerificationPlanLines(lastPlan),
+					].join("\n"),
+					"warning",
+				);
+				continue;
+			}
 			if (!samePinnedPlan(recheck, pinned)) {
 				outcome = undefined;
 				lastPlan = recheck;

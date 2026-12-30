@@ -233,6 +233,8 @@ export interface ReviewFindingPresentationOptions {
 	revisionFallback?: unknown;
 	maxChars?: number;
 	width?: number;
+	/** Strict readiness context: fixed/disproved findings require their own bound closure. */
+	requireStrictClosure?: boolean;
 }
 
 export interface ReviewFindingsPresentation {
@@ -458,14 +460,25 @@ function projectSeverity(value: unknown): PresentedReviewFinding["severity"] {
 		: "unknown";
 }
 
-function strictClosureValid(record: JsonRecord, candidateId: string | null): boolean {
+function strictClosureValid(
+	record: JsonRecord,
+	candidateId: string | null,
+	requireStrictClosure: boolean,
+): boolean {
 	const strictAnnotated = record.candidateId !== undefined || record.closureProvenance !== undefined;
-	if (!strictAnnotated) return true;
+	if (!strictAnnotated && !requireStrictClosure) return true;
+	// Strict readiness findings must carry their own candidateId + controller-pinned
+	// closureProvenance. A missing/different own candidateId is never healed from
+	// the report candidate, and strict context never accepts an unbound closure.
 	const closure = normalizeStrictClosureProvenance(record.closureProvenance);
 	if (!closure) return false;
 	const boundCandidate = typeof record.candidateId === "string" ? record.candidateId : "";
 	if (!boundCandidate || boundCandidate !== closure.candidateId) return false;
-	if (candidateId && boundCandidate !== candidateId) return false;
+	if (candidateId) {
+		if (boundCandidate !== candidateId) return false;
+	} else if (requireStrictClosure) {
+		return false;
+	}
 	return true;
 }
 
@@ -500,6 +513,7 @@ export function presentReviewFinding(
 	const reviewer = closure ? optionalText(closure.reviewer, MAX_FIELD_CHARS) : null;
 	const runId = closure ? optionalText(closure.runId, MAX_FIELD_CHARS) : null;
 	const candidateId = typeof options.candidateId === "string" ? options.candidateId : null;
+	const requireStrictClosure = options.requireStrictClosure === true || Boolean(candidateId);
 
 	let supported = true;
 	let anomaly: string | null = null;
@@ -507,7 +521,7 @@ export function presentReviewFinding(
 		if (!supportingEvidence) {
 			supported = false;
 			anomaly = `${disposition} lacks supporting evidence; treated as open`;
-		} else if (!strictClosureValid(record, candidateId)) {
+		} else if (!strictClosureValid(record, candidateId, requireStrictClosure)) {
 			supported = false;
 			anomaly = `${disposition} closure is not bound to an exact candidate; treated as open`;
 		}
@@ -586,17 +600,6 @@ export function presentReviewFindings(
 	};
 }
 
-function reportFindingsToRecords(value: unknown, fallbackCandidateId: unknown): JsonRecord[] {
-	if (!Array.isArray(value)) return [];
-	return value.map((raw) => {
-		if (!isRecord(raw)) return {};
-		return {
-			...raw,
-			...(typeof fallbackCandidateId === "string" ? { candidateId: fallbackCandidateId } : {}),
-		};
-	});
-}
-
 function projectReportFindings(
 	report: JsonRecord,
 	candidateId: string | null,
@@ -607,10 +610,11 @@ function projectReportFindings(
 		source: STRICT_READINESS_SOURCE,
 		freshness: scopeFreshness,
 		candidateId,
+		requireStrictClosure: true,
 		maxItems: MAX_ITEMS,
 	};
-	const p3Result = presentReviewFindings(reportFindingsToRecords(report.unresolvedP3, candidateId), options);
-	const deferredResult = presentReviewFindings(reportFindingsToRecords(report.deferredFindings, candidateId), options);
+	const p3Result = presentReviewFindings(report.unresolvedP3, options);
+	const deferredResult = presentReviewFindings(report.deferredFindings, options);
 	return {
 		unresolvedP3: p3Result.findings,
 		deferredFindings: deferredResult.findings,
@@ -820,6 +824,7 @@ export function formatStrictReadinessPresentation(
 		source: STRICT_READINESS_SOURCE,
 		freshness: view.provenance.freshness,
 		candidateId: view.candidate?.id,
+		requireStrictClosure: true,
 		maxItems: MAX_ITEMS,
 		omitHeader: true,
 	};

@@ -519,8 +519,14 @@ function shadowProposalViolations(input, shadow, selection, cache, counts, simCo
 		issues.add("shadow-verdict-source-not-full-gate");
 	}
 	if (input.fallback?.usesCachedOrSimulatedProof === true) issues.add("shadow-cached-or-simulated-proof");
-	if (input.stop?.fullGateExecuted === false || input.fallback?.fullGateExecuted === false) {
-		issues.add("full-gate-not-executed");
+	const stopFullGate = boolOrNull(input.stop?.fullGateExecuted);
+	const fallbackFullGate = boolOrNull(input.fallback?.fullGateExecuted);
+	if (stopFullGate === false || fallbackFullGate === false) issues.add("full-gate-not-executed");
+	if (stopFullGate !== null && fallbackFullGate !== null && stopFullGate !== fallbackFullGate) {
+		issues.add("full-gate-execution-conflict");
+	}
+	if (stopFullGate !== true || fallbackFullGate !== true) {
+		if (stopFullGate === null || fallbackFullGate === null) issues.add("full-gate-execution-missing");
 	}
 	if (!simCounts) {
 		issues.add("simulated-state-unknown");
@@ -622,10 +628,12 @@ function projectShadow(input, options = {}) {
 	if (fallbackRequired === true && fallbackTarget && fallbackTarget !== FULL_FALLBACK_TARGET) {
 		issues.add("invented-fallback-engine");
 	}
+	const stopFullGate = boolOrNull(rawStop.fullGateExecuted);
+	const fallbackFullGate = boolOrNull(rawFallback?.fullGateExecuted);
 	const fullGateExecuted =
-		rawFallback?.fullGateExecuted === true || rawStop.fullGateExecuted === true
+		stopFullGate === true && fallbackFullGate === true
 			? true
-			: rawFallback?.fullGateExecuted === false || rawStop.fullGateExecuted === false
+			: stopFullGate === false || fallbackFullGate === false
 				? false
 				: null;
 	const simEntries = Array.isArray(cache?.simulatedProposedHits?.entries)
@@ -661,7 +669,7 @@ function projectShadow(input, options = {}) {
 		...availableView({
 			owner: "tools/shadow-verification.mjs", source: "shadow-verification-report",
 			reason: "read-only projection of explicit proposal-only shadow report", issues: [...issues].sort(),
-			authoritative: false, fullGateAuthoritative: fullGateExecuted !== false, verdictSource: "full-uncached-gate",
+			authoritative: false, fullGateAuthoritative: fullGateExecuted === true, verdictSource: "full-uncached-gate",
 			verdict: { ok, complete, exitStatus: finiteOrNull(full.exitStatus) },
 			fresh, cached, simulated, statuses,
 			requireExecutedTests: {
@@ -678,7 +686,7 @@ function projectShadow(input, options = {}) {
 				present: true, proposalOnly: true, mode: "proposal-only", authoritative: false,
 				selectionEnabled: false, reuseEnabled: false,
 				outcome: sanitizeToken(shadow.outcome, redactValues, 60, "unknown"),
-				stopped, stopReasons, fullGateExecuted: rawStop.fullGateExecuted === true,
+				stopped, stopReasons, fullGateExecuted: fullGateExecuted === true,
 				simulationWithheld: rawStop.simulationWithheld === true,
 				withheldSteps: sanitizeList(rawStop.withheldSimulatedHits?.steps, redactValues),
 				withheldGroups: sanitizeList(rawStop.withheldSimulatedHits?.groups, redactValues),
@@ -869,9 +877,13 @@ function shadowLogicalLines(view) {
 		? "omitted/unknown"
 		: formatList(view.fallback.reasons, 4);
 	const invented = view.issues.includes("invented-fallback-engine");
+	const authorityLine =
+		view.fullGateAuthoritative === true
+			? "authority: full gate authoritative; shadow proposal-only authoritative=false"
+			: `authority: full gate authority unproven (fullGateExecuted=${formatBool(view.fallback.fullGateExecuted)}); shadow proposal-only authoritative=false`;
 	const lines = [
 		"verification: shadow-verification (read-only view)",
-		"authority: full gate authoritative; shadow proposal-only authoritative=false",
+		authorityLine,
 		provenanceLine(view),
 		`verdict: ok=${formatBool(view.verdict.ok)} complete=${formatBool(view.verdict.complete)} exit=${formatCount(view.verdict.exitStatus)}`,
 		...categoryLines(view),

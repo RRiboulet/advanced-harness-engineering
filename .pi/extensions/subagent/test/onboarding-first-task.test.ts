@@ -885,3 +885,160 @@ test("scripted host exec timeout and truncation are reported as non-success comm
 		}
 	}
 });
+
+test("first task declines bidi/format/invisible unicode controls in command, cwd, and post-consent recheck", async () => {
+	assert.equal(assessFirstTaskCommandDisplay("node verify.mjs").ok, true);
+	assert.equal(assessFirstTaskCommandDisplay('node verify.mjs --label "café ✓"').ok, true, "ordinary visible unicode stays allowed");
+
+	const controls = ["\u202E", "\u202A", "\u2066", "\u2069", "\u200B", "\u200E", "\uFEFF", "\u00AD"];
+	for (const control of controls) {
+		const check = assessFirstTaskCommandDisplay(`node verify.mjs ${control}`);
+		assert.equal(check.ok, false, `control U+${control.codePointAt(0)!.toString(16)} must be declined`);
+		assert.match(check.reason ?? "", /unicode|bidi|invisible|format|control/i);
+	}
+
+	// Unsafe command in the real flow: no confirmation, no execution, no side effect.
+	const ws = createTempWorkspace();
+	try {
+		initDisposableRepo(ws, {
+			"verify.mjs": 'import { appendFileSync } from "node:fs"; appendFileSync("runs.txt", "1"); console.log("ok");\n',
+		});
+		configureVerification(ws, "node verify.mjs\u202E");
+		const plan = readFirstTaskVerificationPlan(ws.cwd, { trusted: true });
+		assert.equal(plan.status, "unsafe");
+		assert.match(plan.message, /unicode|bidi|invisible|format/i);
+		const { host } = setupHost(ws, {
+			selectAnswers: ["Describe a small real task in this repository", RUN_VERIFY, "Exit first task"],
+			inputAnswers: ["Small real change"],
+		});
+		await host.host.runCommand("onboarding", "first-task");
+		assert.equal(host.confirmCalls.length, 0, "unsafe unicode command never prompts");
+		assert.equal(host.host.execCalls.length, 0, "unsafe unicode command never executes");
+		assert.equal(existsSync(path.join(ws.cwd, "runs.txt")), false, "no command side effect");
+		const joined = host.host.notifications.map((n) => n.message).join("\n");
+		assert.match(joined, /unsafe unicode|bidi|invisible|format/i);
+		assert.match(joined, /no success is claimed/i);
+	} finally {
+		ws.cleanup();
+	}
+
+	// Unsafe unicode in the working directory is declined before reading/running config.
+	const cwdWs = createTempWorkspace();
+	try {
+		const bidiCwd = path.join(cwdWs.root, "project\u202Eevil");
+		mkdirSync(bidiCwd, { recursive: true });
+		const bidiWs = { ...cwdWs, cwd: bidiCwd };
+		initDisposableRepo(bidiWs, {
+			"verify.mjs": 'import { appendFileSync } from "node:fs"; appendFileSync("runs.txt", "1"); console.log("ok");\n',
+		});
+		configureVerification(bidiWs, "node verify.mjs");
+		const plan = readFirstTaskVerificationPlan(bidiCwd, { trusted: true });
+		assert.equal(plan.status, "unsafe");
+		assert.match(plan.message, /working directory/i);
+		const host = createOnboardingHost({
+			cwd: bidiCwd,
+			trusted: true,
+			modelRegistry: { getAvailable: () => [] },
+			selectAnswers: ["Describe a small real task in this repository", RUN_VERIFY, "Exit first task"],
+			inputAnswers: ["Small real change"],
+		});
+		onboardingExtension(host.host.pi, { agentDir: () => cwdWs.agentDir, env: {}, now: NOW });
+		await host.host.runCommand("onboarding", "first-task");
+		assert.equal(host.confirmCalls.length, 0, "unsafe unicode cwd never prompts");
+		assert.equal(host.host.execCalls.length, 0, "unsafe unicode cwd never executes");
+		assert.equal(existsSync(path.join(bidiCwd, "runs.txt")), false, "no command side effect");
+	} finally {
+		cwdWs.cleanup();
+	}
+
+	// After consent, a config change to a bidi command is rechecked and never executes.
+	const driftWs = createTempWorkspace();
+	try {
+		verifiedRepo(driftWs);
+		writeFileSync(
+			path.join(driftWs.cwd, "marker.mjs"),
+			'import { writeFileSync } from "node:fs"; writeFileSync("runs.txt", "x");\n',
+			"utf8",
+		);
+		const { host } = setupHost(driftWs, {
+			selectAnswers: ["Describe a small real task in this repository", RUN_VERIFY, "Exit first task"],
+			inputAnswers: ["Small real change"],
+			confirmAnswers: [true],
+		});
+		const ui = host.host.ctx.ui as unknown as {
+			confirm: (title: string, message: string, options?: unknown) => Promise<boolean>;
+		};
+		const originalConfirm = ui.confirm.bind(ui);
+		ui.confirm = async (title, message, options) => {
+			const answer = await originalConfirm(title, message, options);
+			if (answer) configureVerification(driftWs, "node marker.mjs\u202E");
+			return answer;
+		};
+		await host.host.runCommand("onboarding", "first-task");
+		assert.equal(host.host.execCalls.length, 0, "post-consent unicode drift never executes");
+		assert.equal(existsSync(path.join(driftWs.cwd, "runs.txt")), false, "no drifted command side effect");
+		const joined = host.host.notifications.map((n) => n.message).join("\n");
+		assert.match(joined, /changed after consent|cancelled before execution/i);
+		assert.doesNotMatch(joined, /exited-0/i);
+	} finally {
+		driftWs.cleanup();
+	}
+});
+
+test("first task reports owning weak-command, zero-test inconclusive, and failure outcomes as non-success through the real flow", async () => {
+	const cases: { name: string; command: string; script: string; expected: string; evidence: RegExp }[] = [
+		{
+			name: "weak command",
+			command: "node run.mjs || true",
+			script: 'import { appendFileSync } from "node:fs"; appendFileSync("runs.txt", "1"); console.log("ok");\n',
+			expected: "weak-command",
+			evidence: /evidence: \|\| true/,
+		},
+		{
+			name: "zero tests",
+			command: "node run.mjs",
+			script: 'import { appendFileSync } from "node:fs"; appendFileSync("runs.txt", "1"); console.log("0 tests");\n',
+			expected: "inconclusive",
+			evidence: /evidence: 0 tests/,
+		},
+		{
+			name: "failure",
+			command: "node run.mjs",
+			script: 'import { appendFileSync } from "node:fs"; appendFileSync("runs.txt", "1"); console.error("boom"); process.exit(1);\n',
+			expected: "failed",
+			evidence: /evidence: unknown \(not provided\)/,
+		},
+	];
+	for (const entry of cases) {
+		const ws = createTempWorkspace();
+		try {
+			initDisposableRepo(ws, { "run.mjs": entry.script });
+			configureVerification(ws, entry.command);
+			const { host } = setupHost(ws, {
+				selectAnswers: ["Describe a small real task in this repository", RUN_VERIFY, "Exit first task"],
+				inputAnswers: ["Small real change"],
+				confirmAnswers: [true],
+			});
+			const result = await runFirstTaskFlow(host.host.pi, host.host.ctx, {
+				agentDir: () => ws.agentDir,
+				env: {},
+				now: NOW,
+			});
+			assert.equal(result.verificationStatus, entry.expected, `${entry.name}: session result uses owning status`);
+			assert.equal(result.verified, false, `${entry.name}: never verified from a qualified/failed command outcome`);
+			assert.equal(result.satisfiesOnb03, false, `${entry.name}: never satisfies ONB-03`);
+			assert.equal(result.persisted, false, `${entry.name}: never persisted`);
+			assert.equal(host.host.execCalls.length, 1, `${entry.name}: real command ran once`);
+			assert.equal(readFileSync(path.join(ws.cwd, "runs.txt"), "utf8"), "1", `${entry.name}: command actually ran once`);
+			const joined = host.host.notifications.map((n) => n.message).join("\n");
+			assert.match(joined, new RegExp(`command outcome: ${entry.expected}`), `${entry.name}: reports owning outcome`);
+			assert.match(joined, entry.evidence, `${entry.name}: reports owning evidence`);
+			assert.match(joined, /no success is claimed/i, `${entry.name}: claims no success`);
+			assert.doesNotMatch(joined, /command outcome: exited-0/i, `${entry.name}: not reported as a passing command`);
+			const outcomeNotice = host.host.notifications.find((n) => n.message.includes(`command outcome: ${entry.expected}`));
+			assert.equal(outcomeNotice?.type, "warning", `${entry.name}: non-success notice is a warning`);
+		} finally {
+			ws.cleanup();
+		}
+	}
+});

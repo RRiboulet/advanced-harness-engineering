@@ -250,6 +250,40 @@ test("shadow stop and fallback reasons are disclosed while the full gate stays a
 	assert.match(text, /full gate authoritative/);
 });
 
+test("W6-R2 authority requires affirmative consistent full-gate execution proof", () => {
+	for (const [caseName, expectedIssues] of [
+		["shadowMissingFullGateProof", ["full-gate-execution-missing"]],
+		["shadowPartialFullGateProof", ["full-gate-execution-missing"]],
+		["shadowConflictingFullGateProof", ["full-gate-execution-conflict", "full-gate-not-executed"]],
+	]) {
+		const view = readVerificationView(makeFixture(caseName));
+		assert.equal(view.status, "unavailable", caseName);
+		assert.equal(view.authoritative, false, caseName);
+		assert.equal(view.fullGateAuthoritative, false, caseName);
+		assert.equal(view.fallback.fullGateExecuted, null, caseName);
+		for (const issue of expectedIssues) {
+			assert.ok(view.issues.includes(issue), `${caseName} missing ${issue}: ${view.issues.join(",")}`);
+		}
+		const text = renderVerificationSummary(makeFixture(caseName));
+		assert.match(text, /verification: unavailable/);
+		assert.doesNotMatch(text, /authority: full gate authoritative/);
+	}
+
+	const shadow = readVerificationView(SHADOW_SIMULATED_FIXTURE);
+	assert.equal(shadow.status, "available");
+	assert.equal(shadow.fullGateAuthoritative, true);
+	assert.equal(shadow.fallback.fullGateExecuted, true);
+	assert.equal(shadow.shadow.fullGateExecuted, true);
+	assert.match(renderVerificationSummary(SHADOW_SIMULATED_FIXTURE), /authority: full gate authoritative/);
+
+	const gate = readVerificationView(makeFixture("fresh"));
+	assert.equal(gate.status, "available");
+	assert.equal(gate.sourceKind, "quality-gate");
+	assert.equal(gate.fullGateAuthoritative, true);
+	assert.equal(gate.fallback.fullGateExecuted, true);
+	assert.match(renderVerificationSummary(makeFixture("fresh")), /authority: full gate authoritative/);
+});
+
 test("omitted fallback reason and invented fallback target are rejected/explicit", () => {
 	const omitted = readVerificationView(makeFixture("shadowMissingFallbackReason"));
 	assert.equal(omitted.fallback.reasonOmitted, true);

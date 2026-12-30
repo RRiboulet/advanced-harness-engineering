@@ -5,8 +5,6 @@
 // lower-confidence state into a verdict, fresh proof, or zero. Missing data is
 // reported as `unknown`/`unavailable`, never fabricated.
 
-import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
-
 import { redactSecrets } from "./advisor.ts";
 
 const PARTIAL_SECRET_RE =
@@ -25,6 +23,193 @@ function redactDisplayText(text: string): string {
 		.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]*:[^\s/@]*/gu, "$1[redacted]");
 }
 
+// Lightweight, dependency-free ANSI-aware wrapping for the pure projection layer.
+// Keeping this local means importing provenance (or orchestrator/events) never
+// pulls the UI package into non-UI hosts or minimal test stubs.
+const DISPLAY_ANSI_AT_START_RE =
+	/^(?:\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[PX^_][^\x1b]*(?:\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]+[@-~]|\x1b[0-Z\\^-~])/;
+const SGR_SEQUENCE_RE = /^\x1b\[([0-9;]*)m$/;
+const ZERO_WIDTH_GRAPHEME_RE = /^(?:\p{Default_Ignorable_Code_Point}|\p{Control}|\p{Mark}|\p{Surrogate})+$/u;
+const LEADING_ZERO_WIDTH_RE = /^[\p{Default_Ignorable_Code_Point}\p{Control}\p{Format}\p{Mark}\p{Surrogate}]+/u;
+const EMOJI_GRAPHEME_RE = /^\p{RGI_Emoji}$/v;
+const WIDE_CODE_POINT_RANGES: readonly (readonly [number, number])[] = [
+	[0x1100, 0x115f],
+	[0x2e80, 0x303e],
+	[0x3041, 0x33ff],
+	[0x3400, 0x4dbf],
+	[0x4e00, 0x9fff],
+	[0xa000, 0xa4cf],
+	[0xac00, 0xd7a3],
+	[0xf900, 0xfaff],
+	[0xfe10, 0xfe19],
+	[0xfe30, 0xfe6f],
+	[0xff00, 0xff60],
+	[0xffe0, 0xffe6],
+	[0x1f1e6, 0x1f1ff],
+	[0x1f300, 0x1faff],
+	[0x20000, 0x3fffd],
+];
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function graphemeDisplayWidth(segment: string): number {
+	if (segment === "\t") return 3;
+	if (segment.length === 1) {
+		const code = segment.charCodeAt(0);
+		if ((code >= 0x20 && code <= 0x7e) || (code >= 0x2500 && code <= 0x259f)) return 1;
+	}
+	if (ZERO_WIDTH_GRAPHEME_RE.test(segment)) return 0;
+	if (EMOJI_GRAPHEME_RE.test(segment)) return 2;
+	const base = [...segment.replace(LEADING_ZERO_WIDTH_RE, "")][0];
+	const codePoint = base?.codePointAt(0);
+	if (codePoint === undefined) return 0;
+	for (const [start, end] of WIDE_CODE_POINT_RANGES) {
+		if (codePoint >= start && codePoint <= end) return 2;
+	}
+	return 1;
+}
+
+interface DisplayUnit {
+	ansi: boolean;
+	text: string;
+	width: number;
+	space: boolean;
+}
+
+interface DisplayToken {
+	units: DisplayUnit[];
+	width: number;
+	whitespace: boolean;
+}
+
+function tokenizeDisplayLine(line: string): DisplayToken[] {
+	const units: DisplayUnit[] = [];
+	let index = 0;
+	while (index < line.length) {
+		if (line[index] === "\x1b") {
+			const match = DISPLAY_ANSI_AT_START_RE.exec(line.slice(index));
+			if (match && match[0].length > 0) {
+				units.push({ ansi: true, text: match[0], width: 0, space: false });
+				index += match[0].length;
+				continue;
+			}
+			units.push({ ansi: false, text: "\x1b", width: 0, space: false });
+			index += 1;
+			continue;
+		}
+		let end = index;
+		while (end < line.length && line[end] !== "\x1b") end += 1;
+		for (const { segment } of graphemeSegmenter.segment(line.slice(index, end))) {
+			units.push({
+				ansi: false,
+				text: segment,
+				width: graphemeDisplayWidth(segment),
+				space: segment === " ",
+			});
+		}
+		index = end;
+	}
+
+	const tokens: DisplayToken[] = [];
+	let pendingAnsi: DisplayUnit[] = [];
+	let current: DisplayToken | null = null;
+	for (const unit of units) {
+		if (unit.ansi) {
+			if (current) current.units.push(unit);
+			else pendingAnsi.push(unit);
+			continue;
+		}
+		if (!current) {
+			current = { units: [...pendingAnsi, unit], width: unit.width, whitespace: unit.space };
+			pendingAnsi = [];
+			continue;
+		}
+		if (unit.space === current.whitespace) {
+			current.units.push(unit);
+			current.width += unit.width;
+			continue;
+		}
+		tokens.push(current);
+		current = { units: [unit], width: unit.width, whitespace: unit.space };
+	}
+	if (current) tokens.push(current);
+	if (pendingAnsi.length > 0) {
+		const last = tokens[tokens.length - 1];
+		if (last) last.units.push(...pendingAnsi);
+		else tokens.push({ units: pendingAnsi, width: 0, whitespace: false });
+	}
+	return tokens;
+}
+
+function nextActiveSgr(active: string, sequence: string): string {
+	const match = SGR_SEQUENCE_RE.exec(sequence);
+	if (!match) return active;
+	const params = match[1] ?? "";
+	if (params === "" || params.split(";").every((part) => part === "" || part === "0")) return "";
+	return `${active}${sequence}`;
+}
+
+function wrapSingleDisplayLine(line: string, width: number): string[] {
+	const tokens = tokenizeDisplayLine(line);
+	if (tokens.length === 0) return [""];
+	if (tokens.reduce((sum, token) => sum + token.width, 0) <= width) return [line];
+
+	const wrapped: string[] = [];
+	let currentLine = "";
+	let currentWidth = 0;
+	let activeSgr = "";
+
+	const appendUnit = (unit: DisplayUnit): void => {
+		currentLine += unit.text;
+		if (unit.ansi) activeSgr = nextActiveSgr(activeSgr, unit.text);
+		else currentWidth += unit.width;
+	};
+	const emitCurrent = (): void => {
+		wrapped.push(currentLine.trimEnd());
+		currentLine = activeSgr;
+		currentWidth = 0;
+	};
+
+	for (const token of tokens) {
+		if (token.width === 0) {
+			for (const unit of token.units) appendUnit(unit);
+			continue;
+		}
+		if (token.whitespace) {
+			if (currentWidth === 0 && wrapped.length > 0) {
+				for (const unit of token.units) if (unit.ansi) appendUnit(unit);
+				continue;
+			}
+			if (currentWidth > 0 && currentWidth + token.width > width) {
+				for (const unit of token.units) if (unit.ansi) appendUnit(unit);
+				emitCurrent();
+				continue;
+			}
+			if (token.width <= width) {
+				for (const unit of token.units) appendUnit(unit);
+			} else {
+				for (const unit of token.units) if (unit.ansi) appendUnit(unit);
+			}
+			continue;
+		}
+		if (token.width > width) {
+			if (currentWidth > 0) emitCurrent();
+			for (const unit of token.units) {
+				if (unit.ansi) {
+					appendUnit(unit);
+					continue;
+				}
+				if (currentWidth > 0 && currentWidth + unit.width > width) emitCurrent();
+				appendUnit(unit);
+			}
+			continue;
+		}
+		if (currentWidth > 0 && currentWidth + token.width > width) emitCurrent();
+		for (const unit of token.units) appendUnit(unit);
+	}
+	if (currentWidth > 0) wrapped.push(currentLine.trimEnd());
+	return wrapped.length > 0 ? wrapped : [""];
+}
+
 /** Wrap already-redacted display lines to a terminal width without breaking ANSI. */
 export function wrapDisplayLines(lines: readonly string[], width: number): string[] {
 	const safeWidth = Math.max(1, Math.trunc(width));
@@ -34,9 +219,7 @@ export function wrapDisplayLines(lines: readonly string[], width: number): strin
 			out.push("");
 			continue;
 		}
-		const wrapped = wrapTextWithAnsi(line, safeWidth);
-		if (wrapped.length === 0) out.push("");
-		else out.push(...wrapped);
+		out.push(...wrapSingleDisplayLine(line, safeWidth));
 	}
 	return out;
 }

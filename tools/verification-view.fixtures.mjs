@@ -440,6 +440,22 @@ function shadowFixture(name) {
 					reasons: [{ source: "impact", kind: "unmodeled-input" }], fullGateExecuted: true,
 				},
 			});
+		case "shadowMissingFullGateProof": {
+			const report = makeShadowReport();
+			delete report.stop.fullGateExecuted;
+			delete report.fallback.fullGateExecuted;
+			return report;
+		}
+		case "shadowPartialFullGateProof": {
+			const report = makeShadowReport();
+			delete report.stop.fullGateExecuted;
+			return report;
+		}
+		case "shadowConflictingFullGateProof":
+			return makeShadowReport({
+				stop: { fullGateExecuted: true },
+				fallback: { fullGateExecuted: false },
+			});
 		default:
 			return null;
 	}
@@ -492,6 +508,7 @@ export const VERIFICATION_VIEW_FIXTURE_NAMES = [
 	"fresh", "cached", "unknown", "partial", "timeout", "truncated", "cancelled", "notRun",
 	"unavailable", "shadowStopped", "shadowMissingFallbackReason", "shadowInventedFallback",
 	"shadowAuthoritative", "shadowSelection", "shadowReuse", "shadowSimulatedAsFresh",
-	"shadowSimulatedFreshExtra", "shadowMissingFullGate", "cachedCountedFresh",
+	"shadowSimulatedFreshExtra", "shadowMissingFullGate", "shadowMissingFullGateProof",
+	"shadowPartialFullGateProof", "shadowConflictingFullGateProof", "cachedCountedFresh",
 	"rejectedCached", "staleFailingProof", "duplicateCounts", "seededSecret",
 ];

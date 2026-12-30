@@ -609,6 +609,12 @@ export {
 	type WorkerPolicyUpdateValidation,
 } from "./worker-policy-sync.ts";
 export {
+	runVerification,
+	type VerificationOutcome,
+	type VerificationSpec,
+	type VerificationStatus,
+} from "./verify.ts";
+export {
 	LOOP_BLOCKS_PER_TURN,
 	createLoopState,
 	evaluateLoop,

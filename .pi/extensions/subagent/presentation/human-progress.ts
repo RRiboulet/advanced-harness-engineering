@@ -58,17 +58,19 @@ export function runProvenance(run: RunRecord): Provenance {
 		source: run.source ? `run:${run.source}` : run.report ? "RunReport" : "RunRecord",
 		scope: run.planId ? "plan-step" : run.role ? `role:${run.role}` : "single-step",
 		revision,
-		freshness: "fresh",
+		// RunRecord carries no freshness proof; a supplied record is not re-observed.
+		freshness: "unknown",
 	});
 }
 
-function snapshotProvenance(snapshot: StatusSnapshot): Provenance {
+function snapshotProvenance(_snapshot: StatusSnapshot): Provenance {
 	return projectProvenance({
 		owner: "subagent.status",
 		source: "StatusSnapshot",
 		scope: "status",
 		revision: "unknown",
-		freshness: "fresh",
+		// Supplied snapshots are not re-observed here; freshness stays unknown.
+		freshness: "unknown",
 	});
 }
 

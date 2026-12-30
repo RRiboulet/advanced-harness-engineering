@@ -320,7 +320,7 @@ test("W6-R1 short single-step work stays one plain headline while details respec
 	assert.match(detailsText, /mode fork/);
 	assert.match(detailsText, /owner subagent\.run/);
 	assert.match(detailsText, /source RunReport/);
-	assert.match(detailsText, /freshness fresh/);
+	assert.match(detailsText, /freshness unknown/);
 	assert.match(detailsText, /revision rev-abc123/);
 	assert.equal(detailsText.includes(SECRET_TOKEN), false);
 	assert.equal(detailsText.includes(SECRET_GH), false);
@@ -338,6 +338,56 @@ test("W6-R1 short single-step work stays one plain headline while details respec
 	assert.equal(snapProgress.provenance.owner, "subagent.status");
 	assert.equal(snapProgress.provenance.source, "StatusSnapshot");
 	assert.match(snapProgress.details.join("\n"), /owner subagent\.status · source StatusSnapshot/);
+});
+
+test("W6-PROGRESS-FRESHNESS: run and snapshot progress never fabricate fresh provenance", () => {
+	const unknownRevision = humanProgressForRun(
+		makeRun({ task: "fix typo", report: undefined }),
+		{ now: NOW },
+	);
+	assert.equal(unknownRevision.provenance.revision, "unknown");
+	assert.equal(unknownRevision.provenance.freshness, "unknown", "unknown revision must not be labeled fresh");
+	assert.match(unknownRevision.details.join("\n"), /freshness unknown/);
+	assert.doesNotMatch(unknownRevision.details.join("\n"), /freshness fresh/);
+
+	// Positive: owner/source/revision are preserved when the owner supplies a revision,
+	// but the RunRecord carries no freshness proof, so it remains unknown.
+	const knownRevision = humanProgressForRun(
+		makeRun({
+			task: "delegated task",
+			planId: "plan-1",
+			report: {
+				artifactPath: "/tmp/run/report.md",
+				artifactBytes: 10,
+				head: "head",
+				truncated: false,
+				status: "ok",
+				revision: "rev-freshness-1",
+			},
+		}),
+		{ now: NOW },
+	);
+	assert.equal(knownRevision.provenance.owner, "subagent.run");
+	assert.equal(knownRevision.provenance.source, "RunReport");
+	assert.equal(knownRevision.provenance.revision, "rev-freshness-1");
+	assert.equal(knownRevision.provenance.freshness, "unknown");
+	assert.match(knownRevision.details.join("\n"), /freshness unknown/);
+
+	const snapshot = classifyStatus(
+		observeStatus(
+			createStatusState({ runStatus: "running", startTimeMs: NOW - 10_000 }),
+			{ snapshot: "present", sequence: 1, updatedAt: NOW - 1_000, phase: "active", activeScope: "tool", toolName: "bash" },
+			NOW,
+		),
+		NOW,
+	);
+	const snapshotProgress = humanProgressForSnapshot(snapshot);
+	assert.equal(snapshotProgress.provenance.owner, "subagent.status");
+	assert.equal(snapshotProgress.provenance.source, "StatusSnapshot");
+	assert.equal(snapshotProgress.provenance.revision, "unknown");
+	assert.equal(snapshotProgress.provenance.freshness, "unknown", "supplied snapshot was not re-observed");
+	assert.match(snapshotProgress.details.join("\n"), /freshness unknown/);
+	assert.doesNotMatch(snapshotProgress.details.join("\n"), /freshness fresh/);
 });
 
 test("W6-R1 provenance, raw logs, and secrets stay bounded in native widget, list, cards, and inspector", async () => {
