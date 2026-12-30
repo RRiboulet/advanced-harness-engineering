@@ -187,6 +187,7 @@ function actualProjection(results) {
 		exitCode: r.exitCode,
 		countsStatus: r.countsStatus,
 		counts: r.counts,
+		...(r.requireExecutedTests === true ? { requireExecutedTests: true } : {}),
 		outputTruncated: Boolean(r.outputTruncated),
 	}));
 }
@@ -318,6 +319,15 @@ for (const caseName of CASES) {
 		assert.equal(shadowPreseeded.counts.cached.steps, 0);
 	});
 }
+
+test("wave4-r1 report preserves safe require_executed_tests enforcement per result", async () => {
+	const repo = createFixture("r1-require-flag", "pass");
+	const report = await runShadowVerification({ cwd: repo, stage: "wave4" });
+	const alpha = report.full.results.find((result) => result.name === "alpha");
+	const beta = report.full.results.find((result) => result.name === "beta");
+	assert.equal(alpha.requireExecutedTests, true);
+	assert.equal(Object.hasOwn(beta, "requireExecutedTests"), false);
+});
 
 test("wave4-r1 report is sanitized and does not leak ambient secrets or command output", async () => {
 	const repo = createFixture("r1-secret", "pass");

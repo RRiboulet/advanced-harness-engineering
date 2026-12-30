@@ -9,18 +9,23 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
 
 import { renderLifecycleResultLines } from "../../cards.ts";
 import type { RunRecord } from "../../domain/run.ts";
 import { createInspectorComponent } from "../../inspector.ts";
+import { compactRowText } from "../../listview.ts";
+import { createNotificationOwner } from "../../notifications.ts";
 import {
 	humanProgressForRun,
 	humanProgressForSnapshot,
 	isAdaptiveHumanProgressEnabled,
 	MAX_HUMAN_PROGRESS_DETAIL_CHARS,
 	MAX_HUMAN_PROGRESS_DETAIL_LINES,
+	MAX_HUMAN_PROGRESS_HEADLINE_CHARS,
 	redactDisplayText,
 } from "../../presentation/human-progress.ts";
+import { createNotificationView } from "../../presentation/notification-view.ts";
 import { runSummary, listRow } from "../../presentation/run-view.ts";
 import { createStatusState, observeStatus, classifyStatus, statusDetail } from "../../status.ts";
 import { renderStatusRows, type StatusRow } from "../../widget.ts";
@@ -260,6 +265,382 @@ test("native widget and run summary opt into human labels and redaction", async 
 		assert.match(cardLines, /failed/i);
 		assert.equal(cardLines.includes(SECRET_TOKEN), false);
 		assert.equal(cardLines.includes(SECRET_GH), false);
+	});
+});
+
+test("W6-R1 short single-step work stays one plain headline while details respect hard bounds", () => {
+	const shortRun = humanProgressForRun(
+		makeRun({ task: "fix typo", role: undefined, planId: undefined, resumeOf: undefined, mode: undefined }),
+		{ now: NOW, maxDetailLines: 99, maxDetailChars: 999 },
+	);
+	assert.equal(shortRun.short, true, "a short single-step task is headline-only until expanded");
+	assert.equal(shortRun.delegated, false);
+	assert.ok(shortRun.headline.length <= MAX_HUMAN_PROGRESS_HEADLINE_CHARS);
+	assert.match(shortRun.headline, /working|Working/);
+	assert.equal(shortRun.details.length <= MAX_HUMAN_PROGRESS_DETAIL_LINES, true);
+	for (const line of shortRun.details) {
+		assert.ok(line.length <= MAX_HUMAN_PROGRESS_DETAIL_CHARS, `detail must stay bounded: ${line.length}`);
+	}
+	const joined = shortRun.details.join("\n");
+	assert.match(joined, /role: default/);
+	assert.match(joined, /policy: warn/);
+	assert.match(joined, /worker: example\/fast-model/);
+	assert.match(joined, /usage: turns unknown · tokens unknown · cost unknown/);
+	assert.match(joined, /attach: pi --attach-subagent/);
+
+	const longTask = `Implement a delegated multi-file refactor with a very long task description ${SECRET_TOKEN}`;
+	const delegated = humanProgressForRun(
+		makeRun({
+			task: longTask,
+			planId: "plan-9",
+			resumeOf: "run-parent-1",
+			attempt: 2,
+			mode: "fork",
+			report: {
+				artifactPath: "/tmp/run/report.md",
+				artifactBytes: 100,
+				head: "raw owner head",
+				truncated: false,
+				status: "ok",
+				summary: `Summary with ${SECRET_GH}`,
+				revision: "rev-abc123",
+			},
+		}),
+		{ now: NOW },
+	);
+	assert.equal(delegated.short, false, "delegated/non-trivial work is not headline-only");
+	assert.equal(delegated.delegated, true);
+	assert.ok(delegated.headline.length <= MAX_HUMAN_PROGRESS_HEADLINE_CHARS);
+	assert.equal(delegated.details.length <= MAX_HUMAN_PROGRESS_DETAIL_LINES, true);
+	for (const line of delegated.details) {
+		assert.ok(line.length <= MAX_HUMAN_PROGRESS_DETAIL_CHARS);
+	}
+	const detailsText = delegated.details.join("\n");
+	assert.match(detailsText, /resumed from run-parent-1 \(attempt 2\)/);
+	assert.match(detailsText, /mode fork/);
+	assert.match(detailsText, /owner subagent\.run/);
+	assert.match(detailsText, /source RunReport/);
+	assert.match(detailsText, /freshness unknown/);
+	assert.match(detailsText, /revision rev-abc123/);
+	assert.equal(detailsText.includes(SECRET_TOKEN), false);
+	assert.equal(detailsText.includes(SECRET_GH), false);
+	assert.equal(JSON.stringify(delegated.provenance).includes(SECRET_TOKEN), false);
+
+	const snapshot = classifyStatus(
+		observeStatus(
+			createStatusState({ runStatus: "running", startTimeMs: NOW - 10_000 }),
+			{ snapshot: "present", sequence: 1, updatedAt: NOW - 1_000, phase: "active", activeScope: "tool", toolName: "bash" },
+			NOW,
+		),
+		NOW,
+	);
+	const snapProgress = humanProgressForSnapshot(snapshot);
+	assert.equal(snapProgress.provenance.owner, "subagent.status");
+	assert.equal(snapProgress.provenance.source, "StatusSnapshot");
+	assert.match(snapProgress.details.join("\n"), /owner subagent\.status · source StatusSnapshot/);
+});
+
+test("W6-PROGRESS-FRESHNESS: run and snapshot progress never fabricate fresh provenance", () => {
+	const unknownRevision = humanProgressForRun(
+		makeRun({ task: "fix typo", report: undefined }),
+		{ now: NOW },
+	);
+	assert.equal(unknownRevision.provenance.revision, "unknown");
+	assert.equal(unknownRevision.provenance.freshness, "unknown", "unknown revision must not be labeled fresh");
+	assert.match(unknownRevision.details.join("\n"), /freshness unknown/);
+	assert.doesNotMatch(unknownRevision.details.join("\n"), /freshness fresh/);
+
+	// Positive: owner/source/revision are preserved when the owner supplies a revision,
+	// but the RunRecord carries no freshness proof, so it remains unknown.
+	const knownRevision = humanProgressForRun(
+		makeRun({
+			task: "delegated task",
+			planId: "plan-1",
+			report: {
+				artifactPath: "/tmp/run/report.md",
+				artifactBytes: 10,
+				head: "head",
+				truncated: false,
+				status: "ok",
+				revision: "rev-freshness-1",
+			},
+		}),
+		{ now: NOW },
+	);
+	assert.equal(knownRevision.provenance.owner, "subagent.run");
+	assert.equal(knownRevision.provenance.source, "RunReport");
+	assert.equal(knownRevision.provenance.revision, "rev-freshness-1");
+	assert.equal(knownRevision.provenance.freshness, "unknown");
+	assert.match(knownRevision.details.join("\n"), /freshness unknown/);
+
+	const snapshot = classifyStatus(
+		observeStatus(
+			createStatusState({ runStatus: "running", startTimeMs: NOW - 10_000 }),
+			{ snapshot: "present", sequence: 1, updatedAt: NOW - 1_000, phase: "active", activeScope: "tool", toolName: "bash" },
+			NOW,
+		),
+		NOW,
+	);
+	const snapshotProgress = humanProgressForSnapshot(snapshot);
+	assert.equal(snapshotProgress.provenance.owner, "subagent.status");
+	assert.equal(snapshotProgress.provenance.source, "StatusSnapshot");
+	assert.equal(snapshotProgress.provenance.revision, "unknown");
+	assert.equal(snapshotProgress.provenance.freshness, "unknown", "supplied snapshot was not re-observed");
+	assert.match(snapshotProgress.details.join("\n"), /freshness unknown/);
+	assert.doesNotMatch(snapshotProgress.details.join("\n"), /freshness fresh/);
+});
+
+test("W6-R1 provenance, raw logs, and secrets stay bounded in native widget, list, cards, and inspector", async () => {
+	const run = makeRun({
+		task: `Fix auth with ${SECRET_TOKEN}`,
+		error: `boom ${SECRET_GH} ${SECRET_URL}\n${"stack secret ".repeat(80)}`,
+		status: "failed",
+		finishedAt: NOW,
+		report: {
+			artifactPath: "/tmp/run/report.md",
+			artifactBytes: 100,
+			head: `RAW-HEAD ${SECRET_TOKEN}`,
+			truncated: false,
+			status: "ok",
+			summary: `deterministic fix ${SECRET_URL}`,
+			revision: "rev-42",
+			source: "child-report",
+		},
+		pane: `RAW-PANE ${SECRET_TOKEN}\n`.repeat(40),
+		output: `RAW-OUTPUT ${SECRET_GH}\n`.repeat(40),
+	});
+
+	await withEnv({ PI_HARNESS_ADAPTIVE: undefined }, async () => {
+		assert.equal(isAdaptiveHumanProgressEnabled(), false);
+		assert.equal(compactRowText({ id: "run-a", status: "running", createdAt: 1, detailWorthy: false }), "run-a  running");
+		const legacy = renderLifecycleResultLines({ details: { ...run, status: "completed" } }, { expanded: true }, undefined).join("\n");
+		assert.ok(legacy.includes("RAW-OUTPUT") || legacy.includes("RAW-PANE"), "legacy expanded cards remain unchanged");
+	});
+
+	await withEnv({ PI_HARNESS_ADAPTIVE: "1" }, async () => {
+		assert.equal(isAdaptiveHumanProgressEnabled(), true);
+		assert.equal(compactRowText({ id: "run-a", status: "running", createdAt: 1, detailWorthy: false }), "run-a  working");
+
+		const row: StatusRow = {
+			runId: run.id,
+			id: "11111111",
+			role: "coder",
+			task: run.task,
+			kind: "failed",
+			elapsedText: "2m",
+			detail: `failed with ${SECRET_GH}`,
+		};
+		for (const width of [32, 80]) {
+			const lines = renderStatusRows([row], { width });
+			for (const line of lines) {
+				assert.ok(visibleWidth(line) <= width, `widget line must fit ${width}: ${visibleWidth(line)} ${line}`);
+				assert.equal(line.includes(SECRET_GH), false);
+				assert.equal(line.includes(SECRET_TOKEN), false);
+			}
+			assert.match(lines.join("\n"), /working|failed|Failed/i);
+		}
+
+		const collapsedCard = renderLifecycleResultLines({ details: run }, { expanded: false, now: NOW }, undefined).join("\n");
+		const collapsedLines = collapsedCard.split("\n");
+		assert.ok(collapsedLines.length <= 4, "collapsed failure keeps its bounded error lines");
+		for (const line of collapsedLines) {
+			assert.ok(line.length <= MAX_HUMAN_PROGRESS_DETAIL_CHARS + 4, `collapsed card line bounded: ${line.length}`);
+		}
+		assert.equal(collapsedCard.includes(SECRET_TOKEN), false);
+		assert.equal(collapsedCard.includes(SECRET_GH), false);
+		assert.equal(collapsedCard.includes("RAW-PANE"), false);
+		assert.equal(collapsedCard.includes("RAW-OUTPUT"), false);
+		assert.equal(collapsedCard.includes("RAW-HEAD"), false);
+
+		const expandedCard = renderLifecycleResultLines({ details: run }, { expanded: true, now: NOW }, undefined).join("\n");
+		assert.match(expandedCard, /role: coder/);
+		assert.match(expandedCard, /worker: example\/fast-model/);
+		assert.match(expandedCard, /policy: warn/);
+		assert.match(expandedCard, /owner subagent\.run/);
+		assert.match(expandedCard, /source RunReport/);
+		assert.match(expandedCard, /revision rev-42/);
+		assert.match(expandedCard, /attach:/);
+		assert.equal(expandedCard.includes(SECRET_TOKEN), false);
+		assert.equal(expandedCard.includes(SECRET_GH), false);
+		assert.equal(expandedCard.includes("RAW-PANE"), false);
+		assert.equal(expandedCard.includes("RAW-OUTPUT"), false);
+		assert.equal(expandedCard.includes("RAW-HEAD"), false);
+	});
+});
+
+test("W6-R1 completion notifications use plain labels and bounded redacted context only when opted in", async () => {
+	const createOwner = (
+		run: RunRecord,
+		messages: Array<Record<string, unknown>>,
+		appended: Array<{ customType: string; data: unknown }>,
+	) =>
+		createNotificationOwner({
+			pi: {} as never,
+			notifyOnCompletion: true,
+			getRuns: () => ({
+				get: (id: string) => (id === run.id ? run : undefined),
+				values: () => [run][Symbol.iterator](),
+			}),
+			persist: async () => undefined,
+			refreshStatusWidget: () => undefined,
+			isShuttingDown: () => false,
+			isWaitComplete: () => true,
+			getSessionContext: () => undefined,
+			sanitizeText: (value: string) => value,
+			notificationView: createNotificationView({ reportSummaryDigestChars: 120 }),
+			sendMessage: (message: Record<string, unknown>) => {
+				messages.push(message);
+				return undefined;
+			},
+			appendEntry: (customType: string, data: unknown) => {
+				appended.push({ customType, data });
+			},
+		});
+
+	await withEnv({ PI_HARNESS_ADAPTIVE: undefined }, async () => {
+		const legacyRun = makeRun({ task: "plain legacy task", status: "completed", finishedAt: NOW });
+		const messages: Array<Record<string, unknown>> = [];
+		const appended: Array<{ customType: string; data: unknown }> = [];
+		await createOwner(legacyRun, messages, appended).notifyCompletion(legacyRun);
+		assert.match(String(messages[0]?.content), /Subagent .* finished\./);
+		assert.doesNotMatch(String(messages[0]?.content), /^Context:/m);
+	});
+
+	await withEnv({ PI_HARNESS_ADAPTIVE: "1" }, async () => {
+		const run = makeRun({
+			task: `Finish delegated work with ${SECRET_TOKEN}`,
+			status: "completed",
+			finishedAt: NOW,
+			planId: "plan-7",
+			stepId: "step-2",
+			resumeOf: "parent-run",
+			attempt: 2,
+			error: `failed ${SECRET_GH} ${SECRET_URL}`,
+			report: {
+				artifactPath: "/tmp/run/report.md",
+				artifactBytes: 100,
+				head: `RAW ${SECRET_TOKEN}`,
+				truncated: false,
+				status: "ok",
+				summary: `summary ${SECRET_URL}`,
+				revision: "rev-7",
+			},
+		});
+		const messages: Array<Record<string, unknown>> = [];
+		const appended: Array<{ customType: string; data: unknown }> = [];
+		await createOwner(run, messages, appended).notifyCompletion(run);
+		const content = String(messages[0]?.content);
+		assert.match(content, /Subagent .* completed\./);
+		assert.match(content, /Context: plan plan-7 step step-2 · resumed from parent-run · attempt 2/);
+		assert.match(content, /Collect the result with subagent_status/);
+		assert.equal(content.includes(SECRET_TOKEN), false);
+		assert.equal(content.includes(SECRET_GH), false);
+		assert.equal(content.includes("supersecret"), false);
+		assert.equal(JSON.stringify(messages[0]).includes(SECRET_TOKEN), false);
+		assert.equal(JSON.stringify(messages[0]).includes(SECRET_GH), false);
+		for (const line of content.split("\n")) {
+			assert.ok(line.length <= 360, `notification line stays bounded: ${line.length}`);
+		}
+
+		const reviewRun = makeRun({
+			task: `Review with ${SECRET_TOKEN}`,
+			source: "review-command",
+			status: "completed",
+			finishedAt: NOW,
+			error: `boom ${SECRET_GH}`,
+			report: {
+				artifactPath: "/tmp/run/report.md",
+				artifactBytes: 100,
+				head: `RAW ${SECRET_TOKEN}`,
+				truncated: false,
+				status: "ok",
+				summary: `summary ${SECRET_URL}`,
+			},
+		});
+		const reviewMessages: Array<Record<string, unknown>> = [];
+		const reviewAppended: Array<{ customType: string; data: unknown }> = [];
+		await createOwner(reviewRun, reviewMessages, reviewAppended).notifyCompletion(reviewRun);
+		assert.equal(reviewMessages.length, 0);
+		assert.equal(JSON.stringify(reviewAppended).includes(SECRET_TOKEN), false);
+		assert.equal(JSON.stringify(reviewAppended).includes(SECRET_GH), false);
+		assert.equal(JSON.stringify(reviewAppended).includes("supersecret"), false);
+	});
+});
+
+test("W6-R1 delegated inspector keeps controls and shows bounded provenance details on d", async () => {
+	await withTempAgentDir(async (agentDir) => {
+		const runId = "dddddddd-9999-4999-8999-999999999999";
+		const runDir = path.join(agentDir, runId);
+		await mkdir(runDir, { recursive: true });
+		let aborts = 0;
+		const run = makeRun({
+			id: runId,
+			runDir,
+			task: `Implement a multi-file change ${SECRET_TOKEN}`,
+			planId: "plan-9",
+			resumeOf: "parent-run",
+			attempt: 2,
+			mode: "fork",
+			error: `boom Bearer ${SECRET_GH}`,
+			status: "running",
+			report: {
+				artifactPath: path.join(runDir, "report.md"),
+				artifactBytes: 100,
+				head: `RAW ${SECRET_TOKEN}`,
+				truncated: false,
+				status: "ok",
+				summary: `kept ${SECRET_URL}`,
+				revision: "rev-inspector-1",
+			},
+			pane: `RAW-PANE ${SECRET_TOKEN}`,
+			output: `RAW-OUTPUT ${SECRET_GH}`,
+		});
+
+		await withEnv({ PI_HARNESS_ADAPTIVE: "1" }, async () => {
+			const component = createInspectorComponent({
+				tui: { terminal: { rows: 40, columns: 120 }, requestRender: () => undefined } as never,
+				theme: fakeTheme as never,
+				keybindings: fakeKeybindings as never,
+				done: () => undefined,
+				getRun: () => run as never,
+				runId,
+				subscribeStream: () => () => undefined,
+				onSteer: async () => true,
+				onAbort: async () => {
+					aborts += 1;
+					return true;
+				},
+			});
+
+			const collapsed = component.render(140).join("\n");
+			assert.match(collapsed, /▸ details \(press d to expand\)/);
+			assert.match(collapsed, /s steer · K abort/);
+			assert.equal(collapsed.includes(SECRET_TOKEN), false);
+			assert.equal(collapsed.includes(SECRET_GH), false);
+
+			component.handleInput?.("d");
+			const expanded = component.render(140).join("\n");
+			assert.match(expanded, /role: coder/);
+			assert.match(expanded, /policy: warn/);
+			assert.match(expanded, /owner subagent\.run/);
+			assert.match(expanded, /source RunReport/);
+			assert.match(expanded, /revision rev-inspector-1/);
+			assert.match(expanded, /resumed from parent-run \(attempt 2\)/);
+			assert.match(expanded, /attach:/);
+			assert.match(expanded, /error:/);
+			assert.equal(expanded.includes(SECRET_TOKEN), false);
+			assert.equal(expanded.includes(SECRET_GH), false);
+			assert.equal(expanded.includes("RAW-PANE"), false);
+			assert.equal(expanded.includes("RAW-OUTPUT"), false);
+
+			const narrow = component.render(32);
+			for (const line of narrow) assert.ok(visibleWidth(line) <= 32, `narrow inspector line must fit: ${visibleWidth(line)}`);
+
+			component.handleInput?.("K");
+			assert.equal(aborts, 1, "abort control still works");
+			component.handleInput?.("s");
+			assert.match(component.render(140).join("\n"), /Steer>/);
+		});
 	});
 });
 

@@ -1,7 +1,7 @@
 /**
  * Onboarding extension entry point.
  *
- * Registers `/onboarding [status|doctor|models|delegation|integrations|preferences]`
+ * Registers `/onboarding [status|doctor|models|delegation|integrations|preferences|first-task]`
  * and the TUI-only startup reminder.
  */
 
@@ -10,7 +10,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { ONBOARDING_COMMAND } from "./constants.ts";
 import { handleSessionStart, runOnboardingCommand, type OnboardingDeps } from "./flow.ts";
 
-const SUBCOMMANDS = ["status", "doctor", "models", "delegation", "integrations", "preferences"] as const;
+const SUBCOMMANDS = ["status", "doctor", "models", "delegation", "integrations", "preferences", "first-task"] as const;
 
 /**
  * Pi sets `hasUI: true` in RPC mode too, but RPC `custom()` is a no-op and
@@ -31,7 +31,7 @@ function nonInteractiveContext(ctx: ExtensionContext): ExtensionContext {
 export default function onboardingExtension(pi: ExtensionAPI, deps: OnboardingDeps = {}): void {
 	pi.registerCommand(ONBOARDING_COMMAND, {
 		description:
-			"Guided onboarding dashboard plus status/doctor/models/delegation/integrations/preferences",
+			"Guided onboarding dashboard plus status/doctor/models/delegation/integrations/preferences/first-task",
 		getArgumentCompletions: (prefix: string) => {
 			const trimmed = prefix.trim().toLowerCase();
 			const matches = SUBCOMMANDS.filter((name) => name.startsWith(trimmed));

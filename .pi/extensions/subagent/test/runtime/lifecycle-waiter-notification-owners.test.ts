@@ -16,6 +16,7 @@ import {
 	REVIEW_RESULT_ENTRY_TYPE,
 	type NotificationOwnerOptions,
 } from "../../notifications.ts";
+import { createNotificationView } from "../../presentation/notification-view.ts";
 import { createWaiterOwner, type WaiterDelivery } from "../../waiters.ts";
 
 function makeRun(overrides: Partial<RunRecord> = {}): RunRecord {
@@ -268,7 +269,7 @@ function createNotificationHarness(overrides: Partial<NotificationOwnerOptions> 
 			run.status === "completed" || run.status === "failed" || run.status === "cancelled" || run.status === "interrupted",
 		getSessionContext: () => state.sessionContext,
 		sanitizeText: (value) => value,
-		reportSummaryDigestChars: 40,
+		notificationView: createNotificationView({ reportSummaryDigestChars: 40 }),
 		sendMessage: (message, messageOptions) => {
 			messages.push({ message, options: messageOptions });
 		},

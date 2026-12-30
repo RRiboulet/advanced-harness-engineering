@@ -10,13 +10,11 @@
 import {
 	ORCHESTRATION_EVENTS,
 	publishOrchestrationEvent,
-	reviewChangeKey,
 	type PlanSettledPayload,
 	type RunSettledPayload,
 } from "../orchestrator/events.ts";
 import type { RunRecord } from "./domain/run.ts";
 import type { PlanRecord } from "./plan.ts";
-import { formatUsage } from "./usage.ts";
 
 export const RESULT_MESSAGE_TYPE = "subagent-result";
 export const REVIEW_RESULT_ENTRY_TYPE = "subagent-review-result";
@@ -34,6 +32,11 @@ export interface NotificationSessionContext {
 	};
 }
 
+export interface NotificationViewRenderer {
+	formatReviewNotification(run: RunRecord): { text: string; data: Record<string, unknown> };
+	formatResultNotification(run: RunRecord): { content: string; details: Record<string, unknown> };
+}
+
 export interface NotificationOwnerOptions {
 	pi: EventHost;
 	notifyOnCompletion: boolean;
@@ -44,7 +47,7 @@ export interface NotificationOwnerOptions {
 	isWaitComplete(run: RunRecord): boolean;
 	getSessionContext(): NotificationSessionContext | undefined;
 	sanitizeText(value: string): string;
-	reportSummaryDigestChars: number;
+	notificationView: NotificationViewRenderer;
 	sendMessage(message: Record<string, unknown>, options?: Record<string, unknown>): unknown;
 	appendEntry(customType: string, data: unknown): void;
 }
@@ -80,7 +83,7 @@ export function createNotificationOwner(options: NotificationOwnerOptions): Noti
 		isWaitComplete,
 		getSessionContext,
 		sanitizeText,
-		reportSummaryDigestChars,
+		notificationView,
 		sendMessage,
 		appendEntry,
 	} = options;
@@ -90,22 +93,6 @@ export function createNotificationOwner(options: NotificationOwnerOptions): Noti
 	const pendingNotificationIds = new Set<string>();
 	const operationalWarningKeys = new Set<string>();
 	let agentBusy = false;
-
-	const formatCompactReportDigest = (run: RunRecord): string[] => {
-		const lines: string[] = [];
-		if (run.report?.status) {
-			const normalized = run.report.summary?.trim().replace(/\s+/g, " ");
-			const digest =
-				normalized && normalized.length > reportSummaryDigestChars
-					? `${normalized.slice(0, reportSummaryDigestChars - 1)}…`
-					: normalized;
-			lines.push(`Report: ${run.report.status}${digest ? ` — ${digest}` : ""}`);
-		}
-		if (run.report?.artifactPath) {
-			lines.push(`Report file: ${run.report.artifactPath}`);
-		}
-		return lines;
-	};
 
 	const claimRunForWait = (run: RunRecord): void => {
 		if ((run.deliveryState ?? "unconsumed") === "unconsumed") {
@@ -130,37 +117,9 @@ export function createNotificationOwner(options: NotificationOwnerOptions): Noti
 			await persist();
 			if (isShuttingDown()) return;
 			refreshStatusWidget();
-			const label = run.status === "completed" ? "finished" : run.status;
-			const usage = formatUsage(run.usage);
-			const taskLine = run.task.split("\n", 1)[0]?.slice(0, 140) ?? run.task;
-			const text = [
-				`Review ${run.id} ${label}.`,
-				`Task: ${taskLine}`,
-				`Status: ${run.status}${usage ? ` · ${usage}` : ""}${run.error ? ` — ${run.error}` : ""}`,
-				...formatCompactReportDigest(run),
-			].join("\n");
+			const { data } = notificationView.formatReviewNotification(run);
 			try {
-				appendEntry(REVIEW_RESULT_ENTRY_TYPE, {
-					id: run.id,
-					status: run.status,
-					task: taskLine,
-					...(usage ? { usage } : {}),
-					...(run.error ? { error: run.error } : {}),
-					...(run.report?.status ? { reportStatus: run.report.status } : {}),
-					...(run.report?.summary ? { summary: run.report.summary } : {}),
-					...(run.report?.artifactPath ? { reportPath: run.report.artifactPath } : {}),
-					...(run.report
-						? { findings: Array.isArray(run.report.findings) ? run.report.findings : [] }
-						: {}),
-					...(typeof run.report?.revision === "string" ? { revision: run.report.revision } : {}),
-					...(run.report?.unresolved ? { unresolved: run.report.unresolved } : {}),
-					...(run.reviewChangeKey
-						? { changeKey: run.reviewChangeKey }
-						: run.cwd
-							? { changeKey: reviewChangeKey(run.cwd) }
-							: {}),
-					content: text,
-				});
+				appendEntry(REVIEW_RESULT_ENTRY_TYPE, data);
 			} catch (error) {
 				console.error(
 					`[subagent] Failed to append review entry for ${run.id}: ${error instanceof Error ? error.message : String(error)}`,
@@ -176,22 +135,14 @@ export function createNotificationOwner(options: NotificationOwnerOptions): Noti
 		await persist();
 		if (isShuttingDown()) return;
 		refreshStatusWidget();
-		const label = run.status === "completed" ? "finished" : run.status;
-		const usage = formatUsage(run.usage);
-		const text = [
-			`Subagent ${run.id} ${label}.`,
-			`Task: ${run.task.split("\n", 1)[0]?.slice(0, 140) ?? run.task}`,
-			`Status: ${run.status}${usage ? ` · ${usage}` : ""}${run.error ? ` — ${run.error}` : ""}`,
-			...formatCompactReportDigest(run),
-			`Collect the result with subagent_status({ id: "${run.id}" }).`,
-		].join("\n");
+		const { content, details } = notificationView.formatResultNotification(run);
 		try {
 			await sendMessage(
 				{
 					customType: RESULT_MESSAGE_TYPE,
-					content: text,
+					content,
 					display: true,
-					details: { id: run.id, status: run.status, error: run.error },
+					details,
 				},
 				{ deliverAs: "nextTurn", triggerTurn: false },
 			);

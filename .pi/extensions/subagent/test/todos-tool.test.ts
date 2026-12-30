@@ -255,6 +255,7 @@ function installUiStubs(): void {
 }
 installUiStubs();
 const { default: todosExtension, __test__ } = await import("../../todos.ts");
+const { wrapDisplayLines } = await import("../../orchestrator/provenance.ts");
 
 interface TodoChildCallResult {
 	text: string;
@@ -2902,5 +2903,40 @@ test("a genuine todo create still follows the process umask", POSIX_ONLY, async 
 			assert.equal((await stat(filePath)).mode & 0o777, 0o644, "a new todo keeps umask-based permissions");
 		});
 	});
+});
+
+const stripSgrForWidth = (value: string): string => value.replace(/\x1b\[[0-9;]*m/g, "");
+
+test("the UI-stubbed todo graph loads lightweight display wrapping with bounded positive and negative cases", () => {
+	// Positive: plain words and ANSI-styled text wrap to the requested visible width without
+	// splitting SGR sequences, and content is preserved apart from dropped wrap whitespace.
+	const plain = wrapDisplayLines(["alpha beta gamma", "", "  leading spaces and long text"], 10);
+	assert.ok(plain.length >= 4, "long lines are wrapped and the empty line is preserved");
+	assert.ok(plain.includes(""), "empty display lines stay empty");
+	assert.equal(plain[0], "alpha beta");
+	assert.ok(plain.includes("  leading"), "leading indentation is retained when it fits");
+	for (const line of plain) {
+		assert.ok(stripSgrForWidth(line).length <= 10, `positive line exceeds width: ${JSON.stringify(line)}`);
+	}
+
+	const styled = wrapDisplayLines(["\x1b[31mred blue green\x1b[0m"], 10);
+	assert.ok(styled.length >= 2, "styled text longer than width wraps");
+	assert.ok(styled.some((line) => line.includes("\x1b[31m")), "wrap preserves the active SGR style");
+	const joinedStyled = styled.join("");
+	assert.equal(joinedStyled.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, ""), "redbluegreen");
+	assert.equal(
+		joinedStyled.replace(/\x1b\[[0-9;]*m/g, "").includes("\x1b"),
+		false,
+		"wrap must not split ANSI escape sequences",
+	);
+
+	// Negative: an unbroken word must be hard-wrapped instead of escaping the width bound.
+	const broken = wrapDisplayLines(["abcdefghijkl"], 4);
+	assert.ok(broken.length >= 3, "long tokens are split across lines");
+	assert.equal(broken.join(""), "abcdefghijkl");
+	for (const line of broken) {
+		assert.ok(stripSgrForWidth(line).length <= 4, `negative line exceeds width: ${JSON.stringify(line)}`);
+		assert.notEqual(line, "abcdefghijkl", "the unbounded token must not pass through");
+	}
 });
 

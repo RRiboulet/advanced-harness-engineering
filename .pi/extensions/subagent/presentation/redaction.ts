@@ -5,13 +5,14 @@
 // patterns so a streaming/truncated secret cannot slip through.
 
 import { redactSecrets } from "../../orchestrator/events.ts";
+import { sanitizeAnsiForTui } from "../tui-format.ts";
 
 const PARTIAL_SECRET_RE =
 	/\b(?:sk-[A-Za-z0-9_-]*|gh[pousr]_[A-Za-z0-9]*|github_pat_[A-Za-z0-9_]*|AKIA[0-9A-Z]*|xox[baprs]-[A-Za-z0-9-]*|Bearer\s+[A-Za-z0-9._~+/=-]+|Basic\s+[A-Za-z0-9+/=]+)/giu;
 
 /** Redact credentials from display text without mutating the source value. */
 export function redactDisplayText(text: string): string {
-	const redacted = redactSecrets(text);
+	const redacted = redactSecrets(sanitizeAnsiForTui(text));
 	return redacted
 		.replace(PARTIAL_SECRET_RE, (match) => {
 			if (/^bearer\s/iu.test(match)) return "Bearer [redacted]";

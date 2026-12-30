@@ -5,6 +5,7 @@ import { ORCHESTRATION_EVENTS, redactSecrets, subscribeOrchestrationEvent } from
 import {
 	createTranscriptCostCache,
 	createUnknownUsage,
+	formatSessionCostDetails,
 	formatSessionCostStatus,
 	readSubagentSessionCost,
 	renderSessionCostFooterLines,
@@ -13,6 +14,11 @@ import {
 	type SubagentSessionCostResult,
 	type TranscriptCostCache,
 } from "./cost.ts";
+import {
+	createUnavailableConfiguredLimits,
+	readConfiguredLimits,
+	type ConfiguredLimits,
+} from "./limits.ts";
 
 const STATUS_KEY = "session-cost";
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
@@ -21,12 +27,16 @@ const MAX_DEGRADED_MESSAGE_CHARS = 240;
 
 function degradedMessage(error: unknown, fallback: string): string {
 	const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-	const safe = redactSecrets(raw).replace(/\s+/g, " ").trim().slice(0, MAX_DEGRADED_MESSAGE_CHARS);
-	return safe ? `${fallback}: ${safe}` : fallback;
+	const safe = redactSecrets(raw).replace(/\s+/g, " ").trim();
+	const message = safe ? `${fallback}: ${safe}` : fallback;
+	return message.length <= MAX_DEGRADED_MESSAGE_CHARS
+		? message
+		: `${message.slice(0, MAX_DEGRADED_MESSAGE_CHARS - 1)}…`;
 }
 
 export interface SessionCostDeps {
 	pollIntervalMs?: number;
+	now?: () => number;
 	readSubagentCost?: (
 		agentDir: string,
 		sessionId: string,
@@ -37,6 +47,7 @@ export interface SessionCostDeps {
 export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCostDeps = {}): void {
 	const pollIntervalMs = Math.max(10, deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
 	const readSubagentCost = deps.readSubagentCost ?? readSubagentSessionCost;
+	const now = deps.now ?? Date.now;
 
 	let active = false;
 	let generation = 0;
@@ -52,6 +63,7 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 	let footerTui: Pick<TUI, "requestRender"> | undefined;
 	let statusInstalled = false;
 	let lastDegradedKey = "";
+	let limitsState: ConfiguredLimits | undefined;
 	let subagentState: {
 		cost: number | null;
 		runCount: number;
@@ -101,6 +113,27 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 		}
 	};
 
+	const readLimitsFor = (ctx: ExtensionContext): ConfiguredLimits => {
+		try {
+			const trusted = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false;
+			let branch: readonly unknown[] | undefined;
+			try {
+				const sessionManager = ctx.sessionManager as { getBranch?: () => unknown[] } | undefined;
+				if (typeof sessionManager?.getBranch === "function") branch = sessionManager.getBranch();
+			} catch {
+				branch = undefined;
+			}
+			return readConfiguredLimits({
+				cwd: ctx.cwd || process.cwd(),
+				trusted,
+				branch,
+				now: now(),
+			});
+		} catch (error) {
+			return createUnavailableConfiguredLimits(degradedMessage(error, "configured limits read failed"));
+		}
+	};
+
 	const announceDegradation = (ctx: ExtensionContext, warnings: readonly string[]): void => {
 		const key = warnings.join("\0");
 		if (!key) {
@@ -110,7 +143,11 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 		if (key === lastDegradedKey) return;
 		lastDegradedKey = key;
 		try {
-			ctx.ui?.notify?.(`session-cost degraded: ${warnings.join("; ")}`, "warning");
+			const safe = warnings
+				.map((warning) => degradedMessage(warning, "degradation").slice(0, MAX_DEGRADED_MESSAGE_CHARS))
+				.join("; ")
+				.slice(0, 480);
+			ctx.ui?.notify?.(`session-cost degraded: ${redactSecrets(safe)}`, "warning");
 		} catch {
 			// Visibility is best-effort and never becomes a hard stop.
 		}
@@ -129,6 +166,8 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 			const main = mainUsageFor(ctx);
 			const mainUsage = main.usage;
 			if (main.degradation) degradedNotices.push(main.degradation);
+			const limits = readLimitsFor(ctx);
+			if (limits.degraded.length > 0) degradedNotices.push(...limits.degraded);
 			const mainCost = mainUsage.cost;
 			let subagent: SubagentSessionCostResult;
 			try {
@@ -151,6 +190,7 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 			}
 
 			announceDegradation(ctx, [...new Set(degradedNotices)]);
+			limitsState = limits;
 			subagentState = { cost: subagent.cost, runCount: subagent.runCount, usage: subagent };
 
 			if (footerInstalled) {
@@ -162,6 +202,7 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 					subagentCost: subagent.cost,
 					subagentUsage: subagent,
 					runCount: subagent.runCount,
+					limits,
 				});
 				ctx.ui.setStatus(STATUS_KEY, text);
 				statusInstalled = true;
@@ -203,6 +244,7 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 		footerTui = undefined;
 		statusInstalled = false;
 		lastDegradedKey = "";
+		limitsState = undefined;
 		stopPollTimer();
 		clearBusSubscriptions();
 		cache?.clear();
@@ -218,6 +260,41 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 		}
 	};
 
+	if (typeof pi.registerCommand === "function") {
+		pi.registerCommand("session-cost", {
+			description: "Show read-only session cost usage and configured limits",
+			handler: async (_args, commandCtx) => {
+				const ctx = commandCtx as unknown as ExtensionContext;
+				if (!active || !ctx.hasUI) return;
+				await refresh(ctx);
+				const displayCtx = latestCtx ?? ctx;
+				const main = mainUsageFor(displayCtx);
+				const sub = subagentState.usage ?? {
+					...createUnknownUsage("subagent usage not observed"),
+					runCount: 0,
+					hasLiveRuns: false,
+				};
+				const limits = limitsState ?? readLimitsFor(displayCtx);
+				const lines = formatSessionCostDetails({
+					mainCost: main.usage.cost,
+					mainUsage: main.usage,
+					subagentCost: sub.cost,
+					subagentUsage: sub,
+					runCount: sub.runCount,
+					limits,
+				});
+				const degraded = Boolean(
+					main.usage.degraded?.length || sub.degraded?.length || limits.degraded.length,
+				);
+				try {
+					ctx.ui?.notify?.(lines.join("\n"), degraded ? "warning" : "info");
+				} catch {
+					// Details are informational and never become a hard stop.
+				}
+			},
+		});
+	}
+
 	pi.on("session_start", async (_event, ctx) => {
 		stopPollTimer();
 		clearBusSubscriptions();
@@ -229,6 +306,7 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 		busActiveRuns.clear();
 		subagentState = { cost: 0, runCount: 0 };
 		lastDegradedKey = "";
+		limitsState = undefined;
 		latestCtx = ctx;
 		cache = createTranscriptCostCache();
 
@@ -268,6 +346,7 @@ export default function sessionCostExtension(pi: ExtensionAPI, deps: SessionCost
 									subagentCost: subagentState.cost,
 									subagentUsage: subagentState.usage,
 									runCount: subagentState.runCount,
+									limits: limitsState,
 									contextUsage: currentCtx.getContextUsage?.(),
 									model: currentCtx.model,
 									thinkingLevel,

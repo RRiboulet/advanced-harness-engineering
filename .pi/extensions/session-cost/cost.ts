@@ -3,6 +3,18 @@ import * as path from "node:path";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import {
+	boundSessionCostText,
+	compactConfiguredLimitGroups,
+	compactConfiguredLimits,
+	formatAuthorizedVerifiedCostOutput,
+	formatLimitDetail,
+	formatLimitGroupProvenance,
+	hasVisibleConfiguredLimits,
+	projectAuthorizedRunGroup,
+	type ConfiguredLimitGroup,
+	type ConfiguredLimits,
+} from "./limits.ts";
+import {
 	ADVISOR_ENTRY_TYPE,
 	createUsageAccumulator,
 	normalizeRunUsage,
@@ -10,6 +22,7 @@ import {
 	reconcileUsageSnapshots,
 	redactSecrets,
 	sumUsage,
+	wrapDisplayLines,
 	sumUsageAttributions,
 	usageFromProvider,
 	type RunUsage,
@@ -48,6 +61,10 @@ export interface SessionCostStatusInput {
 	runCount: number;
 	mainUsage?: MainSessionUsageSummary;
 	subagentUsage?: SubagentSessionCostResult;
+	/** Read-only configured limits from the real owners (delegation/gate/advisor). */
+	limits?: ConfiguredLimits;
+	/** Optional strict-controller output; only its validated user-authorized budget is shown. */
+	authorizedRunOutput?: unknown;
 }
 
 export interface MainSessionUsageSummary extends RunUsage {
@@ -91,6 +108,7 @@ export interface SessionCostFooterParams {
 	availableProviderCount?: number;
 	extensionStatuses?: ReadonlyMap<string, string>;
 	theme?: FooterTheme;
+	limits?: ConfiguredLimits;
 }
 
 const IDENTITY_THEME: FooterTheme = {
@@ -1014,7 +1032,7 @@ function formatDetailedUsage(usage: DisplayUsage): string {
 	return parts.join(" ");
 }
 
-export function formatSessionCostStatus(params: SessionCostStatusInput): string {
+export function formatSessionCostStatus(params: SessionCostStatusInput, options: { width?: number } = {}): string {
 	const { mainCost, subagentCost, runCount, mainUsage, subagentUsage } = params;
 	const mainUnknown = mainCost === null || mainCost === undefined;
 	const subUnknown = subagentCost === null || subagentCost === undefined;
@@ -1036,7 +1054,206 @@ export function formatSessionCostStatus(params: SessionCostStatusInput): string 
 	if (subagentUsage && (safeRunCount > 0 || (subagentUsage.degraded?.length ?? 0) > 0 || subagentUsage.incomplete)) {
 		details.push(`sub ${formatDetailedUsage(subagentUsage)}`);
 	}
-	return sanitizeSingleLine([text, ...details].join(" · "));
+	if (params.limits && hasVisibleConfiguredLimits(params.limits)) {
+		details.push(`limits: ${compactConfiguredLimits(params.limits)}`);
+	}
+	const line = sanitizeSingleLine(redactSecrets([text, ...details].join(" · ")));
+	const width = typeof options.width === "number" && Number.isFinite(options.width) ? options.width : undefined;
+	return (width ? wrapDisplayLines([line], width) : [line]).join("\n");
+}
+
+const DETAIL_LABEL_WIDTH = 32;
+const DETAIL_MAX_LINE_CHARS = 240;
+const DETAIL_MAX_LINES = 16;
+const DETAIL_OPTION_MAX_CHARS = 32;
+const DETAIL_OPTION_MAX_LINES = 20;
+
+export interface SessionCostDetailsOptions {
+	labelWidth?: number;
+	maxChars?: number;
+	maxLines?: number;
+	/** Optional terminal width; every rendered line is wrapped to fit. */
+	width?: number;
+}
+
+function detailMetricTokens(value: number | null | undefined): string {
+	return isKnownMetric(value) ? `${Math.round(value)} tokens` : "unknown";
+}
+
+function detailUsageMetrics(usage: DisplayUsage, options: { includeRuns?: number } = {}): string {
+	const hitRate = hitRatePercentForDisplay(usage);
+	const parts: string[] = [];
+	if (options.includeRuns !== undefined) parts.push(`runs ${options.includeRuns}`);
+	parts.push(`cost ${isKnownMetric(usage.cost) ? `$${usage.cost.toFixed(6)} USD` : "unknown"}`);
+	parts.push(`fresh input ${detailMetricTokens(usage.input)}`);
+	parts.push(`output ${detailMetricTokens(usage.output)}`);
+	parts.push(`cache read ${detailMetricTokens(usage.cacheRead)}`);
+	parts.push(`cache write ${detailMetricTokens(usage.cacheWrite)}`);
+	parts.push(`prompt total ${detailMetricTokens(derivedPromptForDisplay(usage))}`);
+	parts.push(`cache hit ${hitRate === null ? "unknown" : `${hitRate.toFixed(1)}%`}`);
+	parts.push(`total ${detailMetricTokens(usage.totalTokens)}`);
+	if (usage.warnings?.length) parts.push(`warnings ${usage.warnings.length}`);
+	if (usage.incomplete) parts.push("incomplete true");
+	if (usage.degraded?.length) parts.push(`degraded ${usage.degraded.join("; ")}`);
+	return parts.join(" · ");
+}
+
+function usageFreshness(usage: DisplayUsage): "fresh" | "partial" | "unknown" | "unavailable" {
+	if (usage.degraded?.length) return "unavailable";
+	if (usage.hasUsage === false) return "unknown";
+	if (usage.incomplete) return "partial";
+	return "fresh";
+}
+
+function packDetailValues(items: readonly string[], maxChars: number): string[] {
+	const chunks: string[] = [];
+	let current = "";
+	for (const item of items) {
+		const candidate = current ? `${current} · ${item}` : item;
+		if (current && candidate.length > maxChars) {
+			chunks.push(current);
+			current = item;
+		} else {
+			current = candidate;
+		}
+	}
+	if (current) chunks.push(current);
+	return chunks.map((chunk) => boundSessionCostText(chunk, maxChars));
+}
+
+function formatLimitGroupDetails(
+	name: string,
+	group: ConfiguredLimitGroup,
+	add: (label: string, value: string) => void,
+	valueMaxChars: number,
+): void {
+	add(`${name} limits`, formatLimitGroupProvenance(group));
+	const items = group.limits.map(formatLimitDetail);
+	for (const chunk of packDetailValues(items, valueMaxChars)) {
+		add(`${name} values`, chunk);
+	}
+}
+
+/**
+ * Read-only bounded details for footer/status drill-down and `/session-cost`.
+ * Shows provider-reported usage with units/freshness, explicit unknown values,
+ * and configured limits from real owners with source/scope/consumed/remaining.
+ */
+export function formatSessionCostDetails(
+	params: SessionCostStatusInput,
+	options: SessionCostDetailsOptions = {},
+): string[] {
+	const labelWidth = Math.max(
+		4,
+		Math.min(DETAIL_OPTION_MAX_CHARS, Math.trunc(options.labelWidth ?? DETAIL_LABEL_WIDTH)),
+	);
+	const maxChars = Math.max(
+		labelWidth + 8,
+		Math.min(DETAIL_MAX_LINE_CHARS, Math.trunc(options.maxChars ?? DETAIL_MAX_LINE_CHARS)),
+	);
+	const maxLines = Math.max(1, Math.min(DETAIL_OPTION_MAX_LINES, Math.trunc(options.maxLines ?? DETAIL_MAX_LINES)));
+	const valueMaxChars = Math.max(4, maxChars - labelWidth - 1);
+	const lines: string[] = [];
+	const add = (label: string, value: string): void => {
+		const safeLabel = boundSessionCostText(label, labelWidth).padEnd(labelWidth);
+		const safeValue = boundSessionCostText(value, valueMaxChars);
+		lines.push(`${safeLabel} ${safeValue}`);
+	};
+
+	const mainUsage: DisplayUsage = params.mainUsage ?? {
+		...unknownUsage("main usage not observed"),
+		cost: params.mainCost ?? null,
+		latestCacheHitRate: undefined,
+		hasUsage: params.mainCost !== null && params.mainCost !== undefined,
+	};
+	const mainFreshness = usageFreshness(mainUsage);
+	if (mainUsage.hasUsage === false) {
+		add("main usage", `${mainFreshness} · no main usage observed`);
+	} else {
+		add("main usage", `${mainFreshness} · ${detailUsageMetrics(mainUsage)}`);
+	}
+
+	const subUsage: (DisplayUsage & { runCount?: number }) | undefined =
+		params.subagentUsage ??
+		(params.subagentCost !== undefined
+			? {
+					...unknownUsage("subagent usage not observed"),
+					cost: params.subagentCost,
+					latestCacheHitRate: undefined,
+					runCount: params.runCount,
+				}
+			: undefined);
+	if (!subUsage) {
+		add("subagent usage", "unknown · no subagent observation");
+	} else {
+		const subFreshness = usageFreshness(subUsage);
+		const runs = subUsage.runCount ?? toNonNegInt(params.runCount);
+		if (
+			runs === 0 &&
+			!subUsage.incomplete &&
+			!(subUsage.degraded?.length) &&
+			subUsage.hasUsage !== true &&
+			isKnownMetric(subUsage.cost) &&
+			subUsage.cost === 0
+		) {
+			add("subagent usage", `${subFreshness} · no subagent runs observed`);
+		} else {
+			add("subagent usage", `${subFreshness} · ${detailUsageMetrics(subUsage, { includeRuns: runs })}`);
+		}
+	}
+
+	const mainKnown = isKnownMetric(params.mainCost ?? mainUsage.cost);
+	const subKnown = isKnownMetric(params.subagentCost ?? subUsage?.cost);
+	const subFreshness = subUsage ? usageFreshness(subUsage) : "unknown";
+	const totalFreshness =
+		mainFreshness === "unavailable" || subFreshness === "unavailable"
+			? "unavailable"
+			: mainFreshness === "fresh" && subFreshness === "fresh"
+				? "fresh"
+				: mainKnown && subKnown
+					? "partial"
+					: "unknown";
+	if (mainKnown && subKnown) {
+		const mainValue = params.mainCost ?? mainUsage.cost ?? 0;
+		const subValue = params.subagentCost ?? subUsage?.cost ?? 0;
+		add(
+			"session total",
+			`${totalFreshness} · $${(mainValue + subValue).toFixed(6)} USD (main $${mainValue.toFixed(6)} USD + sub $${subValue.toFixed(6)} USD)`,
+		);
+	} else {
+		add("session total", `${totalFreshness} · cost unknown (never a fabricated zero)`);
+	}
+	add("cost basis", "provider-reported usage/cost only · informational only; no pricing model or provider call");
+
+	const limits = params.limits;
+	if (!limits) {
+		add("configured limits", "unknown (not read)");
+	} else {
+		formatLimitGroupDetails("delegation", limits.delegation, add, valueMaxChars);
+		formatLimitGroupDetails("gate", limits.gate, add, valueMaxChars);
+		formatLimitGroupDetails("advisor", limits.advisor, add, valueMaxChars);
+		if (limits.degraded.length > 0) add("degraded limits", limits.degraded.join("; "));
+	}
+	const authorizedGroup =
+		limits?.authorizedRun ?? projectAuthorizedRunGroup(params.authorizedRunOutput);
+	if (authorizedGroup) {
+		formatLimitGroupDetails("authorized run", authorizedGroup, add, valueMaxChars);
+	}
+	const verifiedCost = formatAuthorizedVerifiedCostOutput(params.authorizedRunOutput);
+	if (verifiedCost) add("verified cost", verifiedCost);
+
+	const width = typeof options.width === "number" && Number.isFinite(options.width) ? Math.max(8, Math.trunc(options.width)) : undefined;
+	const fitted = width ? wrapDisplayLines(lines, width) : lines;
+	if (fitted.length > maxLines) {
+		const kept = fitted.slice(0, maxLines - 1);
+		const marker = boundSessionCostText(
+			`… details truncated; showing ${kept.length} of ${fitted.length} lines`,
+			width ? width : valueMaxChars,
+		);
+		kept.push(marker);
+		return kept;
+	}
+	return fitted;
 }
 
 /**
@@ -1075,7 +1292,7 @@ export function renderSessionCostFooterLines(params: SessionCostFooterParams, wi
 	const theme = params.theme ?? IDENTITY_THEME;
 
 	const home = params.home !== undefined ? params.home : process.env.HOME || process.env.USERPROFILE;
-	let pwd = formatCwdForFooter(params.cwd || "", home);
+	let pwd = redactSecrets(formatCwdForFooter(params.cwd || "", home));
 	if (params.branch) {
 		pwd = `${pwd} (${params.branch})`;
 	}
@@ -1116,14 +1333,16 @@ export function renderSessionCostFooterLines(params: SessionCostFooterParams, wi
 		appendCompactUsage(subParts, subagentUsage);
 		subParts.push(displayCost(subagentUsage.cost, 6));
 		if (subagentUsage.incomplete) subParts.push(`incomplete (${subagentUsage.warnings?.length ?? 0} warnings)`);
-		if (subagentUsage.degraded?.length) subParts.push(`degraded (${subagentUsage.degraded.join("; ")})`);
+		if (subagentUsage.degraded?.length) {
+			subParts.push(`degraded (${boundSessionCostText(subagentUsage.degraded.join("; "), 120)})`);
+		}
 		statsParts.push(`sub ${subParts.join(" ")}`);
 	}
 	if (mainHasUsage && usage.incomplete) {
 		statsParts.push(`incomplete (${usage.warnings?.length ?? 0} warnings)`);
 	}
 	if (mainHasUsage && usage.degraded?.length) {
-		statsParts.push(`degraded (${usage.degraded.join("; ")})`);
+		statsParts.push(`degraded (${boundSessionCostText(usage.degraded.join("; "), 120)})`);
 	}
 
 	const contextUsage = params.contextUsage;
@@ -1152,7 +1371,7 @@ export function renderSessionCostFooterLines(params: SessionCostFooterParams, wi
 	}
 
 	const minPadding = 2;
-	const modelName = params.model?.id || "no-model";
+	const modelName = boundSessionCostText(params.model?.id || "no-model", 120);
 	let rightSideWithoutProvider = modelName;
 	if (params.model?.reasoning) {
 		const thinkingLevel = params.thinkingLevel || "off";
@@ -1201,10 +1420,17 @@ export function renderSessionCostFooterLines(params: SessionCostFooterParams, wi
 	const dimRemainder = theme.fg("dim", remainder);
 	const lines = [pwdLine, dimStatsLeft + dimRemainder];
 
+	if (params.limits && hasVisibleConfiguredLimits(params.limits)) {
+		for (const groupLine of compactConfiguredLimitGroups(params.limits)) {
+			const compact = `limits: ${groupLine}`;
+			lines.push(truncateToWidth(theme.fg("dim", compact), safeWidth, theme.fg("dim", "...")));
+		}
+	}
+
 	if (params.extensionStatuses && params.extensionStatuses.size > 0) {
 		const sortedStatuses = Array.from(params.extensionStatuses.entries())
 			.sort(([a], [b]) => a.localeCompare(b))
-			.map(([, text]) => sanitizeSingleLine(text));
+			.map(([, text]) => boundSessionCostText(sanitizeSingleLine(text), 240));
 		const statusLine = sortedStatuses.join(" ");
 		lines.push(truncateToWidth(statusLine, safeWidth, theme.fg("dim", "...")));
 	}

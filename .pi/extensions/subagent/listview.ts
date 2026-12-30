@@ -38,6 +38,8 @@
 // durations/usage, nothing about `RunRecord`. `index.ts` does the formatting and
 // the snapshot capture; keeping the policy here makes it testable in isolation.
 
+import { humanStatusLabel, isAdaptiveHumanProgressEnabled, type SubagentStatusKind } from "./status.ts";
+
 /** How many runs, across the whole list, may get the full block. */
 export const LIST_DETAIL_BUDGET = 2;
 
@@ -45,6 +47,26 @@ export const LIST_DETAIL_BUDGET = 2;
 export const MAX_RECENT_SETTLED = 10;
 
 const LIVE_ROW_STATUSES = new Set(["queued", "running", "interrupted"]);
+const KNOWN_STATUS_KINDS = new Set<SubagentStatusKind>([
+	"queued",
+	"starting",
+	"active",
+	"waiting",
+	"stalled",
+	"interrupted",
+	"question",
+	"completed",
+	"failed",
+	"cancelled",
+]);
+
+function statusLabelForRow(status: string): string {
+	if (!isAdaptiveHumanProgressEnabled()) return status;
+	const kind = status === "running" ? "active" : status;
+	return KNOWN_STATUS_KINDS.has(kind as SubagentStatusKind)
+		? humanStatusLabel(kind as SubagentStatusKind)
+		: status;
+}
 
 function isLiveRowStatus(status: string): boolean {
 	return LIVE_ROW_STATUSES.has(status);
@@ -88,7 +110,7 @@ export interface ListRow {
  * disagreed with itself.
  */
 export function runHeadline(row: Pick<ListRow, "id" | "status" | "durationText" | "usageText">): string {
-	return `${row.id}  ${row.status}${row.durationText ? ` · ${row.durationText}` : ""}${row.usageText ? ` · ${row.usageText}` : ""}`;
+	return `${row.id}  ${statusLabelForRow(row.status)}${row.durationText ? ` · ${row.durationText}` : ""}${row.usageText ? ` · ${row.usageText}` : ""}`;
 }
 
 /** The one-line form: the headline plus whatever `note` the caller set. */

@@ -9,6 +9,7 @@ import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 
 import type { RunRecord } from "./domain/run.ts";
 import type { PlanRecord } from "./plan.ts";
+import { humanProgressForRun, MAX_HUMAN_PROGRESS_DETAIL_CHARS } from "./presentation/human-progress.ts";
 import { redactDisplayText } from "./presentation/redaction.ts";
 import { formatElapsedDuration, humanStatusLabel, isAdaptiveHumanProgressEnabled, type SubagentStatusKind } from "./status.ts";
 import { computePlanWaves, formatRunLabel, sanitizeAnsiForTui, statusGlyph } from "./tui-format.ts";
@@ -54,6 +55,12 @@ function truncateText(text: string, maxChars: number): string {
 	if (maxChars <= 0) return "";
 	if (maxChars === 1) return "…";
 	return truncateToWidth(text, maxChars, "…");
+}
+
+function boundCardLine(line: string, maxChars: number | undefined): string {
+	const trimmed = line.trimEnd();
+	if (maxChars === undefined || trimmed.length <= maxChars) return trimmed;
+	return maxChars <= 1 ? "…" : `${trimmed.slice(0, maxChars - 1)}…`;
 }
 
 function firstLinePreview(text: string | undefined, maxChars = MAX_TASK_PREVIEW_CHARS): string {
@@ -109,7 +116,12 @@ function oneLineSummary(run: RunRecord): string {
 	return run.status;
 }
 
-function extractErrorLines(run: RunRecord, kind: SubagentStatusKind, maxLines?: number): string[] {
+function extractErrorLines(
+	run: RunRecord,
+	kind: SubagentStatusKind,
+	maxLines?: number,
+	maxLineChars?: number,
+): string[] {
 	const raw = run.error?.trim();
 	const source =
 		raw && raw.length > 0
@@ -123,7 +135,7 @@ function extractErrorLines(run: RunRecord, kind: SubagentStatusKind, maxLines?: 
 	const sanitized = cardText(source);
 	const lines = sanitized
 		.split(/\r?\n/)
-		.map((line) => line.trimEnd())
+		.map((line) => boundCardLine(line, maxLineChars))
 		.filter((line) => line.trim().length > 0);
 	if (maxLines !== undefined && lines.length > maxLines) {
 		return lines.slice(0, maxLines);
@@ -282,7 +294,8 @@ function renderSingleRunLines(
 	];
 	if (metrics) headerParts.push(fg(theme, "muted", metrics));
 
-	const statusPrefix = isAdaptiveHumanProgressEnabled() ? `${humanStatusLabel(kind)} · ` : "";
+	const adaptive = isAdaptiveHumanProgressEnabled();
+	const statusPrefix = adaptive ? `${humanStatusLabel(kind)} · ` : "";
 	const lines: string[] = [`${headerParts.join(" ")}  ${statusPrefix}${summary}`];
 
 	const isFailureLike = kind === "failed" || kind === "stalled" || kind === "cancelled";
@@ -291,10 +304,19 @@ function renderSingleRunLines(
 			run,
 			kind,
 			options.expanded ? undefined : MAX_COLLAPSED_ERROR_LINES,
+			adaptive ? MAX_HUMAN_PROGRESS_DETAIL_CHARS : undefined,
 		);
 		for (const errLine of errorLines) {
 			lines.push(`  ${fg(theme, "error", errLine)}`);
 		}
+	}
+
+	if (options.expanded && adaptive) {
+		const progress = humanProgressForRun(run, { now: options.now, kind });
+		for (const detail of progress.details) {
+			lines.push(`  ${fg(theme, "muted", detail)}`);
+		}
+		return lines;
 	}
 
 	if (options.expanded) {
@@ -366,16 +388,17 @@ function extractStepErrorLines(
 	stepRun: RunRecord | undefined,
 	kind: SubagentStatusKind,
 	maxLines?: number,
+	maxLineChars?: number,
 ): string[] {
 	if (stepRun) {
-		const runLines = extractErrorLines(stepRun, kind, maxLines);
+		const runLines = extractErrorLines(stepRun, kind, maxLines, maxLineChars);
 		if (runLines.length > 0) return runLines;
 	}
 	const raw = step.error?.trim();
 	if (!raw) return [];
 	const lines = cardText(raw)
 		.split(/\r?\n/)
-		.map((line) => line.trimEnd())
+		.map((line) => boundCardLine(line, maxLineChars))
 		.filter((line) => line.trim().length > 0);
 	if (maxLines !== undefined && lines.length > maxLines) {
 		return lines.slice(0, maxLines);
@@ -390,6 +413,7 @@ function renderPlanLines(
 	theme?: Theme,
 ): string[] {
 	const stepRuns = indexPlanRuns(plan, runs);
+	const adaptive = isAdaptiveHumanProgressEnabled();
 
 	let done = 0;
 	let active = 0;
@@ -485,13 +509,23 @@ function renderPlanLines(
 					stepRun,
 					stepKind,
 					options.expanded ? undefined : MAX_COLLAPSED_ERROR_LINES,
+					adaptive ? MAX_HUMAN_PROGRESS_DETAIL_CHARS : undefined,
 				);
 				for (const errLine of errLines) {
 					lines.push(`      ${fg(theme, "error", errLine)}`);
 				}
 			}
 
-			if (options.expanded) {
+			if (options.expanded && adaptive) {
+				if (stepRun) {
+					const progress = humanProgressForRun(stepRun, { now: options.now, kind: stepKind });
+					for (const detail of progress.details) {
+						lines.push(`      ${fg(theme, "muted", detail)}`);
+					}
+				} else {
+					lines.push(`      ${fg(theme, "dim", `model: ${step.provider}/${step.model} (${step.thinking})`)}`);
+				}
+			} else if (options.expanded) {
 				const provider = stepRun?.provider ?? step.provider;
 				const model = stepRun?.model ?? step.model;
 				const thinking = stepRun?.thinking ?? step.thinking;
