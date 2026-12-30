@@ -74,12 +74,39 @@ A `*.md` file whose leading `{` is not a complete JSON object is not an open tod
 
 On non-Windows `defaultSpawnRpc`, the child is a process-group leader. Descendants that do not leave that group are owned. A pid outside that group is unrelated.
 
-`cancel()` keeps the current group `SIGTERM` plus `SIGKILL` after `terminateGraceMs` (default 500ms). `interrupt()` still sends `clear_queue` and `abort` and must not kill the worker when abort succeeds and the worker stays alive. After that abort is sent, signal every other member of the worker's process group, then `SIGKILL` those members if they are still alive after the grace. If abort does not settle within the grace, escalate to the same full-group termination as `cancel()` and settle the run as failed. The max-turns path must do that escalation when the child is still alive after the abort grace, not only send `abort`. If the child exits on its own and terminate has not started, the existing group cleanup must still reap a grandchild.
+`cancel()` keeps the current group `SIGTERM` plus `SIGKILL` after `terminateGraceMs` (default 500ms). `interrupt()` still sends `clear_queue` and `abort` and must not kill the worker when abort succeeds and the worker stays alive. After that abort is sent, signal every other member of the worker's process group, then `SIGKILL` those members if they are still alive after the grace. If abort does not settle within the grace, escalate to the same full-group termination as `cancel()` and settle the run as failed. The max-turns path must do that escalation when the child is still alive after the abort grace, not only send `abort`. If the child exits on its own and terminate has not started, the existing group cleanup must still terminate the owned grandchild. See the R5 test clarification below for the distinction between termination and OS reaping.
 
 An injected `spawnRpc` is not a process group. It keeps today's direct `child.kill`. Do not claim group cleanup for it.
 
 - **Boundary / acceptance:** With `defaultSpawnRpc` and a fixture that forks a sleeper grandchild: `cancel()` leaves the grandchild dead and an unrelated sleeper alive. `interrupt()` after a successful abort leaves the worker pid alive, the grandchild dead, and the unrelated sleeper alive. `interrupt()` whose abort does not settle within the grace leaves the worker dead. A max-turns run whose child ignores abort leaves the worker and grandchild dead after the grace and settles with `maxTurnsExceeded`. A child that exits while its grandchild is alive leaves that grandchild dead. A fake `spawnRpc` test does not satisfy these process-group cases.
 - **Verify:** `.pi/extensions/subagent/test/rpc-supervisor-hardening.test.ts`
+
+#### R5 test clarification — unexpected exit and delayed reaping (2026-12-30)
+
+**Objective and scope.** Proposed test-only correction for [Wave 5](2026-12-29-wave-5-native-engineering-workflows.md) verification ([roadmap](../../ROADMAP.md)). Prove that the owned grandchild cannot continue running after unexpected worker exit, independently of when the OS removes its PID. Preserve the real detached spawn, inherited stdio, exit notification, escalation and unrelated-process protections. No production, signal, dependency, timeout, CI retry or heartbeat changes. This is a plan, not implementation evidence.
+
+**Current behavior at `58c0743`.** In `test/rpc/rpc-supervisor.test.ts` under `.pi/extensions/subagent`, the inherited-stdio case waits for `!worker.alive` and exit code 1, then probes the PID once (lines 905–915). The adjacent escalation case polls for `ESRCH` (796–804). Both assume a terminated orphan has already been collected. The hardening suite's `isPidAlive` also reports an extant PID, not execution state; do not invert it to prove termination. The inherited-stdio assertion failed on both attempts of [CI run 52791218825](https://github.com/RRiboulet/advanced-harness-engineering/actions/runs/52791218825).
+
+**Evidence vs assumption.** A Linux probe with real `startRpcWorker` and a temporary child subreaper reproduced the assertion 8/8 times with delayed collection: signal 0 succeeded but all eight descendants were zombies (`Z`). With prompt or normal collection, 80/80 were absent. This proves a failure mechanism, not the state of either CI PID. A live survivor would be a different defect.
+
+**Proposed interface and data.** Keep a bounded, test-local termination check for a validated positive fixture PID. Use transient observations only: absent, zombie, still present, or unknown. Only the first two prove termination. No public API or persisted data. Reuse an existing helper only if it preserves those distinctions. Prefer this over waiting longer for `ESRCH`: the supervisor does not control orphan collection.
+
+1. **R5.1 — Classify termination without false passes.** At the probe boundary, accept signal-0 `ESRCH` on POSIX or, after a successful probe on Linux, a valid matching `/proc/<pid>/stat` record with state `Z`. Parse after the final command delimiter, including names with spaces or parentheses. Running, sleeping and stopped processes must not pass. Invalid PIDs, malformed records, permission errors and missing procfs are not proof. If the record disappears, confirm `ESRCH` before accepting absence. Non-Linux POSIX requires `ESRCH`; retain the Windows skip for process-group tests. **Verify A:** deterministic state/error cases, including a disappearing record, and a real live sleeper that cannot satisfy the check while alive.
+2. **R5.2 — Preserve both integration contracts.** At the real worker boundary, use the check in both unexpected-exit cases within their existing time budgets. The inherited-stdio case must still observe worker closure and `onUnexpectedExit` code 1; the escalation fixture must still exercise its signal-resistant descendant. A live or unverified PID at the deadline fails with PID and last observation. Always clean up owned fixtures. **Verify A and B:** both cases pass, and the live negative control fails the termination predicate. Keep custom-spawn signal isolation and unrelated-sleeper assertions intact.
+3. **R5.3 — Demonstrate the timing distinction.** At the Linux process-group boundary, repeat the inherited-stdio scenario under a temporary child subreaper. Withhold collection until after the assertion, record group membership, signal-0 outcome and process state, then collect all adopted children even on failure. **Manual verification:** show the old assertion fails on a confirmed `Z`, the corrected check succeeds before collection, and prompt collection still passes. No zombie observed means the delayed case is unverified, not green. Do not require a privileged or external fixture in routine CI.
+
+**Verification commands** (repository root; A includes the new probe cases, B checks adjacent guarantees):
+
+```sh
+# A
+node --test .pi/extensions/subagent/test/rpc/rpc-supervisor.test.ts
+# B
+node --test .pi/extensions/subagent/test/rpc/rpc-supervisor-hardening.test.ts
+```
+
+For the implementation candidate, also verify `node tools/branch-base.mjs`, `node tools/quality-gate.mjs --stage final_gate --no-cache`, and `node --test tools/bench/supplemental/supplemental.test.mjs` separately. Require concurrency review and green CI on that revision before merge.
+
+**Open risks.** PID reuse or restricted procfs can obscure identity or state. Do not broaden signal targets or interpret uncertainty as success. If a surviving live descendant is observed, stop and investigate supervisor ownership and escalation separately; do not relax the test.
 
 ### R6 — Install replaces a skill or instruction file without dropping the previous one (high)
 
@@ -138,7 +165,7 @@ Per skill and per instruction file, failure leaves that target unchanged. An ear
 - [ ] **R2:** `turn_start` on the embedded-repo fault notifies `Checkpoint capture failed:`, pushes nothing, and fulfills. A throwing capture does the same. A non-git directory does not notify.
 - [ ] **R3:** A non-owner release and a live-pid acquire do not remove or replace the owner's lock. A dead-pid lock is acquired without a confirm. A token that changes before the stale unlink is not removed. An `EPERM` lock younger than 30 minutes is refused. `session_shutdown` releases only this process's tokens.
 - [ ] **R4:** A crash before rename leaves the previous todo bytes. A torn `{` file is absent from `list` and `readOpenTodos`, and `get` errors. A file that does not start with `{` is still open and untitled. Overlapping updates do not interleave bytes.
-- [ ] **R5:** On a real detached spawn, cancel, interrupt, max-turns, and child exit reap the owned grandchild. Interrupt after a successful abort leaves the worker alive. An unrelated sleeper stays alive in every case. A fake spawner is not the evidence for these cases.
+- [ ] **R5:** On a real detached spawn, cancel, interrupt, max-turns, and child exit terminate the owned grandchild. For unexpected exit, apply R5.1–R5.3 above. Interrupt after a successful abort leaves the worker alive. An unrelated sleeper stays alive in every case. A fake spawner is not the evidence for these cases.
 - [ ] **R6:** A failed copy, a `before-swap` failpoint, and an `instructions-replace` failpoint leave the previous bytes in place and exit non-zero. A correct link re-run stays `unchanged`. Symlink instruction write-through, foreign-entry refusal, `--force` backup, unbalanced markers, and CRLF still pass under `bash scripts/test.sh`.
 - [ ] **Docs:** The `todos.ts` header records local patch `(2)`. The `readOpenTodos` comment no longer says a torn leading `{` is an open todo; it matches R4. `docs/harness/extensions.md` states that a clean tree records one in-memory baseline and that automatic capture failure notifies instead of succeeding silently.
 
