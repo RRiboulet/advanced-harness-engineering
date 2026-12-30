@@ -1,15 +1,15 @@
 ---
 id: "wave7-02"
-status: blocked
-blocked-by: ["wave7-01"]
+status: done
+blocked-by: []
 ---
 
 # wave7-02: Diagnose takeover delivery failures under bounded investigation (W7-R2)
 
 **Parent:** [Wave 7 stabilization and measurement specification](../2026-12-30-wave-7-stabilization-and-measurement.md)
 **Requirements:** W7-R2
-**Blocked by:** wave7-01
-**Status:** blocked
+**Blocked by:** None
+**Status:** done (investigation record only; root cause unresolved, not a fix)
 **External conditions:** None; requires a recorded revision, a conforming host load and the available test runner. No live takeover, native host matrix, route approval or live spend is required.
 **Conflict group:** `.pi/extensions/subagent/test/takeover-scoped-delivery.test.ts`, the existing runner's diagnostic capture/aggregation paths and `tools/shadow-verification.mjs` are one-owner-at-a-time; after wave7-01, work in parallel with wave7-03 on disjoint files. Keep the measured runs isolated from other test loads and timed benchmarks. This ticket owns the investigation record and only a minimal fix at a confirmed boundary.
 
@@ -20,11 +20,11 @@ Investigate the intermittent `takeover-scoped-delivery.test.ts` failure recorded
 No more than three isolated invocations or one integrated invocation; no timeout extension, assertion weakening, automatic retries or retry-to-green; no live worker takeover, provider/network call, real profile or credential; no diagnostic framework or aggregation rewrite; no claiming a fix from a later pass or an unresolved record; no changes to consent or delivery scope; no unrelated wave7 work.
 
 ## Acceptance criteria
-- [ ] The investigation predeclaration is recorded before any invocation: pinned revision, Node version, test order, concurrency, host load and time limit.
-- [ ] At most three isolated invocations and one normal integrated invocation are made; the first failure or timeout stops the bounded series and is preserved.
-- [ ] Before aggregation, failing evidence records test name, sanitized assertion, relevant stack and ordering, exit, count and truncation status; an unavailable assertion is marked incomplete; no failed run is discarded for a later pass.
-- [ ] The integrated comparison uses the full lane via `node tools/shadow-verification.mjs --stage final_gate --json`, which alone decides the run; diagnostic capture is checked with a deliberately failing disposable fixture including long output and an inert sentinel: failure stays nonzero and the marker stays private.
-- [ ] If a cause is confirmed: add a deterministic failing regression at the affected boundary, make a minimal correction, and record a passing replay with unchanged consent and delivery scope. Otherwise report **unresolved** with attempted bounds, observations and the next probe; the ticket is an investigation record only, not a fix.
+- [x] The investigation predeclaration is recorded before any invocation: pinned revision, Node version, test order, concurrency, host load and time limit.
+- [x] At most three isolated invocations and one normal integrated invocation are made; the first failure or timeout stops the bounded series and is preserved.
+- [x] Before aggregation, failing evidence records test name, sanitized assertion, relevant stack and ordering, exit, count and truncation status; an unavailable assertion is marked incomplete; no failed run is discarded for a later pass.
+- [x] The integrated comparison uses the full lane via `node tools/shadow-verification.mjs --stage final_gate --json`, which alone decides the run; diagnostic capture is checked with a deliberately failing disposable fixture including long output and an inert sentinel: failure stays nonzero and the marker stays private.
+- [x] If a cause is confirmed: add a deterministic failing regression at the affected boundary, make a minimal correction, and record a passing replay with unchanged consent and delivery scope. Otherwise report **unresolved** with attempted bounds, observations and the next probe; the ticket is an investigation record only, not a fix. **Outcome: unresolved** (no failure reproduced under the predeclared bounds; no code fix or regression added).
 
 ## Failure conditions
 Exceeding the invocation bounds; extending timeouts or weakening assertions to obtain green; adding automatic retries; claiming a cause/fix from an isolated pass, later pass or green gate; discarding a failed run; treating missing/truncated evidence as complete; running live takeovers or touching real profiles; changing consent or delivery scope; or leaving the unresolved-versus-fix distinction ambiguous.
@@ -44,7 +44,23 @@ node --test tools/bench/supplemental/supplemental.test.mjs
 ```
 
 ## Evidence
-Pending measured runs. Historical observation from the parent spec: [wave6-10](2026-12-29-wave-6-developer-experience-10-integrated-offline-proof-rollback.md) recorded 7/8 in `takeover-scoped-delivery.test.ts` during the shadow full lane at `51da012` with truncated diagnostics; a later run passed and one isolated run at `71a6ce6` passed 8/8. Neither establishes a cause or a fix. Measured takeover invocations were deliberately not run in this delegated diagnostic-capture slice; the predeclaration and attempt log remain pending below.
+Historical observation from the parent spec: [wave6-10](2026-12-29-wave-6-developer-experience-10-integrated-offline-proof-rollback.md) recorded 7/8 in `takeover-scoped-delivery.test.ts` during the shadow full lane at `51da012` with truncated diagnostics; a later run passed and one isolated run at `71a6ce6` passed 8/8. Neither establishes a cause or a fix.
+
+### Bounded measured investigation (revision pin `1d19893`, Node `v24.22.2`)
+
+- **Revision pin:** `1d198933f0b52f2e7b2aae715bcf67506dae149c` (branch `docs/post-wave-6-audit`), clean worktree before, during and after the series; committed locally only, no push/PR. Working tree remained clean during every invocation.
+- **Predeclaration recorded before the first invocation** in temporary run log `/tmp/w7-r2-investigation/run-log.md` (sanitized/bounded evidence copied below; not committed): Node `v24.22.2`; pre-invocation load `0.64 0.72 0.62 1/553 1586418`; pre-invocation `ps` sampled (top CPU: `pi` sessions, `text-embeddings-router`, `containerd`, `dockerd`, `sshd`); serial order isolated #1 (60 s), isolated #2 (60 s), then integrated #1 (1800 s); no parallel test/benchmark load intentionally started; stop at first failure/timeout; capture failure test name, sanitized assertion, stack, order, exit, counts, stderr hints and truncation before aggregation; no live takeover/network/live actions.
+- **Attempt log (all attempts listed; no failed run discarded, none occurred):**
+
+| Attempt | Command (serial) | Timeout | Exit / timeout | Observed duration | Host load before -> after | Result counts | Truncation / capture |
+|---|---|---|---|---|---|---|---|
+| isolated-1 | `node --test .pi/extensions/subagent/test/takeover-scoped-delivery.test.ts` | 60 s | exit 0, not timed out | 2186 ms | `0.43 0.64 0.60 1/559 1587673` -> `0.56 0.66 0.61 1/559 1587777` | tests 8, pass 8, fail 0, cancelled 0, skipped 0, todo 0 | stdout 1023 B, stderr 0 B, not truncated; all 8 observed tests listed in declaration order |
+| isolated-2 | `node --test .pi/extensions/subagent/test/takeover-scoped-delivery.test.ts` | 60 s | exit 0, not timed out | 2182 ms | `0.60 0.67 0.61 6/559 1587905` -> `0.60 0.67 0.61 1/559 1588031` | tests 8, pass 8, fail 0, cancelled 0, skipped 0, todo 0 | stdout/stderr not truncated; all 8 observed tests listed in declaration order |
+| integrated-1 | `node tools/shadow-verification.mjs --stage final_gate --json` | 1800 s | exit 0, not timed out | 465579 ms (~7m46s) | `0.55 0.66 0.60 1/559 1588066` -> `2.34 4.32 2.87 1/558 1661330` | full gate 9/9 steps passed (9 executed, 0 cached, 0 not run); executed counts: 3263 tests, 3263 pass, 0 fail, 0 cancelled, 0 skipped, 0 todo, 13 suites | JSON report parsed; stdout 8,525,419 B, stderr 0 B, no overflow/truncation of captured report; `pi-subagent-tests` step counts complete (2782 tests / 2782 pass / 0 fail), `outputTruncated: true` for step output; stderr failure hints `[]` |
+
+- **Integrated lane detail:** report revision/tree `head=1d198933f0b52f2e7b2aae715bcf67506dae149c`, `treeHashBefore=treeHashAfter=2817bf1f28788485bb2af273d25ad4916d2a1247abbeb54e8537feaf761019f1`, drift `detected=false`; authoritative uncached full gate `full.ok=true`, `exitStatus=0`, order `syntax, validate-skills, rule-table, skills-index, self-test, pi-subagent-tests, worker-startup-smoke, rule-table-tests, tools-tests`; steps: `self-test` 80/80, `pi-subagent-tests` 2782/2782, `worker-startup-smoke` 4/4, `rule-table-tests` 49/49, `tools-tests` 348/348, all exit 0; counts fresh 9, cached 0, simulated proposed hits 0, unknown 4 (count-less lint steps), cancelled 0; stop.reasons are proposal-only fallback/unverifiable-result for the shadow planner while `fullGateExecuted=true` decides the run. No integrated failure occurred, so no stderr failure hint or failure assertion was available (not applicable); truncation flags are recorded above rather than treated as failure evidence.
+- **Observations / unresolved:** Both isolated runs passed 8/8 and the single authoritative integrated full-gate run passed with 3263/3263 executed tests (including `pi-subagent-tests` 2782/2782, step output truncated). The historical 7/8 failure was not reproduced within the predeclared two isolated + one integrated bounds; no failing test name, assertion, stack or ordering exists to preserve because no run failed, and no assertion was inferred or invented. **Root cause remains unresolved**; there is no confirmed cause, no deterministic failing regression, and no fix. Consent and delivery scope were unchanged. Bounds complied with: no extra retries, no timeout extension/assertion weakening, no normal gate run, no live actions.
+- **Next probe:** On a future recurrence, preserve the failing test name, sanitized assertion, stack and execution order before aggregation and compare that isolated failure against a recorded integrated run under the same host-load rule; investigate lifecycle/timing sensitivity at the takeover seams without extending timeouts, weakening assertions, or retrying to green. This ticket remains an investigation record only, not a fix.
 
 ### Diagnostic capture fixture proof (pre-measured; no takeover execution)
 

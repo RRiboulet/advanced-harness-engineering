@@ -1,14 +1,14 @@
 ---
 id: "wave7-08"
 status: blocked
-blocked-by: ["wave7-07", "wave1-09"]
+blocked-by: ["wave1-09"]
 ---
 
 # wave7-08: Conditional acceptance-first matched-arm comparison (W7-R6)
 
 **Parent:** [Wave 7 stabilization and measurement specification](../2026-12-30-wave-7-stabilization-and-measurement.md)
 **Requirements:** W7-R6 (BENCH-01–03)
-**Blocked by:** wave7-07, wave1-09
+**Blocked by:** wave1-09 (wave7-07 completed; no live-spend authorization)
 **Status:** blocked
 **External conditions:** Explicit recorded live-spend authorization through [wave1-09](2026-12-28-wave-1-foundations-09-record-authorized-vanilla-bench.md) is required before any live call, covering allowed provider/model, task set, budget, stop limits and data handling; it is not recorded. Guard spend with the recorded budget and stop limits. Consume existing baseline/gates and reference [wave2-16](2026-12-28-wave-2-adaptive-execution-16-authorized-live-three-arm-comparison.md) where applicable; no duplicate authorization is implied.
 **Conflict group:** `tools/bench/results/` live cells, authorization ledgers and provider timing are one-owner-at-a-time; consume wave1-09's authorization gate and existing baseline/gates read-only, serialize with any timed bench run, preserve archived authorizations/historical results, and do not edit wave7-07 offline artifacts or promote defaults/routes.
@@ -36,4 +36,13 @@ find tools/bench/results -type f
 Manual preflight: check wave1-09 authorization state and paste the recorded authorization reference (scope/models/tasks/budget/stop limits/data handling) before any call; verify wave7-07 pinned offline evidence and existing baseline/gates; check wave2-16 where applicable; record host load, model, snapshots and task-to-category coverage. Without authorization, make zero live calls and record blocked. Only if authorized, run the exact authorized invocation (for example `node tools/bench/run.mjs --state <arm> --arm <harness|vanilla> --tasks <authorized-tasks> --models <authorized-models>`) and compare with `node tools/bench/summarize.mjs --compare <armA> <armB>`, inspecting acceptance and verification evidence before cost metrics and stopping on the stated limits.
 
 ## Evidence
-Pending. Initial parent-spec context at `71a6ce6`: [wave1-09](2026-12-28-wave-1-foundations-09-record-authorized-vanilla-bench.md) remains blocked with prior structured authorizations archived/fully used, and [wave2-16](2026-12-28-wave-2-adaptive-execution-16-authorized-live-three-arm-comparison.md) remains blocked; offline size measurements cannot close the live gate. Record authorization reference or explicit blocked state, predeclaration, matched-arm/host/model/snapshot evidence, acceptance-first results, cost denominators/p95/sample limitations, failures/unsuccessful work, stop reason and any evidence-supported PERF recommendation with no promotion claim.
+Initial parent-spec context at `71a6ce6`: [wave1-09](2026-12-28-wave-1-foundations-09-record-authorized-vanilla-bench.md) remains blocked with prior structured authorizations archived/fully used, and [wave2-16](2026-12-28-wave-2-adaptive-execution-16-authorized-live-three-arm-comparison.md) remains blocked; offline size measurements cannot close the live gate.
+
+### Blocked record (2026-12-30; zero live calls/cells)
+
+- **Authorization check before any live call:** [wave1-09](2026-12-28-wave-1-foundations-09-record-authorized-vanilla-bench.md) is still `status: blocked` and records no active live-spend authorization covering owner, allowed provider/model, task set, budget, stop limits and data handling. The six structured authorizations under `tools/bench/results/.authorization/` (`wave21-*-20261229.json`) were archived/expired on 2026-12-29; none is active on 2026-12-30T23:08Z. [wave2-16](2026-12-28-wave-2-adaptive-execution-16-authorized-live-three-arm-comparison.md) remains `status: blocked`. No duplicate authorization, gate, or scope was invented or created.
+- **Action taken:** stopped without any live model call, provider/network call, credential use, live cell, `node tools/bench/run.mjs` model run, or `summarize.mjs` live comparison; zero spend. No new files/live results/ledger entries were written under `tools/bench/results/` and no predeclaration, matched-arm comparison, acceptance evidence, or cost metrics exist because authorization is absent.
+- **Offline prerequisite consumed read-only:** [wave7-07](2026-12-30-wave-7-stabilization-and-measurement-07-offline-pinned-pair.md) completed its pinned offline paired run at `1d198933f0b52f2e7b2aae715bcf67506dae149c` (vanilla 14,869 vs current-warn 31,704 first-request bytes; no winner claim; historical file preserved). That offline artifact is independent of, and cannot close, the live-spend gate.
+- **Token-free validation commands run:** `node tools/bench/run.mjs --list` (exit 0; listed the task catalog and arms `vanilla, current-warn, candidate`; no cells started) and `find tools/bench/results -type f` (79 existing result/authorization files, including the preserved historical offline file; no new live cells). [wave1-09](2026-12-28-wave-1-foundations-09-record-authorized-vanilla-bench.md) and [wave2-16](2026-12-28-wave-2-adaptive-execution-16-authorized-live-three-arm-comparison.md) were inspected read-only.
+- **Blocked reason / limitations:** missing recorded live-spend authorization through wave1-09 (provider/model, task set, budget, stop limits, data handling); no live attempts, failures, acceptance rate, rework/interventions, timing, cost, token or tool/worker counts exist, and no cost-per-accepted-change ratio is available. No `BENCH-02` category coverage was attempted or claimed, and no `PERF-02`/`PERF-03`/`PERF-05` recommendation or promotion is made.
+- **Next required action:** record a valid, active, in-scope live-spend authorization through wave1-09 first; only then predeclare acceptance checks, sample sizes, task-to-`BENCH-02`-category mapping and matched vanilla/harness runs under the recorded model/snapshots/budget/stop limits, inspect independent acceptance/verification evidence before cost metrics, and stop on budget exhaustion, mismatched arms or invalid evidence. This ticket remains blocked and must not gate offline findings or shared gates.
