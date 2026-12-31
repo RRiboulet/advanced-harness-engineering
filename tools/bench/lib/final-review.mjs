@@ -83,8 +83,12 @@ function compareNames(left, right) {
  * their modes, ignored and untracked files, and excludes only the root `.git`
  * entry. Any symlink, FIFO, socket, device, or other special entry throws.
  * Only the digest is returned; no snapshot or manifest is written or stored.
+ * An optional `onEntry` hook observes the same entries/bytes being hashed with
+ * `dir`, `file`, `chunk`, and `file-end` events; throwing from it aborts digest
+ * computation fail-closed.
  */
-export function candidateDigest(cwd) {
+export function candidateDigest(cwd, options = {}) {
+  const onEntry = typeof options?.onEntry === "function" ? options.onEntry : null;
   if (typeof cwd !== "string" || cwd.length === 0) {
     throw unsafeError("unsafe-root", "candidate workspace path must be a non-empty string");
   }
@@ -135,6 +139,7 @@ export function candidateDigest(cwd) {
       }
       if (stat.isDirectory()) {
         addEntry("dir", rel, mode);
+        onEntry?.({ type: "dir", path: rel, mode });
         walk(full, rel);
         continue;
       }
@@ -154,17 +159,22 @@ export function candidateDigest(cwd) {
         if (!fstat.isFile()) {
           throw unsafeError("unsafe-special", "candidate workspace entry changed to a special file");
         }
+        const fileMode = (fstat.mode & 0o7777).toString(8).padStart(4, "0");
+        onEntry?.({ type: "file", path: rel, mode: fileMode, size: fstat.size });
         const fileHash = crypto.createHash("sha256");
         const buffer = Buffer.allocUnsafe(64 * 1024);
         let total = 0;
         for (;;) {
           const read = fs.readSync(fd, buffer, 0, buffer.length, null);
           if (read <= 0) break;
+          const chunk = buffer.subarray(0, read);
           total += read;
-          fileHash.update(buffer.subarray(0, read));
+          fileHash.update(chunk);
+          onEntry?.({ type: "chunk", path: rel, bytes: Buffer.from(chunk) });
         }
-        const fileMode = (fstat.mode & 0o7777).toString(8).padStart(4, "0");
-        addEntry("file", rel, fileMode, [total, fileHash.digest("hex")]);
+        const fileDigest = fileHash.digest("hex");
+        onEntry?.({ type: "file-end", path: rel, mode: fileMode, size: total, sha256: fileDigest });
+        addEntry("file", rel, fileMode, [total, fileDigest]);
       } finally {
         fs.closeSync(fd);
       }
@@ -583,6 +593,16 @@ function sanitizeReasons(values) {
 function taskRequiresSecurityReviewer(result) {
   const task = result?.cell?.task;
   return typeof task === "string" && SENSITIVE_TASK_RE.test(task);
+}
+
+/** Reuse the exact final-review eligibility reasons for trusted controller gating. */
+export function reviewEligibilityReasons(result) {
+  return validateCellEligibility(result);
+}
+
+/** Derive the pinned review role: sensitive audit-redaction tasks require security-reviewer. */
+export function requiredReviewRole(result) {
+  return taskRequiresSecurityReviewer(result) ? "security-reviewer" : "reviewer";
 }
 
 function validateCheckEligibility(result, reasons) {

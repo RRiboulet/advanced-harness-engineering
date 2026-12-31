@@ -64,6 +64,7 @@ import {
   scanAuthorizationResultCells,
   resolvePriorExperimentCells,
   isFullModelIdentity,
+  APPROVED_REVIEWER_MODEL,
 } from "./lib/authorization.mjs";
 import { VALID_RUNNERS, getRunner } from "./lib/runners.mjs";
 import { loadTasks, selectTasks, renderPrompt, resolveTaskRepos, REPO_ROOT } from "./lib/tasks.mjs";
@@ -78,7 +79,9 @@ import {
 import { suiteFromAnswer } from "./lib/suite.mjs";
 import { ensureTaskFixtures } from "./lib/fixtures.mjs";
 import { assertIsolationAvailable, prepareIsolation } from "./lib/isolation.mjs";
-import { candidateDigest } from "./lib/final-review.mjs";
+import { candidateDigest, reviewEligibilityReasons } from "./lib/final-review.mjs";
+import { runInlineReview } from "./lib/inline-review.mjs";
+import { verifyStoredControllerReceipt } from "./lib/controller-review.mjs";
 import {
   classifyRunnerExecution,
   evaluateCellAcceptance,
@@ -130,6 +133,10 @@ const CHECK_ENV_KEYS = new Set([
 
 function sha256(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+function reviewStateDir() {
+  return path.join(os.homedir(), ".local", "state", "advanced-harness-engineering", "review-keys");
 }
 
 function roundLoad(value, digits = 2) {
@@ -215,6 +222,9 @@ function usage() {
   --symlink-venv          opt-in to symlinking source .venv into isolated worktrees
   --isolated-review       opt-in pi-only bubblewrap isolation for built-in isolatedWorktree command tasks;
                           records finalReview candidate digest/
+  --grok-review           opt-in inline Grok review for eligible accepted supplemental cells;
+                          requires --isolated-review, built-in supplemental tasks only,
+                          and a matching reviewerModel authorization grant
   --force                 overwrite an existing cell
   --recheck               re-evaluate check/suite from stored answers, no model run
   --validate-oracles      verify selected oracleCheck tasks fail on baseRef and pass on targetRef
@@ -557,6 +567,7 @@ function parseArgs(argv) {
       }
       case "--symlink-venv": args.symlinkVenv = true; break;
       case "--isolated-review": args.isolatedReview = true; break;
+      case "--grok-review": args.grokReview = true; break;
       case "--force": args.force = true; break;
       case "--recheck": args.recheck = true; break;
       case "--validate-oracles": args.validateOracles = true; break;
@@ -888,6 +899,9 @@ function validateApprovedDelegationConfigPath(raw) {
 }
 
 function validateIsolatedReviewFlags(args) {
+  if (args.grokReview && !args.isolatedReview) {
+    throw new Error("--grok-review requires --isolated-review");
+  }
   if (!args.isolatedReview) return;
   if (args.runner !== "pi") {
     throw new Error(`--isolated-review supports --runner pi only (got ${args.runner})`);
@@ -920,14 +934,20 @@ function validateIsolatedReviewFlags(args) {
 }
 
 function validateIsolatedReviewEligibility({ args, tasks, models, scope }) {
+  const supplementalTasksDir = canonicalPath(path.join(REPO_ROOT, "tools", "bench", "supplemental", "tasks"));
   const allowedTaskDirs = new Set([
     canonicalPath(path.join(REPO_ROOT, "tools", "bench", "tasks")),
-    canonicalPath(path.join(REPO_ROOT, "tools", "bench", "supplemental", "tasks")),
+    supplementalTasksDir,
   ]);
   const tasksDirCanonical = canonicalPath(args.tasksDir);
   if (!allowedTaskDirs.has(tasksDirCanonical)) {
     throw new Error(
       `--isolated-review allows only built-in benchmark task directories (tools/bench/tasks or tools/bench/supplemental/tasks); user-defined --tasks-dir is not allowed: ${args.tasksDir}`,
+    );
+  }
+  if (args.grokReview && tasksDirCanonical !== supplementalTasksDir) {
+    throw new Error(
+      `--grok-review requires built-in supplemental tasks only (--tasks-dir tools/bench/supplemental/tasks): ${args.tasksDir}`,
     );
   }
   if (!Object.hasOwn(args.env, DELEGATION_CONFIG_ENV)) {
@@ -950,7 +970,12 @@ function validateIsolatedReviewEligibility({ args, tasks, models, scope }) {
       const rel = path.relative(dir, realTaskFile);
       return rel && !rel.startsWith("..") && !path.isAbsolute(rel);
     });
+    const inSupplemental = (() => {
+      const rel = path.relative(supplementalTasksDir, realTaskFile);
+      return rel && !rel.startsWith("..") && !path.isAbsolute(rel);
+    })();
     if (!inBuiltin) add("task definition is not a built-in benchmark task");
+    if (args.grokReview && !inSupplemental) add("--grok-review allows only built-in supplemental tasks");
     if (task.isolatedWorktree !== true) add("requires isolatedWorktree: true");
     if (!(task.check && typeof task.check.command === "string" && task.check.command.trim())) {
       add("requires a command check");
@@ -1424,7 +1449,7 @@ async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, ru
   };
 }
 
-async function runCell({ task, model, state, arm = "harness", runnerArm = "harness", guidance = "warn", candidate = false, runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv, isolatedReview = false, budgetContext = null }) {
+async function runCell({ task, model, state, arm = "harness", runnerArm = "harness", guidance = "warn", candidate = false, runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv, isolatedReview = false, budgetContext = null, afterResult = null }) {
   const runnerObj = getRunner(runner);
   const redact = (text) => redactSecretValues(redactSecretLike(text), envOverrides);
   const stateDir = safeModelStateDir(outRoot, state, model);
@@ -1963,7 +1988,11 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
     const tmpFile = `${outFile}.tmp-${process.pid}`;
     fs.writeFileSync(tmpFile, `${JSON.stringify(storedRecord, null, 2)}\n`);
     fs.renameSync(tmpFile, outFile);
-    return { skipped: false, outFile, record: storedRecord };
+    let inlineReview = null;
+    if (typeof afterResult === "function") {
+      inlineReview = await afterResult({ record: storedRecord, outFile, workspace: runCwd });
+    }
+    return { skipped: false, outFile, record: storedRecord, ...(inlineReview ? { inlineReview } : {}) };
   } finally {
     if (isolation && typeof isolation.cleanup === "function") {
       try {
@@ -2164,6 +2193,164 @@ function resolveCommittedResult(entry, resultRoots) {
   return validRoot ? { missing: true } : { invalid: true };
 }
 
+function isPlainRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function readSavedResultRecord(resultPath) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(resultPath, "utf8"));
+    return isPlainRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function reviewShapeProblem(value) {
+  if (!isPlainRecord(value)) return "review";
+  if (!isPlainRecord(value.receipt) || Object.keys(value.receipt).length === 0) return "review.receipt";
+  if (!isPlainRecord(value.verification) || Object.keys(value.verification).length === 0) return "review.verification";
+  const tokens = value.reviewTokens;
+  if (typeof tokens !== "number" || !Number.isFinite(tokens) || !Number.isInteger(tokens) || tokens <= 0) {
+    return "review.reviewTokens";
+  }
+  if (value.receipt.tokens !== tokens) return "review.receipt.tokens";
+  if (value.verification.tokens !== tokens) return "review.verification.tokens";
+  if (value.receipt.model !== APPROVED_REVIEWER_MODEL) return "review.receipt.model";
+  for (const key of [
+    "role",
+    "model",
+    "nonce",
+    "sessionId",
+    "decision",
+    "task",
+    "resultSha256",
+    "workspaceDigest",
+    "snapshotSha256",
+    "promptSha256",
+    "keyFingerprint",
+  ]) {
+    if (value.verification[key] !== value.receipt[key]) return `review.verification.${key}`;
+  }
+  if (value.verification.authentic !== true) return "review.verification.authentic";
+  const reasons = value.verification.reasons;
+  const approved =
+    value.receipt.decision === "approve" &&
+    value.verification.approved === true &&
+    value.verification.verified === true &&
+    value.verification.status === "approved" &&
+    Array.isArray(reasons) &&
+    reasons.length === 0;
+  const rejected =
+    value.receipt.decision === "reject" &&
+    value.verification.approved === false &&
+    value.verification.verified === false &&
+    value.verification.status === "rejected" &&
+    Array.isArray(reasons) &&
+    reasons.length === 1 &&
+    reasons[0] === "decision-reject";
+  if (!approved && !rejected) return "review.verification";
+  return null;
+}
+
+function reviewArtifactProblem(value, { resultPath = null, stateDir = null } = {}) {
+  const shapeProblem = reviewShapeProblem(value);
+  if (shapeProblem) return shapeProblem;
+  if (!resultPath || !stateDir) return null;
+  const verified = verifyStoredControllerReceipt({
+    stateDir,
+    resultPath,
+    receipt: value.receipt,
+  });
+  if (!verified.ok || verified.authentic !== true) {
+    if (verified.reason === "result-digest-mismatch") return "review.receipt.resultSha256";
+    return "review.receipt";
+  }
+  const expectedApproved = value.receipt.decision === "approve";
+  if (verified.approved !== expectedApproved) return "review.verification.approved";
+  return null;
+}
+
+function reviewLedgerEntryProblem(entry, { resultPath, stateDir, record = null } = {}) {
+  if (!isPlainRecord(entry)) return "committed";
+  if (record) {
+    const recordCell = isPlainRecord(record.cell) ? record.cell : null;
+    if (
+      !recordCell ||
+      entry.task !== recordCell.task ||
+      entry.model !== recordCell.model ||
+      entry.state !== recordCell.state ||
+      entry.arm !== record.arm ||
+      entry.runner !== record.runner
+    ) {
+      return "committedRecord";
+    }
+    const expectedCellKey = authorizationCellKey({
+      runner: record.runner,
+      arm: record.arm,
+      model: recordCell.model,
+      task: recordCell.task,
+    });
+    if (entry.cellKey !== expectedCellKey) return "committedRecord";
+  }
+  if (!Object.hasOwn(entry, "review")) return null;
+  const artifactProblem = reviewArtifactProblem(entry.review, { resultPath, stateDir });
+  if (artifactProblem) return artifactProblem;
+  const usage = entry.usage;
+  if (
+    !isPlainRecord(usage) ||
+    usage.known !== true ||
+    typeof usage.totalTokens !== "number" ||
+    !Number.isFinite(usage.totalTokens) ||
+    usage.totalTokens < 0 ||
+    usage.totalTokens < entry.review.reviewTokens
+  ) {
+    return "reviewUsage";
+  }
+  const cellUsage = totalUsageSignal(record);
+  if (
+    !record ||
+    !cellUsage.known ||
+    usage.totalTokens !== cellUsage.totalTokens + entry.review.reviewTokens
+  ) {
+    return "reviewUsage";
+  }
+  return null;
+}
+
+function validateInlineReviewReturn(value, { resultPath = null, stateDir = null, record = null } = {}) {
+  if (!isPlainRecord(value)) throw new Error("inline review returned a malformed result");
+  const shapeProblem = reviewShapeProblem(value);
+  if (shapeProblem) throw new Error(`inline review returned malformed ${shapeProblem}`);
+  const artifactProblem = reviewArtifactProblem(value, { resultPath, stateDir });
+  if (artifactProblem) throw new Error(`inline review returned malformed ${artifactProblem}`);
+  if (!isPlainRecord(value.usage)) throw new Error("inline review returned malformed usage");
+  if (
+    value.usage.known !== true ||
+    typeof value.usage.totalTokens !== "number" ||
+    !Number.isFinite(value.usage.totalTokens) ||
+    value.usage.totalTokens < value.reviewTokens
+  ) {
+    throw new Error("inline review returned malformed combined usage");
+  }
+  const cellUsage = totalUsageSignal(record);
+  if (
+    record &&
+    (!cellUsage.known || value.usage.totalTokens !== cellUsage.totalTokens + value.reviewTokens)
+  ) {
+    throw new Error("inline review returned malformed combined usage");
+  }
+  return {
+    usage: value.usage,
+    overrun: value.overrun ?? null,
+    review: {
+      receipt: value.receipt,
+      verification: value.verification,
+      reviewTokens: value.reviewTokens,
+    },
+  };
+}
+
 function openAuthorizationSession({ args, runtime, paidCells }) {
   const unrunCells = paidCells;
   const now = Date.now();
@@ -2177,6 +2364,25 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
     throw authorizationFailure(parsed.reason, parsed.details, unrunCells, args.state, runtime.recordArm);
   }
   const authorization = parsed.authorization;
+  const grantedReviewerModel = Object.hasOwn(authorization, "reviewerModel") ? authorization.reviewerModel : null;
+  if (Boolean(args.grokReview) && grantedReviewerModel !== APPROVED_REVIEWER_MODEL) {
+    throw authorizationFailure(
+      "authorization-reviewer-model-not-authorized",
+      { field: "reviewerModel", authorized: grantedReviewerModel, requested: APPROVED_REVIEWER_MODEL },
+      unrunCells,
+      args.state,
+      runtime.recordArm,
+    );
+  }
+  if (!args.grokReview && grantedReviewerModel !== null) {
+    throw authorizationFailure(
+      "authorization-reviewer-model-not-requested",
+      { field: "reviewerModel", authorized: grantedReviewerModel, requested: null },
+      unrunCells,
+      args.state,
+      runtime.recordArm,
+    );
+  }
   const planCells = paidCells.map(({ task, model }) => ({ task: task.id, model }));
   const planResult = validateAuthorizationPlan(
     authorization,
@@ -2312,6 +2518,9 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
         );
       }
       const committedPaths = new Set();
+      const attributedRecords = new Map(
+        scan.attributed.map((cellEntry) => [canonicalPath(cellEntry.filePath), cellEntry.record]),
+      );
       for (const entry of ledger.committed) {
         const resolved = resolveCommittedResult(entry, resultRoots);
         if (resolved.invalid) {
@@ -2327,6 +2536,48 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
           throw authorizationFailure(
             "lost-result",
             { resultPath: entry.resultPath, cellKey: entry.cellKey ?? null },
+            unrunCells,
+            args.state,
+            runtime.recordArm,
+          );
+        }
+        const record = attributedRecords.get(resolved.absPath) ?? readSavedResultRecord(resolved.absPath);
+        const reviewProblem = reviewLedgerEntryProblem(entry, {
+          resultPath: resolved.absPath,
+          stateDir: reviewStateDir(),
+          record,
+        });
+        if (reviewProblem) {
+          throw authorizationFailure(
+            "authorization-ledger-invalid",
+            { field: reviewProblem, resultPath: entry.resultPath },
+            unrunCells,
+            args.state,
+            runtime.recordArm,
+          );
+        }
+        if (Object.hasOwn(entry, "review")) {
+          if (authorization.reviewerModel !== APPROVED_REVIEWER_MODEL) {
+            throw authorizationFailure(
+              "authorization-ledger-invalid",
+              { field: "review", resultPath: entry.resultPath },
+              unrunCells,
+              args.state,
+              runtime.recordArm,
+            );
+          }
+        } else if (
+          args.grokReview &&
+          authorization.reviewerModel === APPROVED_REVIEWER_MODEL &&
+          record &&
+          evaluateCellAcceptance(record).accepted === true &&
+          record.finalReview?.required === true &&
+          record.finalReview?.status === "pending" &&
+          reviewEligibilityReasons(record).length === 0
+        ) {
+          throw authorizationFailure(
+            "authorization-ledger-invalid",
+            { field: "review.receipt", resultPath: entry.resultPath },
             unrunCells,
             args.state,
             runtime.recordArm,
@@ -2837,6 +3088,7 @@ async function main() {
       });
       const routeBits = [`route=${route.status}`];
       if (route.expectedWorkerModel) routeBits.push(`workerModel=${route.expectedWorkerModel}`);
+      if (args.grokReview) routeBits.push(`reviewerModel=${APPROVED_REVIEWER_MODEL}`);
       if (route.status === "mismatch") routeBits.push(`routeRoles=${route.mismatchedRoles.map((role) => role.role).join(",")}`);
       if (route.status === "unknown" && route.reason) routeBits.push(`routeReason=${route.reason}`);
       if (willRun && !route.ok) routeFailures.push({ task, model, route });
@@ -2874,6 +3126,7 @@ async function main() {
   const isPaidCell = ({ task, model }) => !args.recheck && cellWillRun(task, model, scope);
   const paidCells = cells.filter(isPaidCell);
   const authSession = paidCells.length > 0 ? openAuthorizationSession({ args, runtime, paidCells }) : null;
+  const reviewState = reviewStateDir();
   let stopped = false;
   const rows = [];
   try {
@@ -2973,6 +3226,39 @@ async function main() {
           softTargetTokens: authSession.authorization.budget.softTargetTokens,
         };
       }
+      const afterResult =
+        paid &&
+        authSession &&
+        args.grokReview &&
+        authSession.authorization.reviewerModel === APPROVED_REVIEWER_MODEL
+          ? async ({ record, outFile: writtenOutFile, workspace }) => {
+              if (wrongModelStopForRecord(record, authSession.authorization)) return null;
+              if (evaluateCellAcceptance(record).accepted !== true) return null;
+              if (!(record.finalReview?.required === true && record.finalReview?.status === "pending")) {
+                throw new Error("accepted cell has no pending final review eligible for inline review");
+              }
+              const eligibility = reviewEligibilityReasons(record);
+              if (eligibility.length > 0) {
+                throw new Error(`accepted cell is not eligible for inline review: ${eligibility.join(", ")}`);
+              }
+              const usage = totalUsageSignal(record);
+              if (!usage.known) {
+                throw new Error("accepted cell usage is unknown; inline review requires known accounting");
+              }
+              const review = await runInlineReview({
+                session: authSession,
+                resultPath: writtenOutFile,
+                workspace,
+                record,
+                usage,
+                stateDir: reviewState,
+              });
+              if (!isPlainRecord(review)) {
+                throw new Error("inline review returned a malformed result");
+              }
+              return review;
+            }
+          : null;
       process.stdout.write(`${args.state} ${modelSlug(model)} ${task.id} ... `);
       try {
         const result = await runCell({
@@ -2993,6 +3279,7 @@ async function main() {
           symlinkVenv: Boolean(args.symlinkVenv),
           isolatedReview: Boolean(args.isolatedReview),
           budgetContext,
+          afterResult,
         });
         if (paid && authSession) {
           if (result.skipped) {
@@ -3000,7 +3287,15 @@ async function main() {
             writeAuthorizationLedger(authSession.paths, authSession.ledger);
           } else if (!result.rechecked) {
             const { record } = result;
-            const usage = totalUsageSignal(record);
+            const inlineReview = result.inlineReview
+              ? validateInlineReviewReturn(result.inlineReview, {
+                  resultPath: result.outFile,
+                  stateDir: reviewState,
+                  record,
+                })
+              : null;
+            const usage = inlineReview ? inlineReview.usage : totalUsageSignal(record);
+            const overrun = inlineReview ? inlineReview.overrun : (record.budget?.overrun ?? null);
             const cellKey = authorizationCellKey({
               runner: record.runner,
               arm: record.arm,
@@ -3017,7 +3312,8 @@ async function main() {
               runner: record.runner,
               resultPath: path.relative(args.out, result.outFile),
               usage,
-              overrun: record.budget?.overrun ?? null,
+              overrun,
+              ...(inlineReview ? { review: inlineReview.review } : {}),
               startedAt: record.startedAt,
               completedAt: new Date().toISOString(),
             });

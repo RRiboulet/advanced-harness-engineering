@@ -16,6 +16,7 @@ export const WAVE1_09_RELATIVE_PATH =
   "docs/specs/tickets/2026-12-28-wave-1-foundations-09-record-authorized-vanilla-bench.md";
 export const AUTHORIZATION_BLOCK_TAG = "bench-authorization";
 export const AUTHORIZATION_RECORD_VERSION = 1;
+export const APPROVED_REVIEWER_MODEL = "xai/grok-4.7";
 
 export const REQUIRED_AUTHORIZATION_CONDITIONS = Object.freeze({
   acceptanceFirst: true,
@@ -43,6 +44,7 @@ const TOP_LEVEL_KEYS = new Set([
   "conditions",
   "budget",
   "workerModel",
+  "reviewerModel",
   "priorExperiment",
 ]);
 const SCOPE_KEYS = new Set(["runner", "tasksDir", "resultsRoot"]);
@@ -170,6 +172,9 @@ export function parseAuthorizationRecord(markdown, { now = Date.now() } = {}) {
   }
   if (Object.hasOwn(parsed, "workerModel") && !isFullModelIdentity(parsed.workerModel)) {
     return fail("authorization-worker-model-invalid", { field: "workerModel", value: parsed.workerModel });
+  }
+  if (Object.hasOwn(parsed, "reviewerModel") && parsed.reviewerModel !== APPROVED_REVIEWER_MODEL) {
+    return fail("authorization-reviewer-model-invalid", { field: "reviewerModel", value: parsed.reviewerModel });
   }
   if (Object.hasOwn(parsed, "priorExperiment")) {
     const prior = parsed.priorExperiment;

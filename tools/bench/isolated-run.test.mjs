@@ -27,6 +27,12 @@ import * as path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { candidateDigest } from "./lib/final-review.mjs";
+import { evaluateCellReview } from "./lib/verified-cost.mjs";
+import {
+  APPROVED_REVIEWER_MODEL,
+  authorizationCellKey,
+  authorizationLedgerPaths,
+} from "./lib/authorization.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
@@ -196,7 +202,7 @@ function writeStub(body) {
   return file;
 }
 
-function createCheckout({ stubPath = null, mockUnavailable = false } = {}) {
+function createCheckout({ stubPath = null, mockUnavailable = false, reviewPiPath = null } = {}) {
   const root = scratchDir("checkout");
   const clone = spawnSync("git", ["clone", "-q", "--no-checkout", "--shared", REPO_ROOT, root], {
     encoding: "utf8",
@@ -252,6 +258,13 @@ export function prepareIsolation(options) {
 `,
     );
   }
+  if (reviewPiPath) {
+    const dispatchPath = path.join(root, "tools", "bench", "lib", "grok-dispatch.mjs");
+    const source = readFileSync(dispatchPath, "utf8");
+    const marker = 'export const PI_BINARY = "/usr/bin/pi";';
+    assert.ok(source.includes(marker), "disposable grok-dispatch must expose PI_BINARY");
+    writeFileSync(dispatchPath, source.replace(marker, `export const PI_BINARY = ${JSON.stringify(reviewPiPath)};`));
+  }
   return {
     root,
     cli: path.join(root, "tools", "bench", "run.mjs"),
@@ -260,14 +273,93 @@ export function prepareIsolation(options) {
   };
 }
 
-function authRecord(root, { arms = ["vanilla"], tasks = ["typo"], models = [MODEL] } = {}) {
+function writeReviewStub(decision) {
+  assert.ok(decision === "approve" || decision === "reject", "review stub decision must be approve or reject");
+  const dir = scratchDir("review-stub");
+  const marker = path.join(dir, "calls.jsonl");
+  const file = path.join(dir, "review-pi");
+  const script = `#!/usr/bin/node
+const fs = require("node:fs");
+const input = fs.readFileSync(0, "utf8");
+function header(label) {
+  const match = input.match(new RegExp("^" + label + ": (.+)$", "m"));
+  if (!match) throw new Error("missing prompt header " + label);
+  return match[1].trim();
+}
+const role = header("Role");
+const task = header("Task");
+const nonce = header("Nonce");
+const resultSha256 = header("Result-SHA256");
+const workspaceDigest = header("Workspace-Digest");
+const decision = ${JSON.stringify(decision)};
+fs.appendFileSync(${JSON.stringify(marker)}, JSON.stringify({ role, task, nonce, resultSha256, workspaceDigest, decision }) + "\\n");
+const sessionId = "review-stub-session-1";
+const text = JSON.stringify({ nonce, resultSha256, workspaceDigest, role, decision });
+const records = [
+  { type: "session", version: 3, id: sessionId, cwd: process.cwd() },
+  { type: "agent_start" },
+  { type: "turn_start" },
+  { type: "message_start", message: { role: "system", content: "review" } },
+  { type: "message_end", message: { role: "system", content: "review" } },
+  { type: "message_start", message: { role: "user", content: "review" } },
+  { type: "message_end", message: { role: "user", content: "review" } },
+  { type: "message_start", message: { role: "assistant", provider: "xai", model: "grok-4.7", content: [] } },
+  {
+    type: "message_end",
+    message: {
+      role: "assistant",
+      provider: "xai",
+      model: "grok-4.7",
+      thinkingLevel: "high",
+      stopReason: "stop",
+      content: [{ type: "text", text }],
+      usage: { input: 30, output: 12, cacheRead: 0, cacheWrite: 0, totalTokens: 42 },
+    },
+  },
+  { type: "turn_end", message: { role: "assistant" }, toolResults: [] },
+  { type: "agent_end", willRetry: false },
+  { type: "agent_settled", aborted: false },
+];
+for (const record of records) console.log(JSON.stringify(record));
+`;
+  writeFileSync(file, script);
+  chmodSync(file, 0o755);
+  return { path: file, marker };
+}
+
+function readReviewCalls(marker) {
+  if (!existsSync(marker)) return [];
+  return readFileSync(marker, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+function simplifySupplementalTask(checkout, id) {
+  const file = path.join(checkout.root, "tools", "bench", "supplemental", "tasks", `${id}.json`);
+  const task = JSON.parse(readFileSync(file, "utf8"));
+  task.prompt = "Say stub-ok.";
+  task.check = { command: "true", expectExit: 0 };
+  writeFileSync(file, `${JSON.stringify(task, null, 2)}\n`);
+}
+
+function authRecord(root, {
+  arms = ["vanilla"],
+  tasks = ["typo"],
+  models = [MODEL],
+  reviewerModel = null,
+  maxCells = 100,
+  softTargetTokens = 1_000_000_000,
+  perCellReservationTokens = 1,
+  tasksDir = path.join(root, "tools", "bench", "tasks"),
+} = {}) {
   return {
     version: 1,
     id: `iso-review-auth-${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
     status: "active",
     scope: {
       runner: "pi",
-      tasksDir: path.join(root, "tools", "bench", "tasks"),
+      tasksDir,
       resultsRoot: path.join(root, "tools", "bench", "results"),
     },
     recordedAt: new Date(Date.now() - 60_000).toISOString(),
@@ -275,7 +367,7 @@ function authRecord(root, { arms = ["vanilla"], tasks = ["typo"], models = [MODE
     arms,
     models,
     tasks,
-    maxCells: 100,
+    maxCells,
     conditions: {
       acceptanceFirst: true,
       allArmsPerTaskBeforeNext: true,
@@ -286,7 +378,8 @@ function authRecord(root, { arms = ["vanilla"], tasks = ["typo"], models = [MODE
       stopOnUnknownUsage: true,
       stopOnWrongModel: true,
     },
-    budget: { unit: "tokens", softTargetTokens: 1_000_000_000, perCellReservationTokens: 1 },
+    budget: { unit: "tokens", softTargetTokens, perCellReservationTokens },
+    ...(reviewerModel ? { reviewerModel } : {}),
   };
 }
 
@@ -774,4 +867,185 @@ setInterval(() => {}, 1000);
   const worktrees = git(path.join(checkout.root, ".worktrees", "bench-fixtures", "typo"), "worktree", "list", "--porcelain")
     .split("\n").filter((line) => line.startsWith("worktree "));
   assert.equal(worktrees.length, 1, "signal cleanup must remove the temporary worktree");
+});
+
+// --- inline Grok review integration with real bubblewrap, real inline-review, synthetic pi ---
+
+function grokIsolatedArgs(state, tasks, extra = []) {
+  return [
+    "--state", state,
+    "--tasks", tasks,
+    "--models", MODEL,
+    "--vanilla",
+    "--isolated-review",
+    "--grok-review",
+    "--tasks-dir", "tools/bench/supplemental/tasks",
+    "--env", `PI_ORCHESTRATOR_DELEGATION_CONFIG=${DELEGATION_ARG}`,
+    ...extra,
+  ];
+}
+
+function writeReviewedModelStub() {
+  return writeStub(`
+writeParentSession("iso-review-parent");
+writeWorker("iso-review-parent", "run-1", "child-review", 10);
+emitSuccess("stub-ok");
+`);
+}
+
+test("--isolated-review --grok-review commits one-cell combined usage and restart-validates both approve and authentic reject", { skip: REAL_BWRAP ? false : REAL_BWRAP_REASON }, () => {
+  const taskA = "supplemental-retry-bug";
+  const taskB = "supplemental-feature-cache";
+  const CELL_TOKENS = 52;
+  const REVIEW_TOKENS = 42;
+  const COMBINED_TOKENS = CELL_TOKENS + REVIEW_TOKENS;
+  for (const decision of ["approve", "reject"]) {
+    const state = `grok-one-${decision}`;
+    const reviewStub = writeReviewStub(decision);
+    const checkout = createCheckout({
+      stubPath: writeReviewedModelStub(),
+      reviewPiPath: reviewStub.path,
+    });
+    const profile = makeTrustedProfile();
+    const home = scratchDir(`grok-one-home-${decision}`);
+    const env = baseEnv(profile, { HOME: home });
+    simplifySupplementalTask(checkout, taskA);
+    simplifySupplementalTask(checkout, taskB);
+    const auth = authRecord(checkout.root, {
+      tasks: [taskA, taskB],
+      models: [MODEL],
+      arms: ["vanilla"],
+      tasksDir: path.join(checkout.root, "tools", "bench", "supplemental", "tasks"),
+      reviewerModel: APPROVED_REVIEWER_MODEL,
+      maxCells: 2,
+      softTargetTokens: COMBINED_TOKENS,
+      perCellReservationTokens: 10,
+    });
+    writeAuthRecord(checkout.root, auth);
+
+    const first = runInCheckout(checkout, grokIsolatedArgs(state, taskA), env);
+    assert.equal(first.status, 0, `${decision}: ${first.stderr}\n${first.stdout}`);
+
+    const calls = readReviewCalls(reviewStub.marker);
+    assert.equal(calls.length, 1, `${decision}: one review dispatch`);
+    assert.equal(calls[0].task, taskA, decision);
+    assert.equal(calls[0].role, "reviewer", decision);
+    assert.equal(calls[0].decision, decision, decision);
+    assert.match(calls[0].nonce, /^[0-9a-f]{48}$/);
+
+    const record = readRecord(checkout, state, taskA);
+    assert.equal(record.status, "accepted", decision);
+    assert.equal(record.runnerStatus, "completed", decision);
+    assert.equal(record.exitCode, 0, decision);
+    assert.equal(record.overallPassed, true, decision);
+    assert.equal(typeof record.wallMs, "number", decision);
+    assert.ok(record.wallMs >= 0, `${decision}: wallMs must be recorded`);
+    assert.ok(Number.isFinite(Date.parse(record.startedAt)), `${decision}: startedAt must be valid`);
+    assert.equal(record.accounting.tokens.known, true, decision);
+    assert.equal(record.accounting.tokens.total, CELL_TOKENS, decision);
+    assert.equal(record.finalReview.required, true, decision);
+    assert.equal(record.finalReview.status, "pending", decision);
+    const reviewState = evaluateCellReview(record);
+    assert.equal(reviewState.pending, true, decision);
+    assert.equal(reviewState.gatePassed, false, `${decision}: pending saved result is not a verified win`);
+    assert.equal(reviewState.independentlyVerified, false, decision);
+
+    const paths = authorizationLedgerPaths(checkout.root, auth.id);
+    const ledger = JSON.parse(readFileSync(paths.ledgerPath, "utf8"));
+    assert.equal(ledger.pending, null, `${decision}: committed cell clears pending`);
+    assert.equal(ledger.committed.length, 1, `${decision}: one committed cell`);
+    assert.equal(ledger.usedCells.length, 1, decision);
+    const entry = ledger.committed[0];
+    assert.equal(entry.cellKey, authorizationCellKey({ runner: "pi", arm: "vanilla", model: MODEL, task: taskA }));
+    assert.equal(entry.task, taskA, decision);
+    assert.equal(entry.resultPath, path.relative(checkout.resultsRoot, path.join(checkout.resultsRoot, state, MODEL_DIR, `${taskA}.json`)), decision);
+    assert.equal(entry.usage.known, true, decision);
+    assert.equal(entry.usage.totalTokens, COMBINED_TOKENS, `${decision}: combined cell plus review usage`);
+    assert.equal(entry.review.reviewTokens, REVIEW_TOKENS, decision);
+    assert.equal(entry.review.receipt.decision, decision, decision);
+    const expectedApproved = decision === "approve";
+    assert.equal(entry.review.verification.approved, expectedApproved, decision);
+    assert.equal(entry.review.verification.verified, expectedApproved, decision);
+    assert.equal(entry.review.verification.authentic, true, decision);
+    assert.equal(entry.review.verification.status, expectedApproved ? "approved" : "rejected", decision);
+    assert.deepEqual(
+      entry.review.verification.reasons,
+      expectedApproved ? [] : ["decision-reject"],
+      decision,
+    );
+    assert.equal(typeof entry.overrun?.flag, "boolean", decision);
+
+    // Restart: the committed approve or authentic rejection reconciles
+    // successfully, then stops on the exact combined budget before the next spawn.
+    const second = runInCheckout(checkout, grokIsolatedArgs(state, `${taskA},${taskB}`), env);
+    assert.equal(second.status, 1, `${decision}: restart must stop on budget\n${second.stderr}\n${second.stdout}`);
+    assert.doesNotMatch(second.stderr, /authorization-ledger-invalid/, `${decision}: ${second.stderr}`);
+    assert.match(second.stderr, /budget-exhausted/, `${decision}: ${second.stderr}`);
+    assert.equal(readReviewCalls(reviewStub.marker).length, 1, `${decision}: restart must not dispatch review`);
+    assert.equal(
+      existsSync(path.join(checkout.resultsRoot, state, MODEL_DIR, `${taskB}.json`)),
+      false,
+      `${decision}: later cell must remain unrun after budget stop`,
+    );
+    const ledgerAfter = JSON.parse(readFileSync(paths.ledgerPath, "utf8"));
+    assert.equal(ledgerAfter.pending, null, decision);
+    assert.equal(ledgerAfter.committed.length, 1, decision);
+  }
+});
+
+test("--isolated-review --grok-review authentic reject commits verified negative evidence and allows the next cell", { skip: REAL_BWRAP ? false : REAL_BWRAP_REASON }, () => {
+  const taskA = "supplemental-retry-bug";
+  const taskB = "supplemental-feature-cache";
+  const state = "grok-reject-next";
+  const reviewStub = writeReviewStub("reject");
+  const checkout = createCheckout({
+    stubPath: writeReviewedModelStub(),
+    reviewPiPath: reviewStub.path,
+  });
+  const profile = makeTrustedProfile();
+  const env = baseEnv(profile, { HOME: scratchDir("grok-reject-next-home") });
+  simplifySupplementalTask(checkout, taskA);
+  simplifySupplementalTask(checkout, taskB);
+  const auth = authRecord(checkout.root, {
+    tasks: [taskA, taskB],
+    models: [MODEL],
+    arms: ["vanilla"],
+    tasksDir: path.join(checkout.root, "tools", "bench", "supplemental", "tasks"),
+    reviewerModel: APPROVED_REVIEWER_MODEL,
+    maxCells: 2,
+    softTargetTokens: 10_000,
+    perCellReservationTokens: 100,
+  });
+  writeAuthRecord(checkout.root, auth);
+
+  const res = runInCheckout(checkout, grokIsolatedArgs(state, `${taskA},${taskB}`), env);
+  assert.equal(res.status, 0, `authentic reject must not stop the run\n${res.stderr}\n${res.stdout}`);
+  const calls = readReviewCalls(reviewStub.marker);
+  assert.deepEqual(calls.map((call) => call.task), [taskA, taskB], "both cells must be dispatched in order");
+  for (const task of [taskA, taskB]) {
+    const record = readRecord(checkout, state, task);
+    assert.equal(record.status, "accepted", task);
+    assert.equal(record.finalReview.status, "pending", task);
+    const reviewState = evaluateCellReview(record);
+    assert.equal(reviewState.gatePassed, false, `${task}: rejected review is not a verified win`);
+    assert.equal(reviewState.independentlyVerified, false, task);
+  }
+  const ledger = JSON.parse(
+    readFileSync(authorizationLedgerPaths(checkout.root, auth.id).ledgerPath, "utf8"),
+  );
+  assert.equal(ledger.pending, null, "both promised cells commit and clear pending");
+  assert.equal(ledger.committed.length, 2, "authentic reject commits like a grader failure");
+  assert.equal(ledger.usedCells.length, 2, "both cells are consumed exactly once");
+  for (const entry of ledger.committed) {
+    const record = readRecord(checkout, state, entry.task);
+    assert.equal(entry.usage.known, true, entry.task);
+    assert.equal(entry.usage.totalTokens, record.accounting.tokens.total + 42, entry.task);
+    assert.equal(entry.review.reviewTokens, 42, entry.task);
+    assert.equal(entry.review.receipt.decision, "reject", entry.task);
+    assert.equal(entry.review.verification.approved, false, entry.task);
+    assert.equal(entry.review.verification.verified, false, entry.task);
+    assert.equal(entry.review.verification.authentic, true, entry.task);
+    assert.equal(entry.review.verification.status, "rejected", entry.task);
+    assert.deepEqual(entry.review.verification.reasons, ["decision-reject"], entry.task);
+  }
 });
