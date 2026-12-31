@@ -1,6 +1,6 @@
 # Wave 7 — Stabilization and measurement
 
-**Status:** Proposed specification, based on `dev` at `71a6ce6`. No implementation, tickets, spend authorization, release decision or initiative status change.
+**Status:** Proposed specification for approval and scheduling, based on `dev` at `71a6ce6`. PR69 implemented and recorded scoped local slices and eight tickets (`wave7-01`–`wave7-08`) at `1d19893`/`384026d`; Wave 7 itself is not approved or scheduled, and no live spend, native host evidence, route change, release decision or initiative status change is implied.
 
 [Roadmap](../../ROADMAP.md#delivery-waves) · [Vision](../strategy/vision.md) · [Post-Wave 6 audit](../strategy/assessments/post-wave-6.md) · [Wave 6 contract](2026-12-29-wave-6-developer-experience.md)
 
@@ -12,11 +12,24 @@ Prevent configuration contents from reaching diagnostics, make intermittent fail
 
 **Assumptions, not approvals:** Existing loaders, test runners, native Pi surfaces and benchmark tools suffice. The repeat limits below are proposed investigation bounds, not production retry policy. A consenting repository owner, native hosts and a live budget may be unavailable. Report those gaps separately; do not substitute fixtures for missing observations.
 
+## Local implementation status (PR69)
+
+`1d19893` landed the local R1 diagnostics fix, R2 diagnostic-capture scaffolding and R3 display-safety fixes; `384026d` recorded ticket evidence including the pinned offline R5 run. Requirements below describe the `71a6ce6` baseline unless a ticket updates it. None of this approves or schedules Wave 7, changes defaults/routes/roadmap initiatives, proves native host support, or closes live measurement.
+
+| Requirement | Ticket | Recorded local status |
+|---|---|---|
+| W7-R1 | [wave7-01](tickets/2026-12-30-wave-7-stabilization-and-measurement-01-private-delegation-diagnostics.md) | Done locally at `1d19893`: fixed logical-source/failure-class warnings; focused suites pass; no native host or live observation. |
+| W7-R2 | [wave7-02](tickets/2026-12-30-wave-7-stabilization-and-measurement-02-bounded-takeover-investigation.md) | Investigation record only: bounded isolated/integrated runs at `1d19893` did not reproduce the historical failure; root cause remains unresolved, not a fix. |
+| W7-R3 | [wave7-03](tickets/2026-12-30-wave-7-stabilization-and-measurement-03-display-safety-parity.md) | Done locally at `1d19893`: display-safety parity fixes with documented limits and intentional differences preserved; helpers not consolidated. |
+| W7-R4 | [wave7-04](tickets/2026-12-30-wave-7-stabilization-and-measurement-04-real-first-task-verification.md), [wave7-05](tickets/2026-12-30-wave-7-stabilization-and-measurement-05-route-consistency-validation.md), [wave7-06](tickets/2026-12-30-wave-7-stabilization-and-measurement-06-native-host-evidence-reconciliation.md) | Blocked/unrun: fixture tests and route/host reconciliation recorded, but the real first task (`ONB-03`), route approval (`ONB-02`/`ONB-04`) and native host gaps (`ONB-05`) remain open; those initiatives stay Planned. |
+| W7-R5 | [wave7-07](tickets/2026-12-30-wave-7-stabilization-and-measurement-07-offline-pinned-pair.md) | Done locally at `1d19893`: pinned offline paired run (two runs/arm, no failed attempts, historical file preserved); size-only observation, no winner, current-token or accepted-change claim. |
+| W7-R6 | [wave7-08](tickets/2026-12-30-wave-7-stabilization-and-measurement-08-conditional-acceptance-first-comparison.md) | Blocked: no active live-spend authorization through wave1-09; zero live calls, no acceptance/cost metrics and no `BENCH-01`–`BENCH-03` closure; remains conditional and does not gate offline findings. |
+
 ## Requirements and verification
 
 ### W7-R1 — Keep malformed delegation configuration private
 
-**Current behavior.** On Node `v24.22.2`, a temporary `PI_ORCHESTRATOR_DELEGATION_CONFIG` containing `{"mode":"warn","probe":INERT_7F3A}` returned `INERT_7F3A` in `readDelegationConfig().warnings`. [readJsonSafe](../../.pi/extensions/orchestrator/delegation.ts) replaces the path but keeps the parser message. [reloadBaseConfig](../../.pi/extensions/orchestrator/delegation-runtime.ts) deduplicates and forwards those strings to `notify` (static trace, not an observed live notification).
+**Baseline behavior (`71a6ce6`).** On Node `v24.22.2`, a temporary `PI_ORCHESTRATOR_DELEGATION_CONFIG` containing `{"mode":"warn","probe":INERT_7F3A}` returned `INERT_7F3A` in `readDelegationConfig().warnings`; [wave7-01](tickets/2026-12-30-wave-7-stabilization-and-measurement-01-private-delegation-diagnostics.md) landed the local fix at `1d19893`. [readJsonSafe](../../.pi/extensions/orchestrator/delegation.ts) replaces the path but keeps the parser message. [reloadBaseConfig](../../.pi/extensions/orchestrator/delegation-runtime.ts) deduplicates and forwards those strings to `notify` (static trace, not an observed live notification).
 
 **Acceptance.** At the loader, use fixed, bounded messages identifying the logical source and failure class (invalid JSON vs unreadable file). No file excerpts, absolute paths, raw exceptions, stacks or user values may enter the warning, deduplication state or notification. Keep `warnings: string[]`, existing source precedence and trust checks. A bad global layer leaves defaults available; a bad trusted project layer preserves valid global values. Valid layers still apply; an untrusted project file is never read. Missing optional files remain silent and a missing explicit override remains actionable.
 
@@ -26,7 +39,7 @@ Prevent configuration contents from reaching diagnostics, make intermittent fail
 
 ### W7-R2 — Diagnose takeover delivery without masking failures
 
-**Current behavior.** [Wave 6 integration evidence](tickets/2026-12-29-wave-6-developer-experience-10-integrated-offline-proof-rollback.md) records 7/8 in `takeover-scoped-delivery.test.ts` during the shadow full lane at `51da012`. Truncated diagnostics lost the assertion. A later run passed, as did one isolated run at `71a6ce6` (8/8). Neither establishes a cause or a fix.
+**Current behavior.** [Wave 6 integration evidence](tickets/2026-12-29-wave-6-developer-experience-10-integrated-offline-proof-rollback.md) records 7/8 in `takeover-scoped-delivery.test.ts` during the shadow full lane at `51da012`. Truncated diagnostics lost the assertion. A later run passed, as did one isolated run at `71a6ce6` (8/8); the [wave7-02](tickets/2026-12-30-wave-7-stabilization-and-measurement-02-bounded-takeover-investigation.md) bounded investigation at `1d19893` also passed without reproducing the failure; root cause remains **unresolved**, not a fix.
 
 **Acceptance.** Predeclare the revision, Node version, test order, concurrency, load and time limit. Compare at most three isolated invocations and one normal integrated invocation under the [host-load rules](../harness/testing.md). Stop at the first failure or timeout. Preserve the failing test name, sanitized assertion, relevant stack and ordering, exit, count and truncation status before any aggregation. If the assertion is unavailable, mark the evidence incomplete. Never discard a failed run in favor of a later pass.
 
@@ -81,4 +94,4 @@ Inspect independent acceptance and verification evidence before cost comparisons
 - Retain existing warning strings as the interface, not their unsafe text. No new config, persistence, event schema, benchmark platform or recovery mechanism. Keep `mode: "warn"`, `adaptiveGuidance: false`, explicit adaptive opt-in and shadow-only planning. No cache reuse promotion, route change, release or roadmap closure by this document.
 - Record evidence in existing test, assessment or benchmark records: revision, command or observation, environment, expected vs actual outcome, sanitized evidence and limitations. Separate passed, failed, unresolved and unrun work. Never retain raw profiles, credentials or unsanitized transcripts.
 - For a future integrated code change run `node tools/branch-base.mjs` and `node tools/quality-gate.mjs --stage final_gate --no-cache`. Run `node --test tools/bench/supplemental/supplemental.test.mjs` separately. A green gate cannot replace native observations or resolve a missing assertion.
-- **Open decisions:** which consenting repository and hosts to use, whether to approve the install route, and whether to authorize a live protocol and budget. None blocks the initial privacy work. A reproducible takeover cause and the value of consolidating display helpers remain unknown.
+- **Open decisions:** which consenting repository and hosts to use, whether to approve the install route, and whether to authorize a live protocol and budget. None blocked the completed local R1/R3 slices; they still gate R4 route/host work and R6 live comparison. A reproducible takeover cause and the value of consolidating display helpers remain unknown.

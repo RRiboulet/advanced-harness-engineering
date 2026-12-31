@@ -161,15 +161,39 @@ function failureDiagnosticFromEvent(event) {
 	return Buffer.byteLength(text, "utf8") + 1 <= MAX_FAILURE_DIAGNOSTIC_BYTES ? `${text}\n` : null;
 }
 
+function failureEventDisposition(event) {
+	if (!event || event.type !== "test:fail") return { leaf: false, diagnostic: null };
+	const top = event.data?.details?.error;
+	if (top && typeof top === "object" && top.failureType === "subtestsFailed") {
+		return { leaf: false, diagnostic: null };
+	}
+	let diagnostic = null;
+	try {
+		diagnostic = failureDiagnosticFromEvent(event);
+	} catch {
+		diagnostic = null;
+	}
+	return { leaf: true, diagnostic };
+}
+
 export default async function* shadowReporter(source) {
 	let writable = true;
+	let failureReserved = false;
 	let failureDiagnostic = null;
 	for await (const event of source) {
-		if (!failureDiagnostic) {
+		if (!failureReserved) {
 			try {
-				failureDiagnostic = failureDiagnosticFromEvent(event);
+				const disposition = failureEventDisposition(event);
+				if (disposition.leaf) {
+					failureReserved = true;
+					failureDiagnostic = disposition.diagnostic;
+				}
 			} catch {
-				failureDiagnostic = null;
+				try {
+					if (event?.type === "test:fail") failureReserved = true;
+				} catch {
+					// Ignore malformed event metadata.
+				}
 			}
 		}
 		if (!writable) continue;

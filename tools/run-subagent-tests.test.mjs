@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 
 import {
 	CONCURRENCY,
@@ -105,6 +106,24 @@ function runCliCapture(root, files, { extraEnv = {} } = {}) {
 			clearTimeout(timer);
 			resolve({ status: code, signal, stdout, stderr, capture });
 		});
+	});
+}
+
+function runReporterEvents(root, eventsExpression) {
+	const reporterUrl = pathToFileURL(path.join(REPO_ROOT, "tools", "shadow-reporter.mjs")).href;
+	const script = [
+		`import shadowReporter from ${JSON.stringify(reporterUrl)};`,
+		"const root = process.cwd();",
+		'const validFile = root + "/.pi/extensions/subagent/test/good.test.ts";',
+		'const validFailure = () => ({ type: "test:fail", data: { file: validFile, line: 3, column: 1, name: "valid second failure", details: { error: { failureType: "testCodeFailure", cause: { code: "ERR_ASSERTION", operator: "strictEqual", stack: "at f (" + validFile + ":3:5)" } } } } });',
+		`const events = ${eventsExpression};`,
+		"async function* source() { for (const event of events) yield typeof event === 'function' ? event() : event; }",
+		"for await (const _ of shadowReporter(source())) {}",
+	].join("\n");
+	return spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+		cwd: root,
+		encoding: "utf8",
+		timeout: 30_000,
 	});
 }
 
@@ -674,6 +693,78 @@ test("shadow reporter tolerates malformed events without throwing", async () => 
 	for await (const _ of shadowReporter(source())) {
 		// The reporter only writes to its private descriptors; malformed events are ignored.
 	}
+});
+
+test("shadow reporter reserves the first leaf failure without substituting a later valid failure", (t) => {
+	const { root } = makeFixture(t);
+	const unusableFirstCases = [
+		{
+			name: "unsupported file path",
+			events: `[${JSON.stringify({
+				type: "test:fail",
+				data: {
+					file: ".pi/extensions/subagent/test/bad name.test.ts",
+					line: 4,
+					column: 1,
+					name: "first unsupported failure",
+					details: { error: { failureType: "testCodeFailure" } },
+				},
+			})}, validFailure()]`,
+		},
+		{
+			name: "throwing metadata getter",
+			events:
+				'[ { type: "test:fail", data: { details: { error: { failureType: "testCodeFailure", stack: "" } }, get file() { throw new Error("INERT_7F3A"); } } }, validFailure() ]',
+		},
+		{
+			name: "missing failure position",
+			events: `[${JSON.stringify({
+				type: "test:fail",
+				data: {
+					file: path.join(root, ".pi/extensions/subagent/test/good.test.ts"),
+					name: "first missing position failure",
+					details: { error: { failureType: "testCodeFailure" } },
+				},
+			})}, validFailure()]`,
+		},
+	];
+	for (const entry of unusableFirstCases) {
+		const result = runReporterEvents(root, entry.events);
+		assert.equal(result.status, 0, `${entry.name}: ${result.stderr}`);
+		assert.equal(
+			result.stderr.includes("[subagent-test-failure]"),
+			false,
+			`${entry.name} must reserve order=1 without substituting the second failure: ${result.stderr}`,
+		);
+		assert.equal(result.stderr.includes("INERT_7F3A"), false, entry.name);
+	}
+
+	const suiteFailure = runReporterEvents(
+		root,
+		`[${JSON.stringify({
+			type: "test:fail",
+			data: {
+				file: path.join(root, ".pi/extensions/subagent/test/bad name.test.ts"),
+				line: 1,
+				column: 1,
+				name: "suite wrapper failure",
+				details: { error: { failureType: "subtestsFailed" } },
+			},
+		})}, validFailure()]`,
+	);
+	assert.equal(suiteFailure.status, 0, suiteFailure.stderr);
+	const lines = suiteFailure.stderr
+		.split(/\r?\n/)
+		.filter((line) => line.startsWith("[subagent-test-failure] "));
+	assert.equal(lines.length, 1, suiteFailure.stderr);
+	const match =
+		/^\[subagent-test-failure\] v=2 order=1 file_ref=([0-9a-f]{16}) test_ref=([0-9a-f]{16}) test=3:1 code=ERR_ASSERTION operator=strictEqual frames=3:5$/.exec(
+			lines[0],
+		);
+	assert.ok(match, lines[0]);
+	assert.equal(match[1], failureRef(".pi/extensions/subagent/test/good.test.ts"));
+	assert.equal(match[2], failureRef("valid second failure"));
+	assert.equal(suiteFailure.stderr.includes(root), false);
 });
 
 test("shadow CLI reports safe hash references for a noisy generic failure without leaking names or sentinel", (t) => {

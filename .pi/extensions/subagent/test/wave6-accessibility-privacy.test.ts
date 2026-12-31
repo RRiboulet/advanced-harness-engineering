@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
@@ -38,7 +38,7 @@ import { createFakeRpcSpawner } from "./support/rpc-harness.ts";
 import { withHarness } from "./support/lifecycle-harness.ts";
 import { waitFor, withEnv } from "./helpers.ts";
 import { startRpcWorker } from "../rpc-supervisor.ts";
-import { renderLifecycleResult } from "../cards.ts";
+import { renderLifecycleCall, renderLifecycleResult } from "../cards.ts";
 import type { RunRecord } from "../domain/run.ts";
 import { createInspectorComponent } from "../inspector.ts";
 import { createNotificationView } from "../presentation/notification-view.ts";
@@ -1026,6 +1026,7 @@ const W7_R3_FRAGMENTS = [
 	"xoxb-1234-abc",
 	"dXNlcjpwYXNz",
 	"supersecret",
+	"secret@host",
 	"unterminated",
 ];
 
@@ -1054,6 +1055,9 @@ test("W7-R3 common display-safety corpus runs through both helpers and wraps at 
 		{ name: "c1 csi swallowed marker prefix", input: "value \u009bsk-live-secret1234567890abcdef end" },
 		{ name: "esc csi swallowed marker prefix", input: "value \x1b[sk-live-secret1234567890abcdef end" },
 		{ name: "c0 word boundary lost", input: "word\x08sk-live-secret1234567890abcdef end" },
+		{ name: "interior newline split", input: "value sk-live\nsecret1234567890abcdef end" },
+		{ name: "interior tab split", input: `value ghp_abc\tdefghijklmnopqrstuvwxyz0123456789 end` },
+		{ name: "url newline split", input: "clone https://alice:super\nsecret@host" },
 		{ name: "styled prefix ambiguous", input: "\x1b[31mvalue \u009bsk-live-secret1234567890abcdef end\x1b[0m" },
 		{ name: "combined controls word boundary", input: "word\x1b[31msk-live-secret1234567890abcdef end" },
 		{ name: "c1 controls", input: "hello \u009b2J\u009d0;evil\u0007\u009b31m world" },
@@ -1154,6 +1158,149 @@ test("W7-R3 common display-safety corpus runs through both helpers and wraps at 
 	}
 });
 
+test("W7-R3 rendered consumers redact raw before destructive sanitization and preserve styling", async () => {
+	const input = "word\x08sk-live-secret1234567890abcdef end";
+	assert.equal(redactDisplayText(input), "[redacted]", "direct helper fails closed on the ambiguous separator");
+	const styled = "safe \x1b[31mstyled\x1b[0m";
+	assert.equal(redactDisplayText(styled), styled, "direct helper preserves strict SGR on safe text");
+
+	const ws = createTempWorkspace();
+	try {
+		const runId = "11111111-2222-4333-8444-555555555555";
+		const runDir = path.join(ws.agentDir, runId);
+		mkdirSync(runDir, { recursive: true });
+		const records = [
+			{ seq: 1, type: "tool_execution_start", toolCallId: "t-raw", toolName: "bash", args: { command: input } },
+			{
+				seq: 2,
+				type: "tool_execution_end",
+				toolCallId: "t-raw",
+				toolName: "bash",
+				isError: false,
+				result: { content: [{ type: "text", text: input }] },
+			},
+		];
+		await writeFile(path.join(runDir, "stream.jsonl"), records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+
+		await withEnv({ PI_HARNESS_ADAPTIVE: "1" }, async () => {
+			const run = makeSeededRun({
+				id: runId,
+				role: input,
+				task: input,
+				error: `failed ${input}`,
+				pane: input,
+				output: input,
+				report: {
+					artifactPath: `/tmp/wave6/report-${SECRETS.url}.md`,
+					artifactBytes: 100,
+					head: `RAW ${SECRETS.sk}`,
+					truncated: false,
+					status: "failed",
+					summary: input,
+				},
+			});
+			const row = {
+				runId,
+				id: "11111111",
+				role: input,
+				task: input,
+				kind: "failed" as const,
+				elapsedText: "10s",
+				detail: input,
+			};
+			for (const width of [32, 80]) {
+				const widgetPlain = renderStatusRows([row], { width });
+				const widgetThemed = renderStatusRows([row], { width, theme: ansiTheme as never });
+				assertCleanAndFits(widgetPlain, width, `raw-first widget plain ${width}`);
+				assertCleanAndFits(widgetThemed, width, `raw-first widget themed ${width}`);
+				assertThemeParity(widgetThemed, widgetPlain, `raw-first widget ${width}`);
+				assertNoW7R3Fragments(widgetPlain, `raw-first widget plain ${width}`);
+				assertNoW7R3Fragments(widgetThemed, `raw-first widget themed ${width}`);
+
+				for (const expanded of [false, true]) {
+					const cardPlain = renderLifecycleResult(
+						{ details: run },
+						{ expanded, now: NOW },
+						plainTheme as never,
+					).render(width);
+					const cardThemed = renderLifecycleResult(
+						{ details: run },
+						{ expanded, now: NOW },
+						ansiTheme as never,
+					).render(width);
+					assertCleanAndFits(cardPlain, width, `raw-first cards plain ${width} expanded=${expanded}`);
+					assertCleanAndFits(cardThemed, width, `raw-first cards themed ${width} expanded=${expanded}`);
+					assertThemeParity(cardThemed, cardPlain, `raw-first cards ${width} expanded=${expanded}`);
+					assertNoW7R3Fragments(cardPlain, `raw-first cards plain ${width} expanded=${expanded}`);
+				}
+				const cardCall = renderLifecycleCall("subagent", { role: input, task: input }, plainTheme as never).render(width);
+				assertCleanAndFits(cardCall, width, `raw-first card call ${width}`);
+				assertNoW7R3Fragments(cardCall, `raw-first card call ${width}`);
+				const cardFallback = renderLifecycleResult(
+					{ content: [{ type: "text", text: input }] },
+					{},
+					plainTheme as never,
+				).render(width);
+				assertCleanAndFits(cardFallback, width, `raw-first card fallback ${width}`);
+				assertNoW7R3Fragments(cardFallback, `raw-first card fallback ${width}`);
+
+				let renderRequests = 0;
+				const inspector = createInspectorComponent({
+					tui: {
+						terminal: { rows: 40, columns: 100 },
+						requestRender: () => {
+							renderRequests += 1;
+						},
+					} as never,
+					theme: plainTheme as never,
+					keybindings: fakeKeybindings as never,
+					done: () => undefined,
+					getRun: () =>
+						makeSeededRun({
+							id: runId,
+							runDir,
+							role: input,
+							task: input,
+							status: "running",
+							finishedAt: undefined,
+						}) as never,
+					runId,
+					subscribeStream: () => () => undefined,
+					onSteer: async () => true,
+					onAbort: async () => true,
+				});
+				await waitFor(() => renderRequests > 0);
+				const inspectorLines = inspector.render(width);
+				assertCleanAndFits(inspectorLines, width, `raw-first inspector ${width}`);
+				assertNoW7R3Fragments(inspectorLines, `raw-first inspector ${width}`);
+			}
+
+			const styledRun = makeSeededRun({ id: runId, task: styled, report: undefined, status: "completed" });
+			const styledCard = renderLifecycleResult({ details: styledRun }, { expanded: false, now: NOW }, plainTheme as never).render(120);
+			assert.ok(styledCard.join("\n").includes("\x1b[31mstyled\x1b[0m"), "adaptive card text preserves safe SGR styling");
+			const styledWidget = renderStatusRows(
+				[{ runId, id: "11111111", role: "coder", task: styled, kind: "active", elapsedText: "1s", detail: "active" }],
+				{ width: 120 },
+			);
+			assert.ok(styledWidget.join("\n").includes("\x1b[31mstyled\x1b[0m"), "adaptive widget text preserves safe SGR styling");
+			const styledInspector = createInspectorComponent({
+				tui: { terminal: { rows: 40, columns: 120 }, requestRender: () => undefined } as never,
+				theme: plainTheme as never,
+				keybindings: fakeKeybindings as never,
+				done: () => undefined,
+				getRun: () => makeSeededRun({ id: runId, task: styled, status: "completed" }) as never,
+				runId,
+				subscribeStream: () => () => undefined,
+				onSteer: async () => true,
+				onAbort: async () => true,
+			});
+			assert.ok(styledInspector.render(120).join("\n").includes("\x1b[31mstyled\x1b[0m"), "adaptive inspector text preserves safe SGR styling");
+		});
+	} finally {
+		ws.cleanup();
+	}
+});
+
 test("W7-R3 rendered consumers stay safe and keep required controls at 32/80 themed and plain", async () => {
 	const corpus = [
 		"sk-live-",
@@ -1165,6 +1312,8 @@ test("W7-R3 rendered consumers stay safe and keep required controls at 32/80 the
 		"value \u009bsk-live-secret1234567890abcdef end",
 		"word\x08sk-live-secret1234567890abcdef end",
 		"value \x1b[sk-live-secret1234567890abcdef end",
+		"value sk-live\nsecret1234567890abcdef end",
+		"value ghp_abc\tdefghijklmnopqrstuvwxyz0123456789 end",
 		"\u009b2J\u009d0;title\u009c",
 		`\x1b[31m${"z".repeat(240)}\x1b[0m`,
 		"https://alice:wave6urlsecret@example.com/repo.git",

@@ -451,31 +451,42 @@ test("orchestrator:run-started before runs.json persistence keeps poll loop arme
 	await withHarness({}, async (h, agentDir) => {
 		const sessionId = (h.ctx.sessionManager as { getSessionId: () => string }).getSessionId();
 
-		let activeIntervals = 0;
+		const intervalCallbacks = new Map<ReturnType<typeof setInterval>, () => void>();
 		const origSetInterval = globalThis.setInterval;
 		const origClearInterval = globalThis.clearInterval;
-		globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => {
-			activeIntervals += 1;
-			return origSetInterval(...args);
+		globalThis.setInterval = ((callback: (...callbackArgs: unknown[]) => void, _delay?: number, ...args: unknown[]) => {
+			const handle = origSetInterval(() => {}, 60_000);
+			handle.unref?.();
+			assert.equal(typeof callback, "function", "session-cost poll timer must use a callback");
+			intervalCallbacks.set(handle, () => callback(...args));
+			return handle;
 		}) as typeof setInterval;
-		globalThis.clearInterval = ((id: ReturnType<typeof setInterval>) => {
-			if (id !== undefined) activeIntervals = Math.max(0, activeIntervals - 1);
-			return origClearInterval(id);
+		globalThis.clearInterval = ((handle?: ReturnType<typeof setInterval>) => {
+			if (handle !== undefined) intervalCallbacks.delete(handle);
+			return origClearInterval(handle);
 		}) as typeof clearInterval;
+
+		const tickPoll = (message: string): void => {
+			assert.equal(intervalCallbacks.size, 1, message);
+			intervalCallbacks.values().next().value!();
+		};
 
 		try {
 			sessionCostExtension(h.pi as never, { pollIntervalMs: 25 });
 			await h.fire("session_start", { reason: "startup" });
 			await waitFor(() => h.footerRenderRequests() >= 1);
-			assert.equal(activeIntervals, 0);
+			assert.equal(intervalCallbacks.size, 0);
 
 			// Emit run-started BEFORE runs.json exists on disk (race condition)
 			const events = h.pi.events as { emit: (channel: string, data: unknown) => void };
+			const renderRequestsBeforeRunStarted = h.footerRenderRequests();
 			events.emit(ORCHESTRATION_EVENTS.runStarted, { runId: "r-race", status: "running", at: Date.now() });
 
-			// Allow the immediate pre-persist refresh to complete while runs.json is still absent
-			await new Promise((resolve) => setTimeout(resolve, 10));
-			assert.equal(activeIntervals, 1, "poll timer must remain armed across pre-persist refresh");
+			// Wait for the immediate pre-persist refresh to complete while runs.json is absent
+			await waitFor(
+				() => intervalCallbacks.size === 1 && h.footerRenderRequests() > renderRequestsBeforeRunStarted,
+			);
+			assert.equal(intervalCallbacks.size, 1, "poll timer must remain armed across pre-persist refresh");
 
 			// Now persist runs.json + child JSONL shortly after, with no turn/tool event
 			const runDir = path.join(agentDir, "subagents", sessionId, "r-race");
@@ -490,15 +501,19 @@ test("orchestrator:run-started before runs.json persistence keeps poll loop arme
 				{ id: "r-race", status: "running", mode: "standalone", runDir, sessionFile: null, usage: null },
 			]);
 
+			tickPoll("poll timer must be armed after persistence to pick up live cost");
 			await waitFor(() => (h.renderFooter(120)?.[1] ?? "").includes("$0.000 Σ$0.330"));
-			assert.equal(activeIntervals, 1);
+			assert.equal(intervalCallbacks.size, 1);
 
 			// Settle run and verify poll timer stops
 			await writeSessionRuns(agentDir, sessionId, [
 				{ id: "r-race", status: "completed", mode: "standalone", runDir, usage: { cost: 0.33 } },
 			]);
-			await waitFor(() => activeIntervals === 0);
+			tickPoll("poll timer must be armed to observe settlement");
+			await waitFor(() => intervalCallbacks.size === 0);
 		} finally {
+			for (const handle of intervalCallbacks.keys()) origClearInterval(handle);
+			intervalCallbacks.clear();
 			globalThis.setInterval = origSetInterval;
 			globalThis.clearInterval = origClearInterval;
 		}

@@ -748,6 +748,71 @@ test("W7-R3 provenance display safety corpus redacts partial/split credentials, 
 	assert.equal(boundDisplayText("\x1b[31msafe styled\x1b[0m", 240), "safe styled");
 });
 
+test("W7-R3 provenance closes whitespace/control splits, URL userinfo gaps and quadratic input", () => {
+	for (const input of [
+		"value sk-live-\tsecret1234567890abcdef end",
+		"value sk-live-\nsecret1234567890abcdef end",
+	]) {
+		const bounded = boundDisplayText(input, 240);
+		assert.equal(bounded.includes("secret1234567890abcdef"), false, `whitespace split leaked: ${JSON.stringify(bounded)}`);
+		for (const line of projectBoundedLines(input, { maxLines: 4, maxChars: 240 }).lines) {
+			assert.equal(line.includes("secret1234567890abcdef"), false, `line leaked: ${JSON.stringify(line)}`);
+		}
+	}
+	for (const input of [
+		"words\x1b[31mk-live-secret1234567890abcdef end",
+		"words\u009b31mk-live-secret1234567890abcdef end",
+	]) {
+		assert.equal(boundDisplayText(input, 240), "[redacted]", `intra-marker control must fail closed: ${JSON.stringify(input)}`);
+	}
+	const interiorSplitCases = [
+		{ input: "value sk-live\nsecret1234567890abcdef end", fragment: "secret1234567890abcdef" },
+		{ input: "value sk-live\tsecret1234567890abcdef end", fragment: "secret1234567890abcdef" },
+		{ input: "value sk-live\n   secret1234567890abcdef end", fragment: "secret1234567890abcdef" },
+		{ input: "value ghp_abc\tdefghijklmnopqrstuvwxyz0123456789 end", fragment: "defghijklmnopqrstuvwxyz0123456789" },
+		{ input: "value github_pat_abc\nsecret1234567890abcdef end", fragment: "secret1234567890abcdef" },
+		{ input: "value AKIA1234\n567890ABCDEFGH end", fragment: "567890ABCDEFGH" },
+		{ input: "value xoxb-1234\n-abcd end", fragment: "-abcd" },
+		{ input: "value Bearer abc\nsecret1234567890abcdef end", fragment: "secret1234567890abcdef" },
+		{ input: "value Basic dXNlcjpw\nYXNz end", fragment: "YXNz" },
+		{ input: "clone https://alice:super\nsecret@host", fragment: "secret@host" },
+	];
+	for (const { input, fragment } of interiorSplitCases) {
+		for (const output of [
+			boundDisplayText(input, 240),
+			...projectBoundedLines(input, { maxLines: 4, maxChars: 240 }).lines,
+		]) {
+			assert.equal(
+				output.includes(fragment),
+				false,
+				`interior whitespace split leaked: ${JSON.stringify(input)} -> ${JSON.stringify(output)}`,
+			);
+		}
+	}
+	const usernameOnly = boundDisplayText("https://INERT_VALUE@host.com/path", 240);
+	assert.equal(usernameOnly.includes("INERT_VALUE"), false, `username-only userinfo leaked: ${usernameOnly}`);
+	assert.equal(boundDisplayText("http://localhost:3000/dashboard", 240), "http://localhost:3000/dashboard");
+	assert.equal(
+		boundDisplayText("value ghp_abc\tINERT_VALUE end", 240).includes("_VALUE"),
+		false,
+		"tab-split classic GitHub marker must redact the full underscore-containing body",
+	);
+	assert.equal(
+		boundDisplayText("clone https://:INERT_VALUE", 240).includes("INERT_VALUE"),
+		false,
+		"empty-username incomplete URL must not leak its password suffix",
+	);
+	assert.equal(boundDisplayText("http://[::1]:8080/dashboard", 240), "http://[::1]:8080/dashboard");
+	assert.equal(boundDisplayText("clone https://alice:supersecret", 240).includes("supersecret"), false);
+	assert.equal(boundDisplayText("risk-\nnext", 240), "risk- next");
+	for (const input of ["a".repeat(20_000), "sk-".repeat(10_000), "http://:".repeat(4_000)]) {
+		const started = performance.now();
+		boundDisplayText(input, 240);
+		const elapsed = performance.now() - started;
+		assert.ok(elapsed < 500, `redaction took ${elapsed.toFixed(1)}ms on long input`);
+	}
+});
+
 test("W7-R3 provenance truncation is grapheme-safe and wrapping fits 32/80", () => {
 	// Truncation must never split a surrogate pair or a base/combining cluster.
 	assert.equal(boundDisplayText("a😀😀😀", 3), "a…");
