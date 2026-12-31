@@ -20,12 +20,14 @@ import {
   readdirSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { collectSubagentAccounting } from "./lib/events.mjs";
 import { candidateDigest } from "./lib/final-review.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -332,6 +334,52 @@ function readRecord(checkout, state, task = "typo") {
   return JSON.parse(readFileSync(file, "utf8"));
 }
 
+function writeCompleteWorkerAccountingFixture(prefix = "runs-index") {
+  const root = scratchDir(prefix);
+  const agentDir = path.join(root, "agent");
+  const sessionDir = path.join(root, "sessions");
+  const parentId = "parent-runs-index";
+  mkdirSync(sessionDir, { recursive: true });
+  writeFileSync(
+    path.join(sessionDir, `2026-01-01T00-00-00-000Z_${parentId}.jsonl`),
+    `${JSON.stringify({ type: "session", id: parentId })}\n${JSON.stringify({ type: "model_change", id: "mc-parent", provider: "fixture", modelId: "model" })}\n`,
+  );
+  const runDir = path.join(agentDir, "subagents", parentId, "run-1");
+  const workerSessionDir = path.join(runDir, "session");
+  mkdirSync(workerSessionDir, { recursive: true });
+  writeFileSync(path.join(runDir, "brief.json"), JSON.stringify({ roleId: "coder" }));
+  writeFileSync(
+    path.join(workerSessionDir, "2026-01-01T00-00-01-000Z_worker-1.jsonl"),
+    [
+      { type: "session", id: "worker-1" },
+      { type: "model_change", id: "mc-worker-1", provider: "fixture", modelId: "model" },
+      {
+        type: "message",
+        id: "worker-1-turn",
+        message: {
+          role: "assistant",
+          provider: "fixture",
+          model: "model",
+          content: [{ type: "text", text: "complete" }],
+          usage: { input: 3, output: 4, cacheRead: 0, cacheWrite: 0, totalTokens: 7, cost: { total: 0.001 } },
+        },
+      },
+    ]
+      .map((record) => JSON.stringify(record))
+      .join("\n") + "\n",
+  );
+  return {
+    root,
+    agentDir,
+    parentId,
+    runDir,
+    runsIndexPath: path.join(agentDir, "subagents", parentId, "runs.json"),
+    collect() {
+      return collectSubagentAccounting({ parentSessionId: parentId, agentDir, parentSessionDir: sessionDir });
+    },
+  };
+}
+
 // Inside the bubblewrap PID namespace process.pid is the namespace PID, not
 // the host PID. Locate every host process carrying this cell's unique env
 // prefix (bwrap monitor/init and the sandboxed runner) via /proc instead.
@@ -622,11 +670,21 @@ test("--isolated fails closed before reservation on occupied sessionDir and pres
 test("--isolated fails closed on timeout but still writes the cell with unknown usage and durable evidence", { skip: REAL_BWRAP ? false : REAL_BWRAP_REASON }, () => {
   const stub = writeStub(`
 writeParentSession("iso-parent-timeout");
+writeWorker("iso-parent-timeout", "run-0", "child-done", 3);
 writeWorker("iso-parent-timeout", "run-1", "child-t", 7);
+const runsDir = path.join(agentDir, "subagents", "iso-parent-timeout");
+fs.writeFileSync(
+  path.join(runsDir, "runs.json"),
+  JSON.stringify([
+    { id: "run-0", status: "completed", role: "explore", mode: "standalone", attempt: 1, provider, model: modelId, runDir: path.join(runsDir, "run-0") },
+    { id: "run-1", status: "completed", role: "coder", mode: "standalone", attempt: 1, provider, model: modelId, runDir: path.join(runsDir, "run-1") },
+    { id: "run-2", status: "running", role: "coder", mode: "resume", resumeOf: "run-1", attempt: 2, provider, model: modelId, runDir: path.join(runsDir, "run-2") },
+  ], null, 2) + "\\n",
+);
 fs.writeFileSync("docs/guide.md", ${JSON.stringify(GUIDE_FIXED)});
 fs.writeFileSync(path.join(sessionDir, "stub.pid"), String(process.pid));
 console.log(JSON.stringify({ type: "agent_start" }));
-console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", provider, model: modelId, content: [{ type: "text", text: "partial-ok" }, { type: "toolCall", id: "call-t", name: "subagent", arguments: { role: "coder" } }], usage: { input: 30, output: 12, cacheRead: 0, cacheWrite: 0, totalTokens: 42, cost: { total: 0.001 } } } }));
+console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", provider, model: modelId, content: [{ type: "text", text: "partial-ok" }, { type: "toolCall", id: "call-t0", name: "subagent", arguments: { role: "explore" } }, { type: "toolCall", id: "call-t", name: "subagent", arguments: { role: "coder" } }], usage: { input: 30, output: 12, cacheRead: 0, cacheWrite: 0, totalTokens: 42, cost: { total: 0.001 } } } }));
 setInterval(() => {}, 1000);
 `);
   const timeoutCheckout = createCheckout({ stubPath: stub });
@@ -636,21 +694,44 @@ setInterval(() => {}, 1000);
   writeAuthRecord(timeoutCheckout.root, authRecord(timeoutCheckout.root));
 
   const res = runInCheckout(timeoutCheckout, isolatedArgs("timeout-iso", ["--timeout", "400"]), timeoutEnv);
-  assert.equal(res.status, 0, `a timeout is cell data, not a harness crash: ${res.stderr}`);
+  assert.equal(res.status, 1, `timeout cell is written then stopped by auth guardrail: ${res.stderr}`);
+  assert.match(res.stderr, /model-parity-unknown/);
   const record = readRecord(timeoutCheckout, "timeout-iso");
   assert.equal(record.timedOut, true);
   assert.equal(record.status, "timeout");
   assert.equal(record.overallPassed, false);
   assert.equal(record.accounting.tokens.known, false);
+  assert.equal(record.accounting.captureComplete, false);
   assert.equal(record.accounting.tokens.total, null);
   assert.equal(record.accounting.tokens.observedParentTokens, 42);
+  assert.equal(record.accounting.tokens.workersKnown, false, "unfinished resumed run must not be reported as known worker usage");
+  assert.equal(record.accounting.tokens.workers, null);
+  assert.equal(record.accounting.tokens.observedWorkerTokens, 10, "completed worker 3 + unfinished observed worker 7 remain visible");
   assert.ok(record.accounting.tokens.unknownReasons.includes("parent-usage-unknown"));
-  assert.equal(record.metrics.tokens, 49, "observed partial parent 42 + durable worker 7 may remain visible, never as proven usage");
+  assert.ok(record.accounting.tokens.unknownReasons.includes("worker-session-incomplete"));
+  assert.equal(record.metrics.tokens, 52, "observed partial parent 42 + durable workers 10 may remain visible, never as proven usage");
+  assert.equal(record.accounting.workers.length, 2);
+  const doneWorker = record.accounting.workers.find((worker) => worker.id === "child-done");
+  assert.equal(doneWorker.tokensKnown, true, "explicit completed worker segment remains known");
+  assert.equal(doneWorker.tokens.totalTokens, 3);
+  const unfinishedWorker = record.accounting.workers.find((worker) => worker.id === "child-t");
+  assert.equal(unfinishedWorker.tokensKnown, false);
+  assert.equal(unfinishedWorker.tokens.totalTokens, null);
+  assert.equal(unfinishedWorker.tokens.observedTotalTokens, 7);
+  assert.equal(unfinishedWorker.provider, "fixture");
+  assert.equal(unfinishedWorker.model, "model");
+  assert.equal(record.accounting.models.parentIdentity, "fixture/model");
+  assert.ok(record.accounting.models.workerIdentities.includes("fixture/model"));
   assert.equal(Object.hasOwn(record, "finalReview"), false);
   assert.equal(record.protocol.isolation, "bwrap-workflow-v1");
   assert.equal(record.candidateIntegrity.candidateDigest, record.candidateIntegrity.postCheckDigest);
   assert.equal(record.check.passed, true, "grading still evaluated the candidate");
-  assert.ok(record.acceptanceReasons.includes("candidate-integrity-failed"));
+  assert.ok(record.acceptanceReasons.includes("runner-timeout"));
+  assert.equal(
+    record.acceptanceReasons.some((reason) => reason.startsWith("candidate-integrity-")),
+    false,
+    "equal digests after a runner timeout must not be labeled as an integrity failure",
+  );
   assert.equal(existsSync(record.agentDir), true, "durable agent dir retained after timeout");
   assert.equal(existsSync(path.join(record.agentDir, "subagents", "iso-parent-timeout", "run-1", "session", "2026-01-01T00-00-01-000Z_child-t.jsonl")), true);
   const pid = Number(readFileSync(pidFile, "utf8").trim());
@@ -660,6 +741,105 @@ setInterval(() => {}, 1000);
   const worktrees = git(path.join(timeoutCheckout.root, ".worktrees", "bench-fixtures", "typo"), "worktree", "list", "--porcelain")
     .split("\n").filter((line) => line.startsWith("worktree "));
   assert.equal(worktrees.length, 1, "temporary worktree must be cleaned up");
+});
+
+test("durable runs.json index marks holdsChild statuses queued/running/interrupted incomplete and keeps completed workers known", () => {
+  const activeResume = writeCompleteWorkerAccountingFixture("runs-active-resume");
+  writeFileSync(
+    activeResume.runsIndexPath,
+    JSON.stringify([
+      { id: "run-1", task: "t", cwd: "/tmp", provider: "fixture", model: "model", runDir: activeResume.runDir, status: "completed", attempt: 1 },
+      {
+        id: "run-2",
+        task: "t",
+        cwd: "/tmp",
+        provider: "fixture",
+        model: "model",
+        runDir: path.join(activeResume.agentDir, "subagents", activeResume.parentId, "run-2"),
+        status: "running",
+        mode: "resume",
+        resumeOf: "run-1",
+        attempt: 2,
+      },
+    ]) + "\n",
+  );
+  const activeSub = activeResume.collect();
+  const activeWorker = activeSub.workers.find((worker) => worker.id === "worker-1");
+  assert.equal(activeSub.captureComplete, false);
+  assert.ok(activeSub.captureIssues.includes("worker-session-incomplete"));
+  assert.equal(activeWorker.incomplete, true);
+  assert.equal(activeWorker.tokensKnown, false);
+  assert.equal(activeWorker.tokens.totalTokens, null);
+  assert.equal(activeWorker.tokens.observedTotalTokens, 7, "active interruption preserves observed tokens");
+
+  for (const status of ["completed", "failed", "cancelled", "interrupted", "queued"]) {
+    const fixture = writeCompleteWorkerAccountingFixture(`runs-${status}`);
+    writeFileSync(
+      fixture.runsIndexPath,
+      JSON.stringify([{ id: "run-1", runDir: fixture.runDir, status, attempt: 1 }]) + "\n",
+    );
+    const sub = fixture.collect();
+    const worker = sub.workers.find((entry) => entry.id === "worker-1");
+    if (status === "queued" || status === "interrupted") {
+      assert.equal(worker.incomplete, true, `${status} holds a child and is active`);
+      assert.equal(worker.tokensKnown, false);
+      assert.equal(worker.tokens.totalTokens, null);
+      assert.equal(worker.tokens.observedTotalTokens, 7);
+      assert.equal(sub.captureComplete, false);
+    } else {
+      assert.equal(worker.incomplete, false, `${status} is terminal and releases its child; it must not blind-mark a complete worker`);
+      assert.equal(worker.tokensKnown, true, `${status} keeps complete worker usage known`);
+      assert.equal(worker.tokens.totalTokens, 7);
+      assert.equal(sub.captureComplete, true);
+    }
+  }
+});
+
+test("durable runs.json index fails closed on symlink, FIFO, oversized, and malformed files without reading targets", () => {
+  const symlinkFixture = writeCompleteWorkerAccountingFixture("runs-symlink");
+  const target = path.join(symlinkFixture.root, "target-runs.json");
+  const targetBytes = JSON.stringify([{ id: "run-1", runDir: symlinkFixture.runDir, status: "completed" }]) + "\n";
+  writeFileSync(target, targetBytes);
+  symlinkSync(target, symlinkFixture.runsIndexPath);
+  const symlinkSub = symlinkFixture.collect();
+  assert.equal(symlinkSub.captureComplete, false);
+  assert.ok(symlinkSub.captureIssues.includes("worker-runs-index-unreadable"));
+  assert.equal(symlinkSub.workers.find((worker) => worker.id === "worker-1").tokensKnown, false);
+  assert.equal(lstatSync(symlinkFixture.runsIndexPath).isSymbolicLink(), true);
+  assert.equal(readFileSync(target, "utf8"), targetBytes, "symlink target must not be read or modified");
+
+  const fifoFixture = writeCompleteWorkerAccountingFixture("runs-fifo");
+  const mkfifo = spawnSync("mkfifo", [fifoFixture.runsIndexPath], { encoding: "utf8" });
+  if (mkfifo.status === 0) {
+    const fifoSub = fifoFixture.collect();
+    assert.equal(fifoSub.captureComplete, false);
+    assert.ok(fifoSub.captureIssues.includes("worker-runs-index-unreadable"));
+    assert.equal(fifoSub.workers.find((worker) => worker.id === "worker-1").tokensKnown, false);
+  }
+
+  const oversizedFixture = writeCompleteWorkerAccountingFixture("runs-oversized");
+  writeFileSync(oversizedFixture.runsIndexPath, "[]");
+  truncateSync(oversizedFixture.runsIndexPath, 4 * 1024 * 1024 + 1);
+  const oversizedSub = oversizedFixture.collect();
+  assert.equal(oversizedSub.captureComplete, false);
+  assert.ok(oversizedSub.captureIssues.includes("worker-runs-index-unreadable"));
+  assert.equal(oversizedSub.workers.find((worker) => worker.id === "worker-1").tokensKnown, false);
+
+  const malformedContents = [
+    "{",
+    JSON.stringify({ runs: [] }),
+    JSON.stringify([{ status: "running" }]),
+    JSON.stringify([{ id: "run-1", status: "unknown-state" }]),
+    JSON.stringify([{ id: "run-1", status: "completed", resumeOf: 7 }]),
+  ];
+  for (const content of malformedContents) {
+    const fixture = writeCompleteWorkerAccountingFixture("runs-malformed");
+    writeFileSync(fixture.runsIndexPath, content);
+    const sub = fixture.collect();
+    assert.equal(sub.captureComplete, false, content);
+    assert.ok(sub.captureIssues.includes("worker-runs-index-unreadable"), content);
+    assert.equal(sub.workers.find((worker) => worker.id === "worker-1").tokensKnown, false, content);
+  }
 });
 
 test("--isolated fails closed on candidate changes during grading and never accepts the cell", { skip: REAL_BWRAP ? false : REAL_BWRAP_REASON }, () => {

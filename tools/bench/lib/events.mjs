@@ -730,6 +730,168 @@ function isEmptyPredispatchRunLayout(runDir) {
   }
 }
 
+const MAX_DURABLE_RUNS_INDEX_BYTES = 4 * 1024 * 1024;
+const DURABLE_RUN_STATUSES = new Set(["queued", "running", "completed", "failed", "cancelled", "interrupted"]);
+// Mirrors `holdsChild` in `.pi/extensions/subagent/domain/run.ts`, not
+// `isTerminal`: `interrupted` is terminal for waits, but its child process may
+// still be alive with a partial transcript, so it must fail closed as active.
+// Only completed/failed/cancelled release the child and stay terminal.
+const ACTIVE_DURABLE_RUN_STATUSES = new Set(["queued", "running", "interrupted"]);
+
+// Bounded read for an agent-writable regular file. Never follows symlinks or
+// opens non-regular entries (a FIFO would otherwise block the collector).
+function readBoundedRegularTextFile(filePath, maxBytes) {
+  let stat;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return { missing: true };
+    return { ok: false, reason: "unreadable" };
+  }
+  if (stat.isSymbolicLink()) return { ok: false, reason: "symlink" };
+  if (!stat.isFile()) return { ok: false, reason: "non-regular" };
+  if (stat.size > maxBytes) return { ok: false, reason: "oversized" };
+  const flags =
+    fs.constants.O_RDONLY |
+    (fs.constants.O_NOFOLLOW ?? 0) |
+    (fs.constants.O_NONBLOCK ?? 0);
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, flags);
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile()) return { ok: false, reason: "non-regular" };
+    if (opened.size > maxBytes) return { ok: false, reason: "oversized" };
+    const chunks = [];
+    let total = 0;
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (read <= 0) break;
+      total += read;
+      if (total > maxBytes) return { ok: false, reason: "oversized" };
+      chunks.push(Buffer.from(buffer.subarray(0, read)));
+    }
+    return { ok: true, text: Buffer.concat(chunks, total).toString("utf8") };
+  } catch {
+    return { ok: false, reason: "unreadable" };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Best-effort close.
+      }
+    }
+  }
+}
+
+function buildDurableRunGraph(records) {
+  const aliasToRecords = new Map();
+  const resumeChildren = new Map();
+  const add = (map, key, value) => {
+    if (!nonEmptyString(key)) return;
+    const trimmed = key.trim();
+    const list = map.get(trimmed);
+    if (list) list.push(value);
+    else map.set(trimmed, [value]);
+  };
+  for (let index = 0; index < records.length; index++) {
+    const record = records[index];
+    add(aliasToRecords, record.id, index);
+    add(aliasToRecords, record.runDirBasename, index);
+    add(resumeChildren, record.resumeOf, index);
+  }
+  const graph = { aliasToRecords, resumeChildren };
+  const activeAliases = new Set();
+  const visitedAliases = new Set();
+  const seenRecords = new Set();
+  const visitComponent = (seedAliases) => {
+    const queue = [];
+    const componentAliases = [];
+    const enqueue = (value) => {
+      if (!nonEmptyString(value)) return;
+      const alias = value.trim();
+      if (visitedAliases.has(alias)) return;
+      visitedAliases.add(alias);
+      componentAliases.push(alias);
+      queue.push(alias);
+    };
+    for (const seed of seedAliases) enqueue(seed);
+    let active = false;
+    let head = 0;
+    const visitRecords = (indices) => {
+      if (!indices) return;
+      for (const index of indices) {
+        if (seenRecords.has(index)) continue;
+        seenRecords.add(index);
+        const record = records[index];
+        if (ACTIVE_DURABLE_RUN_STATUSES.has(record.status)) active = true;
+        enqueue(record.id);
+        enqueue(record.runDirBasename);
+        enqueue(record.resumeOf);
+      }
+    };
+    while (head < queue.length) {
+      const alias = queue[head++];
+      visitRecords(graph.aliasToRecords.get(alias));
+      visitRecords(graph.resumeChildren.get(alias));
+    }
+    if (active) {
+      for (const alias of componentAliases) activeAliases.add(alias);
+    }
+  };
+  for (const record of records) {
+    for (const alias of [record.id, record.runDirBasename, record.resumeOf]) {
+      if (nonEmptyString(alias) && !visitedAliases.has(alias.trim())) visitComponent([alias]);
+    }
+  }
+  return { aliasToRecords, resumeChildren, activeAliases };
+}
+
+// Durable run index written by the subagent extension next to the worker run
+// directories. An active queued/running/interrupted run (for example a resume
+// left behind by an interrupted benchmark) may have a partial transcript, so its
+// captured usage is never proven known. completed/failed/cancelled stay terminal.
+function readDurableRunsIndex(agentDir, contextId) {
+  if (!nonEmptyString(contextId) || !isSafeIdComponent(contextId)) return null;
+  const filePath = path.join(agentDir, "subagents", contextId, "runs.json");
+  const read = readBoundedRegularTextFile(filePath, MAX_DURABLE_RUNS_INDEX_BYTES);
+  if (read.missing) return null;
+  const unreadable = { unreadable: true, records: [], graph: null };
+  if (!read.ok) return unreadable;
+  let parsed;
+  try {
+    parsed = JSON.parse(read.text);
+  } catch {
+    return unreadable;
+  }
+  if (!Array.isArray(parsed)) return unreadable;
+  const records = [];
+  for (const entry of parsed) {
+    if (!isPlainObject(entry) || !nonEmptyString(entry.id)) return unreadable;
+    const status = typeof entry.status === "string" ? entry.status.trim().toLowerCase() : null;
+    if (!status || !DURABLE_RUN_STATUSES.has(status)) return unreadable;
+    if (entry.resumeOf != null && !nonEmptyString(entry.resumeOf)) return unreadable;
+    if (entry.runDir != null && !nonEmptyString(entry.runDir)) return unreadable;
+    records.push({
+      id: entry.id.trim(),
+      status,
+      resumeOf: nonEmptyString(entry.resumeOf) ? entry.resumeOf.trim() : null,
+      runDirBasename: nonEmptyString(entry.runDir) ? path.basename(entry.runDir.trim()) : null,
+    });
+  }
+  return { unreadable: false, records, graph: buildDurableRunGraph(records) };
+}
+
+function durableRunHasActiveEvidence(worker, durableRuns, extraIds) {
+  const { graph } = durableRuns;
+  if (!graph) return false;
+  for (const value of [worker.id, worker.runDirId, ...extraIds]) {
+    if (nonEmptyString(value) && graph.activeAliases.has(value.trim())) return true;
+  }
+  return false;
+}
+
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -1454,6 +1616,30 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
     }
     origins.add(runDirId ?? null);
   };
+  const markWorkerIncomplete = (worker, runDirId = worker.runDirId ?? null) => {
+    const observed = finiteNonNegative(worker.tokens?.observedTotalTokens)
+      ? worker.tokens.observedTotalTokens
+      : finiteNonNegative(worker.tokens?.totalTokens)
+        ? worker.tokens.totalTokens
+        : null;
+    worker.incomplete = true;
+    worker.tokensKnown = false;
+    worker.tokens = {
+      ...(worker.tokens && typeof worker.tokens === "object" ? worker.tokens : {}),
+      totalTokens: null,
+      freshTokens: null,
+      cachedTokens: null,
+      outputTokens: null,
+      cacheWriteTokens: null,
+      cost: null,
+      known: false,
+      observedTotalTokens: observed,
+    };
+    worker.toolCalls = null;
+    worker.toolCallsByName = null;
+    worker.errors = null;
+    addCaptureIssue("worker-session-incomplete", { runDirId });
+  };
   const parentData = parentSessionDir
     ? readSessionDirRecords(parentSessionDir)
     : { records: [], malformed: false, truncated: false, missing: false, unavailable: false, unreadableFiles: 0, readErrors: [] };
@@ -1553,6 +1739,7 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
   let subagentCost = 0;
   let subagentSessionCount = 0;
   let workers = [];
+  const durableRunsByContext = new Map();
   const queue = [parentSessionId];
   const visitedSessionIds = new Set();
   const seenFiles = new Set();
@@ -1575,6 +1762,12 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
 
     const sessionSubagentsDir = path.join(agentDir, "subagents", sessionId);
     if (!fs.existsSync(sessionSubagentsDir)) continue;
+
+    const durableRuns = readDurableRunsIndex(agentDir, sessionId);
+    if (durableRuns) {
+      durableRunsByContext.set(sessionId, durableRuns);
+      if (durableRuns.unreadable) addCaptureIssue("worker-runs-index-unreadable");
+    }
 
     let runEntries;
     try {
@@ -1818,22 +2011,7 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
       (worker) => worker && worker.id === lineage.rootId && worker.source === "child-session" && worker.missingSession !== true,
     );
     if (!rootWorker) continue;
-    rootWorker.incomplete = true;
-    rootWorker.tokensKnown = false;
-    rootWorker.tokens = {
-      ...rootWorker.tokens,
-      totalTokens: null,
-      freshTokens: null,
-      cachedTokens: null,
-      outputTokens: null,
-      cacheWriteTokens: null,
-      cost: null,
-      known: false,
-    };
-    rootWorker.toolCalls = null;
-    rootWorker.toolCallsByName = null;
-    rootWorker.errors = null;
-    addCaptureIssue("worker-session-incomplete", { runDirId: rootWorker.runDirId });
+    markWorkerIncomplete(rootWorker, rootWorker.runDirId);
   }
 
   // Supplement workers with parent-session usage records when child traces are absent.
@@ -1888,6 +2066,24 @@ export function collectSubagentAccounting({ parentSessionId, agentDir, parentEnt
       source: "parent-usage",
       modelSource: identity ? "parent-usage" : null,
     });
+  }
+
+  for (const worker of workers) {
+    const contextId = worker.parentWorkerId ?? parentSessionId;
+    const durableRuns = durableRunsByContext.get(contextId);
+    if (!durableRuns) continue;
+    if (durableRuns.unreadable) {
+      markWorkerIncomplete(worker, worker.runDirId ?? null);
+      continue;
+    }
+    const extraIds = [];
+    for (const lineage of resumeContinuations) {
+      if (lineage.rootId === worker.id || lineage.rootId === worker.runDirId) {
+        extraIds.push(...lineage.continuationIds);
+      }
+    }
+    if (!durableRunHasActiveEvidence(worker, durableRuns, extraIds)) continue;
+    markWorkerIncomplete(worker, worker.runDirId ?? null);
   }
 
   const isMissingWorker = (worker) => worker.missingSession || worker.source === "missing";

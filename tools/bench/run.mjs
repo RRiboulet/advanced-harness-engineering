@@ -1715,8 +1715,6 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
         status = "unavailable";
       } else if (preCandidateDigest.digest !== postCandidateDigest.digest) {
         status = "changed";
-      } else if (!isolatedProcessComplete) {
-        status = "failed";
       } else if (sessionEvidenceUnsafe) {
         status = "failed";
       }
@@ -1832,7 +1830,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       subagentAccounting = { workers: [], parentSessionModels: null };
     }
     const accountingCaptureComplete = isolated
-      ? processCaptureComplete && !sessionEvidenceUnsafe
+      ? processCaptureComplete && !run.timedOut && !run.signal && !run.error && !sessionEvidenceUnsafe
       : processCaptureComplete;
     // An interrupted isolated process keeps its captured model/session evidence,
     // but its usage is not proven: report the observed tokens as unknown rather
