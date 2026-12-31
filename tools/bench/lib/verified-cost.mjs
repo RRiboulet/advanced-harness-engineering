@@ -260,11 +260,84 @@ function isPlainRecord(value) {
 }
 
 const REVIEWED_ISOLATION = "bwrap-v1";
+const WORKFLOW_ISOLATION = "bwrap-workflow-v1";
+const SHA256_RE = /^[0-9a-f]{64}$/;
 
 function reviewDigest(value) {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function sha256Digest(value) {
+  return typeof value === "string" && SHA256_RE.test(value) ? value : null;
+}
+
+// Workflow-native sandbox cells (`protocol.isolation="bwrap-workflow-v1"`)
+// carry candidateIntegrity={candidateDigest,postCheckDigest} with matching
+// valid SHA-256 digests and no finalReview. They need no separate review and
+// are scored by the normal automated outcome path. Missing, malformed, or
+// mismatched integrity, a conflicting finalReview, or an unknown isolation
+// mode fails closed; raw record fields never invent independent approval.
+function evaluateWorkflowIntegrity(cell, rawFinalReview) {
+  const reasons = [];
+  const addReason = (reason) => {
+    if (!reasons.includes(reason)) reasons.push(reason);
+  };
+  if (rawFinalReview !== undefined && rawFinalReview !== null) addReason("final-review-conflict");
+
+  const rawIntegrity = cell?.candidateIntegrity;
+  const integrity = isPlainRecord(rawIntegrity) ? rawIntegrity : null;
+  let candidateDigest = null;
+  let postCheckDigest = null;
+  if (rawIntegrity === undefined || rawIntegrity === null) {
+    addReason("candidate-integrity-missing");
+  } else if (!integrity) {
+    addReason("candidate-integrity-malformed");
+  } else {
+    const rawCandidate = integrity.candidateDigest;
+    const rawPostCheck = integrity.postCheckDigest;
+    candidateDigest = sha256Digest(rawCandidate);
+    postCheckDigest = sha256Digest(rawPostCheck);
+    if (
+      rawCandidate === undefined ||
+      rawCandidate === null ||
+      (typeof rawCandidate === "string" && rawCandidate.trim() === "")
+    ) {
+      addReason("candidate-digest-missing");
+    } else if (candidateDigest === null) {
+      addReason("candidate-digest-malformed");
+    }
+    if (
+      rawPostCheck === undefined ||
+      rawPostCheck === null ||
+      (typeof rawPostCheck === "string" && rawPostCheck.trim() === "")
+    ) {
+      addReason("post-check-digest-missing");
+    } else if (postCheckDigest === null) {
+      addReason("post-check-digest-malformed");
+    }
+    if (candidateDigest !== null && postCheckDigest !== null && candidateDigest !== postCheckDigest) {
+      addReason("candidate-integrity-mismatch");
+    }
+  }
+
+  const metadataValid = reasons.length === 0;
+  return {
+    required: false,
+    isolation: WORKFLOW_ISOLATION,
+    workflowNative: true,
+    status: metadataValid ? "not-required" : "invalid",
+    pending: false,
+    metadataValid,
+    digestsStable: candidateDigest !== null && postCheckDigest !== null && candidateDigest === postCheckDigest,
+    candidateDigest,
+    postCheckDigest,
+    externallyVerified: false,
+    independentlyVerified: false,
+    gatePassed: metadataValid,
+    reasons: metadataValid ? [] : reasons,
+  };
 }
 
 // Isolated-review cells (`--isolated-review`, protocol.isolation="bwrap-v1")
@@ -278,7 +351,9 @@ export function evaluateCellReview(cell) {
   const rawIsolation = protocol.isolation;
   const isolation =
     typeof rawIsolation === "string" && rawIsolation.trim().length > 0 ? rawIsolation.trim() : null;
-  const finalReview = isPlainRecord(cell?.finalReview) ? cell.finalReview : null;
+  const rawFinalReview = cell?.finalReview;
+  const finalReview = isPlainRecord(rawFinalReview) ? rawFinalReview : null;
+  if (rawIsolation === WORKFLOW_ISOLATION) return evaluateWorkflowIntegrity(cell, rawFinalReview);
   const reviewRequired = isolation !== null || finalReview?.required === true;
 
   if (!reviewRequired) {
@@ -358,7 +433,7 @@ export function evaluateReviewedAcceptance(cell) {
   };
   for (const reason of review.reasons) addReason(reason);
 
-  if (review.required && !review.metadataValid) {
+  if (!review.metadataValid) {
     addReason("review-metadata-invalid");
     if (automated.accepted) {
       return {
@@ -938,7 +1013,7 @@ export function summarizeVerifiedCost(cells, ready) {
   const automatedAcceptedRows = rows.filter((row) => row.automatedAccepted);
   const acceptedVerifiedRows = rows.filter((row) => row.acceptedVerified);
   const pendingReviewRows = rows.filter((row) => row.review.required && row.review.pending);
-  const invalidReviewRows = rows.filter((row) => row.review.required && !row.review.metadataValid);
+  const invalidReviewRows = rows.filter((row) => !row.review.metadataValid);
   const notAssessedRows = rows.filter((row) => row.assessed === false);
   const plannedCells = rows.length + unrunCells.length;
 
@@ -1128,7 +1203,7 @@ export function summarizeVerifiedCost(cells, ready) {
   }
   if (invalidReviewRows.length > 0) {
     limitations.push(
-      `${invalidReviewRows.length} isolated-review cell(s) have unstable, stale, spoofed, or missing review metadata and are not counted as accepted.`,
+      `${invalidReviewRows.length} isolated/sandbox cell(s) have unstable, stale, spoofed, conflicting, or missing review/integrity metadata and are not counted as accepted.`,
     );
   }
   if (notAssessedRows.length > 0) {

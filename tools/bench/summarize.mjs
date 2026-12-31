@@ -203,7 +203,11 @@ function effectivePassed(cell) {
 }
 
 function reviewLabel(review) {
-  if (!review || !review.required) return "-";
+  if (!review) return "-";
+  if (review.metadataValid === false) {
+    return `INVALID REVIEW METADATA (${review.reasons.join(", ") || "invalid"})`;
+  }
+  if (!review.required) return "-";
   if (review.pending) return "PENDING REVIEW (not independently verified)";
   return `INVALID REVIEW METADATA (${review.reasons.join(", ") || "invalid"})`;
 }
@@ -768,13 +772,20 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
       });
     }
 
-    const baseReviewBlocked = Boolean(baseMetrics?.review?.required && baseMetrics.review.gatePassed !== true);
-    const chgReviewBlocked = Boolean(chgMetrics?.review?.required && chgMetrics.review.gatePassed !== true);
+    const baseReviewBlocked = Boolean(
+      baseMetrics &&
+        (baseMetrics.review.metadataValid === false ||
+          (baseMetrics.review.required && baseMetrics.review.gatePassed !== true)),
+    );
+    const chgReviewBlocked = Boolean(
+      chgMetrics &&
+        (chgMetrics.review.metadataValid === false ||
+          (chgMetrics.review.required && chgMetrics.review.gatePassed !== true)),
+    );
     const reviewComparable = !baseReviewBlocked && !chgReviewBlocked;
     const reviewPending = Boolean(baseMetrics?.review?.pending || chgMetrics?.review?.pending);
     const reviewInvalid = Boolean(
-      (baseMetrics?.review?.required && !baseMetrics.review.metadataValid) ||
-        (chgMetrics?.review?.required && !chgMetrics.review.metadataValid),
+      baseMetrics?.review?.metadataValid === false || chgMetrics?.review?.metadataValid === false,
     );
     const efficiencyComparable = Boolean(
       baseRaw &&

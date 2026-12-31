@@ -8,6 +8,13 @@
 // independently verified, cost-per-verified-change evidence, efficiency
 // eligible, or rankable; spoofed approval and unstable/missing digest metadata
 // fail closed. Normal non-isolated behavior stays unchanged.
+//
+// Workflow-native sandbox cells (`protocol.isolation="bwrap-workflow-v1"`)
+// carry candidateIntegrity={candidateDigest,postCheckDigest} with matching
+// valid SHA-256 digests and no finalReview. They are scored by the normal
+// automated outcome path without inventing independent review approval; any
+// missing/malformed/mismatched integrity, conflicting finalReview, or unknown
+// isolation mode fails closed.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -50,6 +57,7 @@ function makeCell({
   cost = 0.01,
   isolation = undefined,
   finalReview = undefined,
+  candidateIntegrity = undefined,
   extra = {},
 } = {}) {
   const identity = model.includes("/") ? model : `fixture/${model}`;
@@ -150,6 +158,7 @@ function makeCell({
     check: { passed: effectivePassed, assessed: true, status: effectivePassed ? "passed" : "failed" },
     overallPassed: effectivePassed,
     ...(finalReview !== undefined ? { finalReview } : {}),
+    ...(candidateIntegrity !== undefined ? { candidateIntegrity } : {}),
     ...extra,
   };
   return cell;
@@ -166,6 +175,16 @@ const pendingReview = (overrides = {}) => ({
 const isolatedOpts = (overrides = {}) => ({
   isolation: "bwrap-v1",
   finalReview: pendingReview(overrides.finalReview),
+  ...overrides,
+});
+const candidateIntegrity = (overrides = {}) => ({
+  candidateDigest: DIGEST,
+  postCheckDigest: DIGEST,
+  ...overrides,
+});
+const workflowOpts = (overrides = {}) => ({
+  isolation: "bwrap-workflow-v1",
+  candidateIntegrity: candidateIntegrity(overrides.candidateIntegrity),
   ...overrides,
 });
 
@@ -453,4 +472,230 @@ test("CLI --state visibly labels pending and invalid review cells and excludes t
   assert.equal(verified.perAcceptedVerifiedChange.cost.count, 0);
   assert.equal(verified.ranking, null);
   assert.match(readFileSync(out.replace(/\.json$/, ".md"), "utf8"), /pending review/i);
+});
+
+test("workflow-native sandbox mode scores valid candidateIntegrity like non-isolated without requesting final review", () => {
+  const ready = { ready: true, vetoes: [], gates: [{ name: "correctness", passed: true }] };
+  const cell = makeCell(workflowOpts());
+  const review = evaluateCellReview(cell);
+  assert.equal(review.required, false, "no extra review is required for workflow-native sandbox records");
+  assert.equal(review.status, "not-required");
+  assert.equal(review.isolation, "bwrap-workflow-v1");
+  assert.equal(review.pending, false);
+  assert.equal(review.metadataValid, true);
+  assert.equal(review.digestsStable, true);
+  assert.equal(review.candidateDigest, DIGEST);
+  assert.equal(review.postCheckDigest, DIGEST);
+  assert.equal(review.externallyVerified, false, "must not invent external review approval");
+  assert.equal(review.independentlyVerified, false, "must not invent independent approval");
+  assert.equal(review.gatePassed, true);
+  assert.deepEqual(review.reasons, []);
+
+  const single = summarizeVerifiedCost([cell], ready);
+  const row = single.cells[0];
+  assert.equal(row.accepted, true);
+  assert.equal(row.automatedAccepted, true);
+  assert.equal(row.assessed, true);
+  assert.equal(row.verified, true);
+  assert.equal(row.acceptedVerified, true);
+  assert.equal(row.efficiencyEligible, true);
+  assert.equal(row.review.required, false);
+  assert.equal(row.review.gatePassed, true);
+  assert.equal(single.acceptance.acceptedCells, 1);
+  assert.equal(single.acceptance.acceptedVerifiedCells, 1);
+  assert.equal(single.acceptance.pendingReviewCells, 0);
+  assert.equal(single.acceptance.invalidReviewCells, 0);
+  assert.equal(single.perAcceptedVerifiedChange.cost.count, 1);
+  assert.equal(single.perAcceptedVerifiedChange.wallS.count, 1);
+  assert.ok(!single.limitations.some((line) => /pending independent detached review/i.test(line)));
+
+  const bothArms = [
+    makeCell({ ...workflowOpts(), state: "vanilla", task: "task-1", arm: "vanilla", cost: 0.01 }),
+    makeCell({ ...workflowOpts(), state: "vanilla", task: "task-2", arm: "vanilla", cost: 0.03 }),
+    makeCell({ ...workflowOpts(), state: "candidate", task: "task-1", arm: "candidate", cost: 0.02 }),
+    makeCell({ ...workflowOpts(), state: "candidate", task: "task-2", arm: "candidate", cost: 0.04 }),
+  ];
+  bothArms[0].protocol.arm = "vanilla";
+  bothArms[1].protocol.arm = "vanilla";
+  const twoArm = summarizeVerifiedCost(bothArms, ready);
+  assert.equal(twoArm.protocolMismatches.length, 0);
+  assert.equal(twoArm.acceptance.acceptedVerifiedCells, 4);
+  assert.equal(twoArm.perAcceptedVerifiedChange.cost.count, 4);
+  assert.ok(twoArm.ranking, "workflow-native verified arms score and rank like non-isolated records");
+  assert.equal(twoArm.ranking.performed, true);
+  assert.equal(twoArm.ranking.groups[0].order[0], "vanilla");
+});
+
+test("workflow-native sandbox mode fails closed on missing, malformed, mismatched candidateIntegrity and conflicting finalReview", () => {
+  const ready = { ready: true, vetoes: [] };
+  const cases = [
+    ["missing candidateIntegrity", { isolation: "bwrap-workflow-v1" }, "candidate-integrity-missing"],
+    ["non-object candidateIntegrity", { isolation: "bwrap-workflow-v1", candidateIntegrity: "digest" }, "candidate-integrity-malformed"],
+    [
+      "missing digests",
+      { isolation: "bwrap-workflow-v1", candidateIntegrity: {} },
+      "candidate-digest-missing",
+    ],
+    [
+      "malformed candidate digest",
+      { isolation: "bwrap-workflow-v1", candidateIntegrity: candidateIntegrity({ candidateDigest: "D".repeat(64) }) },
+      "candidate-digest-malformed",
+    ],
+    [
+      "short post-check digest",
+      { isolation: "bwrap-workflow-v1", candidateIntegrity: candidateIntegrity({ postCheckDigest: "abc123" }) },
+      "post-check-digest-malformed",
+    ],
+    [
+      "padded post-check digest",
+      { isolation: "bwrap-workflow-v1", candidateIntegrity: candidateIntegrity({ postCheckDigest: ` ${DIGEST} ` }) },
+      "post-check-digest-malformed",
+    ],
+    [
+      "mismatched digests",
+      {
+        isolation: "bwrap-workflow-v1",
+        candidateIntegrity: candidateIntegrity({ postCheckDigest: "e".repeat(64) }),
+      },
+      "candidate-integrity-mismatch",
+    ],
+    [
+      "conflicting pending finalReview",
+      {
+        ...workflowOpts(),
+        finalReview: pendingReview(),
+      },
+      "final-review-conflict",
+    ],
+    [
+      "conflicting spoofed approval finalReview",
+      {
+        ...workflowOpts(),
+        finalReview: pendingReview({ status: "approved", approved: true }),
+      },
+      "final-review-conflict",
+    ],
+  ];
+  for (const [label, opts, expectedReason] of cases) {
+    const cell = makeCell({ ...opts, extra: { verification: { passed: true, status: "verified" } } });
+    const review = evaluateCellReview(cell);
+    assert.equal(review.required, false, label);
+    assert.equal(review.status, "invalid", label);
+    assert.equal(review.metadataValid, false, label);
+    assert.equal(review.pending, false, label);
+    assert.equal(review.gatePassed, false, label);
+    assert.equal(review.externallyVerified, false, label);
+    assert.equal(review.independentlyVerified, false, label);
+    assert.ok(review.reasons.includes(expectedReason), `${label}: ${JSON.stringify(review.reasons)}`);
+    const result = summarizeVerifiedCost([cell], ready);
+    const row = result.cells[0];
+    assert.equal(row.automatedAccepted, true, `${label}: raw automated acceptance remains visible separately`);
+    assert.equal(row.accepted, false, `${label}: invalid integrity metadata cannot count accepted`);
+    assert.equal(row.verified, false, label);
+    assert.equal(row.acceptedVerified, false, label);
+    assert.equal(row.efficiencyEligible, false, label);
+    assert.equal(result.acceptance.acceptedCells, 0, label);
+    assert.equal(result.acceptance.acceptedVerifiedCells, 0, label);
+    assert.equal(result.acceptance.invalidReviewCells, 1, label);
+    assert.equal(result.perAcceptedVerifiedChange.cost.count, 0, label);
+    assert.equal(result.ranking, null, label);
+  }
+});
+
+test("workflow-native unknown mode and old bwrap-v1 isolation keep fail-closed protocol behavior", () => {
+  const ready = { ready: true, vetoes: [] };
+  const unknownMode = makeCell({
+    isolation: "bwrap-workflow-v2",
+    candidateIntegrity: candidateIntegrity(),
+  });
+  const unknownReview = evaluateCellReview(unknownMode);
+  assert.equal(unknownReview.required, true);
+  assert.equal(unknownReview.status, "invalid");
+  assert.equal(unknownReview.metadataValid, false);
+  assert.equal(unknownReview.gatePassed, false);
+  assert.ok(unknownReview.reasons.includes("isolation-unsupported:bwrap-workflow-v2"));
+  const unknownResult = summarizeVerifiedCost([unknownMode], ready);
+  assert.equal(unknownResult.cells[0].accepted, false);
+  assert.equal(unknownResult.cells[0].acceptedVerified, false);
+  assert.equal(unknownResult.perAcceptedVerifiedChange.cost.count, 0);
+
+  const oldV1WithIntegrityOnly = makeCell({
+    isolation: "bwrap-v1",
+    candidateIntegrity: candidateIntegrity(),
+  });
+  const oldReview = evaluateCellReview(oldV1WithIntegrityOnly);
+  assert.equal(oldReview.required, true);
+  assert.equal(oldReview.status, "invalid");
+  assert.ok(oldReview.reasons.includes("final-review-missing"));
+  const oldResult = summarizeVerifiedCost([oldV1WithIntegrityOnly], ready);
+  assert.equal(oldResult.cells[0].accepted, false);
+  assert.equal(oldResult.cells[0].acceptedVerified, false);
+  assert.equal(oldResult.perAcceptedVerifiedChange.cost.count, 0);
+
+  const pendingV1 = makeCell(isolatedOpts());
+  const pendingReview = evaluateCellReview(pendingV1);
+  assert.equal(pendingReview.status, "pending");
+  assert.equal(pendingReview.required, true);
+  assert.equal(pendingReview.pending, true);
+  assert.equal(pendingReview.gatePassed, false);
+});
+
+test("workflow-native isolation still mismatches non-isolated and bwrap-v1 protocols and cannot rank across modes", () => {
+  const ready = { ready: true, vetoes: [] };
+  const plain = makeCell({ state: "baseline", task: "task-1", arm: "vanilla", cost: 0.01 });
+  plain.protocol.arm = "vanilla";
+  const workflow = makeCell({
+    ...workflowOpts(),
+    state: "changed",
+    task: "task-1",
+    arm: "candidate",
+    cost: 0.02,
+  });
+  const reviewV1 = makeCell({ ...isolatedOpts(), state: "reviewed", task: "task-1", arm: "reviewed", cost: 0.03 });
+  const result = summarizeVerifiedCost([plain, workflow, reviewV1], ready);
+  const isolationMismatch = result.protocolMismatches.find((entry) => entry.task === "task-1" && entry.field === "isolation");
+  assert.ok(isolationMismatch, "cross-mode isolation must be reported as a protocol mismatch");
+  assert.equal(isolationMismatch.values.length, 3);
+  assert.equal(result.ranking, null);
+  assert.ok(result.rankingReasons.some((reason) => /protocol-mismatch/i.test(reason) || /review-pending/i.test(reason)));
+  assert.equal(result.cells.find((row) => row.state === "changed").acceptedVerified, true);
+  assert.equal(result.cells.find((row) => row.state === "reviewed").acceptedVerified, false);
+});
+
+test("CLI --state keeps valid workflow-native cells normal and visibly marks invalid integrity", () => {
+  const resultsDir = scratchDir("workflow-state");
+  writeCell(
+    resultsDir,
+    "baseline",
+    "task-workflow",
+    makeCell({ state: "baseline", task: "task-workflow", ...workflowOpts() }),
+  );
+  writeCell(
+    resultsDir,
+    "baseline",
+    "task-invalid-workflow",
+    makeCell({ state: "baseline", task: "task-invalid-workflow", isolation: "bwrap-workflow-v1" }),
+  );
+  const out = path.join(resultsDir, "baseline-summary.json");
+  const res = runSummarize(["--state", "baseline", "--results-dir", resultsDir, "--out", out]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.match(res.stdout, /INVALID REVIEW METADATA/i);
+  const summary = JSON.parse(readFileSync(out, "utf8"));
+  const validRow = summary.cells.find((row) => row.task === "task-workflow");
+  const invalidRow = summary.cells.find((row) => row.task === "task-invalid-workflow");
+  assert.equal(validRow.accepted, true);
+  assert.equal(validRow.reviewRequired, false);
+  assert.equal(validRow.reviewPending, false);
+  assert.equal(validRow.review.status, "not-required");
+  assert.equal(invalidRow.accepted, false);
+  assert.equal(invalidRow.reviewPending, false);
+  assert.equal(invalidRow.review.status, "invalid");
+  const verified = summary.verifiedCost;
+  assert.equal(verified.acceptance.acceptedCells, 1);
+  assert.equal(verified.acceptance.automatedAcceptedCells, 2);
+  assert.equal(verified.acceptance.acceptedVerifiedCells, 1);
+  assert.equal(verified.acceptance.invalidReviewCells, 1);
+  assert.equal(verified.acceptance.pendingReviewCells, 0);
+  assert.equal(verified.perAcceptedVerifiedChange.cost.count, 1);
+  assert.match(readFileSync(out.replace(/\.json$/, ".md"), "utf8"), /INVALID REVIEW METADATA/i);
 });

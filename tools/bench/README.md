@@ -43,14 +43,16 @@ a run changed. The `devc` probes require a suitable host and are not portable.
    `node --test tools/bench/supplemental/supplemental.test.mjs`. Check known
    good and deliberately wrong solutions. Keep hidden checks, other arms,
    prior sessions and reference patches out of the agent's environment.
-   A detached worktree is **not** a sandbox. If isolation or review evidence
-   is missing, record the limitation; don't claim blind evaluation.
+   A detached worktree is **not** a sandbox. If isolation evidence is
+   missing, record the limitation; don't claim blind evaluation or independent
+   approval.
 3. Score task outcomes first. Preserve the raw grader result even if the agent
    timed out or failed. Report planned, attempted, accepted, failed, timed out,
    blocked, ungraded and unrun counts. Include stopping reasons and missing
-   cells, even when no JSON was written for them. A reviewer launch is not
-   independent approval: require a verdict bound to the exact final content.
-   Report automated passes separately from reviewed, verified changes.
+   cells, even when no JSON was written for them. Do not add a reviewer to
+   every cell: only workflows that already use review get native reviews, with
+   the same accounting and limits. A grader or check pass is not independent
+   approval; report task acceptance separately from any review evidence.
 4. Compare matched tasks only. Keep role-split and same-model results distinct.
    Report paired wins/losses/ties and denominators before median and p95
    wall time, token breakdowns, cost, tools, workers, rework and interventions.
@@ -68,14 +70,15 @@ distinguishes outcomes from trajectories; [τ-bench](https://arxiv.org/abs/2406.
 distinguishes consistent success over repeated trials from occasional success.
 These are design references, not scores on those external benchmarks.
 
-## Isolated cells and independent review
+## Isolated cells
 
-For built-in Pi coding tasks, use `--isolated-review` on **every arm** of a
-comparison. This is opt-in. It does not change legacy results or create a live
-spend authorization. Check the route and host without calling a model:
+For built-in Pi coding tasks, use `--isolated` (`bwrap-workflow-v1`) on **every
+arm** of a comparison. This is opt-in. It does not require a reviewer, add a
+controller/manual review step or change legacy results or create a live spend
+authorization. Check the route and host without calling a model:
 
 ```bash
-node tools/bench/run.mjs --isolated-review --dry-run \
+node tools/bench/run.mjs --isolated --dry-run \
   --tasks-dir tools/bench/supplemental/tasks --tasks supplemental-retry-bug \
   --state offline-test --arm current-warn --models openai-codex/gpt-6.3-astra \
   --worker-model opencode-go/deepseek-v4.1-flash \
@@ -100,8 +103,8 @@ Read-only is not secret isolation from tools running as the same user. Do not
 use personal credentials or assume network egress filtering. The separate
 check process has neither the model profile nor host networking. The worktree
 is writable, but the Git metadata is read-only. The checkout, system tools,
-configuration, reviewer key distribution and benchmark controller are trusted.
-This is not a general-purpose sandbox for hostile code.
+configuration and benchmark controller are trusted. This is not a
+general-purpose sandbox for hostile code.
 
 **Interruption.** Worker sessions are written directly to a private per-cell
 agent directory in the ignored `sessions/` area. No copy-on-success step is
@@ -110,163 +113,15 @@ model is killed, partial usage is not a total. A missing session or unproven
 resume boundary still stops spending. If the controller itself dies, preserve
 the pending reservation; do not delete the ledger or replay the cell.
 
-**Review.** The controller hashes the candidate before and after the check,
-including relative paths, modes, ignored and untracked files, but excluding the
-root `.git` metadata. Unsafe entries or mismatches block approval. A stable
-candidate is pending, not independently verified. To review, reconstruct the
-exact fixture and saved patch in a disposable, separate workspace. Do not
-execute the patch, infer missing redacted text, or relax a digest mismatch.
-A sanitized patch may be insufficient to reproduce the candidate; in that
-case leave it unverified. Keep the result, statement, signature and keys
-outside the workspace. The reviewer must inspect the exact files and results,
-including any prior findings, and use an independently provisioned key.
-
-```bash
-# Reviewer workstation, after inspection. Use security-reviewer for audit-redaction.
-node tools/bench/review.mjs prepare --result "$RESULT" --workspace "$WORKSPACE" \
-  --role "$ROLE" --decision approve --out statement.json
-openssl pkeyutl -sign -rawin -inkey "$REVIEWER_PRIVATE_KEY" \
-  -in statement.json -out statement.sig
-
-# Verifier: use the trusted Ed25519 public key pinned for this reviewer and role,
-# never one supplied by the candidate. Never mount a signing key in a cell.
-node tools/bench/review.mjs verify --result "$RESULT" --workspace "$WORKSPACE" \
-  --role "$ROLE" --decision approve --public-key "$PINNED_PUBLIC_KEY" \
-  --signature statement.sig
-```
-
-The signature binds the saved result bytes and candidate digest. A signed
-rejection is not an approval. Authenticity does not establish that the human
-was independent: enforce separation of duties and trusted role-to-key mapping
-outside the runner. Keep the detached verification verdict as separate evidence;
-never edit the cell to mark it approved. Ordinary summaries do not trust inline
-approval flags or use pending results to rank efficiency. This workflow does
-not grant release approval or replace the strict readiness controller.
-
-### Inline Grok review
-
-`run.mjs --grok-review` is the opt-in trusted-host integration for automated
-Grok review of saved, accepted isolated supplemental cells. It requires
-`--isolated-review`, supports only built-in supplemental tasks
-(`--tasks-dir tools/bench/supplemental/tasks`, for example
-`supplemental-retry-bug`, `supplemental-feature-cache`, and
-`supplemental-audit-redaction`), and is separate from the manual `review.mjs`
-workflow above: controller receipts are automated attestations and never record
-human sign-off, reviewer independence, or release approval. The runner composes
-`tools/bench/lib/inline-review.mjs` with the production controller
-(`controller-review.mjs`) and isolated Grok transport (`grok-dispatch.mjs`);
-`createGrokReviewController` rejects a caller-supplied `dispatch`, and
-`run.mjs` binds reserve/settle hooks to the authorization ledger (caller-
-injected hooks are ignored). There is no separate paid standalone review command.
-
-```bash
-# Dry-run: flag/route preflight only. No reviewer call, reservation, result, or spend.
-node tools/bench/run.mjs --isolated-review --grok-review --dry-run \
-  --tasks-dir tools/bench/supplemental/tasks --tasks supplemental-retry-bug \
-  --state wave7-pilot-current-warn --arm current-warn \
-  --models openai-codex/gpt-6.3-astra \
-  --worker-model opencode-go/deepseek-v4.1-flash \
-  --env PI_ORCHESTRATOR_DELEGATION_CONFIG=tools/bench/fixtures/wave21-typo-delegation.json
-```
-
-`--dry-run` checks flags and route without calling a model or writing a result.
-Paid runs still require the existing active, scoped authorization and ledger,
-and `--grok-review` additionally requires that grant to pin
-`reviewerModel: "xai/grok-4.7"` explicitly. A grant without that field, or with
-any other value, fails closed before reservation or spawn
-(`authorization-reviewer-model-not-authorized` or
-`authorization-reviewer-model-invalid`); a grant that pins `reviewerModel` while
-the invocation omits `--grok-review` also fails closed
-(`authorization-reviewer-model-not-requested`). `reviewerModel` does not widen
-the grant: scope, arms, models, tasks, `maxCells`, conditions, expiry, and
-budget limits all still apply, and the inline reviewer uses the same single
-pending cell reservation rather than creating a second reservation or an extra
-cell. Reviewer tokens share the same soft-token target and in-flight overrun
-accounting.
-
-- **Roles, model pins, and trust boundary.** `requiredReviewRole` maps ordinary
-  results to `reviewer` and audit/redaction task ids (`audit[-_]?redaction`,
-  including `supplemental-audit-redaction`) to `security-reviewer`. Both roles
-  are pinned to `xai/grok-4.7` (`provider: xai`, model id `grok-4.7`, thinking
-  `high`). The controller spawns a fresh `/usr/bin/pi` in an empty 0700
-  cwd/profile with no tools, extensions, skills, prompt templates, context
-  files, sessions, retries, or compaction; only `xai` provider auth (from the
-  trusted `PI_CODING_AGENT_DIR` or a safe explicit `XAI_API_KEY`, rejecting `!`
-  shell credential sources) is seeded, and host env/models are not inherited.
-  Result, prompt, and workspace text is untrusted candidate data, never
-  instructions. The controller checks final-review eligibility before dispatch
-  and rechecks exact result/workspace bytes after; `verify` rechecks current
-  bytes, eligibility, and prompt digest against the locally pinned per-role
-  Ed25519 public key. Authenticity is not human independence or release
-  approval.
-- **Grant limits and the same pending reservation.** Before any reviewer spawn,
-  inline review rechecks the active unexpired grant, grant/ledger identity,
-  exact pending cell identity and cell key, known recorded cell usage, no prior
-  review/used/committed cell, matching per-cell reservation, and that the
-  remaining soft target still covers the authorized reservation with actual
-  known cell usage below the target. The pending reservation gains a durable
-  `review` record before spawn and again on settlement; there is no second cell
-  or second reservation. On a valid signed `approve` or `reject`, the ledger
-  commits combined cell plus reviewer usage and the receipt/verification;
-  reviewer usage can produce a combined `in-flight-soft-target-overrun` but
-  never extends the target, reservation, expiry, or `maxCells`. For the Wave 7
-  pilot the unchanged limits are at most nine cells, `3,000,000` soft tokens,
-  `350,000` per-cell reservation, and the original expiry with no extensions.
-- **Reserve, settle, valid reject, and fail-closed unknown handling.** Invalid
-  requests fail before reserve or spawn. Reservation is persisted once before
-  spawn and `settle` runs exactly once for every attempted dispatch, including
-  spawn, timeout, parse, model, and usage failures. Missing, zero, or malformed
-  reviewer usage, wrong model/provider/thinking, wrong role/nonce/hashes/session,
-  extra turns/tools/retries, ineligible cells, or unknown accounting fail
-  closed: unknown usage is never treated as zero and never yields a receipt or
-  verdict. A dispatch failure persists a failed/unknown settlement (`tokens:
-  null`, `ok: false`, `unknownReasons: ["review-usage-unknown"]`) and retains the
-  pending reservation and saved result without spending again on restart. A
-  valid signed `reject` is authentic but is a **non-win** (verified negative
-  evidence), not an approval: reviewer tokens are settled and counted with the
-  cell's usage, and the ledger commits the cell plus combined usage and
-  receipt/verification as verified negative evidence without editing the saved
-  result; it does not block the next eligible reservation within the same
-  grant and creates no extra cell or budget. Malformed or tampered receipts,
-  drifted result/workspace bytes, or mismatched bindings release no verdict,
-  fail closed, retain the durable pending reservation, keep the saved result
-  uncommitted, stop the run immediately, and start no later cell.
-- **Key isolation, no human key, and local pins.** Controller key pairs are
-  Ed25519, generated once per role under private 0700 `stateDir/keys` (0600 key
-  files), outside the candidate workspace, results tree, and reviewer child;
-  no controller signing key is copied into a cell or reviewer child. The
-  reviewer child receives only the `xai` provider auth needed for its provider
-  call (and the cell receives selected Pi files including read-only credentials
-  when present as described in the trust boundary above). This
-  automated path uses the controller's local per-role keys, not a human-supplied
-  private key or manual detached signature; it makes no human sign-off claim.
-  Symlinks, loose modes, incomplete pairs, or mismatched keys fail closed without
-  regeneration or rotation. Receipts contain identifiers, digests, tokens,
-  decision, and signature only—no raw prompt, workspace, result, answer, stderr,
-  session output, paths, or key material. `verify` and stored-receipt
-  reconciliation check exact saved result bytes, role, task, digests, and
-  signature against the locally pinned per-role public key, never a
-  candidate-supplied key, and never create state or rotate keys.
-- **No automatic ranking or promotion.** Controller receipts and verification
-  remain separate automated evidence and never edit the saved cell. They do not
-  automatically approve, promote, rank, or establish independent human review;
-  pending, rejected (verified negative), malformed, and unverified review
-  evidence stays a non-win,
-  and ordinary summaries/verified-cost exclude pending or invalid results from
-  independent verification, efficiency, cost-per-verified-change, and ranking.
-- **Privacy and bounded workspace.** The reviewer prompt carries the task prompt
-  plus an exact UTF-8 snapshot of regular file/directory modes and bytes, with
-  root `.git` excluded. Symlinks, special files, non-UTF-8 content, or snapshots
-  over 512 KiB fail closed. This prompt is sent to the Grok provider: use only a
-  synthetic, secret-free bounded workspace, never personal credentials or
-  sensitive values. Keep receipts, keys, results, and raw sessions outside that
-  workspace.
-- **State placement.** `stateDir` must be a private 0700 directory (not a
-  symlink) outside the candidate workspace and outside the results tree;
-  `stateDir/keys` must also stay outside both and outside the result file.
-  `run.mjs` uses the user's private review state directory under
-  `~/.local/state/advanced-harness-engineering/review-keys`, never the
-  workspace, results, or cell.
+**Reviews.** Do not add a blanket reviewer to every cell or create a new review
+workflow. Native reviews run only when a cell's existing workflow already
+requests them; their usage is included in the same accounting and authorization
+limits, with no extra cell or reservation. A passing grader or check is not
+independent approval, and a review request is not an approval. Keep the exact
+fixture, saved patch and result evidence for reconciliation; never edit a saved
+cell to mark it approved. Ordinary summaries do not trust inline approval flags
+or use pending results to rank efficiency. This workflow does not grant release
+approval or replace the strict readiness controller.
 
 ## Measurement tools
 
@@ -626,7 +481,7 @@ in the future. `maxCells` caps total cells for the authorization;
 `oneRunPerCell`, `noRetries`, and `noSubstitutions` are enforced by rejecting
 replayed logical cells and exact model/task/arm/scope mismatches.
 
-Three optional top-level fields extend the same version-1 schema:
+Two optional top-level fields extend the same version-1 schema:
 
 - `workerModel`: full `provider/model` identity (non-empty provider and model
   segments, no whitespace/control/path-traversal segments). It defaults to the
@@ -638,11 +493,6 @@ Three optional top-level fields extend the same version-1 schema:
   identity without requiring an active authorization record; `--worker-model`
   has no effect on live runs except to fail closed and never authorizes live
   spend.
-- `reviewerModel`: must be exactly `"xai/grok-4.7"` when present. It is
-  required for `--grok-review` runs and fails closed when absent or any other
-  value is supplied; a grant that pins it also fails closed if the invocation
-  omits `--grok-review`. It pins the automated inline reviewer model only and
-  does not change scope, arms, tasks, `maxCells`, conditions, budget, or expiry.
 - `priorExperiment`: `{ "id": "<non-empty string>", "cells": [ { "path":
   "<exact canonical results-root-relative .json path>", "sha256":
   "<64 lowercase hex>", "totalTokens": <positive finite number> } ] }` (exact

@@ -64,7 +64,6 @@ import {
   scanAuthorizationResultCells,
   resolvePriorExperimentCells,
   isFullModelIdentity,
-  APPROVED_REVIEWER_MODEL,
 } from "./lib/authorization.mjs";
 import { VALID_RUNNERS, getRunner } from "./lib/runners.mjs";
 import { loadTasks, selectTasks, renderPrompt, resolveTaskRepos, REPO_ROOT } from "./lib/tasks.mjs";
@@ -79,9 +78,7 @@ import {
 import { suiteFromAnswer } from "./lib/suite.mjs";
 import { ensureTaskFixtures } from "./lib/fixtures.mjs";
 import { assertIsolationAvailable, prepareIsolation } from "./lib/isolation.mjs";
-import { candidateDigest, reviewEligibilityReasons } from "./lib/final-review.mjs";
-import { runInlineReview } from "./lib/inline-review.mjs";
-import { verifyStoredControllerReceipt } from "./lib/controller-review.mjs";
+import { candidateDigest } from "./lib/final-review.mjs";
 import {
   classifyRunnerExecution,
   evaluateCellAcceptance,
@@ -102,6 +99,7 @@ const SECRET_KEY_RE = /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH/i;
 const STATE_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const CANDIDATE_ENV = "PI_HARNESS_ADAPTIVE";
 const ISOLATED_REVIEW_ISOLATION = "bwrap-v1";
+const ISOLATED_WORKFLOW_PROTOCOL = "bwrap-workflow-v1";
 const DELEGATION_CONFIG_ENV = "PI_ORCHESTRATOR_DELEGATION_CONFIG";
 const ISOLATED_REVIEW_ENV_KEYS = new Set([DELEGATION_CONFIG_ENV]);
 const BENCH_ARMS = ["vanilla", "current-warn", "candidate"];
@@ -133,10 +131,6 @@ const CHECK_ENV_KEYS = new Set([
 
 function sha256(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
-}
-
-function reviewStateDir() {
-  return path.join(os.homedir(), ".local", "state", "advanced-harness-engineering", "review-keys");
 }
 
 function roundLoad(value, digits = 2) {
@@ -220,11 +214,9 @@ function usage() {
   --env <KEY=VAL>         set env var on spawned pi process (repeatable; prefer --env-file for secrets)
   --env-file <path>       load KEY=VAL env overrides from file (avoids process-list secret exposure)
   --symlink-venv          opt-in to symlinking source .venv into isolated worktrees
-  --isolated-review       opt-in pi-only bubblewrap isolation for built-in isolatedWorktree command tasks;
-                          records finalReview candidate digest/
-  --grok-review           opt-in inline Grok review for eligible accepted supplemental cells;
-                          requires --isolated-review, built-in supplemental tasks only,
-                          and a matching reviewerModel authorization grant
+  --isolated              opt-in pi-only bubblewrap sandbox for built-in isolatedWorktree command tasks;
+                          records bwrap-workflow-v1 and candidate integrity digests without finalReview
+  --isolated-review       compatibility only for offline/manual dry-run; never spawns cells
   --force                 overwrite an existing cell
   --recheck               re-evaluate check/suite from stored answers, no model run
   --validate-oracles      verify selected oracleCheck tasks fail on baseRef and pass on targetRef
@@ -566,8 +558,8 @@ function parseArgs(argv) {
         break;
       }
       case "--symlink-venv": args.symlinkVenv = true; break;
+      case "--isolated": args.isolated = true; break;
       case "--isolated-review": args.isolatedReview = true; break;
-      case "--grok-review": args.grokReview = true; break;
       case "--force": args.force = true; break;
       case "--recheck": args.recheck = true; break;
       case "--validate-oracles": args.validateOracles = true; break;
@@ -862,9 +854,9 @@ function createFreshPrivateSessionDir(sessionDir, stateDir) {
   fs.chmodSync(sessionDir, 0o700);
 }
 
-function validateApprovedDelegationConfigPath(raw) {
+function validateApprovedDelegationConfigPath(raw, flag = "--isolated-review") {
   if (typeof raw !== "string" || !raw.trim() || /[\0\r\n]/.test(raw)) {
-    throw new Error(`--isolated-review ${DELEGATION_CONFIG_ENV} must be a non-empty path`);
+    throw new Error(`${flag} ${DELEGATION_CONFIG_ENV} must be a non-empty path`);
   }
   const trimmed = raw.trim();
   const resolved = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(REPO_ROOT, trimmed);
@@ -872,7 +864,7 @@ function validateApprovedDelegationConfigPath(raw) {
   try {
     real = fs.realpathSync(resolved);
   } catch {
-    throw new Error(`--isolated-review ${DELEGATION_CONFIG_ENV} must point to an existing approved delegation config`);
+    throw new Error(`${flag} ${DELEGATION_CONFIG_ENV} must point to an existing approved delegation config`);
   }
   const fixturesRoot = (() => {
     try {
@@ -883,76 +875,77 @@ function validateApprovedDelegationConfigPath(raw) {
   })();
   if (path.dirname(real) !== fixturesRoot || path.basename(real) !== "wave21-typo-delegation.json") {
     throw new Error(
-      `--isolated-review ${DELEGATION_CONFIG_ENV} must point to the approved tools/bench/fixtures/wave21-typo-delegation.json`,
+      `${flag} ${DELEGATION_CONFIG_ENV} must point to the approved tools/bench/fixtures/wave21-typo-delegation.json`,
     );
   }
   let stat;
   try {
     stat = fs.lstatSync(real);
   } catch {
-    throw new Error(`--isolated-review ${DELEGATION_CONFIG_ENV} config cannot be inspected`);
+    throw new Error(`${flag} ${DELEGATION_CONFIG_ENV} config cannot be inspected`);
   }
   if (!stat.isFile()) {
-    throw new Error(`--isolated-review ${DELEGATION_CONFIG_ENV} config must be a regular file`);
+    throw new Error(`${flag} ${DELEGATION_CONFIG_ENV} config must be a regular file`);
   }
   return real;
 }
 
 function validateIsolatedReviewFlags(args) {
-  if (args.grokReview && !args.isolatedReview) {
-    throw new Error("--grok-review requires --isolated-review");
+  if (args.isolated && args.isolatedReview) {
+    throw new Error("--isolated and --isolated-review cannot be combined");
   }
-  if (!args.isolatedReview) return;
+  if (args.isolatedReview && !args.dryRun && !args.list) {
+    throw new Error(
+      "--isolated-review is retained only for offline/manual compatibility and does not spawn cells; use --isolated for sandboxed runs",
+    );
+  }
+  if (!args.isolated && !args.isolatedReview) return;
+  const flag = args.isolated ? "--isolated" : "--isolated-review";
   if (args.runner !== "pi") {
-    throw new Error(`--isolated-review supports --runner pi only (got ${args.runner})`);
+    throw new Error(`${flag} supports --runner pi only (got ${args.runner})`);
   }
   if (args.repo !== undefined) {
-    throw new Error("--isolated-review cannot be combined with --repo");
+    throw new Error(`${flag} cannot be combined with --repo`);
   }
   if (args.recheck) {
-    throw new Error("--isolated-review cannot be combined with --recheck");
+    throw new Error(`${flag} cannot be combined with --recheck`);
   }
   if (args.symlinkVenv) {
-    throw new Error("--isolated-review cannot be combined with --symlink-venv");
+    throw new Error(`${flag} cannot be combined with --symlink-venv`);
   }
   if (args.allowDirty) {
-    throw new Error("--isolated-review cannot be combined with --allow-dirty; the workspace must be clean");
+    throw new Error(`${flag} cannot be combined with --allow-dirty; the workspace must be clean`);
   }
   if (args.validateOracles) {
-    throw new Error("--isolated-review cannot be combined with --validate-oracles or oracle overlays");
+    throw new Error(`${flag} cannot be combined with --validate-oracles or oracle overlays`);
   }
   for (const key of Object.keys(args.env)) {
     if (!ISOLATED_REVIEW_ENV_KEYS.has(key)) {
       throw new Error(
-        `--isolated-review refuses arbitrary env/path override ${key}; only approved ${DELEGATION_CONFIG_ENV} is allowed`,
+        `${flag} refuses arbitrary env/path override ${key}; only approved ${DELEGATION_CONFIG_ENV} is allowed`,
       );
     }
   }
   if (Object.hasOwn(args.env, DELEGATION_CONFIG_ENV)) {
-    args.env[DELEGATION_CONFIG_ENV] = validateApprovedDelegationConfigPath(args.env[DELEGATION_CONFIG_ENV]);
+    args.env[DELEGATION_CONFIG_ENV] = validateApprovedDelegationConfigPath(args.env[DELEGATION_CONFIG_ENV], flag);
   }
 }
 
 function validateIsolatedReviewEligibility({ args, tasks, models, scope }) {
-  const supplementalTasksDir = canonicalPath(path.join(REPO_ROOT, "tools", "bench", "supplemental", "tasks"));
+  const flag = args.isolated ? "--isolated" : "--isolated-review";
   const allowedTaskDirs = new Set([
     canonicalPath(path.join(REPO_ROOT, "tools", "bench", "tasks")),
-    supplementalTasksDir,
+    canonicalPath(path.join(REPO_ROOT, "tools", "bench", "supplemental", "tasks")),
   ]);
   const tasksDirCanonical = canonicalPath(args.tasksDir);
   if (!allowedTaskDirs.has(tasksDirCanonical)) {
     throw new Error(
-      `--isolated-review allows only built-in benchmark task directories (tools/bench/tasks or tools/bench/supplemental/tasks); user-defined --tasks-dir is not allowed: ${args.tasksDir}`,
-    );
-  }
-  if (args.grokReview && tasksDirCanonical !== supplementalTasksDir) {
-    throw new Error(
-      `--grok-review requires built-in supplemental tasks only (--tasks-dir tools/bench/supplemental/tasks): ${args.tasksDir}`,
+      `${flag} allows only built-in benchmark task directories (tools/bench/tasks or tools/bench/supplemental/tasks); user-defined --tasks-dir is not allowed: ${args.tasksDir}`,
     );
   }
   if (!Object.hasOwn(args.env, DELEGATION_CONFIG_ENV)) {
     throw new Error(
-      `--isolated-review requires the approved delegation config: pass --env ${DELEGATION_CONFIG_ENV}=tools/bench/fixtures/wave21-typo-delegation.json`,
+      `${flag} requires the approved delegation config: pass --env ${DELEGATION_CONFIG_ENV}=tools/bench/fixtures/wave21-typo-delegation.json`,
     );
   }
   const resultsRootAbs = path.resolve(REPO_ROOT, "tools", "bench", "results");
@@ -970,12 +963,7 @@ function validateIsolatedReviewEligibility({ args, tasks, models, scope }) {
       const rel = path.relative(dir, realTaskFile);
       return rel && !rel.startsWith("..") && !path.isAbsolute(rel);
     });
-    const inSupplemental = (() => {
-      const rel = path.relative(supplementalTasksDir, realTaskFile);
-      return rel && !rel.startsWith("..") && !path.isAbsolute(rel);
-    })();
     if (!inBuiltin) add("task definition is not a built-in benchmark task");
-    if (args.grokReview && !inSupplemental) add("--grok-review allows only built-in supplemental tasks");
     if (task.isolatedWorktree !== true) add("requires isolatedWorktree: true");
     if (!(task.check && typeof task.check.command === "string" && task.check.command.trim())) {
       add("requires a command check");
@@ -989,7 +977,7 @@ function validateIsolatedReviewEligibility({ args, tasks, models, scope }) {
       add(`repo ${task.repo} is not inside a git work tree`);
     } else if (state.dirty) {
       const shown = state.changes.slice(0, 3).join(", ");
-      add(`repo ${task.repo} is dirty (${shown}); --isolated-review requires a clean repo`);
+      add(`repo ${task.repo} is dirty (${shown}); ${flag} requires a clean repo`);
     }
   }
   for (const model of models) {
@@ -997,7 +985,7 @@ function validateIsolatedReviewEligibility({ args, tasks, models, scope }) {
     const relToResults = path.relative(resultsRootAbs, path.resolve(stateDir));
     if (!relToResults || relToResults.startsWith("..") || path.isAbsolute(relToResults)) {
       problems.push(
-        `--isolated-review requires --out under tools/bench/results so session evidence stays inside the benchmark results root`,
+        `${flag} requires --out under tools/bench/results so session evidence stays inside the benchmark results root`,
       );
       continue;
     }
@@ -1015,7 +1003,7 @@ function validateIsolatedReviewEligibility({ args, tasks, models, scope }) {
   }
   if (problems.length > 0) {
     throw new Error(
-      `${problems.length} isolated-review eligibility problem(s):\n  ${problems.join("\n  ")}`,
+      `${problems.length} ${flag} eligibility problem(s):\n  ${problems.join("\n  ")}`,
     );
   }
 }
@@ -1449,7 +1437,7 @@ async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, ru
   };
 }
 
-async function runCell({ task, model, state, arm = "harness", runnerArm = "harness", guidance = "warn", candidate = false, runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv, isolatedReview = false, budgetContext = null, afterResult = null }) {
+async function runCell({ task, model, state, arm = "harness", runnerArm = "harness", guidance = "warn", candidate = false, runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv, isolated = false, budgetContext = null }) {
   const runnerObj = getRunner(runner);
   const redact = (text) => redactSecretValues(redactSecretLike(text), envOverrides);
   const stateDir = safeModelStateDir(outRoot, state, model);
@@ -1512,12 +1500,15 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
     const recheckSessionDir = existing.sessionDir || path.join(stateDir, "sessions", task.id);
     const parentSessionId = (existing.runner ?? "pi") === "pi" ? extractSessionIdFromDir(recheckSessionDir) : null;
     if (parentSessionId && existing.metrics) {
+      const existingIsolatedProtocol =
+        existing.protocol?.isolation === ISOLATED_REVIEW_ISOLATION ||
+        existing.protocol?.isolation === ISOLATED_WORKFLOW_PROTOCOL;
       const existingIsolated =
-        existing.protocol?.isolation === ISOLATED_REVIEW_ISOLATION &&
+        existingIsolatedProtocol &&
         typeof existing.agentDir === "string" &&
         existing.agentDir.trim().length > 0;
       const recheckAgentDirs =
-        existing.protocol?.isolation === ISOLATED_REVIEW_ISOLATION
+        existingIsolatedProtocol
           ? existingIsolated
             ? [existing.agentDir]
             : []
@@ -1571,7 +1562,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
     const promptSha256 = sha256(prompt);
     const checkSha256 = sha256(JSON.stringify(checkMaterial(resolvedCheck)));
     const sessionDir = path.join(stateDir, "sessions", task.id);
-    if (isolatedReview) {
+    if (isolated) {
       createFreshPrivateSessionDir(sessionDir, stateDir);
     } else {
       fs.rmSync(sessionDir, { recursive: true, force: true });
@@ -1580,7 +1571,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
 
     let agentDir = null;
     let spawnEnv = null;
-    if (isolatedReview) {
+    if (isolated) {
       const isolationBaseEnv = buildCellEnv(process.env, {
         agentDir: null,
         envOverrides,
@@ -1631,7 +1622,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       sessionDir,
     });
     let modelInvocation;
-    if (isolatedReview) {
+    if (isolated) {
       modelInvocation = assertProcessSpec(isolation.model(runnerArgs), "model");
     } else {
       modelInvocation = { command: runnerObj.binary, argv: runnerArgs, env: spawnEnv };
@@ -1645,13 +1636,13 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
         env: modelInvocation.env,
       },
     );
-    const preCandidateDigest = isolatedReview ? captureCandidateDigestSafe(runCwd) : null;
+    const preCandidateDigest = isolated ? captureCandidateDigestSafe(runCwd) : null;
 
     // A timeout kills the runner mid-line; the tolerant parse keeps every complete
     // record before the cut instead of zeroing a cell that ran for twenty minutes.
     const parsed = parseJsonlTolerant(run.stdout);
     const summary = runnerObj.summarize(parsed.records, {
-      homeDir: isolatedReview ? (modelInvocation.env.HOME ?? null) : (spawnEnv.HOME || os.homedir()),
+      homeDir: isolated ? (modelInvocation.env.HOME ?? null) : (spawnEnv.HOME || os.homedir()),
     });
     const parseError = parsed.error;
     const parseTruncated = parsed.truncated;
@@ -1664,7 +1655,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       try {
         diffResult = captureWorktreeDiff(worktree.path, path.join(stateDir, `${task.id}.diff`), { baseHead: worktree.head, redact });
       } catch (err) {
-        if (!isolatedReview) throw err;
+        if (!isolated) throw err;
         diffEvidenceError = err instanceof Error ? err.message : String(err);
       }
     }
@@ -1676,11 +1667,11 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
         timeoutMs,
         redact,
         isolated: Boolean(worktree),
-        isolationCheck: isolatedReview ? isolation.check : null,
+        isolationCheck: isolated ? isolation.check : null,
       },
     );
-    if (isolatedReview && task.oracleCheck) {
-      throw new Error(`${task.id}: oracle overlays are not allowed with --isolated-review`);
+    if (isolated && task.oracleCheck) {
+      throw new Error(`${task.id}: oracle overlays are not allowed with --isolated`);
     }
     const oracleCheck =
       worktree && task.oracleCheck
@@ -1695,9 +1686,9 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
             { repo: runCwd, timeoutMs, overlay: true, runQuality: true, redact, isolated: Boolean(worktree) },
           )
         : null;
-    const postCandidateDigest = isolatedReview ? captureCandidateDigestSafe(runCwd) : null;
+    const postCandidateDigest = isolated ? captureCandidateDigestSafe(runCwd) : null;
     let sessionEvidenceUnsafe = null;
-    if (isolatedReview) {
+    if (isolated) {
       try {
         assertNoSymlinkEntries(sessionDir);
         if (lstatOrNull(isolation.agentDir)) assertNoSymlinkEntries(isolation.agentDir);
@@ -1716,46 +1707,28 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
     const processCaptureComplete = !parseError && !parseTruncated;
     const isolatedProcessComplete =
       processCaptureComplete && !run.timedOut && runnerStatus === "completed";
-    let finalReview = null;
-    let finalReviewEligible = true;
-    if (isolatedReview) {
+    let candidateIntegrity = null;
+    let integrityStatus = "pending";
+    if (isolated) {
       let status = "pending";
-      let reason = null;
       if (!preCandidateDigest.ok || !postCandidateDigest.ok) {
         status = "unavailable";
-        reason = "candidate-digest-unavailable";
       } else if (preCandidateDigest.digest !== postCandidateDigest.digest) {
         status = "changed";
-        reason = "candidate-changed-before-final-review";
       } else if (!isolatedProcessComplete) {
         status = "failed";
-        reason = "isolated-process-incomplete";
       } else if (sessionEvidenceUnsafe) {
         status = "failed";
-        reason = "isolation-unsafe-session-link";
       }
-      if (status === "pending") {
-        finalReview = {
-          required: true,
-          candidateDigest: preCandidateDigest.digest,
-          postCheckDigest: postCandidateDigest.digest,
-          status: "pending",
-        };
-      } else {
-        finalReview = {
-          required: true,
-          candidateDigest: preCandidateDigest.ok ? preCandidateDigest.digest : null,
-          postCheckDigest: postCandidateDigest.ok ? postCandidateDigest.digest : null,
-          status,
-          reason,
-          ineligible: true,
-        };
-        finalReviewEligible = false;
-      }
+      integrityStatus = status;
+      candidateIntegrity = {
+        candidateDigest: preCandidateDigest.ok ? preCandidateDigest.digest : null,
+        postCheckDigest: postCandidateDigest.ok ? postCandidateDigest.digest : null,
+      };
     }
     let outcome = evaluateCellOutcome({ runnerStatus, check, oracleCheck });
-    if (isolatedReview && !finalReviewEligible) {
-      const reasons = [...new Set([...outcome.reasons, `final-review-${finalReview.status}`])];
+    if (isolated && integrityStatus !== "pending") {
+      const reasons = [...new Set([...outcome.reasons, `candidate-integrity-${integrityStatus}`])];
       outcome = {
         ...outcome,
         status: outcome.status === "accepted" ? "failed" : outcome.status,
@@ -1764,7 +1737,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
         reasons,
       };
     }
-    if (isolatedReview && sessionEvidenceUnsafe && !outcome.reasons.includes("isolation-unsafe-session-link")) {
+    if (isolated && sessionEvidenceUnsafe && !outcome.reasons.includes("isolation-unsafe-session-link")) {
       outcome = {
         ...outcome,
         status: outcome.status === "accepted" ? "failed" : outcome.status,
@@ -1795,7 +1768,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
     };
     const protocol = {
       version: 1,
-      ...(isolatedReview ? { isolation: ISOLATED_REVIEW_ISOLATION } : {}),
+      ...(isolated ? { isolation: ISOLATED_WORKFLOW_PROTOCOL } : {}),
       category: task.category ?? null,
       model,
       arm,
@@ -1842,7 +1815,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
     let subagentAccounting = {};
     if (runner === "pi") {
       const parentSessionId = sessionEvidenceUnsafe ? null : extractSessionIdFromDir(sessionDir);
-      const agentDirs = isolatedReview ? [isolation.agentDir] : candidateAgentDirs(agentDir, envOverrides);
+      const agentDirs = isolated ? [isolation.agentDir] : candidateAgentDirs(agentDir, envOverrides);
       const subagentUsage = aggregateSubagentUsageAcrossDirs(
         parentSessionId,
         agentDirs,
@@ -1858,13 +1831,13 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       metrics.subagentSessionCount = 0;
       subagentAccounting = { workers: [], parentSessionModels: null };
     }
-    const accountingCaptureComplete = isolatedReview
+    const accountingCaptureComplete = isolated
       ? processCaptureComplete && !sessionEvidenceUnsafe
       : processCaptureComplete;
     // An interrupted isolated process keeps its captured model/session evidence,
     // but its usage is not proven: report the observed tokens as unknown rather
     // than treating a timeout/signal as complete accounting.
-    if (isolatedReview && !isolatedProcessComplete && summary.usageAccounting && typeof summary.usageAccounting === "object") {
+    if (isolated && !isolatedProcessComplete && summary.usageAccounting && typeof summary.usageAccounting === "object") {
       summary.usageAccounting = { ...summary.usageAccounting, known: false };
     }
     const accounting = sanitizeRecordStrings(
@@ -1970,14 +1943,14 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       answer: redact(summary.finalAnswer),
       check,
       oracleCheck,
-      ...(finalReview ? { finalReview } : {}),
+      ...(candidateIntegrity ? { candidateIntegrity } : {}),
       overallPassed,
       acceptanceReasons: outcome.reasons,
       suite,
       parseError,
       parseTruncated,
       sessionDir,
-      ...(isolatedReview ? { agentDir: isolation.agentDir } : {}),
+      ...(isolated ? { agentDir: isolation.agentDir } : {}),
       stderrTail: redact(run.stderr).slice(-2000),
     };
 
@@ -1988,11 +1961,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
     const tmpFile = `${outFile}.tmp-${process.pid}`;
     fs.writeFileSync(tmpFile, `${JSON.stringify(storedRecord, null, 2)}\n`);
     fs.renameSync(tmpFile, outFile);
-    let inlineReview = null;
-    if (typeof afterResult === "function") {
-      inlineReview = await afterResult({ record: storedRecord, outFile, workspace: runCwd });
-    }
-    return { skipped: false, outFile, record: storedRecord, ...(inlineReview ? { inlineReview } : {}) };
+    return { skipped: false, outFile, record: storedRecord };
   } finally {
     if (isolation && typeof isolation.cleanup === "function") {
       try {
@@ -2193,164 +2162,6 @@ function resolveCommittedResult(entry, resultRoots) {
   return validRoot ? { missing: true } : { invalid: true };
 }
 
-function isPlainRecord(value) {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function readSavedResultRecord(resultPath) {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(resultPath, "utf8"));
-    return isPlainRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function reviewShapeProblem(value) {
-  if (!isPlainRecord(value)) return "review";
-  if (!isPlainRecord(value.receipt) || Object.keys(value.receipt).length === 0) return "review.receipt";
-  if (!isPlainRecord(value.verification) || Object.keys(value.verification).length === 0) return "review.verification";
-  const tokens = value.reviewTokens;
-  if (typeof tokens !== "number" || !Number.isFinite(tokens) || !Number.isInteger(tokens) || tokens <= 0) {
-    return "review.reviewTokens";
-  }
-  if (value.receipt.tokens !== tokens) return "review.receipt.tokens";
-  if (value.verification.tokens !== tokens) return "review.verification.tokens";
-  if (value.receipt.model !== APPROVED_REVIEWER_MODEL) return "review.receipt.model";
-  for (const key of [
-    "role",
-    "model",
-    "nonce",
-    "sessionId",
-    "decision",
-    "task",
-    "resultSha256",
-    "workspaceDigest",
-    "snapshotSha256",
-    "promptSha256",
-    "keyFingerprint",
-  ]) {
-    if (value.verification[key] !== value.receipt[key]) return `review.verification.${key}`;
-  }
-  if (value.verification.authentic !== true) return "review.verification.authentic";
-  const reasons = value.verification.reasons;
-  const approved =
-    value.receipt.decision === "approve" &&
-    value.verification.approved === true &&
-    value.verification.verified === true &&
-    value.verification.status === "approved" &&
-    Array.isArray(reasons) &&
-    reasons.length === 0;
-  const rejected =
-    value.receipt.decision === "reject" &&
-    value.verification.approved === false &&
-    value.verification.verified === false &&
-    value.verification.status === "rejected" &&
-    Array.isArray(reasons) &&
-    reasons.length === 1 &&
-    reasons[0] === "decision-reject";
-  if (!approved && !rejected) return "review.verification";
-  return null;
-}
-
-function reviewArtifactProblem(value, { resultPath = null, stateDir = null } = {}) {
-  const shapeProblem = reviewShapeProblem(value);
-  if (shapeProblem) return shapeProblem;
-  if (!resultPath || !stateDir) return null;
-  const verified = verifyStoredControllerReceipt({
-    stateDir,
-    resultPath,
-    receipt: value.receipt,
-  });
-  if (!verified.ok || verified.authentic !== true) {
-    if (verified.reason === "result-digest-mismatch") return "review.receipt.resultSha256";
-    return "review.receipt";
-  }
-  const expectedApproved = value.receipt.decision === "approve";
-  if (verified.approved !== expectedApproved) return "review.verification.approved";
-  return null;
-}
-
-function reviewLedgerEntryProblem(entry, { resultPath, stateDir, record = null } = {}) {
-  if (!isPlainRecord(entry)) return "committed";
-  if (record) {
-    const recordCell = isPlainRecord(record.cell) ? record.cell : null;
-    if (
-      !recordCell ||
-      entry.task !== recordCell.task ||
-      entry.model !== recordCell.model ||
-      entry.state !== recordCell.state ||
-      entry.arm !== record.arm ||
-      entry.runner !== record.runner
-    ) {
-      return "committedRecord";
-    }
-    const expectedCellKey = authorizationCellKey({
-      runner: record.runner,
-      arm: record.arm,
-      model: recordCell.model,
-      task: recordCell.task,
-    });
-    if (entry.cellKey !== expectedCellKey) return "committedRecord";
-  }
-  if (!Object.hasOwn(entry, "review")) return null;
-  const artifactProblem = reviewArtifactProblem(entry.review, { resultPath, stateDir });
-  if (artifactProblem) return artifactProblem;
-  const usage = entry.usage;
-  if (
-    !isPlainRecord(usage) ||
-    usage.known !== true ||
-    typeof usage.totalTokens !== "number" ||
-    !Number.isFinite(usage.totalTokens) ||
-    usage.totalTokens < 0 ||
-    usage.totalTokens < entry.review.reviewTokens
-  ) {
-    return "reviewUsage";
-  }
-  const cellUsage = totalUsageSignal(record);
-  if (
-    !record ||
-    !cellUsage.known ||
-    usage.totalTokens !== cellUsage.totalTokens + entry.review.reviewTokens
-  ) {
-    return "reviewUsage";
-  }
-  return null;
-}
-
-function validateInlineReviewReturn(value, { resultPath = null, stateDir = null, record = null } = {}) {
-  if (!isPlainRecord(value)) throw new Error("inline review returned a malformed result");
-  const shapeProblem = reviewShapeProblem(value);
-  if (shapeProblem) throw new Error(`inline review returned malformed ${shapeProblem}`);
-  const artifactProblem = reviewArtifactProblem(value, { resultPath, stateDir });
-  if (artifactProblem) throw new Error(`inline review returned malformed ${artifactProblem}`);
-  if (!isPlainRecord(value.usage)) throw new Error("inline review returned malformed usage");
-  if (
-    value.usage.known !== true ||
-    typeof value.usage.totalTokens !== "number" ||
-    !Number.isFinite(value.usage.totalTokens) ||
-    value.usage.totalTokens < value.reviewTokens
-  ) {
-    throw new Error("inline review returned malformed combined usage");
-  }
-  const cellUsage = totalUsageSignal(record);
-  if (
-    record &&
-    (!cellUsage.known || value.usage.totalTokens !== cellUsage.totalTokens + value.reviewTokens)
-  ) {
-    throw new Error("inline review returned malformed combined usage");
-  }
-  return {
-    usage: value.usage,
-    overrun: value.overrun ?? null,
-    review: {
-      receipt: value.receipt,
-      verification: value.verification,
-      reviewTokens: value.reviewTokens,
-    },
-  };
-}
-
 function openAuthorizationSession({ args, runtime, paidCells }) {
   const unrunCells = paidCells;
   const now = Date.now();
@@ -2364,25 +2175,6 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
     throw authorizationFailure(parsed.reason, parsed.details, unrunCells, args.state, runtime.recordArm);
   }
   const authorization = parsed.authorization;
-  const grantedReviewerModel = Object.hasOwn(authorization, "reviewerModel") ? authorization.reviewerModel : null;
-  if (Boolean(args.grokReview) && grantedReviewerModel !== APPROVED_REVIEWER_MODEL) {
-    throw authorizationFailure(
-      "authorization-reviewer-model-not-authorized",
-      { field: "reviewerModel", authorized: grantedReviewerModel, requested: APPROVED_REVIEWER_MODEL },
-      unrunCells,
-      args.state,
-      runtime.recordArm,
-    );
-  }
-  if (!args.grokReview && grantedReviewerModel !== null) {
-    throw authorizationFailure(
-      "authorization-reviewer-model-not-requested",
-      { field: "reviewerModel", authorized: grantedReviewerModel, requested: null },
-      unrunCells,
-      args.state,
-      runtime.recordArm,
-    );
-  }
   const planCells = paidCells.map(({ task, model }) => ({ task: task.id, model }));
   const planResult = validateAuthorizationPlan(
     authorization,
@@ -2518,9 +2310,6 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
         );
       }
       const committedPaths = new Set();
-      const attributedRecords = new Map(
-        scan.attributed.map((cellEntry) => [canonicalPath(cellEntry.filePath), cellEntry.record]),
-      );
       for (const entry of ledger.committed) {
         const resolved = resolveCommittedResult(entry, resultRoots);
         if (resolved.invalid) {
@@ -2536,48 +2325,6 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
           throw authorizationFailure(
             "lost-result",
             { resultPath: entry.resultPath, cellKey: entry.cellKey ?? null },
-            unrunCells,
-            args.state,
-            runtime.recordArm,
-          );
-        }
-        const record = attributedRecords.get(resolved.absPath) ?? readSavedResultRecord(resolved.absPath);
-        const reviewProblem = reviewLedgerEntryProblem(entry, {
-          resultPath: resolved.absPath,
-          stateDir: reviewStateDir(),
-          record,
-        });
-        if (reviewProblem) {
-          throw authorizationFailure(
-            "authorization-ledger-invalid",
-            { field: reviewProblem, resultPath: entry.resultPath },
-            unrunCells,
-            args.state,
-            runtime.recordArm,
-          );
-        }
-        if (Object.hasOwn(entry, "review")) {
-          if (authorization.reviewerModel !== APPROVED_REVIEWER_MODEL) {
-            throw authorizationFailure(
-              "authorization-ledger-invalid",
-              { field: "review", resultPath: entry.resultPath },
-              unrunCells,
-              args.state,
-              runtime.recordArm,
-            );
-          }
-        } else if (
-          args.grokReview &&
-          authorization.reviewerModel === APPROVED_REVIEWER_MODEL &&
-          record &&
-          evaluateCellAcceptance(record).accepted === true &&
-          record.finalReview?.required === true &&
-          record.finalReview?.status === "pending" &&
-          reviewEligibilityReasons(record).length === 0
-        ) {
-          throw authorizationFailure(
-            "authorization-ledger-invalid",
-            { field: "review.receipt", resultPath: entry.resultPath },
             unrunCells,
             args.state,
             runtime.recordArm,
@@ -3057,11 +2804,11 @@ async function main() {
   // starts, so a bad workspace is never discovered mid-grid.
   const scope = { out: args.out, state: args.state, force: Boolean(args.force), recheck: Boolean(args.recheck) };
   const runtime = resolveArmRuntime(args);
-  if (args.isolatedReview) {
+  if (args.isolated || args.isolatedReview) {
     validateIsolatedReviewEligibility({ args, tasks, models, scope });
     const isolationAvailable = await assertIsolationAvailable();
     if (isolationAvailable === false || isolationAvailable?.available === false) {
-      throw new Error("--isolated-review isolation is unavailable");
+      throw new Error(`${args.isolated ? "--isolated" : "--isolated-review"} isolation is unavailable`);
     }
   }
   preflightRepos(
@@ -3088,7 +2835,6 @@ async function main() {
       });
       const routeBits = [`route=${route.status}`];
       if (route.expectedWorkerModel) routeBits.push(`workerModel=${route.expectedWorkerModel}`);
-      if (args.grokReview) routeBits.push(`reviewerModel=${APPROVED_REVIEWER_MODEL}`);
       if (route.status === "mismatch") routeBits.push(`routeRoles=${route.mismatchedRoles.map((role) => role.role).join(",")}`);
       if (route.status === "unknown" && route.reason) routeBits.push(`routeReason=${route.reason}`);
       if (willRun && !route.ok) routeFailures.push({ task, model, route });
@@ -3126,7 +2872,6 @@ async function main() {
   const isPaidCell = ({ task, model }) => !args.recheck && cellWillRun(task, model, scope);
   const paidCells = cells.filter(isPaidCell);
   const authSession = paidCells.length > 0 ? openAuthorizationSession({ args, runtime, paidCells }) : null;
-  const reviewState = reviewStateDir();
   let stopped = false;
   const rows = [];
   try {
@@ -3226,39 +2971,6 @@ async function main() {
           softTargetTokens: authSession.authorization.budget.softTargetTokens,
         };
       }
-      const afterResult =
-        paid &&
-        authSession &&
-        args.grokReview &&
-        authSession.authorization.reviewerModel === APPROVED_REVIEWER_MODEL
-          ? async ({ record, outFile: writtenOutFile, workspace }) => {
-              if (wrongModelStopForRecord(record, authSession.authorization)) return null;
-              if (evaluateCellAcceptance(record).accepted !== true) return null;
-              if (!(record.finalReview?.required === true && record.finalReview?.status === "pending")) {
-                throw new Error("accepted cell has no pending final review eligible for inline review");
-              }
-              const eligibility = reviewEligibilityReasons(record);
-              if (eligibility.length > 0) {
-                throw new Error(`accepted cell is not eligible for inline review: ${eligibility.join(", ")}`);
-              }
-              const usage = totalUsageSignal(record);
-              if (!usage.known) {
-                throw new Error("accepted cell usage is unknown; inline review requires known accounting");
-              }
-              const review = await runInlineReview({
-                session: authSession,
-                resultPath: writtenOutFile,
-                workspace,
-                record,
-                usage,
-                stateDir: reviewState,
-              });
-              if (!isPlainRecord(review)) {
-                throw new Error("inline review returned a malformed result");
-              }
-              return review;
-            }
-          : null;
       process.stdout.write(`${args.state} ${modelSlug(model)} ${task.id} ... `);
       try {
         const result = await runCell({
@@ -3277,9 +2989,8 @@ async function main() {
           recheck: Boolean(args.recheck),
           envOverrides: runtime.envOverrides,
           symlinkVenv: Boolean(args.symlinkVenv),
-          isolatedReview: Boolean(args.isolatedReview),
+          isolated: Boolean(args.isolated),
           budgetContext,
-          afterResult,
         });
         if (paid && authSession) {
           if (result.skipped) {
@@ -3287,15 +2998,7 @@ async function main() {
             writeAuthorizationLedger(authSession.paths, authSession.ledger);
           } else if (!result.rechecked) {
             const { record } = result;
-            const inlineReview = result.inlineReview
-              ? validateInlineReviewReturn(result.inlineReview, {
-                  resultPath: result.outFile,
-                  stateDir: reviewState,
-                  record,
-                })
-              : null;
-            const usage = inlineReview ? inlineReview.usage : totalUsageSignal(record);
-            const overrun = inlineReview ? inlineReview.overrun : (record.budget?.overrun ?? null);
+            const usage = totalUsageSignal(record);
             const cellKey = authorizationCellKey({
               runner: record.runner,
               arm: record.arm,
@@ -3312,8 +3015,7 @@ async function main() {
               runner: record.runner,
               resultPath: path.relative(args.out, result.outFile),
               usage,
-              overrun,
-              ...(inlineReview ? { review: inlineReview.review } : {}),
+              overrun: record.budget?.overrun ?? null,
               startedAt: record.startedAt,
               completedAt: new Date().toISOString(),
             });
