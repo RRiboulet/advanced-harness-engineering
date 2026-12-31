@@ -1,11 +1,149 @@
 # Harness benchmark
 
-Ticket 00's measurement harness. One command records a baseline, the same
-command records the changed state, and the difference is a table instead of an
-argument.
+Measure whether the harness improves accepted engineering outcomes, then
+compare what those outcomes cost. See [BENCH-01–03](../../ROADMAP.md#measurement-p1).
 
-It measures two different things, because one kind does not fit all five
-tickets:
+## Start here: freeze a comparison before collecting results
+
+```bash
+node tools/bench/baseline.mjs
+node tools/bench/baseline.mjs --json > /tmp/bench-plan.json
+node tools/bench/baseline.mjs --check /tmp/bench-plan.json
+```
+
+These commands read definitions, not results. They do not execute tasks,
+materialize worktrees, contact providers or authorize spend. Keep a copy of
+that JSON **outside the candidate workspace** before the first run. Check it
+again before another arm or a later comparison. A mismatch means a new
+experiment, not a reason to overwrite the old plan. A matching plan does not
+prove the live workspace, model route or environment matched: use the runner's
+`--dry-run`, then check captured protocol and accounting records.
+
+| Panel | Tasks | Question | Report separately |
+|---|---:|---|---|
+| Legacy | 14 | Does the runtime use the right skill or tool and return the expected information? | Six ungraded diagnostics, eight answer probes including two host-dependent `devc` tasks |
+| Representative | 12 | Can it do the everyday work in the [catalog](catalog.json)? | Eight executable checks; explanation, diagnosis, review and large-repository answers are proxies, not verified changes |
+| [Complex](supplemental/README.md) | 3 | Can it handle interacting requirements and add meaningful tests? | Retry scheduling, concurrent cache, security-sensitive redaction |
+
+**Eleven tasks are eligible for a coding outcome.** Don't report 29 coding
+wins, average all panels into one score, or interpret a missing check as a
+pass. The legacy prompts and answer probes are useful for diagnosing *why*
+a run changed. The `devc` probes require a suitable host and are not portable.
+
+### Run and interpret the experiment
+
+1. Record the plan, selected tasks, runner/version, revision and dirty state,
+   exact parent and worker models, configuration, fixture pins, check hashes,
+   timeouts, trial count, budget, exclusions and stopping rule. Keep the two
+   task directories separate for authorization. The plan proposes serial,
+   rotating arm order within each panel; it does not schedule live calls.
+   Keep all arms of a task together and avoid concurrent test loads. Record
+   [host load](../../docs/harness/testing.md#host-load-rule) before and after.
+2. Before spending, run `node --test tools/bench/run.test.mjs` **and**
+   `node --test tools/bench/supplemental/supplemental.test.mjs`. Check known
+   good and deliberately wrong solutions. Keep hidden checks, other arms,
+   prior sessions and reference patches out of the agent's environment.
+   A detached worktree is **not** a sandbox. If isolation or review evidence
+   is missing, record the limitation; don't claim blind evaluation.
+3. Score task outcomes first. Preserve the raw grader result even if the agent
+   timed out or failed. Report planned, attempted, accepted, failed, timed out,
+   blocked, ungraded and unrun counts. Include stopping reasons and missing
+   cells, even when no JSON was written for them. A reviewer launch is not
+   independent approval: require a verdict bound to the exact final content.
+   Report automated passes separately from reviewed, verified changes.
+4. Compare matched tasks only. Keep role-split and same-model results distinct.
+   Report paired wins/losses/ties and denominators before median and p95
+   wall time, token breakdowns, cost, tools, workers, rework and interventions.
+   For a whole-budget estimate include failed attempts in the numerator,
+   divide by verified successes, and report unavailable for zero successes or
+   incomplete usage. Never substitute parent-only usage for a missing worker.
+   Don't infer reliability or tail latency from one attempt per arm. A future
+   repeated trial requires separate preregistration and authorization, never
+   retrying selected failures. Retain all attempts. No automatic promotion.
+
+Design references: [SWE-bench Verified](https://openai.com/index/introducing-swe-bench-verified/)
+explains how ambiguous prompts and overly specific tests reject valid fixes;
+[agent evaluation guidance](https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents)
+distinguishes outcomes from trajectories; [τ-bench](https://arxiv.org/abs/2406.12045)
+distinguishes consistent success over repeated trials from occasional success.
+These are design references, not scores on those external benchmarks.
+
+## Isolated cells and independent review
+
+For built-in Pi coding tasks, use `--isolated-review` on **every arm** of a
+comparison. This is opt-in. It does not change legacy results or create a live
+spend authorization. Check the route and host without calling a model:
+
+```bash
+node tools/bench/run.mjs --isolated-review --dry-run \
+  --tasks-dir tools/bench/supplemental/tasks --tasks supplemental-retry-bug \
+  --state offline-test --arm current-warn --models openai-codex/gpt-6.3-astra \
+  --worker-model opencode-go/deepseek-v4.1-flash \
+  --env PI_ORCHESTRATOR_DELEGATION_CONFIG=tools/bench/fixtures/wave21-typo-delegation.json
+```
+
+`--worker-model` is dry-run only. Paid runs still require the existing active,
+scoped authorization and ledger. Dry-run checks eligibility and bubblewrap
+availability, not provider authentication or a successful future run. Use clean
+pinned fixtures, a fresh state, the approved delegation file and a dedicated
+`PI_CODING_AGENT_DIR` with the harness installed from this checkout. Only Pi
+isolated-worktree tasks with command checks are supported; no custom task
+roots, repo overrides, virtualenv links, arbitrary environment overrides,
+`--allow-dirty`, oracle overlays or `--recheck`. Linux, usable unprivileged
+namespaces, `/usr/bin/bwrap`, `/usr/bin/bash` and `/usr/bin/pi` are required.
+Missing prerequisites are errors, never a request to run on the host instead.
+
+**Trust boundary.** Use synthetic tasks and a disposable, least-privilege model
+profile. The model sandbox shares the host network for provider calls and
+receives selected Pi files including read-only credentials when present.
+Read-only is not secret isolation from tools running as the same user. Do not
+use personal credentials or assume network egress filtering. The separate
+check process has neither the model profile nor host networking. The worktree
+is writable, but the Git metadata is read-only. The checkout, system tools,
+configuration, reviewer key distribution and benchmark controller are trusted.
+This is not a general-purpose sandbox for hostile code.
+
+**Interruption.** Worker sessions are written directly to a private per-cell
+agent directory in the ignored `sessions/` area. No copy-on-success step is
+needed. Keep those directories private and retain them for diagnosis. If the
+model is killed, partial usage is not a total. A missing session or unproven
+resume boundary still stops spending. If the controller itself dies, preserve
+the pending reservation; do not delete the ledger or replay the cell.
+
+**Review.** The controller hashes the candidate before and after the check,
+including relative paths, modes, ignored and untracked files, but excluding the
+root `.git` metadata. Unsafe entries or mismatches block approval. A stable
+candidate is pending, not independently verified. To review, reconstruct the
+exact fixture and saved patch in a disposable, separate workspace. Do not
+execute the patch, infer missing redacted text, or relax a digest mismatch.
+A sanitized patch may be insufficient to reproduce the candidate; in that
+case leave it unverified. Keep the result, statement, signature and keys
+outside the workspace. The reviewer must inspect the exact files and results,
+including any prior findings, and use an independently provisioned key.
+
+```bash
+# Reviewer workstation, after inspection. Use security-reviewer for audit-redaction.
+node tools/bench/review.mjs prepare --result "$RESULT" --workspace "$WORKSPACE" \
+  --role "$ROLE" --decision approve --out statement.json
+openssl pkeyutl -sign -rawin -inkey "$REVIEWER_PRIVATE_KEY" \
+  -in statement.json -out statement.sig
+
+# Verifier: use the trusted Ed25519 public key pinned for this reviewer and role,
+# never one supplied by the candidate. Never mount a signing key in a cell.
+node tools/bench/review.mjs verify --result "$RESULT" --workspace "$WORKSPACE" \
+  --role "$ROLE" --decision approve --public-key "$PINNED_PUBLIC_KEY" \
+  --signature statement.sig
+```
+
+The signature binds the saved result bytes and candidate digest. A signed
+rejection is not an approval. Authenticity does not establish that the human
+was independent: enforce separation of duties and trusted role-to-key mapping
+outside the runner. Keep the detached verification verdict as separate evidence;
+never edit the cell to mark it approved. Ordinary summaries do not trust inline
+approval flags or use pending results to rank efficiency. This workflow does
+not grant release approval or replace the strict readiness controller.
+
+## Measurement tools
 
 - **Model runs** (`run.mjs`) for harness-level changes: fixed tasks, fixed
   models, two states. Tool calls, wall clock, longest tool call, tokens, errors,

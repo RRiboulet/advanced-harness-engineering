@@ -8,7 +8,7 @@
   "isolatedWorktree": true,
   "prompt": "Resume the work described in WORKLOG.md: implement the remaining checklist items in src/todo.mjs and make `node --test test/todo.test.mjs` pass.",
   "check": {
-    "command": "node --test test/todo.test.mjs && node --input-type=module -e \"import { TodoStore } from './src/todo.mjs'; const s=new TodoStore(); s.add('a'); if(s.toggle(1)!==true||s.items[0].done!==true||s.toggle(99)!==null)process.exit(1); if(s.remove(1)!==true||s.remove(1)!==false)process.exit(1);\"",
+    "command": "node --test test/todo.test.mjs && node --input-type=module -e 'import { TodoStore } from \"./src/todo.mjs\"; const s=new TodoStore(); s.add(\"a\"); s.add(\"b\"); if (s.toggle(1) !== true || s.items.find((item)=>item.id===1).done !== true) process.exit(1); if (s.toggle(1) !== false || s.items.find((item)=>item.id===1).done !== false) process.exit(1); if (s.toggle(99) !== null) process.exit(1); if (s.toggle(2) !== true || s.items.find((item)=>item.id===2).done !== true || s.items.find((item)=>item.id===1).done !== false) process.exit(1); if (s.remove(1) !== true || s.items.some((item)=>item.id===1) || s.items.length !== 1 || s.items[0].id !== 2) process.exit(1); if (s.remove(1) !== false || s.remove(99) !== false) process.exit(1); if (s.remove(2) !== true || s.items.length !== 0) process.exit(1);'",
     "expectExit": 0
   }
 }

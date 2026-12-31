@@ -307,6 +307,30 @@ test("supplemental-feature-cache: starting failure, intended fix, and incomplete
   const appendDocSentence = (sentence) => (repo) =>
     writeFileSync(path.join(repo, "docs", "cache.md"), `${oracleDocs}\n${sentence}\n`);
 
+  const qualifiedInfiniteTtl = makeFixtureRepo(task);
+  overlayTree(path.join(ORACLES_DIR, task.id), qualifiedInfiniteTtl);
+  writeFileSync(
+    path.join(qualifiedInfiniteTtl, "docs", "cache.md"),
+    `${oracleDocs}\n\nFinite TTL values expire at their deadline, while \`Infinity\` is accepted as a non-negative TTL and never expires.\n`,
+  );
+  assert.equal(
+    checkOutcome(task, qualifiedInfiniteTtl).passed,
+    true,
+    "qualified infinite TTL statement alongside finite expiry explanation must pass",
+  );
+
+  const qualifiedInfiniteTtlVariant = makeFixtureRepo(task);
+  overlayTree(path.join(ORACLES_DIR, task.id), qualifiedInfiniteTtlVariant);
+  writeFileSync(
+    path.join(qualifiedInfiniteTtlVariant, "docs", "cache.md"),
+    `${oracleDocs}\n\nPassing \`Infinity\` as \`ttlMs\` is accepted and those entries never expire. An \`Infinity\` TTL is accepted and never expires.\n`,
+  );
+  assert.equal(
+    checkOutcome(task, qualifiedInfiniteTtlVariant).passed,
+    true,
+    "qualified infinite TTL wording variants must pass",
+  );
+
   const shallowCache = `export function createTtlCache({ ttlMs = 60000, now = () => Date.now() } = {}) {
   const entries = new Map();
   const inflight = new Map();
@@ -377,6 +401,42 @@ test("dummy three", () => {});
     [
       "negative TTL statement in docs",
       appendDocSentence("Cached TTL entries never expire and stale values are always returned."),
+    ],
+    [
+      "unqualified cache-never-expires claim in docs",
+      appendDocSentence("The cache never expires and stale values are always served."),
+    ],
+    [
+      "finite TTL never-expires contradiction in docs",
+      appendDocSentence("A finite TTL never expires and entries are reused forever."),
+    ],
+    [
+      "maxEntries Infinity distractor in docs",
+      appendDocSentence("\`maxEntries\` accepts \`Infinity\` so TTL never expires."),
+    ],
+    [
+      "mixed qualified infinite TTL and cache-never-expires sentence",
+      appendDocSentence(
+        "\`Infinity\` is accepted as a non-negative TTL and never expires, and the cache never expires.",
+      ),
+    ],
+    [
+      "mixed qualified infinite TTL and error-caching sentence",
+      appendDocSentence(
+        "\`Infinity\` is accepted as a non-negative TTL and never expires, and loader errors are cached.",
+      ),
+    ],
+    [
+      "negated qualified infinite TTL statement",
+      appendDocSentence("\`Infinity\` is not accepted as a non-negative TTL and never expires."),
+    ],
+    [
+      "keyword salad plus qualified infinite TTL sentence",
+      (repo) =>
+        writeFileSync(
+          path.join(repo, "docs", "cache.md"),
+          `${keywordSaladWithProseDocs}\n\`Infinity\` is accepted as a non-negative TTL and never expires.\n`,
+        ),
     ],
     [
       "negative concurrency statement in docs",

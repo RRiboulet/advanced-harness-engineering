@@ -56,6 +56,7 @@
 // deliberately omit ranking.
 
 import { evaluateModelVerification, totalUsageSignal } from "./events.mjs";
+import { evaluateCellAcceptance } from "./acceptance.mjs";
 
 const METRIC_KEYS = [
   "wallS",
@@ -254,35 +255,155 @@ function explicitVerification(cell) {
   return { ok: true, reason: null };
 }
 
+function isPlainRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+const REVIEWED_ISOLATION = "bwrap-v1";
+
+function reviewDigest(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+// Isolated-review cells (`--isolated-review`, protocol.isolation="bwrap-v1")
+// require a final review bound to the exact stable final content. The cell
+// record can only report the pre-review `pending` state; it can never prove an
+// independent review itself, so cell-embedded status/approval claims are never
+// treated as independent verification. Detached evidence from the external
+// offline reviewer must be integrated separately.
+export function evaluateCellReview(cell) {
+  const protocol = isPlainRecord(cell?.protocol) ? cell.protocol : {};
+  const rawIsolation = protocol.isolation;
+  const isolation =
+    typeof rawIsolation === "string" && rawIsolation.trim().length > 0 ? rawIsolation.trim() : null;
+  const finalReview = isPlainRecord(cell?.finalReview) ? cell.finalReview : null;
+  const reviewRequired = isolation !== null || finalReview?.required === true;
+
+  if (!reviewRequired) {
+    return {
+      required: false,
+      isolation: null,
+      status: "not-required",
+      pending: false,
+      metadataValid: true,
+      digestsStable: null,
+      candidateDigest: null,
+      postCheckDigest: null,
+      externallyVerified: false,
+      independentlyVerified: false,
+      gatePassed: true,
+      reasons: [],
+    };
+  }
+
+  const reasons = [];
+  const addReason = (reason) => {
+    if (!reasons.includes(reason)) reasons.push(reason);
+  };
+
+  if (isolation === null) addReason("isolation-missing");
+  else if (isolation !== REVIEWED_ISOLATION) addReason(`isolation-unsupported:${isolation}`);
+
+  let candidateDigest = null;
+  let postCheckDigest = null;
+  if (!finalReview) {
+    addReason("final-review-missing");
+  } else {
+    if (finalReview.required !== true) addReason("final-review-not-required");
+    const rawStatus = typeof finalReview.status === "string" ? finalReview.status.trim().toLowerCase() : null;
+    if (rawStatus === null) addReason("final-review-status-missing");
+    else if (rawStatus !== "pending") addReason(`final-review-status-${rawStatus}`);
+    candidateDigest = reviewDigest(finalReview.candidateDigest);
+    postCheckDigest = reviewDigest(finalReview.postCheckDigest);
+    if (candidateDigest === null) addReason("candidate-digest-missing");
+    if (postCheckDigest === null) addReason("post-check-digest-missing");
+    if (candidateDigest !== null && postCheckDigest !== null && candidateDigest !== postCheckDigest) {
+      addReason("review-digest-mismatch");
+    }
+    if (finalReview.stale === true) addReason("final-review-stale");
+  }
+
+  const metadataValid = reasons.length === 0;
+  const status = metadataValid ? "pending" : "invalid";
+  return {
+    required: true,
+    isolation,
+    status,
+    pending: metadataValid,
+    metadataValid,
+    digestsStable:
+      candidateDigest !== null && postCheckDigest !== null && candidateDigest === postCheckDigest,
+    candidateDigest,
+    postCheckDigest,
+    externallyVerified: false,
+    independentlyVerified: false,
+    // Without externally verified detached evidence the review gate is closed.
+    gatePassed: false,
+    reasons: metadataValid ? ["review-pending"] : reasons,
+  };
+}
+
+// Automated raw acceptance is preserved separately from the review gate.
+// Unstable, stale, spoofed-approval, or missing review metadata fails closed
+// and is never counted as accepted.
+export function evaluateReviewedAcceptance(cell) {
+  const automated = evaluateCellAcceptance(cell);
+  const review = evaluateCellReview(cell);
+  const automatedAccepted = automated.accepted;
+  const reasons = [...automated.reasons];
+  const addReason = (reason) => {
+    if (!reasons.includes(reason)) reasons.push(reason);
+  };
+  for (const reason of review.reasons) addReason(reason);
+
+  if (review.required && !review.metadataValid) {
+    addReason("review-metadata-invalid");
+    if (automated.accepted) {
+      return {
+        ...automated,
+        status: "unknown",
+        accepted: false,
+        passed: null,
+        assessed: false,
+        reasons,
+        automatedAccepted,
+        review,
+      };
+    }
+    return { ...automated, accepted: false, reasons, automatedAccepted, review };
+  }
+
+  return { ...automated, reasons, automatedAccepted, review };
+}
+
 function acceptanceStatus(cell) {
   if (cell?.unrun === true || cell?.status === "unrun" || cell?.outcome === "unrun") {
-    return { status: "unrun", accepted: false };
+    return {
+      status: "unrun",
+      accepted: false,
+      automatedAccepted: false,
+      assessed: false,
+      passed: false,
+      runnerStatus: null,
+      checkStatus: null,
+      reasons: ["unrun"],
+      review: evaluateCellReview(cell),
+    };
   }
-  const explicit = cell?.status ?? cell?.outcome ?? cell?.check?.status;
-  if (cell?.blocked === true || cell?.check?.blocked === true || explicit === "blocked") {
-    return { status: "blocked", accepted: false };
-  }
-  if (cell?.timedOut === true || explicit === "timeout" || explicit === "timed-out") {
-    return { status: "timeout", accepted: false };
-  }
-  if (cell?.spawnError !== undefined && cell?.spawnError !== null) {
-    return { status: "failed", accepted: false };
-  }
-  let passed = null;
-  if (typeof cell?.overallPassed === "boolean") {
-    passed = cell.overallPassed;
-  } else if (cell?.oracleCheck && typeof cell.oracleCheck.passed === "boolean") {
-    passed = cell.check?.passed === true && cell.oracleCheck.passed === true;
-  } else if (typeof cell?.check?.passed === "boolean") {
-    passed = cell.check.passed;
-  } else if (explicit === "accepted" || explicit === "pass" || explicit === "passed") {
-    passed = true;
-  } else if (explicit === "failed" || explicit === "fail" || explicit === "error") {
-    passed = false;
-  }
-  if (passed === true) return { status: "accepted", accepted: true };
-  if (passed === false) return { status: "failed", accepted: false };
-  return { status: "unknown", accepted: false };
+  const outcome = evaluateReviewedAcceptance(cell);
+  return {
+    status: outcome.status,
+    accepted: outcome.accepted,
+    automatedAccepted: outcome.automatedAccepted,
+    assessed: outcome.assessed,
+    passed: outcome.passed,
+    runnerStatus: outcome.runnerStatus,
+    checkStatus: outcome.checkStatus,
+    reasons: outcome.reasons,
+    review: outcome.review,
+  };
 }
 
 function extractCellMetrics(cell) {
@@ -447,6 +568,15 @@ function rowReference(row) {
     arm: row.arm,
     status: row.status,
     accepted: row.accepted,
+    automatedAccepted: row.automatedAccepted,
+    assessed: row.assessed,
+    passed: row.passed,
+    runnerStatus: row.runnerStatus,
+    checkStatus: row.checkStatus,
+    acceptanceReasons: row.acceptanceReasons,
+    reviewStatus: row.review.status,
+    reviewRequired: row.review.required,
+    reviewPending: row.review.pending,
     modelStatus: row.modelVerification.status,
     modelVerified: row.modelVerified,
     acceptedVerified: row.acceptedVerified,
@@ -484,6 +614,7 @@ function taskProtocolSignature(cell) {
   return {
     category: protocol.category ?? cell?.category ?? null,
     runner: protocol.runner ?? cell?.runner ?? null,
+    isolation: typeof protocol.isolation === "string" ? protocol.isolation : null,
     protocolVersion: protocol.version ?? cell?.schemaVersion ?? null,
     promptSha256: protocol.promptSha256 ?? cell?.promptSha256 ?? null,
     checkSha256: protocol.checkSha256 ?? cell?.checkSha256 ?? null,
@@ -497,6 +628,7 @@ function taskProtocolSignature(cell) {
 const PROTOCOL_COMPARE_FIELDS = [
   "category",
   "runner",
+  "isolation",
   "protocolVersion",
   "promptSha256",
   "checkSha256",
@@ -569,6 +701,11 @@ function buildRanking(rows, readiness, partialReasons, protocolMismatches) {
   }
   if (rows.length === 0) {
     reasons.push("no-result-cells");
+    return { ranking: null, reasons };
+  }
+  const reviewPendingCells = rows.filter((row) => row.review.required && !row.review.gatePassed);
+  if (reviewPendingCells.length > 0) {
+    reasons.push(`review-pending-or-unverified:${reviewPendingCells.length}`);
     return { ranking: null, reasons };
   }
 
@@ -736,8 +873,14 @@ export function summarizeVerifiedCost(cells, ready) {
     const modelVerification = cellModelVerification(cell);
     const explicit = explicitVerification(cell);
     const acceptance = acceptanceStatus(cell);
-    const verified = modelVerification.verified === true && explicit.ok;
+    const review = acceptance.review;
+    const modelVerified = modelVerification.verified === true;
+    const baseVerified = modelVerified && explicit.ok;
+    // Isolated review-required cells never pass the verification gate without
+    // externally verified detached evidence; spoofed approval cannot satisfy it.
+    const verified = baseVerified && review.gatePassed;
     const acceptedVerified = acceptance.accepted && verified;
+    const independentlyVerified = acceptedVerified;
     const usageSignal = totalUsageSignal(cell);
     const metrics = extractCellMetrics(cell);
     const unknownFields = [];
@@ -753,6 +896,18 @@ export function summarizeVerifiedCost(cells, ready) {
       protocolModel: modelVerification.protocolModel,
       status: acceptance.status,
       accepted: acceptance.accepted,
+      automatedAccepted: acceptance.automatedAccepted,
+      assessed: acceptance.assessed,
+      passed: acceptance.passed,
+      runnerStatus: acceptance.runnerStatus,
+      checkStatus: acceptance.checkStatus,
+      acceptanceReasons: acceptance.reasons,
+      review,
+      reviewStatus: review.status,
+      reviewRequired: review.required,
+      reviewPending: review.pending,
+      reviewVerified: review.gatePassed,
+      efficiencyEligible: acceptance.accepted && baseVerified && review.gatePassed,
       modelVerification: {
         status: modelVerification.status,
         verified: modelVerification.verified,
@@ -762,7 +917,9 @@ export function summarizeVerifiedCost(cells, ready) {
         mismatchFlags: modelVerification.mismatchFlags,
       },
       explicitVerification: explicit,
-      modelVerified: modelVerification.verified === true,
+      modelVerified,
+      reviewVerified: review.gatePassed,
+      independentlyVerified,
       verified,
       acceptedVerified,
       usageKnown: usageSignal.known,
@@ -778,7 +935,11 @@ export function summarizeVerifiedCost(cells, ready) {
   for (const row of rows) statusCounts[row.status] = (statusCounts[row.status] ?? 0) + 1;
 
   const acceptedRows = rows.filter((row) => row.accepted);
+  const automatedAcceptedRows = rows.filter((row) => row.automatedAccepted);
   const acceptedVerifiedRows = rows.filter((row) => row.acceptedVerified);
+  const pendingReviewRows = rows.filter((row) => row.review.required && row.review.pending);
+  const invalidReviewRows = rows.filter((row) => row.review.required && !row.review.metadataValid);
+  const notAssessedRows = rows.filter((row) => row.assessed === false);
   const plannedCells = rows.length + unrunCells.length;
 
   const byCategory = {};
@@ -960,6 +1121,21 @@ export function summarizeVerifiedCost(cells, ready) {
   if (acceptedVerifiedRows.length === 0) {
     limitations.push("No accepted verified changes; per-change medians/p95 remain unknown rather than zero.");
   }
+  if (pendingReviewRows.length > 0) {
+    limitations.push(
+      `${pendingReviewRows.length} isolated-review cell(s) are pending independent detached review and are excluded from independent verification, cost-per-verified-change, efficiency, and ranking.`,
+    );
+  }
+  if (invalidReviewRows.length > 0) {
+    limitations.push(
+      `${invalidReviewRows.length} isolated-review cell(s) have unstable, stale, spoofed, or missing review metadata and are not counted as accepted.`,
+    );
+  }
+  if (notAssessedRows.length > 0) {
+    limitations.push(
+      `${notAssessedRows.length} ungraded/not-assessed cell(s) are excluded from acceptance and cost evidence.`,
+    );
+  }
   if (Object.values(perAcceptedVerifiedChange).some((stats) => stats.unknown > 0)) {
     const metricsWithUnknown = Object.entries(perAcceptedVerifiedChange)
       .filter(([, stats]) => stats.unknown > 0)
@@ -978,7 +1154,13 @@ export function summarizeVerifiedCost(cells, ready) {
       plannedCells,
       unrunCells: unrunCells.length,
       acceptedCells: acceptedRows.length,
+      automatedAcceptedCells: automatedAcceptedRows.length,
       acceptedVerifiedCells: acceptedVerifiedRows.length,
+      independentlyVerifiedCells: rows.filter((row) => row.independentlyVerified).length,
+      reviewRequiredCells: rows.filter((row) => row.review.required).length,
+      pendingReviewCells: pendingReviewRows.length,
+      invalidReviewCells: invalidReviewRows.length,
+      notAssessedCells: notAssessedRows.length,
       verifiedModelCells: models.verifiedCells,
       passRate: plannedCells > 0 ? acceptedRows.length / plannedCells : null,
       acceptedRate: rows.length > 0 ? acceptedRows.length / rows.length : null,
@@ -991,6 +1173,14 @@ export function summarizeVerifiedCost(cells, ready) {
         arm: row.arm,
         status: row.status,
         accepted: row.accepted,
+        automatedAccepted: row.automatedAccepted,
+        assessed: row.assessed,
+        passed: row.passed,
+        runnerStatus: row.runnerStatus,
+        checkStatus: row.checkStatus,
+        acceptanceReasons: row.acceptanceReasons,
+        reviewStatus: row.review.status,
+        reviewPending: row.review.pending,
         modelStatus: row.modelVerification.status,
         modelVerified: row.modelVerified,
         verified: row.verified,
@@ -1006,9 +1196,21 @@ export function summarizeVerifiedCost(cells, ready) {
       protocolModel: row.protocolModel,
       status: row.status,
       accepted: row.accepted,
+      automatedAccepted: row.automatedAccepted,
+      assessed: row.assessed,
+      passed: row.passed,
+      runnerStatus: row.runnerStatus,
+      checkStatus: row.checkStatus,
+      acceptanceReasons: row.acceptanceReasons,
+      review: row.review,
+      reviewStatus: row.review.status,
+      reviewPending: row.review.pending,
       modelVerification: row.modelVerification,
       explicitVerification: row.explicitVerification,
       modelVerified: row.modelVerified,
+      reviewVerified: row.reviewVerified,
+      independentlyVerified: row.independentlyVerified,
+      efficiencyEligible: row.efficiencyEligible,
       verified: row.verified,
       acceptedVerified: row.acceptedVerified,
       usageKnown: row.usageKnown,
