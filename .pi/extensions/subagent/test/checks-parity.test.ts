@@ -16,9 +16,11 @@
 //   and must appear as a `run:` step in checks.yml, in the same order.
 // - PREP makes the gates runnable on a clean runner. It proves nothing about
 //   the change, so it is not a gate and is not in AGENTS.md's gate list:
-//   checkout and Node setup (`uses:` steps, no command at all), installing pi
-//   globally (setup-deps.sh links those packages), fetching origin/dev (the
-//   branch-base gate compares against it), and running setup-deps.sh itself.
+//   checkout and Node setup (`uses:` steps, no command at all), provisioning
+//   /usr paths used by bench isolation (bwrap, Node, the pi prefix and CLI),
+//   installing pi globally (setup-deps.sh links those packages), fetching
+//   origin/dev (the branch-base gate compares against it), and running
+//   setup-deps.sh itself.
 //   The last one is named in AGENTS.md too, but annotated `once: link pi's
 //   packages` — it is prep in both places, which is why it is listed as prep
 //   on both sides rather than counted as a gate.
@@ -57,8 +59,24 @@ const AGENTS_PREP = new Map([
 /** Prep, on the CI side: runnable setup whose exit status is not a verdict on the change. */
 const CI_PREP = new Map([
 	[
+		"sudo install -d -m 0755 -o \"$(id -u)\" -g \"$(id -g)\" /usr/local/share/pi-ci",
+		"create the writable pi prefix under /usr so bench isolation can see it",
+	],
+	[
+		"command -v bwrap >/dev/null || { sudo apt-get update && sudo apt-get install -y bubblewrap; }",
+		"ensure bubblewrap is available for bench isolation",
+	],
+	[
+		"test \"$(realpath \"$(command -v node)\")\" = /usr/bin/node || sudo install -m 0755 \"$(command -v node)\" /usr/bin/node",
+		"put setup-node's Node inside /usr for bench isolation's /usr/bin:/bin PATH",
+	],
+	[
 		"npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent@latest",
 		"install pi, because setup-deps.sh links the globally installed packages",
+	],
+	[
+		"sudo ln -sf /usr/local/share/pi-ci/bin/pi /usr/bin/pi",
+		"expose the installed pi CLI at the path bench isolation hardcodes",
 	],
 	["git fetch origin dev", "the branch-base gate compares against origin/dev"],
 	[

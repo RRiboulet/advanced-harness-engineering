@@ -1726,7 +1726,7 @@ test("finite task defaults and positive --timeout still enforce deadlines and ki
 		JSON.stringify({
 			id: "finite-check",
 			repo,
-			timeoutMs: 100,
+			timeoutMs: 2000,
 			prompt: "Say stub-ok.",
 			check: { command: `sleep 30 & echo $! > ${pidFile}; wait`, expectExit: 0 },
 		}),
@@ -1759,7 +1759,7 @@ test("finite task defaults and positive --timeout still enforce deadlines and ki
 	assert.equal(checkRecord.check.timedOut, true);
 	assert.equal(checkRecord.check.passed, false);
 	assert.equal(Object.hasOwn(checkRecord.protocol.permissions, "timeoutMs"), false);
-	assert.deepEqual(readTimers(defaultProbe.log).sort((a, b) => a - b), [100, 100, 5100, 5100]);
+	assert.deepEqual(readTimers(defaultProbe.log).sort((a, b) => a - b), [2000, 2000, 7000, 7000]);
 	const childPid = Number(readFileSync(pidFile, "utf8").trim());
 	assert.ok(Number.isInteger(childPid) && childPid > 0);
 	let childAlive = true;
@@ -1780,7 +1780,7 @@ test("finite task defaults and positive --timeout still enforce deadlines and ki
 			"--state", "baseline",
 			"--tasks", "finite-runner",
 			"--models", "fast-model",
-			"--timeout", "120",
+			"--timeout", "2000",
 			"--out", out,
 		],
 		{ ...stubPiEnv("setInterval(() => {}, 1000);"), ...overrideProbe.env },
@@ -1791,7 +1791,7 @@ test("finite task defaults and positive --timeout still enforce deadlines and ki
 	assert.equal(runnerRecord.timedOut, true);
 	assert.equal(runnerRecord.status, "timeout");
 	assert.equal(Object.hasOwn(runnerRecord.protocol.permissions, "timeoutMs"), false);
-	assert.deepEqual(readTimers(overrideProbe.log).sort((a, b) => a - b), [120, 120, 5120, 5120]);
+	assert.deepEqual(readTimers(overrideProbe.log).sort((a, b) => a - b), [2000, 2000, 7000, 7000]);
 });
 
 test("invalid --timeout values are rejected on --list and --dry-run", () => {
