@@ -38,6 +38,30 @@ Before timing anything, check `cat /proc/loadavg` and `ps`, and record the load 
   - Node's test reporter in this repo (Node 24) prints complete `tests/suites/pass/fail/cancelled/skipped/todo` summaries; shell suites printing `all N tests passed` also parse as complete. `.agent/quality.yaml` opts in only the Node test checks (`pi-subagent-tests`, `worker-startup-smoke`, `rule-table-tests`, `tools-tests`), leaving `self-test` and lint checks untouched until verified separately.
 - **Tests:** `node --test tools/quality-gate.test.mjs` (statically registers the Wave 4 `tools/shadow-*.test.mjs` suites, including `shadow-mutations.test.mjs`).
 
+### Opt-in compile cache for constrained hosts (Wave 7)
+
+On the shared 2-vCPU host, an uncached `final_gate` can approach or exceed the 240 s `pi-subagent-tests` cap because isolated test files start fresh Node processes. For an opt-in local run only, give Node a fresh private V8 source-compile cache so spawned children reuse compiled sources:
+
+```bash
+(
+  set -euo pipefail
+  cache=$(mktemp -d) || exit 1
+  log=$(mktemp) || exit 1
+  trap 'rm -rf -- "$cache"' EXIT   # remove only the cache directory created above
+  printf 'gate log: %s\n' "$log"
+  status=0
+  NODE_COMPILE_CACHE="$cache" node tools/quality-gate.mjs --stage final_gate --no-cache >"$log" 2>&1 || status=$?
+  # Inspect "$log", per-step counts and host load; trap removes "$cache" on exit.
+  exit "$status"
+)
+```
+
+The subshell preserves the gate's actual exit status (0 = pass; any nonzero failure is returned), cleans up only the temporary compile cache via the `EXIT` trap, and keeps the printed private log path for evidence.
+
+- **Uncached gate vs compile cache:** `NODE_COMPILE_CACHE` caches Node's compiled source modules only; it does not cache test results, gate receipts or shadow reuse. `--no-cache` still ignores `<gitDir>/quality-gate-receipts.json` and forces every step to execute and satisfy `require_executed_tests`.
+- **Measured opt-in run (2026-12-31):** 2 vCPUs, load `1.71 6.66 5.88` → `2.17 5.27 5.90`, Node `v24.22.2`, HEAD `61584bd` / tree hash `4a36b9c865cf633de4324f4350c4abdd9240e4e88366a9649b22ba8b83f69a01`. Exit 0: `ok=true complete=true steps=9 required=9 executed=9 cached=0 passed=9`, `tests=3393 pass=3393 fail=0 cancelled=0 skipped=0 todo=0`, `elapsed_ms=468347`; `pi-subagent-tests` `216502ms` (2785 tests), `tools-tests` `213150ms` (475 tests). The fresh cache held 14,070 files (~303 MB), so delete only the `mktemp -d` directory you created.
+- **Scope and limits:** this is opt-in documentation for constrained hosts, not a default, config, coverage or timeout change. The same standalone command without `NODE_COMPILE_CACHE` remained over the 240 s cap in prior evidence (~272 s, 2785/2785 passing, 0 cancellations when allowed to complete); a green opt-in gate does not make the no-env invocation fast. Serialize gate runs with benchmarks and record load before/after.
+
 ## Opt-in shadow verification experiment (Wave 4)
 
 `tools/shadow-verification.mjs` is an explicitly invoked local experiment, never a default path. It runs the uncached full gate in a write-free boundary (no candidate `<gitDir>` env-key, receipt, lock, or quarantine reads/writes) and prints a proposal-only report; the full gate alone sets verdict and exit status.
