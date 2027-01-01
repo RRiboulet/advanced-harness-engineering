@@ -524,7 +524,7 @@ test("isReadOnlySubagentRole identifies explore, research, and oracle regardless
 	assert.equal(isReadOnly(undefined), false);
 });
 
-test("subagent child mode allows unrestricted bash and blocks write/edit for explore/research/oracle without orchestratorExtension, including nested codemode calls, and leaves coder unrestricted", async () => {
+test("subagent child mode enforces the read-only shell ceiling and blocks write/edit for explore/research/oracle without orchestratorExtension, including nested codemode calls, and leaves coder unrestricted", async () => {
 	const registerChildOnly = async (role: string, runDir: string) => {
 		const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>>();
 		const pi = {
@@ -581,17 +581,14 @@ test("subagent child mode allows unrestricted bash and blocks write/edit for exp
 			await mkdir(runDir, { recursive: true });
 			const child = await registerChildOnly(role, runDir);
 
-			// Direct and nested codemode bash/powershell commands (including rg, jq, git ls-files, node -e, python3 -c, and pipelines) are allowed
+			// Direct and nested codemode simple read-only bash commands are allowed
 			for (const [toolName, cmd] of [
 				["bash", "pwd"],
 				["bash", "echo ok"],
-				["bash", "jq '.name' package.json"],
+				["bash", "ls"],
 				["bash", "git ls-files"],
-				["bash", "node -e 'console.log(1)'"],
-				["bash", "python3 -c 'print(1)'"],
 				["bash", "git status && echo ok"],
 				["bash", "true"],
-				["powershell", "git ls-files | Select-Object -First 5"],
 			] as const) {
 				assert.equal(
 					await child.fireToolCall({ toolName, toolCallId: "tc-1", input: { command: cmd } }),
@@ -608,6 +605,31 @@ test("subagent child mode allows unrestricted bash and blocks write/edit for exp
 					undefined,
 					`expected nested codemode ${toolName} allowed for ${role.trim()}: ${cmd}`,
 				);
+			}
+
+			// Mutating or arbitrary shell commands are blocked on direct and nested calls
+			for (const [toolName, cmd] of [
+				["bash", "touch legacy-write.txt"],
+				["bash", "jq '.name' package.json"],
+				["bash", "node -e 'console.log(1)'"],
+				["bash", "python3 -c 'print(1)'"],
+				["powershell", "git ls-files | Select-Object -First 5"],
+			] as const) {
+				const directDenied = (await child.fireToolCall({
+					toolName,
+					toolCallId: `tc-denied-${cmd}`,
+					input: { command: cmd },
+				})) as { block?: boolean; reason?: string } | undefined;
+				assert.equal(directDenied?.block, true, `expected direct ${toolName} denied for ${role.trim()}: ${cmd}`);
+				assert.match(directDenied?.reason ?? "", /role-denied|read-only ceiling/i);
+				const nestedDenied = (await child.fireToolCall({
+					toolName,
+					toolCallId: `cm-denied-${cmd}/1`,
+					parentToolCallId: `cm-denied-${cmd}`,
+					input: { command: cmd },
+				})) as { block?: boolean; reason?: string } | undefined;
+				assert.equal(nestedDenied?.block, true, `expected nested ${toolName} denied for ${role.trim()}: ${cmd}`);
+				assert.match(nestedDenied?.reason ?? "", /role-denied|read-only ceiling/i);
 			}
 
 			// Non-bash read-only tools are untouched
@@ -680,31 +702,39 @@ test("subagent child mode allows unrestricted bash and blocks write/edit for exp
 			);
 		}
 
-		// reviewer and security-reviewer must also keep unrestricted bash in child mode
+		// reviewer and security-reviewer enforce the same read-only shell ceiling in child mode
 		for (const role of ["reviewer", "security-reviewer"] as const) {
 			const revDir = path.join(agentDir, "tmux-subagents", "session", `child-${role}`);
 			await mkdir(revDir, { recursive: true });
 			const child = await registerChildOnly(role, revDir);
 			for (const [toolName, cmd] of [
-				["bash", "npm test"],
-				["bash", "git status && npm test"],
-				["powershell", "node --test"],
+				["bash", "git status --short"],
+				["bash", "ls"],
 			] as const) {
 				assert.equal(
 					await child.fireToolCall({ toolName, toolCallId: `tc-${role}`, input: { command: cmd } }),
 					undefined,
 					`${role} direct ${toolName} must remain allowed: ${cmd}`,
 				);
-				assert.equal(
-					await child.fireToolCall({
-						toolName,
-						toolCallId: `cm-${role}/1`,
-						parentToolCallId: `cm-${role}`,
-						input: { command: cmd },
-					}),
-					undefined,
-					`${role} nested ${toolName} must remain allowed: ${cmd}`,
-				);
+			}
+			for (const [toolName, cmd] of [
+				["bash", "npm test"],
+				["bash", "git status && npm test"],
+				["powershell", "node --test"],
+				["bash", "touch temp.txt"],
+			] as const) {
+				const directDenied = (await child.fireToolCall({ toolName, toolCallId: `tc-deny-${role}`, input: { command: cmd } })) as
+					| { block?: boolean; reason?: string }
+					| undefined;
+				assert.equal(directDenied?.block, true, `${role} direct ${toolName} must be denied: ${cmd}`);
+				assert.match(directDenied?.reason ?? "", /role-denied|read-only ceiling/i);
+				const nestedDenied = (await child.fireToolCall({
+					toolName,
+					toolCallId: `cm-deny-${role}/1`,
+					parentToolCallId: `cm-deny-${role}`,
+					input: { command: cmd },
+				})) as { block?: boolean; reason?: string } | undefined;
+				assert.equal(nestedDenied?.block, true, `${role} nested ${toolName} must be denied: ${cmd}`);
 			}
 		}
 	});

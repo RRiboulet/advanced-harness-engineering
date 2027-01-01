@@ -103,6 +103,30 @@ jobs:
       - name: Subagent test launcher safety tests
         run: node --test tools/run-subagent-tests.test.mjs
 
+      - name: Bench candidate replay tests
+        run: node --test tools/bench/candidate-replay.test.mjs
+
+      - name: Bench case results tests
+        run: node --test tools/bench/case-results.test.mjs
+
+      - name: Bench evidence integration tests
+        run: node --test tools/bench/evidence-integration.test.mjs
+
+      - name: Bench protected storage tests
+        run: node --test tools/bench/protected-storage.test.mjs
+
+      - name: Bench run-control tests
+        run: node --test tools/bench/run-control.test.mjs
+
+      - name: Bench skills-only tests
+        run: node --test tools/bench/skills-only.test.mjs
+
+      - name: Bench usage report tests
+        run: node --test tools/bench/usage-report.test.mjs
+
+      - name: Bench worker lifecycle tests
+        run: node --test tools/bench/worker-lifecycle.test.mjs
+
       - name: Branch base
         if: github.base_ref == 'dev' || github.ref == 'refs/heads/dev'
         run: node tools/branch-base.mjs

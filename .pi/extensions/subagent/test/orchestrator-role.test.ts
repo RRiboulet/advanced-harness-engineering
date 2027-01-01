@@ -230,7 +230,7 @@ test("a child scrubs the worker marker at session_start, after every factory has
 				"a nested pi launched from this worker's shell must not inherit PI_SUBAGENT_ROLE",
 			);
 
-			// Orchestrator latched PI_SUBAGENT_ROLE=explore at factory load, allows unrestricted bash, and blocks write/edit
+			// Orchestrator latched PI_SUBAGENT_ROLE=explore at factory load, allows read-only bash, and blocks write/edit
 			assert.equal(
 				await host.fire("tool_call", { toolName: "bash", input: { command: "git ls-files" } }),
 				undefined,

@@ -35,7 +35,7 @@ Before timing anything, check `cat /proc/loadavg` and `ps`, and record the load 
   - Per-command opt-in boolean (default `false`); commands and count-less lint/shell checks without it keep prior exit-status behavior. The flag is part of the command hash, so changing it invalidates cached receipts.
   - With the flag enabled, a command passes only when it exits 0, the parsed summary has `countsStatus: complete` with all required counts present (missing counts are never defaulted to zero), `tests > 0`, `pass > 0`, `fail == 0`, `cancelled == 0`, and `executed = tests - skipped - todo - cancelled > 0`. Positive `fail` or `cancelled` counts fail even when the command exits 0.
   - Cached receipts are revalidated against the same contract: a compliant hit passes, while a legacy or incomplete cached receipt is treated as a miss and re-run. `--no-cache` also re-runs and re-enforces the contract. Contract failures are never written as passing receipts and report the check name, `countsStatus`, counts, and failed condition in diagnostics (plus `failedCondition` in JSON results).
-  - Node's test reporter in this repo (Node 24) prints complete `tests/suites/pass/fail/cancelled/skipped/todo` summaries; shell suites printing `all N tests passed` also parse as complete. `.agent/quality.yaml` opts in only the Node test checks (`pi-subagent-tests`, `worker-startup-smoke`, `rule-table-tests`, `tools-tests`), leaving `self-test` and lint checks untouched until verified separately.
+  - Node's test reporter in this repo (Node 24) prints complete `tests/suites/pass/fail/cancelled/skipped/todo` summaries; shell suites printing `all N tests passed` also parse as complete. `.agent/quality.yaml` opts in only the Node test checks (`pi-subagent-tests`, `worker-startup-smoke`, `rule-table-tests`, `tools-tests`, `bench-run-control-tests`), leaving `self-test` and lint checks untouched until verified separately.
 - **Tests:** `node --test tools/quality-gate.test.mjs` (statically registers the Wave 4 `tools/shadow-*.test.mjs` suites, including `shadow-mutations.test.mjs`).
 
 ### Opt-in compile cache for constrained hosts (Wave 7)
@@ -98,6 +98,14 @@ node --test tools/bench/run.test.mjs                     # bench runner tests
 node --test tools/branch-base.test.mjs                   # branch-base check tests
 node --test tools/quality-gate.test.mjs                  # quality-gate runner tests
 node --test tools/run-subagent-tests.test.mjs            # subagent test launcher safety tests
+node --test tools/bench/candidate-replay.test.mjs        # bench candidate-replay tests
+node --test tools/bench/case-results.test.mjs            # bench case-results tests
+node --test tools/bench/evidence-integration.test.mjs    # bench evidence-integration tests
+node --test tools/bench/protected-storage.test.mjs       # bench protected-storage tests
+node --test tools/bench/run-control.test.mjs             # bench run-control tests
+node --test tools/bench/skills-only.test.mjs             # bench skills-only tests
+node --test tools/bench/usage-report.test.mjs            # bench usage-report tests
+node --test tools/bench/worker-lifecycle.test.mjs        # bench worker-lifecycle tests
 node tools/branch-base.mjs                               # the branch-base rule; must exit 0
 ```
 

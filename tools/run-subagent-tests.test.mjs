@@ -18,6 +18,7 @@ import {
 	parseCanonicalWrapper,
 	planTestRun,
 	resolveShadowCaptureFd,
+	runNodeTest,
 	validateGroupDefinitions,
 	validateWrapperFile,
 } from "./run-subagent-tests.mjs";
@@ -408,6 +409,107 @@ test("CLI executes an allowlisted canonical wrapper through a generated static-i
 	assert.match(result.stdout, /ℹ tests 3/);
 	assert.match(result.stdout, /ℹ pass 3/);
 	assert.equal(result.stderr, "");
+});
+
+test("CLI isolates ambient PI_HARNESS_ADAPTIVE from default test subprocesses while preserving explicit opt-ins and other env", (t) => {
+	const { root } = makeFixture(t);
+	const profileDir = path.join(root, "agent-profile");
+	fs.mkdirSync(profileDir, { recursive: true });
+	const envProbe = (name) => [
+		'import assert from "node:assert/strict";',
+		'import { spawnSync } from "node:child_process";',
+		'import { test } from "node:test";',
+		`test(${JSON.stringify(`${name} default env`)}, () => {`,
+		'	assert.equal(Object.hasOwn(process.env, "PI_HARNESS_ADAPTIVE"), false, "ambient adaptive opt-in must not reach default tests");',
+		`\tassert.equal(process.env.PI_CODING_AGENT_DIR, ${JSON.stringify(profileDir)}, "profile env must be preserved");`,
+		'	assert.equal(process.env.PI_SUBAGENT_ROLE, "coder", "runtime opt-in env must be preserved");',
+		'	assert.equal(process.env.FIXTURE_RUNTIME_OPT_IN, "preserve-me", "unrelated runtime env must be preserved");',
+		'});',
+		`test(${JSON.stringify(`${name} explicit adaptive`)}, () => {`,
+		'	process.env.PI_HARNESS_ADAPTIVE = "1";',
+		'	try {',
+		'		const child = spawnSync(process.execPath, ["-e", "process.stdout.write(process.env.PI_HARNESS_ADAPTIVE ?? \\"\\")"], { encoding: "utf8" });',
+		'		assert.equal(child.status, 0, child.stderr);',
+		'		assert.equal(child.stdout, "1", "explicit adaptive opt-in must still reach test children");',
+		'	} finally {',
+		'		delete process.env.PI_HARNESS_ADAPTIVE;',
+		'	}',
+		'});',
+		"",
+	].join("\n");
+	// Cover both launcher execution paths: allowlisted static-import groups and
+	// individually isolated suites must receive the same isolated child env.
+	writeFile(root, `.pi/extensions/subagent/test/domain/pure.test.ts`, envProbe("grouped"));
+	writeFile(root, `.pi/extensions/subagent/test/pure.test.ts`, canonicalWrapper("./domain/pure.test.ts"));
+	writeFile(root, `.pi/extensions/subagent/test/isolated-env.test.ts`, envProbe("isolated"));
+
+	const result = spawnSync(
+		process.execPath,
+		[
+			LAUNCHER,
+			".pi/extensions/subagent/test/pure.test.ts",
+			".pi/extensions/subagent/test/isolated-env.test.ts",
+		],
+		{
+			cwd: root,
+			encoding: "utf8",
+			timeout: 30_000,
+			env: {
+				...process.env,
+				PI_HARNESS_ADAPTIVE: "1",
+				PI_CODING_AGENT_DIR: profileDir,
+				PI_SUBAGENT_ROLE: "coder",
+				FIXTURE_RUNTIME_OPT_IN: "preserve-me",
+			},
+		},
+	);
+	assert.equal(result.status, 0, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+	assert.match(result.stdout, /ℹ tests 4/);
+	assert.match(result.stdout, /ℹ pass 4/);
+	assert.match(result.stdout, /ℹ fail 0/);
+});
+
+test("runNodeTest isolates adaptive env only in the child copy and leaves the parent process env untouched", async (t) => {
+	const { root } = makeFixture(t);
+	const probePath = path.join(root, "env-probe.json");
+	const probeFile = writeFile(
+		root,
+		`.pi/extensions/subagent/test/env-probe.test.ts`,
+		[
+			'import fs from "node:fs";',
+			'import { test } from "node:test";',
+			`test("probe env", () => fs.writeFileSync(${JSON.stringify(probePath)}, JSON.stringify({ adaptive: process.env.PI_HARNESS_ADAPTIVE ?? null, profile: process.env.PI_CODING_AGENT_DIR ?? null, role: process.env.PI_SUBAGENT_ROLE ?? null })));`,
+			"",
+		].join("\n"),
+	);
+	const saved = {
+		PI_HARNESS_ADAPTIVE: process.env.PI_HARNESS_ADAPTIVE,
+		PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+		PI_SUBAGENT_ROLE: process.env.PI_SUBAGENT_ROLE,
+	};
+	process.env.PI_HARNESS_ADAPTIVE = "1";
+	process.env.PI_CODING_AGENT_DIR = "/tmp/launcher-parent-profile";
+	process.env.PI_SUBAGENT_ROLE = "coder";
+	try {
+		const result = await runNodeTest(["--test", probeFile], {
+			cwd: root,
+			stdio: ["ignore", "ignore", "ignore"],
+		});
+		assert.equal(result.code, 0);
+		assert.equal(process.env.PI_HARNESS_ADAPTIVE, "1", "parent adaptive env must not be mutated");
+		assert.equal(process.env.PI_CODING_AGENT_DIR, "/tmp/launcher-parent-profile");
+		assert.equal(process.env.PI_SUBAGENT_ROLE, "coder");
+		assert.deepEqual(JSON.parse(fs.readFileSync(probePath, "utf8")), {
+			adaptive: null,
+			profile: "/tmp/launcher-parent-profile",
+			role: "coder",
+		});
+	} finally {
+		for (const [key, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
 });
 
 test("CLI fails closed before launching tests on a malformed allowlisted wrapper or missing input", (t) => {
