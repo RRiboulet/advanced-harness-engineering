@@ -1148,6 +1148,7 @@ test("bubblewrap masks the protected store root while host owner-only permission
     "--ro-bind", "/usr", "/usr",
     "--symlink", "usr/bin", "/bin",
     "--symlink", "usr/lib", "/lib",
+    ...(fs.existsSync("/usr/lib64") ? ["--symlink", "usr/lib64", "/lib64"] : []),
     "--proc", "/proc",
     "--dev", "/dev",
     "--tmpfs", "/tmp",
