@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCb, spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
@@ -18,7 +18,7 @@ import { buildWorkerBrief, type WorkerBrief, type WorkerBriefInput } from "../..
 import type { RunRecord } from "../../index.ts";
 import { runSummary } from "../../presentation/run-view.ts";
 import { waitFor } from "../helpers.ts";
-import { withHarness } from "../support/lifecycle-harness.ts";
+import { SESSION_ID, withHarness } from "../support/lifecycle-harness.ts";
 
 const execFile = promisify(execFileCb);
 
@@ -28,6 +28,15 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 }
 
 const SENTINEL = "uce-10-synthetic-credential-do-not-leak";
+
+async function runDirectoryNames(agentDir: string): Promise<string[]> {
+	try {
+		const entries = await readdir(path.join(agentDir, "subagents", SESSION_ID), { withFileTypes: true });
+		return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+	} catch {
+		return [];
+	}
+}
 const UNRELATED = "UNRELATED-PARENT-TRANSCRIPT-CONTENT";
 
 function fixtureRepoId(cwd: string): string {
@@ -275,7 +284,7 @@ test("UCE-10 production lineage and fork require user-recorded justification bef
 		{ sessionManager: "liveBranch", confirmAnswer: false },
 		{ sessionManager: "liveBranch", hasUI: false },
 	] as const) {
-		await withHarness(options, async (harness) => {
+		await withHarness(options, async (harness, agentDir) => {
 			for (const handoff of ["lineage", "fork"] as const) {
 				await assert.rejects(
 					() => harness.call("subagent", { task: "inherited work", handoff }),
@@ -283,18 +292,28 @@ test("UCE-10 production lineage and fork require user-recorded justification bef
 				);
 			}
 			assert.equal(harness.spawnedRpc.length, 0, "unjustified inheritance launched a worker");
+			assert.deepEqual(
+				await runDirectoryNames(agentDir),
+				[],
+				"refused inheritance must not leave empty seed run directories",
+			);
 		});
 	}
 });
 
 test("UCE-10 unjustified plan inheritance records an error and never spawns", async () => {
-	await withHarness({ sessionManager: "liveBranch", confirmAnswer: false }, async (harness) => {
+	await withHarness({ sessionManager: "liveBranch", confirmAnswer: false }, async (harness, agentDir) => {
 		await harness.call("subagent", {
 			tasks: [{ id: "inherited-step", task: "planned inherited work", handoff: "fork" }],
 		});
 		const plans = await harness.readPlans();
 		assert.match(plans[0]?.steps[0]?.error ?? "", /justification|interactive UI/i);
 		assert.equal(harness.spawnedRpc.length, 0, "unjustified plan inheritance launched a worker");
+		assert.deepEqual(
+			await runDirectoryNames(agentDir),
+			[],
+			"refused plan inheritance must not leave empty seed run directories",
+		);
 	});
 });
 

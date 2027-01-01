@@ -12,6 +12,12 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  SKILLS_ONLY_SANDBOX_ROOT,
+  isSkillsOnlyArm,
+  validateSkillsOnlyArmSelection,
+  validateSkillsOnlyModelArgs,
+} from "./skills-only.mjs";
 
 const BWRAP_BINARY = "/usr/bin/bwrap";
 const PI_BINARY = "/usr/bin/pi";
@@ -385,7 +391,7 @@ function resolveTrustedProfileFile(profileDir, spec, untrustedRoots) {
   return { name: spec.name, source: target, isSymlink: lstat.isSymbolicLink() };
 }
 
-function resolveTrustedProfile({ env, untrustedRoots }) {
+function resolveTrustedProfile({ env, untrustedRoots, restricted = false }) {
   const raw = env?.PI_CODING_AGENT_DIR;
   if (typeof raw !== "string" || !raw.trim()) {
     throw isolationError("env.PI_CODING_AGENT_DIR must identify the trusted host Pi profile");
@@ -417,6 +423,8 @@ function resolveTrustedProfile({ env, untrustedRoots }) {
   }
   const files = [];
   for (const spec of PROFILE_FILES) {
+    // Minimal vanilla/skills-only cells never expose orchestration config.
+    if (restricted && spec.name === "orchestrator-delegation.json") continue;
     const resolvedFile = resolveTrustedProfileFile(profileReal, spec, untrustedRoots);
     if (resolvedFile) files.push(resolvedFile);
   }
@@ -674,6 +682,7 @@ function appendModelMounts(
     delegationConfig,
     profileFiles,
     runtimeEntries,
+    skillsSourceRoot = null,
   },
 ) {
   args.push(
@@ -696,7 +705,13 @@ function appendModelMounts(
   for (const entry of runtimeEntries) {
     args.push("--ro-bind", entry.target, path.join(repoRootReal, entry.relEntry));
   }
-  args.push("--ro-bind", delegationConfig, delegationConfig);
+  if (delegationConfig) {
+    args.push("--ro-bind", delegationConfig, delegationConfig);
+  }
+  if (skillsSourceRoot) {
+    args.push("--dir", SKILLS_ONLY_SANDBOX_ROOT);
+    args.push("--ro-bind", skillsSourceRoot, SKILLS_ONLY_SANDBOX_ROOT);
+  }
   for (const file of profileFiles) {
     args.push("--ro-bind", file.source, path.join(agentDir, file.name));
   }
@@ -732,7 +747,7 @@ function safeScalarEnvValue(value) {
   );
 }
 
-function buildModelEnv(env, { agentDir, delegationConfig }) {
+function buildModelEnv(env, { agentDir, delegationConfig, restricted = false }) {
   const out = {
     PATH: "/usr/bin:/bin",
     HOME: SANDBOX_HOME,
@@ -748,12 +763,14 @@ function buildModelEnv(env, { agentDir, delegationConfig }) {
     GIT_TERMINAL_PROMPT: "0",
     GIT_OPTIONAL_LOCKS: "0",
     PI_CODING_AGENT_DIR: agentDir,
-    PI_ORCHESTRATOR_DELEGATION_CONFIG: delegationConfig,
   };
+  if (!restricted && delegationConfig) {
+    out.PI_ORCHESTRATOR_DELEGATION_CONFIG = delegationConfig;
+  }
   if (safeScalarEnvValue(env?.PI_BENCH_CELL)) {
     out.PI_BENCH_CELL = env.PI_BENCH_CELL;
   }
-  if (env?.PI_HARNESS_ADAPTIVE === "1" || env?.PI_HARNESS_ADAPTIVE === "0") {
+  if (!restricted && (env?.PI_HARNESS_ADAPTIVE === "1" || env?.PI_HARNESS_ADAPTIVE === "0")) {
     out.PI_HARNESS_ADAPTIVE = env.PI_HARNESS_ADAPTIVE;
   }
   if (env?.PI_SKIP_VERSION_CHECK === "1" || env?.PI_SKIP_VERSION_CHECK === "0") {
@@ -926,6 +943,11 @@ export function prepareIsolation(options) {
   if (!env || typeof env !== "object" || Array.isArray(env)) {
     throw isolationError("prepareIsolation requires the cell env object from buildCellEnv");
   }
+  const arm = options.arm === undefined ? null : options.arm;
+  if (arm !== null && (typeof arm !== "string" || !arm)) {
+    throw isolationError("arm must be a non-empty string when provided");
+  }
+  const restricted = arm === "vanilla" || isSkillsOnlyArm(arm);
 
   const { repoRootReal, cwdReal, gitFilePath, fixtureGitReal } = validateLinkedWorktree({
     cwd,
@@ -944,11 +966,40 @@ export function prepareIsolation(options) {
   }
 
   const untrustedRoots = [cwdReal, sessionReal, path.dirname(sessionReal), resultsReal];
-  const delegationConfig = resolveApprovedDelegationConfig(env, repoRootReal, untrustedRoots);
-  const profile = resolveTrustedProfile({ env, untrustedRoots });
+  let skillsOnlySelection = null;
+  if (isSkillsOnlyArm(arm)) {
+    skillsOnlySelection = validateSkillsOnlyArmSelection({
+      arm,
+      runner: "pi",
+      isolated: true,
+      skillsOnly: options.skillsOnly,
+    });
+    if (!skillsOnlySelection.ok) {
+      throw isolationError(skillsOnlySelection.reason);
+    }
+    for (const root of untrustedRoots) {
+      if (root && isInside(root, skillsOnlySelection.sourceRoot)) {
+        throw isolationError("skills-only frozen manifest must live outside writable benchmark areas");
+      }
+    }
+  }
+  if (restricted) {
+    for (const rel of [".pi", ".agents/skills"]) {
+      const overridePath = path.join(cwdReal, rel);
+      if (fs.existsSync(overridePath)) {
+        throw isolationError(`project override surface present for restricted arm: ${rel}`);
+      }
+    }
+  }
+  const delegationConfig = restricted
+    ? null
+    : resolveApprovedDelegationConfig(env, repoRootReal, untrustedRoots);
+  const profile = resolveTrustedProfile({ env, untrustedRoots, restricted });
   const runtimeEntries = [];
-  for (const relEntry of REPO_RUNTIME_ENTRIES) {
-    runtimeEntries.push(...resolveRepoRuntimeEntries(repoRootReal, relEntry, untrustedRoots));
+  if (!restricted) {
+    for (const relEntry of REPO_RUNTIME_ENTRIES) {
+      runtimeEntries.push(...resolveRepoRuntimeEntries(repoRootReal, relEntry, untrustedRoots));
+    }
   }
 
   // Validate every input and manifest before probing host capabilities so bad
@@ -970,11 +1021,17 @@ export function prepareIsolation(options) {
     throw isolationError(`cannot create durable worker agent dir: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  const modelEnv = buildModelEnv(env, { agentDir, delegationConfig });
+  const modelEnv = buildModelEnv(env, { agentDir, delegationConfig, restricted });
   const checkEnv = buildCheckEnv();
 
   const model = (rawArgs) => {
     const args = validateArgs(rawArgs);
+    if (skillsOnlySelection) {
+      const exposure = validateSkillsOnlyModelArgs(args, skillsOnlySelection.manifest);
+      if (!exposure.ok) {
+        throw isolationError(`skills-only exposure rejected: ${exposure.reason}`);
+      }
+    }
     const bwrapArgs = [];
     pushSystemBaseArgs(bwrapArgs);
     // Only the model sandbox shares the host/provider network namespace.
@@ -991,6 +1048,7 @@ export function prepareIsolation(options) {
       delegationConfig,
       profileFiles: profile.files,
       runtimeEntries,
+      skillsSourceRoot: skillsOnlySelection ? skillsOnlySelection.sourceRoot : null,
     });
     appendSetenvArgs(bwrapArgs, modelEnv);
     bwrapArgs.push("--", PI_BINARY, ...args);
@@ -1019,5 +1077,31 @@ export function prepareIsolation(options) {
     // credentials are read-only host binds never copied into it.
   };
 
-  return { agentDir, model, check, cleanup };
+  const inventory = Object.freeze({
+    arm: arm ?? null,
+    manifest: skillsOnlySelection
+      ? Object.freeze({
+          version: skillsOnlySelection.manifest.version,
+          id: skillsOnlySelection.manifest.id,
+          digest: skillsOnlySelection.manifest.digest,
+          available: Object.freeze(
+            skillsOnlySelection.manifest.availableSkills.map((skill) =>
+              Object.freeze({ id: skill.id, digest: skill.digest }),
+            ),
+          ),
+        })
+      : null,
+    exposedSkills: Object.freeze(
+      skillsOnlySelection
+        ? skillsOnlySelection.manifest.availableSkills.map((skill) => skill.id)
+        : [],
+    ),
+    runtimeEntries: runtimeEntries.length,
+    delegation: Boolean(delegationConfig),
+    userDiscovery: false,
+    projectOverrides: restricted ? false : null,
+    skillsSource: skillsOnlySelection ? "frozen-read-only-manifest" : null,
+  });
+
+  return { agentDir, model, check, cleanup, inventory };
 }

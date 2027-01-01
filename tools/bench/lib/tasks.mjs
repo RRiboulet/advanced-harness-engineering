@@ -30,6 +30,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { freezeCaseManifest } from "./case-results.mjs";
 
 const REQUIRED = ["id", "repo", "prompt", "timeoutMs"];
 
@@ -117,6 +118,18 @@ export function loadTasks(dir) {
     }
     if (task.check && typeof task.check !== "object") {
       throw new Error(`${full}: check must be an object`);
+    }
+    if (task.caseManifest !== undefined) {
+      try {
+        task.caseManifest = freezeCaseManifest(task.caseManifest);
+      } catch (err) {
+        throw new Error(`${full}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (task.check !== undefined) {
+        throw new Error(
+          `${full}: structured caseManifest uses per-case manifest commands and forbids a task-level check`,
+        );
+      }
     }
     if (task.isolatedWorktree !== undefined && typeof task.isolatedWorktree !== "boolean") {
       throw new Error(`${full}: isolatedWorktree must be a boolean`);

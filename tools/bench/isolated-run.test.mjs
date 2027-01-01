@@ -28,6 +28,7 @@ import * as path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { collectSubagentAccounting } from "./lib/events.mjs";
+import { authorizationLedgerPaths } from "./lib/authorization.mjs";
 import { candidateDigest } from "./lib/final-review.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1034,10 +1035,12 @@ emitSuccess("stub-ok");
   const task = JSON.parse(readFileSync(taskFile, "utf8"));
   task.check.command = `${task.check.command} && printf 'mutated-after-check\\n' >> docs/guide.md`;
   writeFileSync(taskFile, `${JSON.stringify(task, null, 2)}\n`);
-  writeAuthRecord(checkout.root, authRecord(checkout.root));
+  const auth = authRecord(checkout.root);
+  writeAuthRecord(checkout.root, auth);
 
   const res = runInCheckout(checkout, isolatedArgs("changed-iso"), env);
-  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.equal(res.status, 1, res.stderr || res.stdout);
+  assert.match(res.stderr, /evidence-integrity/i);
   const record = readRecord(checkout, "changed-iso");
   assert.equal(Object.hasOwn(record, "finalReview"), false);
   assert.equal(record.protocol.isolation, "bwrap-workflow-v1");
@@ -1048,6 +1051,16 @@ emitSuccess("stub-ok");
   assert.notEqual(record.status, "accepted");
   assert.ok(record.acceptanceReasons.includes("candidate-integrity-changed"));
   assert.equal(record.check.passed, true, "even a passing check cannot accept a changed candidate");
+  const stop = JSON.parse(readFileSync(path.join(checkout.resultsRoot, "changed-iso", "evidence-stop.json"), "utf8"));
+  assert.equal(stop.kind, "evidence-stop");
+  assert.equal(stop.reason, "evidence-integrity");
+  assert.ok(stop.details.reasons.includes("candidate-integrity-changed"));
+  assert.deepEqual(stop.unrunCells, []);
+  const ledger = JSON.parse(readFileSync(authorizationLedgerPaths(checkout.root, auth.id).ledgerPath, "utf8"));
+  assert.equal(ledger.committed.length, 1);
+  assert.equal(ledger.committed[0].usage.known, true);
+  assert.equal(ledger.terminalStop.kind, "evidence-stop");
+  assert.equal(ledger.terminalStop.reason, "evidence-integrity");
 });
 
 test("--isolated fails closed on an unsafe/symlink candidate, writes the cell, and never accepts it", { skip: REAL_BWRAP ? false : REAL_BWRAP_REASON }, () => {
@@ -1061,10 +1074,12 @@ emitSuccess("stub-ok");
   const checkout = createCheckout({ stubPath: stub });
   const profile = makeTrustedProfile();
   const env = baseEnv(profile);
-  writeAuthRecord(checkout.root, authRecord(checkout.root));
+  const auth = authRecord(checkout.root);
+  writeAuthRecord(checkout.root, auth);
 
   const res = runInCheckout(checkout, isolatedArgs("symlink-iso"), env);
-  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.equal(res.status, 1, res.stderr || res.stdout);
+  assert.match(res.stderr, /evidence-integrity/i);
   const record = readRecord(checkout, "symlink-iso");
   assert.equal(Object.hasOwn(record, "finalReview"), false);
   assert.equal(record.protocol.isolation, "bwrap-workflow-v1");
@@ -1074,6 +1089,166 @@ emitSuccess("stub-ok");
   assert.notEqual(record.status, "accepted");
   assert.ok(record.acceptanceReasons.includes("candidate-integrity-unavailable"));
   assert.equal(record.check.passed, true);
+  const stop = JSON.parse(readFileSync(path.join(checkout.resultsRoot, "symlink-iso", "evidence-stop.json"), "utf8"));
+  assert.equal(stop.kind, "evidence-stop");
+  assert.equal(stop.reason, "evidence-integrity");
+  assert.ok(stop.details.reasons.includes("candidate-integrity-unavailable"));
+  assert.deepEqual(stop.unrunCells, []);
+  const ledger = JSON.parse(readFileSync(authorizationLedgerPaths(checkout.root, auth.id).ledgerPath, "utf8"));
+  assert.equal(ledger.committed.length, 1);
+  assert.equal(ledger.committed[0].usage.known, true);
+  assert.equal(ledger.terminalStop.kind, "evidence-stop");
+  assert.equal(ledger.terminalStop.reason, "evidence-integrity");
+});
+
+test("--isolated candidate integrity failures stop before next reservation and terminal blocks fresh invocation, while ordinary check failure stays nonterminal", { skip: REAL_BWRAP ? false : REAL_BWRAP_REASON }, () => {
+  const SECOND_MODEL = "fixture/model-two";
+  const SECOND_MODEL_DIR = encodeURIComponent(SECOND_MODEL);
+  const scenarios = [
+    {
+      name: "changed",
+      reason: "candidate-integrity-changed",
+      checkAppend: " && printf 'mutated-after-check\\n' >> docs/guide.md",
+      stubBody: `
+fs.writeFileSync(path.join(sessionDir, "spawned"), "x");
+writeParentSession("iso-two-parent");
+writeWorker("iso-two-parent", "run-1", "child-two", 5);
+fs.writeFileSync("docs/guide.md", ${JSON.stringify(GUIDE_FIXED)});
+emitSuccess("stub-ok");
+`,
+    },
+    {
+      name: "unavailable",
+      reason: "candidate-integrity-unavailable",
+      checkAppend: "",
+      stubBody: `
+fs.writeFileSync(path.join(sessionDir, "spawned"), "x");
+writeParentSession("iso-two-parent");
+writeWorker("iso-two-parent", "run-1", "child-two", 5);
+fs.writeFileSync("docs/guide.md", ${JSON.stringify(GUIDE_FIXED)});
+fs.symlinkSync("docs/guide.md", "candidate-link.md");
+emitSuccess("stub-ok");
+`,
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const stub = writeStub(scenario.stubBody);
+    const checkout = createCheckout({ stubPath: stub });
+    const env = baseEnv(makeTrustedProfile());
+    if (scenario.checkAppend) {
+      const taskFile = path.join(checkout.tasksDir, "typo.json");
+      const task = JSON.parse(readFileSync(taskFile, "utf8"));
+      task.check.command = `${task.check.command}${scenario.checkAppend}`;
+      writeFileSync(taskFile, `${JSON.stringify(task, null, 2)}\n`);
+    }
+    const auth = authRecord(checkout.root, { models: [MODEL, SECOND_MODEL] });
+    writeAuthRecord(checkout.root, auth);
+    const state = `two-cell-${scenario.name}`;
+    const args = [
+      "--state", state,
+      "--tasks", "typo",
+      "--models", `${MODEL},${SECOND_MODEL}`,
+      "--vanilla",
+      "--isolated",
+      "--env", `PI_ORCHESTRATOR_DELEGATION_CONFIG=${DELEGATION_ARG}`,
+    ];
+    const res = runInCheckout(checkout, args, env);
+    assert.equal(res.status, 1, `${scenario.name}: ${res.stderr}\n${res.stdout}`);
+    assert.match(res.stderr, /evidence-integrity/i);
+    const firstSpawn = path.join(checkout.resultsRoot, state, MODEL_DIR, "sessions", "typo", "spawned");
+    const secondSpawn = path.join(checkout.resultsRoot, state, SECOND_MODEL_DIR, "sessions", "typo", "spawned");
+    assert.equal(existsSync(firstSpawn), true, `${scenario.name}: first cell must spawn`);
+    assert.equal(existsSync(secondSpawn), false, `${scenario.name}: candidate integrity failure must stop before the next dispatch`);
+    assert.equal(existsSync(path.join(checkout.resultsRoot, state, SECOND_MODEL_DIR, "typo.json")), false);
+    const firstRecord = readRecord(checkout, state);
+    assert.ok(firstRecord.acceptanceReasons.includes(scenario.reason));
+    const stop = JSON.parse(readFileSync(path.join(checkout.resultsRoot, state, "evidence-stop.json"), "utf8"));
+    assert.equal(stop.kind, "evidence-stop");
+    assert.equal(stop.reason, "evidence-integrity");
+    assert.ok(stop.details.reasons.includes(scenario.reason), JSON.stringify(stop.details));
+    assert.deepEqual(stop.unrunCells.map((cell) => cell.model), [SECOND_MODEL]);
+    const ledger = JSON.parse(readFileSync(authorizationLedgerPaths(checkout.root, auth.id).ledgerPath, "utf8"));
+    assert.equal(ledger.pending, null);
+    assert.equal(ledger.committed.length, 1);
+    assert.equal(ledger.committed[0].usage.known, true);
+    assert.deepEqual(ledger.usedCells.length, 1);
+    assert.equal(ledger.terminalStop.kind, "evidence-stop");
+    assert.equal(ledger.terminalStop.reason, "evidence-integrity");
+
+    const freshState = `fresh-${scenario.name}`;
+    const restarted = runInCheckout(
+      checkout,
+      [
+        "--state", freshState,
+        "--tasks", "typo",
+        "--models", SECOND_MODEL,
+        "--vanilla",
+        "--isolated",
+        "--env", `PI_ORCHESTRATOR_DELEGATION_CONFIG=${DELEGATION_ARG}`,
+      ],
+      env,
+    );
+    assert.equal(restarted.status, 1, `${scenario.name}: ${restarted.stderr}\n${restarted.stdout}`);
+    assert.match(restarted.stderr, /evidence-stop-terminal|evidence-integrity/i);
+    assert.equal(existsSync(path.join(checkout.resultsRoot, freshState)), false, `${scenario.name}: fresh invocation must not dispatch`);
+    assert.equal(existsSync(firstSpawn), true, `${scenario.name}: first cell marker must remain the only spawn`);
+    const ledgerAfter = JSON.parse(readFileSync(authorizationLedgerPaths(checkout.root, auth.id).ledgerPath, "utf8"));
+    assert.equal(ledgerAfter.pending, null);
+    assert.equal(ledgerAfter.committed.length, 1);
+    assert.equal(ledgerAfter.usedCells.length, 1);
+  }
+
+  const stub = writeStub(`
+fs.writeFileSync(path.join(sessionDir, "spawned"), "x");
+writeParentSession("iso-ordinary-parent");
+writeWorker("iso-ordinary-parent", "run-1", "child-ordinary", 5);
+fs.writeFileSync("docs/guide.md", ${JSON.stringify(GUIDE_FIXED)});
+emitSuccess("stub-ok");
+`);
+  const checkout = createCheckout({ stubPath: stub });
+  const env = baseEnv(makeTrustedProfile());
+  const taskFile = path.join(checkout.tasksDir, "typo.json");
+  const task = JSON.parse(readFileSync(taskFile, "utf8"));
+  task.check.command = "false";
+  writeFileSync(taskFile, `${JSON.stringify(task, null, 2)}\n`);
+  const auth = authRecord(checkout.root, { models: [MODEL, SECOND_MODEL] });
+  writeAuthRecord(checkout.root, auth);
+  const state = "ordinary-fail";
+  const res = runInCheckout(
+    checkout,
+    [
+      "--state", state,
+      "--tasks", "typo",
+      "--models", `${MODEL},${SECOND_MODEL}`,
+      "--vanilla",
+      "--isolated",
+      "--env", `PI_ORCHESTRATOR_DELEGATION_CONFIG=${DELEGATION_ARG}`,
+    ],
+    env,
+  );
+  assert.equal(res.status, 0, `${res.stderr}\n${res.stdout}`);
+  assert.equal(existsSync(path.join(checkout.resultsRoot, state, "evidence-stop.json")), false);
+  for (const model of [MODEL, SECOND_MODEL]) {
+    const modelDir = encodeURIComponent(model);
+    assert.equal(
+      existsSync(path.join(checkout.resultsRoot, state, modelDir, "sessions", "typo", "spawned")),
+      true,
+      "ordinary check failure must permit the next cell",
+    );
+    const file = path.join(checkout.resultsRoot, state, modelDir, "typo.json");
+    assert.equal(existsSync(file), true, `expected result ${file}`);
+    const result = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(result.check.passed, false);
+    assert.notEqual(result.status, "accepted");
+    assert.equal(result.candidateIntegrity.candidateDigest, result.candidateIntegrity.postCheckDigest);
+    assert.equal(result.acceptanceReasons.some((reason) => reason.startsWith("candidate-integrity-")), false);
+  }
+  const ledger = JSON.parse(readFileSync(authorizationLedgerPaths(checkout.root, auth.id).ledgerPath, "utf8"));
+  assert.equal(ledger.pending, null);
+  assert.equal(ledger.committed.length, 2);
+  assert.equal(ledger.terminalStop ?? null, null);
+  assert.ok(ledger.committed.every((entry) => entry.usage?.known === true));
 });
 
 test("summarize --compare rejects cells whose protocol.permissions.excludedTools differ", () => {

@@ -2304,6 +2304,175 @@ test("wave21 predispatch: excludes a proven single fork-handoff rejection and it
 	}
 });
 
+test("wave21 predispatch: excludes exact fork and lineage refusals with known workers and no seed dirs", () => {
+	const root = makeTempDir("predispatch-two-denials");
+	try {
+		const agentDir = path.join(root, "agent");
+		const sessionDir = path.join(root, "sessions", "feature-cache");
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const parentId = "parent-predispatch-2";
+		const forkError = "fork inheritance requires a structured justification recorded by the user through an interactive UI.";
+		const lineageError =
+			"lineage inheritance requires a structured justification recorded by the user through an interactive UI.";
+		const parentModel = "openai-codex/gpt-6.3-astra";
+		const workerModel = "opencode-go/deepseek-v4.1-flash";
+		const workerSpecs = [
+			{ callId: "call-coder-1", runId: "worker-coder-1", role: "coder", totalTokens: 300 },
+			{ callId: "call-security-1", runId: "worker-security-1", role: "security-reviewer", totalTokens: 500 },
+			{ callId: "call-coder-2", runId: "worker-coder-2", role: "coder", totalTokens: 700 },
+			{ callId: "call-security-2", runId: "worker-security-2", role: "security-reviewer", totalTokens: 900 },
+			{ callId: "call-coder-3", runId: "worker-coder-3", role: "coder", totalTokens: 1100 },
+		];
+		const parentRecords: any[] = [
+			{ type: "session", id: parentId },
+			{ type: "model_change", id: "mc-parent", provider: "openai-codex", modelId: "gpt-6.3-astra" },
+			{
+				type: "message",
+				id: "p-assistant",
+				message: {
+					role: "assistant",
+					provider: "openai-codex",
+					model: "gpt-6.3-astra",
+					content: [
+						{ type: "toolCall", id: "call-fork-denied", name: "subagent", arguments: { role: "coder", handoff: "fork", task: "fork denied" } },
+						{
+							type: "toolCall",
+							id: "call-lineage-denied",
+							name: "subagent",
+							arguments: { role: "coder", handoff: "lineage", task: "lineage denied" },
+						},
+						...workerSpecs.map((spec) => ({
+							type: "toolCall",
+							id: spec.callId,
+							name: "subagent",
+							arguments: { role: spec.role, task: `work ${spec.runId}` },
+						})),
+						{ type: "text", text: "done" },
+					],
+					usage: { input: 60, output: 40, cacheRead: 0, cacheWrite: 0, totalTokens: 100, cost: { total: 0.01 } },
+				},
+			},
+			{
+				type: "message",
+				id: "r-fork-denied",
+				message: {
+					role: "toolResult",
+					toolCallId: "call-fork-denied",
+					toolName: "subagent",
+					details: {},
+					isError: true,
+					content: [{ type: "text", text: forkError }],
+				},
+			},
+			{
+				type: "message",
+				id: "r-lineage-denied",
+				message: {
+					role: "toolResult",
+					toolCallId: "call-lineage-denied",
+					toolName: "subagent",
+					details: {},
+					isError: true,
+					content: [{ type: "text", text: lineageError }],
+				},
+			},
+			...workerSpecs.map((spec) => ({
+				type: "message",
+				id: `r-${spec.runId}`,
+				message: {
+					role: "toolResult",
+					toolCallId: spec.callId,
+					toolName: "subagent",
+					details: { id: spec.runId },
+					isError: false,
+					content: [{ type: "text", text: "started" }],
+				},
+			})),
+		];
+		fs.writeFileSync(
+			path.join(sessionDir, `2026-01-01T00-00-00-000Z_${parentId}.jsonl`),
+			`${parentRecords.map((record) => JSON.stringify(record)).join("\n")}\n`,
+		);
+		for (const spec of workerSpecs) {
+			const runDir = path.join(agentDir, "subagents", parentId, spec.runId);
+			const workerSession = path.join(runDir, "session");
+			fs.mkdirSync(workerSession, { recursive: true });
+			fs.writeFileSync(path.join(runDir, "brief.json"), JSON.stringify({ roleId: spec.role }));
+			const records = [
+				{ type: "session", id: spec.runId },
+				{ type: "model_change", id: `mc-${spec.runId}`, provider: "opencode-go", modelId: "deepseek-v4.1-flash" },
+				{
+					type: "message",
+					id: `m-${spec.runId}`,
+					message: {
+						role: "assistant",
+						provider: "opencode-go",
+						model: "deepseek-v4.1-flash",
+						content: [{ type: "text", text: "done" }],
+						usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: spec.totalTokens, cost: { total: 0.001 } },
+					},
+				},
+			];
+			fs.writeFileSync(
+				path.join(workerSession, `2026-01-01T00-00-00-000Z_${spec.runId}.jsonl`),
+				`${records.map((record) => JSON.stringify(record)).join("\n")}\n`,
+			);
+		}
+
+		const summary: any = summarizeEvents(parentRecords);
+		assert.equal(summary.orchestration.subagentSpawns, 7, "all seven tool calls stay counted");
+		assert.equal(summary.orchestration.subagentErrors, 2, "both pre-dispatch refusals stay counted as errors");
+		assert.equal(summary.orchestration.subagentPreDispatchRejections, 2);
+		assert.equal(summary.orchestration.subagentDispatchedSpawns, 5);
+		assert.equal(summary.preDispatchRejections.length, 2);
+		const rejectionsByCall = new Map(summary.preDispatchRejections.map((entry: any) => [entry.callId, entry]));
+		assert.deepEqual(rejectionsByCall.get("call-fork-denied"), {
+			callId: "call-fork-denied",
+			role: "coder",
+			evidence: "exact-authoritative-error",
+		});
+		assert.deepEqual(rejectionsByCall.get("call-lineage-denied"), {
+			callId: "call-lineage-denied",
+			role: "coder",
+			evidence: "exact-authoritative-error",
+		});
+
+		const subagentAccounting: any = collectSubagentAccounting({
+			parentSessionId: parentId,
+			agentDir,
+			parentSessionDir: sessionDir,
+		});
+		assert.equal(subagentAccounting.workers.length, 5, "denied runs leave no empty seed directories");
+		const accounting: any = buildCellAccounting({
+			protocolModel: parentModel,
+			summary,
+			subagentAccounting,
+			captureComplete: true,
+		});
+		assert.equal(accounting.expectedWorkers, 5);
+		assert.equal(accounting.workers.length, 5);
+		assert.equal(accounting.preDispatchRejections, 2);
+		assert.equal(accounting.workerCountMismatch, false);
+		assert.equal(accounting.captureComplete, true);
+		assert.equal(accounting.tokens.known, true);
+		assert.equal(accounting.tokens.parent, 100);
+		assert.equal(accounting.tokens.workers, 3500);
+		assert.equal(accounting.tokens.total, 3600);
+		assert.deepEqual(totalUsageSignal({ accounting }), { known: true, totalTokens: 3600, unknownReasons: [] });
+		assert.equal(accounting.errors.parent, 2);
+		assert.equal(accounting.errors.subagentSpawnErrors, 2);
+		assert.equal(accounting.errors.workers, 0);
+		assert.equal(accounting.models.status, "mixed");
+		for (const flag of ["worker-session-missing", "worker-model-missing", "capture-incomplete", "usage-unknown", "worker-count-mismatch"]) {
+			assert.equal(accounting.models.mismatchFlags.includes(flag), false, `${flag} must stay clear after both refusals are proven`);
+		}
+		assert.equal(accounting.tokens.unknownReasons.length, 0);
+		assert.ok(workerModel.endsWith("deepseek-v4.1-flash"));
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("wave21 predispatch: near-miss, post-dispatch, ambiguous, malformed, and missing evidence stay unknown", () => {
 	const exactError =
 		"fork inheritance requires a structured justification recorded by the user through an interactive UI.";
@@ -2346,6 +2515,30 @@ test("wave21 predispatch: near-miss, post-dispatch, ambiguous, malformed, and mi
 			name: "lineage handoff",
 			call: { ...baseCall, arguments: { ...baseCall.arguments, handoff: "lineage" } },
 			results: [baseResult],
+		},
+		{
+			name: "fork call with lineage error",
+			call: baseCall,
+			results: [{ ...baseResult, content: [{ type: "text", text: "lineage inheritance requires a structured justification recorded by the user through an interactive UI." }] }],
+		},
+		{
+			name: "lineage call with fork error",
+			call: { ...baseCall, arguments: { ...baseCall.arguments, handoff: "lineage" } },
+			results: [baseResult],
+		},
+		{
+			name: "lineage tasks plan shape",
+			call: { ...baseCall, arguments: { tasks: [{ role: "coder", task: "work", handoff: "lineage" }] } },
+			results: [{ ...baseResult, content: [{ type: "text", text: "lineage inheritance requires a structured justification recorded by the user through an interactive UI." }] }],
+		},
+		{
+			name: "lineage post-dispatch run directory handle",
+			call: { ...baseCall, arguments: { ...baseCall.arguments, handoff: "lineage" } },
+			results: [{
+				...baseResult,
+				details: { runDir: "/tmp/run-lineage" },
+				content: [{ type: "text", text: "lineage inheritance requires a structured justification recorded by the user through an interactive UI." }],
+			}],
 		},
 		{
 			name: "standalone handoff",
@@ -2422,6 +2615,17 @@ test("wave21 predispatch: near-miss, post-dispatch, ambiguous, malformed, and mi
 		assert.equal(summary.orchestration.subagentPreDispatchRejections ?? 0, 0, entry.name);
 		assert.equal(summary.preDispatchRejections?.length ?? 0, 0, entry.name);
 	}
+	{
+		const lineageCall = { ...baseCall, arguments: { ...baseCall.arguments, handoff: "lineage" } };
+		const lineageSummary: any = summaryFor(lineageCall, [
+			{
+				...baseResult,
+				content: [{ type: "text", text: "lineage inheritance requires a structured justification recorded by the user." }],
+			},
+		]);
+		assert.equal(lineageSummary.orchestration.subagentPreDispatchRejections, 1, "exact lineage decline is authoritative");
+		assert.equal(lineageSummary.preDispatchRejections.length, 1);
+	}
 
 	const root = makeTempDir("predispatch-negatives");
 	try {
@@ -2473,6 +2677,29 @@ test("wave21 predispatch: near-miss, post-dispatch, ambiguous, malformed, and mi
 		assert.equal(ambiguous.tokens.total, null);
 		assert.ok(ambiguous.tokens.unknownReasons.includes("worker-session-empty"));
 		assert.ok(ambiguous.tokens.unknownReasons.includes("worker-session-missing"));
+
+		// Two unbound legacy rejection proofs must not be count-matched to two unbound empty dirs.
+		const ambiguousTwoSummary: any = {
+			...summary,
+			orchestration: {
+				...summary.orchestration,
+				subagentPreDispatchRejections: 2,
+				subagentDispatchedSpawns: 0,
+			},
+			preDispatchRejections: [
+				{ callId: "call-1", role: "coder", evidence: "exact-authoritative-error" },
+				{ callId: "call-2", role: "coder", evidence: "exact-authoritative-error" },
+			],
+		};
+		const ambiguousTwo: any = buildCellAccounting({
+			protocolModel: "parent-co/parent-model",
+			summary: ambiguousTwoSummary,
+			subagentAccounting: ambiguousSub,
+			captureComplete: true,
+		});
+		assert.equal(ambiguousTwo.workers.length, 2, "count-only matching must never tie two unbound legacy dirs");
+		assert.equal(ambiguousTwo.tokens.known, false);
+		assert.equal(ambiguousTwo.captureComplete, false);
 
 		// A structured runId can tie exactly one empty dir while the other remains unknown.
 		const structuredSub: any = collectSubagentAccounting({

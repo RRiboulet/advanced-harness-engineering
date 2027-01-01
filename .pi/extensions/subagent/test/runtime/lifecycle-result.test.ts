@@ -3,6 +3,8 @@
 // deliveryState consumption.
 
 import assert from "node:assert/strict";
+import { mkdir, writeFile } from "node:fs/promises";
+import * as path from "node:path";
 import { test } from "node:test";
 
 import { type RunRecord } from "../../index.ts";
@@ -98,13 +100,27 @@ test("a run exiting unexpectedly still reports its usage", async () => {
 test("settling a run emits ORCHESTRATION_EVENTS.runSettled with status and usage", async () => {
 	await withHarness(undefined, async (h) => {
 		const run = (await h.call("subagent", { task: "emits settled event" })).details as unknown as RunRecord;
+		const usage = { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 150, cost: { total: 0.01 } };
 		await h.emitRpcEvent(run, {
 			type: "message_end",
 			message: {
 				role: "assistant",
-				usage: { input: 100, output: 50, totalTokens: 150, cost: { total: 0.01 } },
+				usage,
 			},
 		});
+		const sessionFile = path.join(run.runDir, "session", `2026-01-01T00-00-00-000Z_${run.id}.jsonl`);
+		await mkdir(path.dirname(sessionFile), { recursive: true });
+		await writeFile(
+			sessionFile,
+			`${[
+				{ type: "session", version: 3, id: run.id, cwd: run.cwd },
+				{ type: "model_change", id: `mc-${run.id}`, provider: run.provider, modelId: run.model },
+				{ type: "message", message: { role: "assistant", provider: run.provider, model: run.model, usage } },
+			]
+				.map((record) => JSON.stringify(record))
+				.join("\n")}\n`,
+			"utf8",
+		);
 		await h.completeRun(run, { output: "done" });
 
 		const findSettledEvent = () => h.events.find(
@@ -116,6 +132,7 @@ test("settling a run emits ORCHESTRATION_EVENTS.runSettled with status and usage
 		const payload = settledEvent.data as RunSettledPayload;
 		assert.equal(payload.status, "completed");
 		assert.equal((await h.readRuns())[0]?.usage?.totalTokens, 150);
+		assert.equal((await h.readRuns())[0]?.usage?.incomplete, false);
 	});
 });
 

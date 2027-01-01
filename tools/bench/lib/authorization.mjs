@@ -11,6 +11,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { SKILLS_ONLY_ARM, SKILLS_ONLY_RUNNER, isSkillsOnlyArm } from "./skills-only.mjs";
 
 export const WAVE1_09_RELATIVE_PATH =
   "docs/specs/tickets/2026-12-28-wave-1-foundations-09-record-authorized-vanilla-bench.md";
@@ -261,6 +262,12 @@ export function parseAuthorizationRecord(markdown, { now = Date.now() } = {}) {
       return fail("authorization-scope-invalid", { field });
     }
   }
+  if (parsed.arms.includes(SKILLS_ONLY_ARM) && parsed.scope.runner !== SKILLS_ONLY_RUNNER) {
+    return fail("skills-only-unsupported-runner", {
+      arm: SKILLS_ONLY_ARM,
+      runner: parsed.scope.runner,
+    });
+  }
   if (!Number.isInteger(parsed.maxCells) || parsed.maxCells <= 0) {
     return fail("authorization-scope-invalid", { field: "maxCells" });
   }
@@ -361,8 +368,21 @@ export function validateAuthorizationPlan(authorization, plan, { now = Date.now(
       requested: requestedResultsRoot,
     });
   }
+  if (isSkillsOnlyArm(plan.arm) && (plan.runner !== SKILLS_ONLY_RUNNER || authorization.scope.runner !== SKILLS_ONLY_RUNNER)) {
+    return fail("skills-only-unsupported-runner", {
+      arm: plan.arm,
+      runner: plan.runner ?? authorization.scope.runner,
+    });
+  }
   if (!authorization.arms.includes(plan.arm)) {
-    return fail("authorization-arm-not-authorized", { arm: plan.arm, authorized: authorization.arms });
+    const legacyThreeArm =
+      isSkillsOnlyArm(plan.arm) &&
+      ["vanilla", "current-warn", "candidate"].every((arm) => authorization.arms.includes(arm));
+    return fail("authorization-arm-not-authorized", {
+      arm: plan.arm,
+      authorized: authorization.arms,
+      ...(legacyThreeArm ? { legacyThreeArmGrant: true } : {}),
+    });
   }
   const cells = Array.isArray(plan.cells) ? plan.cells : [];
   if (cells.length > authorization.maxCells) {

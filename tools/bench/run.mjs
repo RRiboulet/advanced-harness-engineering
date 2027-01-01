@@ -68,6 +68,25 @@ import {
 import { VALID_RUNNERS, getRunner } from "./lib/runners.mjs";
 import { loadTasks, selectTasks, renderPrompt, resolveTaskRepos, REPO_ROOT } from "./lib/tasks.mjs";
 import {
+  collectCaseResults,
+  evaluateCaseOutcomes,
+  manifestSummary,
+  unavailableCaseResults,
+} from "./lib/case-results.mjs";
+import {
+  attachEvidenceEnvelope,
+  candidateBindingsFromIdentity,
+  readEvidenceEnvelope,
+} from "./lib/evidence-envelope.mjs";
+import {
+  SKILLS_ONLY_ARM,
+  SKILLS_ONLY_LIVE_STATUS,
+  buildSkillsOnlyEvidence,
+  isSkillsOnlyArm,
+  loadFrozenSkillsManifest,
+  validateSkillsOnlyArmSelection,
+} from "./lib/skills-only.mjs";
+import {
   captureWorktreeDiff,
   createIsolatedWorktree,
   overlayPathsFromRef,
@@ -79,6 +98,7 @@ import { suiteFromAnswer } from "./lib/suite.mjs";
 import { ensureTaskFixtures } from "./lib/fixtures.mjs";
 import { assertIsolationAvailable, prepareIsolation } from "./lib/isolation.mjs";
 import { candidateDigest } from "./lib/final-review.mjs";
+import { isProtectedStore } from "./lib/protected-storage.mjs";
 import {
   classifyRunnerExecution,
   evaluateCellAcceptance,
@@ -90,6 +110,12 @@ import {
   formatRouteFailureDetails,
   resolveIsolatedAgentDirReadOnly,
 } from "./lib/routing.mjs";
+import {
+  pauseStubPlan,
+  resumeStubPlan,
+  startStubPlan,
+  StubControlError,
+} from "./lib/run-control.mjs";
 
 const BENCH_DIR = import.meta.dirname;
 const DEFAULT_TASKS_DIR = path.join(BENCH_DIR, "tasks");
@@ -110,6 +136,7 @@ const ARM_DEFINITIONS = Object.freeze({
   "current-warn": Object.freeze({ recordArm: "current-warn", runnerArm: "harness", guidance: "warn", candidate: false }),
   warn: Object.freeze({ recordArm: "current-warn", runnerArm: "harness", guidance: "warn", candidate: false }),
   candidate: Object.freeze({ recordArm: "candidate", runnerArm: "harness", guidance: "adaptive", candidate: true }),
+  "skills-only": Object.freeze({ recordArm: SKILLS_ONLY_ARM, runnerArm: SKILLS_ONLY_ARM, guidance: "none", candidate: false }),
 });
 let cachedHarnessRevision = null;
 const ALLOWLISTED_ENV_KEYS = new Set([
@@ -188,6 +215,12 @@ function checkMaterial(check) {
   };
 }
 
+function graderCheckSha256(task, resolvedCheck) {
+  return task.caseManifest
+    ? sha256(JSON.stringify({ manifest: task.caseManifest }))
+    : sha256(JSON.stringify(checkMaterial(resolvedCheck)));
+}
+
 function usage() {
   return `usage: node tools/bench/run.mjs --state <label> [options]
 
@@ -197,13 +230,17 @@ function usage() {
                           (use provider/model to disambiguate)
   --state <label>         required; names the harness state (e.g. baseline, changed,
                           smoke, ablation-off; must match /^[A-Za-z0-9][A-Za-z0-9._-]*$/)
-  --arm <vanilla|harness|current-warn|candidate>
+  --arm <vanilla|harness|current-warn|candidate|skills-only>
                           benchmark arm, default harness (current warn). "vanilla" applies
                           runner-specific isolation flags: pi: --no-extensions --no-skills
                           --no-mcp; claude: --disable-slash-commands --strict-mcp-config;
                           copilot: --disable-builtin-mcps. "candidate" is the opt-in
                           adaptive harness arm (PI_HARNESS_ADAPTIVE=1, reversible config);
-                          harness/current-warn keep the default warn guidance.
+                          harness/current-warn keep the default warn guidance. "skills-only"
+                          is an explicit opt-in restricted arm requiring --isolated, runner pi
+                          and a read-only frozen synthetic manifest (--skills-manifest); live
+                          activation stays disabled until owner approval.
+  --skills-manifest <dir> read-only frozen synthetic skills manifest source for --arm skills-only
   --vanilla               shorthand for --arm vanilla
   --candidate             shorthand for --arm candidate (harness + PI_HARNESS_ADAPTIVE=1 only)
   --runner <pi|claude|copilot>
@@ -232,6 +269,15 @@ function usage() {
                           check; live runs read workerModel from the recorded
                           authorization and a CLI value never authorizes spend
   --list                  list the tasks and models and exit
+
+Offline synthetic run control (benchctl-07/08; temp state only, no live calls):
+  --stub-plan <file>      run an explicit frozen synthetic stub plan (data-only outcomes)
+  --stub-state-dir <dir>  dedicated temporary synthetic state directory (never live results/ledgers)
+  --plan-id <id>          stub plan id (must match the plan file when supplied)
+  --pause-after-task <id> freeze a pause request after completing that task group
+  --continuation-scope <file> explicit scope for resume (only unrun cells)
+  pause <plan-id> [--pause-after-task <task-id>] --stub-state-dir <dir>
+  resume <plan-id> --continuation-scope <file> --stub-state-dir <dir>
 `;
 }
 
@@ -519,10 +565,15 @@ function parseArgs(argv) {
       case "--arm": {
         const value = next();
         if (!Object.hasOwn(ARM_DEFINITIONS, value)) {
-          throw new Error(`invalid --arm "${value}": expected "vanilla", "harness", "current-warn", or "candidate"`);
+          throw new Error(`invalid --arm "${value}": expected "vanilla", "harness", "current-warn", "candidate", or "skills-only"`);
         }
         args.arm = value;
         args.armExplicit = true;
+        break;
+      }
+      case "--skills-manifest":
+      case "--skills-only-manifest": {
+        args.skillsManifest = next();
         break;
       }
       case "--vanilla":
@@ -577,6 +628,13 @@ function parseArgs(argv) {
       case "--dry-run": args.dryRun = true; break;
       case "--worker-model": args.workerModel = next(); break;
       case "--list": args.list = true; break;
+      case "--stub-plan": args.stubPlan = next(); break;
+      case "--stub-state-dir":
+      case "--state-dir": args.stubStateDir = path.resolve(next()); break;
+      case "--plan-id": args.planId = next(); break;
+      case "--pause-after-task":
+      case "--after-task": args.pauseAfterTask = next(); break;
+      case "--continuation-scope": args.continuationScope = path.resolve(next()); break;
       case "-h":
       case "--help": args.help = true; break;
       default: throw new Error(`unknown argument: ${arg}`);
@@ -613,7 +671,7 @@ function resolveArmRuntime(args) {
     }
     envOverrides[CANDIDATE_ENV] = "1";
   }
-  const adaptive = definition.runnerArm !== "vanilla" && envOverrides[CANDIDATE_ENV] === "1";
+  const adaptive = definition.runnerArm === "harness" && envOverrides[CANDIDATE_ENV] === "1";
   return {
     recordArm: definition.recordArm,
     runnerArm: definition.runnerArm,
@@ -622,6 +680,38 @@ function resolveArmRuntime(args) {
     envOverrides,
     config: maskEnvOverrides(envOverrides),
   };
+}
+
+function resolveSkillsOnlyRuntime(args) {
+  if (!isSkillsOnlyArm(args.arm)) {
+    if (args.skillsManifest !== undefined) {
+      throw new Error("--skills-manifest requires --arm skills-only");
+    }
+    return null;
+  }
+  if (args.runner !== "pi") {
+    throw new Error("skills-only-unsupported-runner: --arm skills-only requires --runner pi");
+  }
+  if (!args.isolated) {
+    throw new Error("skills-only-isolation-required: --arm skills-only requires --isolated");
+  }
+  if (typeof args.skillsManifest !== "string" || !args.skillsManifest.trim()) {
+    throw new Error("skills-only-manifest-required: --arm skills-only requires --skills-manifest <dir>");
+  }
+  const loaded = loadFrozenSkillsManifest({ sourceRoot: path.resolve(args.skillsManifest) });
+  if (!loaded.ok) {
+    throw new Error(`skills-only arm refused (${loaded.reason})`);
+  }
+  const selection = validateSkillsOnlyArmSelection({
+    arm: args.arm,
+    runner: args.runner,
+    isolated: args.isolated === true,
+    skillsOnly: loaded,
+  });
+  if (!selection.ok) {
+    throw new Error(`skills-only arm refused (${selection.reason})`);
+  }
+  return loaded;
 }
 
 function cliConfigSummary(maskedConfig) {
@@ -991,7 +1081,7 @@ function validateIsolatedReviewEligibility({ args, tasks, models, scope }) {
       `${flag} allows only built-in benchmark task directories (tools/bench/tasks or tools/bench/supplemental/tasks); user-defined --tasks-dir is not allowed: ${args.tasksDir}`,
     );
   }
-  if (!Object.hasOwn(args.env, DELEGATION_CONFIG_ENV)) {
+  if (!isSkillsOnlyArm(args.arm) && !Object.hasOwn(args.env, DELEGATION_CONFIG_ENV)) {
     throw new Error(
       `${flag} requires the approved delegation config: pass --env ${DELEGATION_CONFIG_ENV}=tools/bench/fixtures/wave21-typo-delegation.json`,
     );
@@ -1013,7 +1103,10 @@ function validateIsolatedReviewEligibility({ args, tasks, models, scope }) {
     });
     if (!inBuiltin) add("task definition is not a built-in benchmark task");
     if (task.isolatedWorktree !== true) add("requires isolatedWorktree: true");
-    if (!(task.check && typeof task.check.command === "string" && task.check.command.trim())) {
+    if (
+      !(task.check && typeof task.check.command === "string" && task.check.command.trim()) &&
+      !(task.caseManifest && Array.isArray(task.caseManifest.cases) && task.caseManifest.cases.length > 0)
+    ) {
       add("requires a command check");
     }
     if (task.oracleCheck) add("oracleCheck/oracle overlays are not allowed");
@@ -1061,6 +1154,110 @@ function validateIsolatedReviewEligibility({ args, tasks, models, scope }) {
   }
 }
 
+function inspectSkillsOnlyDryRunSandbox({ task, model, state, args, runtime, skillsOnly }) {
+  const runnerObj = getRunner(args.runner);
+  const stateDir = safeModelStateDir(args.out, state, model);
+  const sessionsParent = path.join(stateDir, "sessions");
+  const sessionDir = path.join(sessionsParent, task.id);
+  const createdDirs = [];
+  for (const dir of [stateDir, sessionsParent, sessionDir]) {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      createdDirs.push(dir);
+    }
+  }
+  const worktree = createIsolatedWorktree(task.repo, {
+    baseRef: task.baseRef ?? "HEAD",
+    symlinkVenv: false,
+  });
+  let isolation = null;
+  try {
+    const prompt = renderPrompt(task.prompt, taskVars(task, worktree.path));
+    const baseEnv = buildCellEnv(process.env, {
+      agentDir: null,
+      envOverrides: {},
+      isolated: true,
+      cellLabel: `${state}/${model}/${task.id}`,
+    });
+    isolation = prepareIsolation({
+      cwd: worktree.path,
+      sessionDir,
+      env: baseEnv,
+      repoRoot: REPO_ROOT,
+      taskId: task.id,
+      arm: runtime.runnerArm,
+      skillsOnly,
+    });
+    const runnerArgs = runnerObj.buildArgs({
+      model,
+      prompt,
+      worktree: true,
+      arm: runtime.runnerArm,
+      sessionDir,
+      skillsOnly,
+    });
+    isolation.model(runnerArgs);
+    const inventory = isolation.inventory;
+    const manifestIds = skillsOnly.manifest.availableSkills.map((skill) => skill.id).sort();
+    const exposed = Array.isArray(inventory?.exposedSkills)
+      ? [...inventory.exposedSkills].sort()
+      : [];
+    const manifestOk =
+      inventory &&
+      typeof inventory === "object" &&
+      inventory.manifest &&
+      inventory.manifest.id === skillsOnly.manifest.id &&
+      inventory.manifest.digest === skillsOnly.manifest.digest &&
+      inventory.manifest.version === skillsOnly.manifest.version;
+    if (
+      !manifestOk ||
+      JSON.stringify(exposed) !== JSON.stringify(manifestIds) ||
+      inventory.runtimeEntries !== 0 ||
+      inventory.delegation !== false ||
+      inventory.userDiscovery !== false ||
+      inventory.projectOverrides !== false ||
+      inventory.skillsSource !== "frozen-read-only-manifest" ||
+      inventory.arm !== SKILLS_ONLY_ARM
+    ) {
+      throw new Error("skills-only sandbox inventory verification failed");
+    }
+    return {
+      arm: inventory.arm,
+      manifest: {
+        version: inventory.manifest.version,
+        id: inventory.manifest.id,
+        digest: inventory.manifest.digest,
+        available: inventory.manifest.available.map((skill) => ({
+          id: skill.id,
+          digest: skill.digest,
+        })),
+      },
+      exposedSkills: [...inventory.exposedSkills],
+      runtimeEntries: inventory.runtimeEntries,
+      delegation: inventory.delegation,
+      userDiscovery: inventory.userDiscovery,
+      projectOverrides: inventory.projectOverrides,
+      skillsSource: inventory.skillsSource,
+    };
+  } finally {
+    if (isolation && typeof isolation.agentDir === "string") {
+      try {
+        fs.rmSync(isolation.agentDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort dry-run cleanup; no durable worker state is retained.
+      }
+    }
+    worktree.cleanup();
+    for (const dir of createdDirs.reverse()) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Best-effort dry-run cleanup.
+      }
+    }
+  }
+}
+
 function captureCandidateDigestSafe(cwd) {
   try {
     const digest = candidateDigest(cwd);
@@ -1071,6 +1268,130 @@ function captureCandidateDigestSafe(cwd) {
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+function captureUnavailableEvidence(reason) {
+  const code =
+    typeof reason === "string" && /^[a-z0-9-]{1,64}$/.test(reason)
+      ? reason
+      : "capture-failed";
+  return {
+    captureVersion: 1,
+    state: "unavailable",
+    replayable: false,
+    reasonCodes: [code],
+    opaqueRef: null,
+    baseHead: null,
+    baseTree: null,
+    candidateDigest: null,
+    postCheckDigest: null,
+    counts: null,
+    bindingsDigest: null,
+  };
+}
+
+function normalizeCaptureDependency(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("trusted offline capture dependency must be an object");
+  }
+  const {
+    captureCandidateArtifact,
+    finalizeCandidateArtifact,
+    replayCandidateArtifact,
+  } = value;
+  if (
+    typeof captureCandidateArtifact !== "function" ||
+    typeof finalizeCandidateArtifact !== "function" ||
+    typeof replayCandidateArtifact !== "function"
+  ) {
+    throw new Error("trusted offline capture dependency is incomplete");
+  }
+  return { captureCandidateArtifact, finalizeCandidateArtifact, replayCandidateArtifact };
+}
+
+function normalizeProtectedStorage(value) {
+  if (value === null || value === undefined) return null;
+  if (!isProtectedStore(value)) {
+    throw new Error("trusted protected storage dependency is invalid");
+  }
+  return value;
+}
+
+function candidateIntegrityEvidenceReasons(record) {
+  if (!record || typeof record !== "object") return [];
+  const isolated =
+    record.protocol?.isolation === ISOLATED_WORKFLOW_PROTOCOL ||
+    Object.hasOwn(record, "candidateIntegrity");
+  if (!isolated) return [];
+  const integrity = record.candidateIntegrity;
+  if (!integrity || typeof integrity !== "object" || Array.isArray(integrity)) {
+    return ["candidate-integrity-unavailable"];
+  }
+  const validDigest = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+  if (!validDigest(integrity.candidateDigest) || !validDigest(integrity.postCheckDigest)) {
+    return ["candidate-integrity-unavailable"];
+  }
+  if (integrity.candidateDigest !== integrity.postCheckDigest) return ["candidate-integrity-changed"];
+  return [];
+}
+
+function evidenceIntegrityReasons(record, { captureAttempted = false, structured = false } = {}) {
+  const read = readEvidenceEnvelope(record);
+  const reasons = [];
+  if (!read.present) {
+    reasons.push("evidence-envelope-missing");
+  } else if (!read.supported) {
+    reasons.push(...(read.reasons.length > 0 ? read.reasons : ["evidence-envelope-unsupported"]));
+  } else {
+    if (!read.join?.ok) {
+      reasons.push(...(read.join?.reasons?.length ? read.join.reasons : ["evidence-join-invalid"]));
+    }
+    const evidence = read.outcomes?.evidence;
+    if (evidence && (evidence.status === "invalid" || evidence.status === "partial")) {
+      reasons.push(...(evidence.reasons.length > 0 ? evidence.reasons : [`evidence-${evidence.status}`]));
+    }
+    const caseStatus = read.caseResults?.status;
+    if (caseStatus === "invalid" || caseStatus === "partial") {
+      reasons.push(
+        ...(read.caseResults.reasons?.length
+          ? read.caseResults.reasons
+          : [`case-evidence-${caseStatus}`]),
+      );
+    }
+    if (structured && caseStatus !== "complete") reasons.push("case-evidence-required");
+    const capture = read.capture;
+    if (!capture?.present) {
+      reasons.push("capture-evidence-missing");
+    } else {
+      const captureReasons = read.outcomes?.capture?.reasons ?? capture.reasons ?? [];
+      if (captureReasons.includes("grading-mutation")) reasons.push("grading-mutation");
+      if (captureAttempted && capture.eligible !== true) {
+        reasons.push("capture-not-replayable", ...captureReasons);
+      }
+    }
+    reasons.push(...candidateIntegrityEvidenceReasons(record));
+  }
+  return [...new Set(reasons)].filter(
+    (reason) => typeof reason === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(reason),
+  );
+}
+
+function terminalStopFromLedger(ledger) {
+  if (!ledger || typeof ledger !== "object") return null;
+  if (ledger.terminalStop) return ledger.terminalStop;
+  const last = ledger.lastStop;
+  if (last && typeof last === "object" && (last.kind === "model-stop" || last.kind === "evidence-stop")) {
+    return last;
+  }
+  return null;
+}
+
+function terminalStopReasonCode(stop) {
+  const kind = stop && typeof stop === "object" ? stop.kind : null;
+  if (kind === "evidence-stop") return "evidence-stop-terminal";
+  if (kind === "model-stop") return "model-stop-terminal";
+  return "terminal-stop";
 }
 
 function assertProcessSpec(spec, label) {
@@ -1153,6 +1474,29 @@ function canonicalDir(dir) {
 }
 
 function checkCellRouting({ task, model, state, args, runtime, hostEnv = process.env, expectedWorkerModel = null }) {
+  if (isSkillsOnlyArm(runtime.recordArm)) {
+    const route = evaluateWorkerRouting({
+      projectCwd: task.repo,
+      parentModel: model,
+      env: hostEnv,
+      agentDir: null,
+      repoRoot: REPO_ROOT,
+      arm: "vanilla",
+      runner: args.runner,
+      expectedWorkerModel,
+    });
+    return {
+      ...route,
+      ok: true,
+      status: "unaffected",
+      reason: "skills-only-unaffected",
+      arm: runtime.recordArm,
+      parent: null,
+      roles: [],
+      mismatchedRoles: [],
+      unknownRoles: [],
+    };
+  }
   if (args.runner !== "pi" || runtime.recordArm === "vanilla") {
     return evaluateWorkerRouting({
       projectCwd: task.repo,
@@ -1350,9 +1694,102 @@ function hasCheckCriteria(check) {
   return hasCommand || hasAnswerCriteria;
 }
 
-async function runCheck(check, { repo, timeoutMs, redact = (text) => text, isolated = false, isolationCheck = null }) {
+async function runCheck(check, { repo, timeoutMs, redact = (text) => text, isolated = false, isolationCheck = null, caseManifest = null, caseVars = {} }) {
+  if (caseManifest) {
+    const structuredFailure = (reason, caseResults, outputTail = "") => ({
+      check: {
+        status: "failed",
+        assessed: true,
+        passed: false,
+        failures: [reason],
+        command: null,
+        exitCode: null,
+        timedOut: false,
+        outputTail,
+      },
+      caseResults,
+    });
+    const hasIsolationCheck = typeof isolationCheck === "function";
+    if (
+      (isolated || (isolationCheck !== null && isolationCheck !== undefined)) &&
+      !hasIsolationCheck
+    ) {
+      return structuredFailure(
+        "isolated-check-unavailable",
+        evaluateCaseOutcomes({ manifest: caseManifest, observations: [], present: false }),
+      );
+    }
+    const diagnostics = [];
+    let isolationUnavailable = null;
+    const caseResults = await collectCaseResults({
+      manifest: caseManifest,
+      runCase: async (command) => {
+        const renderedCommand = renderPrompt(command, caseVars ?? {});
+        let invocation;
+        if (hasIsolationCheck) {
+          try {
+            invocation = assertProcessSpec(isolationCheck(renderedCommand), "check");
+          } catch (err) {
+            isolationUnavailable = err instanceof Error ? err.message : String(err);
+            throw err;
+          }
+        } else {
+          invocation = {
+            command: "bash",
+            argv: checkShellInvocation(renderedCommand, isolated),
+            env: buildCheckEnv(process.env, { isolated }),
+          };
+        }
+        const result = await runProcess(invocation.command, invocation.argv, {
+          cwd: repo,
+          timeoutMs: verifyCmdTimeout(timeoutMs),
+          env: invocation.env,
+        });
+        const output = redact(`${result.stdout}\n${result.stderr}`);
+        diagnostics.push(output.slice(-2000));
+        return {
+          exitCode: result.code,
+          signal: result.signal ?? null,
+          timedOut: result.timedOut === true,
+          error: result.error ?? null,
+        };
+      },
+    });
+    const outputTail = redact(diagnostics.join("\n")).slice(-2000);
+    if (isolationUnavailable !== null) {
+      return structuredFailure(
+        "isolated-check-unavailable",
+        evaluateCaseOutcomes({ manifest: caseManifest, observations: [], present: false }),
+        outputTail,
+      );
+    }
+    const failures = [];
+    if (caseResults.status === "partial") failures.push("case-report-incomplete");
+    else if (caseResults.status === "invalid") failures.push(...caseResults.reasons);
+    else if (caseResults.status === "complete" && caseResults.allPassed !== true) {
+      failures.push("cases-not-all-passed");
+    }
+    const boundedFailures = [...new Set(failures)].filter((reason) => /^[a-z0-9][a-z0-9-]{0,63}$/.test(reason));
+    const passed = caseResults.status === "complete" && caseResults.allPassed === true;
+    return {
+      check: {
+        status: passed ? "passed" : "failed",
+        assessed: true,
+        passed,
+        failures: boundedFailures,
+        command: null,
+        exitCode: null,
+        timedOut: false,
+        outputTail,
+      },
+      caseResults,
+    };
+  }
   if (!check || !hasCheckCriteria(check)) {
-    return unassessedCheck(check ? "check-has-no-grading-criteria" : "task-has-no-check");
+    return {
+      check: unassessedCheck(check ? "check-has-no-grading-criteria" : "task-has-no-check"),
+      caseResults: unavailableCaseResults(),
+    };
   }
   const failures = [];
 
@@ -1366,69 +1803,83 @@ async function runCheck(check, { repo, timeoutMs, redact = (text) => text, isola
   if (!check.command) {
     const passed = failures.length === 0;
     return {
-      status: passed ? "passed" : "failed",
-      assessed: true,
-      passed,
-      failures,
-      command: null,
+      check: {
+        status: passed ? "passed" : "failed",
+        assessed: true,
+        passed,
+        failures,
+        command: null,
+      },
+      caseResults: unavailableCaseResults(),
     };
   }
 
+  const command = check.command;
   let invocation;
-  if (typeof isolationCheck === "function") {
-    try {
-      invocation = assertProcessSpec(isolationCheck(check.command), "check");
-    } catch (err) {
-      return {
-        status: "failed",
-        assessed: true,
-        passed: false,
-        failures: [redact(`isolated check unavailable: ${err instanceof Error ? err.message : String(err)}`)],
-        command: check.command,
-        exitCode: null,
-        timedOut: false,
-        outputTail: "",
+  try {
+    if (typeof isolationCheck === "function") {
+      try {
+        invocation = assertProcessSpec(isolationCheck(command), "check");
+      } catch (err) {
+        return {
+          check: {
+            status: "failed",
+            assessed: true,
+            passed: false,
+            failures: [redact(`isolated check unavailable: ${err instanceof Error ? err.message : String(err)}`)],
+            command: check.command,
+            exitCode: null,
+            timedOut: false,
+            outputTail: "",
+          },
+          caseResults: unavailableCaseResults(),
+        };
+      }
+    } else {
+      invocation = {
+        command: "bash",
+        argv: checkShellInvocation(command, isolated),
+        env: buildCheckEnv(process.env, { isolated }),
       };
     }
-  } else {
-    invocation = {
-      command: "bash",
-      argv: checkShellInvocation(check.command, isolated),
-      env: buildCheckEnv(process.env, { isolated }),
+
+    const result = await runProcess(invocation.command, invocation.argv, {
+      cwd: repo,
+      timeoutMs: verifyCmdTimeout(timeoutMs),
+      env: invocation.env,
+    });
+
+    const output = redact(`${result.stdout}\n${result.stderr}`);
+    for (const needle of check.expectContains ?? []) {
+      if (!output.includes(needle)) failures.push(redact(`check output does not contain ${JSON.stringify(needle)}`));
+    }
+    const expectExit = typeof check.expectExit === "number" ? check.expectExit : 0;
+    if (result.error) failures.push("check command failed to start");
+    if (result.timedOut) failures.push("check timed out");
+    if (result.signal && !result.timedOut) {
+      failures.push(`check signaled ${result.signal}, expected exit ${expectExit}`);
+    } else if (!result.error && !result.timedOut && result.code !== expectExit) {
+      failures.push(`check exited ${result.code}, expected exit ${expectExit}`);
+    }
+    const passed = failures.length === 0;
+    return {
+      check: {
+        status: passed ? "passed" : "failed",
+        assessed: true,
+        passed,
+        failures,
+        command: check.command,
+        exitCode: result.code,
+        ...(result.signal ? { signal: result.signal } : {}),
+        timedOut: result.timedOut,
+        outputTail: output.slice(-2000),
+      },
+      caseResults: unavailableCaseResults(),
     };
+  } finally {
+    // No candidate-writable result channel or temporary repo file exists.
   }
-
-  const result = await runProcess(invocation.command, invocation.argv, {
-    cwd: repo,
-    timeoutMs: verifyCmdTimeout(timeoutMs),
-    env: invocation.env,
-  });
-  const output = redact(`${result.stdout}\n${result.stderr}`);
-  for (const needle of check.expectContains ?? []) {
-    if (!output.includes(needle)) failures.push(redact(`check output does not contain ${JSON.stringify(needle)}`));
-  }
-  const expectExit = typeof check.expectExit === "number" ? check.expectExit : 0;
-  if (result.error) failures.push("check command failed to start");
-  if (result.timedOut) failures.push("check timed out");
-  if (result.signal && !result.timedOut) {
-    failures.push(`check signaled ${result.signal}, expected exit ${expectExit}`);
-  } else if (!result.error && !result.timedOut && result.code !== expectExit) {
-    failures.push(`check exited ${result.code}, expected ${expectExit}`);
-  }
-  const passed = failures.length === 0;
-  return {
-    status: passed ? "passed" : "failed",
-    assessed: true,
-    passed,
-    failures,
-    command: check.command,
-    exitCode: result.code,
-    ...(result.signal ? { signal: result.signal } : {}),
-    timedOut: result.timedOut,
-    outputTail: output.slice(-2000),
-  };
 }
-
 async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, runQuality = true, redact = (text) => text, isolated = false }) {
   if (overlay) {
     try {
@@ -1491,7 +1942,7 @@ async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, ru
   };
 }
 
-async function runCell({ task, model, state, arm = "harness", runnerArm = "harness", guidance = "warn", candidate = false, runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv, isolated = false, freshOnly = false, budgetContext = null }) {
+async function runCell({ task, model, state, arm = "harness", runnerArm = "harness", guidance = "warn", candidate = false, runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv, isolated = false, freshOnly = false, budgetContext = null, identityContext = null, skillsOnly = null, captureDependency = null, protectedStorage = null }) {
   const runnerObj = getRunner(runner);
   const redact = (text) => redactSecretValues(redactSecretLike(text), envOverrides);
   const stateDir = safeModelStateDir(outRoot, state, model);
@@ -1535,10 +1986,52 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
           expectContains: (task.check.expectContains ?? []).map((needle) => renderPrompt(needle, vars)),
         }
       : undefined;
-    existing.check = await runCheck(
+    const expectedGraderSha256 = graderCheckSha256(task, resolvedCheck);
+    const priorRead = existing.evidence !== undefined ? readEvidenceEnvelope(existing) : null;
+    if (priorRead) {
+      const incompatible = (detail) =>
+        new Error(`${task.id}: incompatible --recheck: ${detail}; historical evidence is preserved`);
+      if (!priorRead.supported) {
+        throw incompatible(`existing evidence is unsupported (${priorRead.reasons.join(", ")})`);
+      }
+      if (!priorRead.join.ok) {
+        throw incompatible(`existing evidence join is inconsistent (${priorRead.join.reasons.join(", ")})`);
+      }
+      const existingIdentity = priorRead.envelope?.identity ?? {};
+      if (existingIdentity.graderSha256 !== expectedGraderSha256) {
+        throw incompatible("grader digest does not match the existing evidence binding");
+      }
+      const expectedManifestHash = task.caseManifest?.hash ?? null;
+      if ((existingIdentity.testManifestSha256 ?? null) !== expectedManifestHash) {
+        throw incompatible("test manifest does not match the existing evidence binding");
+      }
+      if (task.caseManifest) {
+        const expected = manifestSummary(task.caseManifest);
+        const recorded = priorRead.caseResults?.manifest ?? null;
+        if (
+          !recorded ||
+          recorded.hash !== expected.hash ||
+          recorded.version !== expected.version ||
+          recorded.protocol !== expected.protocol
+        ) {
+          throw incompatible("case manifest does not match the existing evidence");
+        }
+      } else if (priorRead.caseResults && priorRead.caseResults.status !== "unavailable") {
+        throw incompatible("structured case evidence requires a matching case manifest");
+      }
+    }
+    const checkOutcome = await runCheck(
       resolvedCheck ? { ...resolvedCheck, answer: existing.answer } : null,
-      { repo: task.repo, timeoutMs: timeoutOverride ?? task.timeoutMs, redact },
+      {
+        repo: task.repo,
+        timeoutMs: timeoutOverride ?? task.timeoutMs,
+        redact,
+        caseManifest: task.caseManifest ?? null,
+        caseVars: vars,
+      },
     );
+    existing.check = checkOutcome.check;
+    const recheckedCaseResults = checkOutcome.caseResults;
     const priorExplicitStatus =
       typeof existing.status === "string" ? existing.status.trim().toLowerCase() : null;
     let runnerStatus = runnerStatusFromRecord(existing);
@@ -1562,8 +2055,52 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
     existing.status = outcome.status;
     existing.overallPassed = outcome.passed;
     existing.acceptanceReasons = outcome.reasons;
-    if (existing.protocol) existing.protocol.checkSha256 = sha256(JSON.stringify(checkMaterial(resolvedCheck)));
+    if (existing.protocol) {
+      existing.protocol.checkSha256 = expectedGraderSha256;
+      if (task.caseManifest) existing.protocol.testManifest = manifestSummary(task.caseManifest);
+    }
     if (task.parseSuite) existing.suite = suiteFromAnswer(existing.answer);
+    if (existing.evidence !== undefined || task.caseManifest) {
+      const identity = existing.evidence?.identity ?? {
+        authorizationId: existing.budget?.authorizationId ?? null,
+        planFingerprint: null,
+        cellKey: authorizationCellKey({
+          runner: existing.protocol?.runner ?? existing.runner ?? "pi",
+          arm: existing.protocol?.arm ?? existing.arm ?? "harness",
+          model: existing.cell?.model ?? model,
+          task: existing.cell?.task ?? task.id,
+        }),
+        fixtureTree: {
+          fixture: task.fixture ?? null,
+          declaredHash: task.snapshotTreeHash ?? null,
+          snapshotTreeHash: existing.protocol?.snapshot?.treeHash ?? null,
+        },
+        harnessRevision: existing.protocol?.revision ?? harnessRevision(),
+        promptSha256: existing.protocol?.promptSha256 ?? sha256(String(existing.prompt ?? "")),
+        instructionSha256: existing.protocol?.instructionSha256 ?? sha256(String(existing.prompt ?? "")),
+        graderSha256: expectedGraderSha256,
+        testManifestSha256: task.caseManifest?.hash ?? null,
+        modelRoute: {
+          model: existing.protocol?.model ?? existing.cell?.model ?? model,
+          arm: existing.protocol?.arm ?? existing.arm ?? "harness",
+          runner: existing.protocol?.runner ?? existing.runner ?? "pi",
+          guidance: existing.protocol?.guidance ?? null,
+          candidate: existing.protocol?.candidate ?? false,
+        },
+        toolPermissions: existing.protocol?.permissions ?? null,
+        timeoutPolicy: {
+          timeoutMs: timeoutOverride ?? task.timeoutMs,
+          override: timeoutOverride ?? null,
+          disabled: (timeoutOverride ?? task.timeoutMs) === 0,
+        },
+      };
+      delete existing.evidence;
+      const updated = attachEvidenceEnvelope(existing, {
+        identity,
+        caseResults: task.caseManifest ? recheckedCaseResults : priorRead.caseResults ?? recheckedCaseResults,
+      });
+      existing.evidence = updated.evidence;
+    }
     const recheckSessionDir = existing.sessionDir || path.join(stateDir, "sessions", task.id);
     const parentSessionId = (existing.runner ?? "pi") === "pi" ? extractSessionIdFromDir(recheckSessionDir) : null;
     if (parentSessionId && existing.metrics) {
@@ -1627,7 +2164,11 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       : undefined;
     const timeoutMs = timeoutOverride ?? task.timeoutMs;
     const promptSha256 = sha256(prompt);
-    const checkSha256 = sha256(JSON.stringify(checkMaterial(resolvedCheck)));
+    const checkSha256 = graderCheckSha256(task, resolvedCheck);
+    const instructionSha256 = sha256(
+      JSON.stringify({ promptSha256, guidance, runner, arm, runnerArm, candidate: Boolean(candidate) }),
+    );
+    const skillsOnlyArm = isSkillsOnlyArm(runnerArm);
     const sessionDir = path.join(stateDir, "sessions", task.id);
     if (isolated) {
       createFreshPrivateSessionDir(sessionDir, stateDir);
@@ -1645,13 +2186,18 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
         isolated: Boolean(worktree),
         cellLabel: `${state}/${model}/${task.id}`,
       });
-      isolation = prepareIsolation({
+      const isolationOptions = {
         cwd: runCwd,
         sessionDir,
         env: isolationBaseEnv,
         repoRoot: REPO_ROOT,
         taskId: task.id,
-      });
+      };
+      if (skillsOnlyArm) {
+        isolationOptions.arm = runnerArm;
+        isolationOptions.skillsOnly = skillsOnly;
+      }
+      isolation = prepareIsolation(isolationOptions);
       if (
         !isolation ||
         typeof isolation !== "object" ||
@@ -1687,6 +2233,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       worktree: Boolean(worktree),
       arm: runnerArm,
       sessionDir,
+      ...(skillsOnlyArm ? { skillsOnly } : {}),
     });
     const effectiveRunnerArgs = freshOnly
       ? excludeToolsBeforePrompt(runnerArgs, prompt, FRESH_ONLY_EXCLUDED_TOOLS)
@@ -1707,6 +2254,71 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       },
     );
     const preCandidateDigest = isolated ? captureCandidateDigestSafe(runCwd) : null;
+    const snapshotCommit = worktree ? worktree.head : (repo.head || null);
+    const snapshotTreeHash = gitTreeHash(runCwd, snapshotCommit);
+    const snapshotClean = worktree ? true : !repo.dirty;
+    const permissions = {
+      runner,
+      arm: runnerArm,
+      isolatedWorktree: Boolean(task.isolatedWorktree),
+      worktree: Boolean(worktree),
+      approval: worktree
+        ? runner === "pi"
+          ? "--approve"
+          : runner === "claude"
+            ? "--dangerously-skip-permissions"
+            : "--allow-all"
+        : "default",
+      allowDirty: Boolean(allowDirty || task.allowDirty),
+      envOverrideKeys: Object.keys(envOverrides ?? {}).sort(),
+      ...(freshOnly ? { excludedTools: [...FRESH_ONLY_EXCLUDED_TOOLS] } : {}),
+      ...(timeoutOverride === 0 ? { timeoutMs: 0 } : {}),
+    };
+    const evidenceIdentity = {
+      authorizationId: identityContext?.authorizationId ?? budgetContext?.authorizationId ?? null,
+      planFingerprint: identityContext?.planFingerprint ?? budgetContext?.planFingerprint ?? null,
+      cellKey: authorizationCellKey({ runner, arm, model, task: task.id }),
+      fixtureTree: {
+        fixture: task.fixture ?? null,
+        declaredHash: task.snapshotTreeHash ?? null,
+        snapshotTreeHash,
+      },
+      harnessRevision: harnessRevision(),
+      promptSha256,
+      instructionSha256,
+      graderSha256: checkSha256,
+      testManifestSha256: task.caseManifest?.hash ?? null,
+      modelRoute: { model, arm, runner, guidance, candidate: Boolean(candidate) },
+      toolPermissions: permissions,
+      timeoutPolicy: {
+        timeoutMs,
+        override: timeoutOverride ?? null,
+        disabled: timeoutMs === 0,
+      },
+    };
+    // Raw capture is explicitly prohibited on every live path. Only a
+    // programmatically injected trusted offline harness may provide capture
+    // callbacks; no env/CLI switch exists. Unavailable optional capture keeps
+    // the legacy outcome while verifiedWin remains false.
+    let captureArtifact = null;
+    let captureEvidence = captureUnavailableEvidence("capture-prohibited");
+    let captureBindings = null;
+    const captureAttempted = captureDependency !== null;
+    if (captureDependency) {
+      try {
+        captureBindings = candidateBindingsFromIdentity(evidenceIdentity);
+        const captured = captureDependency.captureCandidateArtifact({
+          workspace: runCwd,
+          baseRepo: task.repo,
+          baseHead: worktree ? worktree.head : (repo.head || null),
+          bindings: captureBindings,
+        });
+        if (captured?.ok === true && captured.artifact) captureArtifact = captured.artifact;
+        captureEvidence = captured?.evidence ?? captureUnavailableEvidence("capture-failed");
+      } catch {
+        captureEvidence = captureUnavailableEvidence("capture-failed");
+      }
+    }
 
     // A timeout kills the runner mid-line; the tolerant parse keeps every complete
     // record before the cut instead of zeroing a cell that ran for twenty minutes.
@@ -1730,7 +2342,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       }
     }
 
-    const check = await runCheck(
+    const checkOutcome = await runCheck(
       resolvedCheck ? { ...resolvedCheck, answer: summary.finalAnswer } : null,
       {
         repo: runCwd,
@@ -1738,8 +2350,12 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
         redact,
         isolated: Boolean(worktree),
         isolationCheck: isolated ? isolation.check : null,
+        caseManifest: task.caseManifest ?? null,
+        caseVars: vars,
       },
     );
+    const check = checkOutcome.check;
+    const caseResults = checkOutcome.caseResults;
     if (isolated && task.oracleCheck) {
       throw new Error(`${task.id}: oracle overlays are not allowed with --isolated`);
     }
@@ -1756,7 +2372,63 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
             { repo: runCwd, timeoutMs, overlay: true, runQuality: true, redact, isolated: Boolean(worktree) },
           )
         : null;
-    const postCandidateDigest = isolated ? captureCandidateDigestSafe(runCwd) : null;
+    const postCandidateDigest = captureCandidateDigestSafe(runCwd);
+    if (captureArtifact && captureDependency) {
+      const sealed = captureDependency.finalizeCandidateArtifact({
+        artifact: captureArtifact,
+        postCheckDigest: postCandidateDigest.ok ? postCandidateDigest.digest : null,
+      });
+      if (sealed?.ok === true && sealed.artifact) {
+        const replay = captureDependency.replayCandidateArtifact({
+          artifact: sealed.artifact,
+          baseRepo: task.repo,
+          expectedBindings: captureBindings,
+        });
+        if (replay?.ok === true && protectedStorage) {
+          let publication = null;
+          try {
+            publication = protectedStorage.publishSealedArtifact({
+              artifact: sealed.artifact,
+              baseRepo: task.repo,
+              context: {
+                isolated: Boolean(isolated),
+                protocol: isolated ? ISOLATED_WORKFLOW_PROTOCOL : null,
+                visibleRoots: [
+                  REPO_ROOT,
+                  path.resolve(task.repo),
+                  path.resolve(runCwd),
+                  path.resolve(stateDir),
+                  path.resolve(outRoot),
+                  path.resolve(sessionDir),
+                  path.resolve(REPO_ROOT, "tools", "bench", "results"),
+                  ...(typeof agentDir === "string" ? [path.resolve(agentDir)] : []),
+                  ...(isolation && typeof isolation.agentDir === "string"
+                    ? [path.resolve(isolation.agentDir)]
+                    : []),
+                ],
+              },
+            });
+          } catch {
+            publication = null;
+          }
+          if (publication?.ok === true) {
+            captureEvidence = replay.evidence ?? captureUnavailableEvidence("replay-failed");
+          } else {
+            const reason =
+              Array.isArray(publication?.reasonCodes) &&
+              typeof publication.reasonCodes[0] === "string"
+                ? publication.reasonCodes[0]
+                : "publication-interrupted";
+            captureEvidence = captureUnavailableEvidence(reason);
+          }
+        } else {
+          captureEvidence = replay?.evidence ?? captureUnavailableEvidence("replay-failed");
+        }
+      } else {
+        captureEvidence = sealed?.evidence ?? captureUnavailableEvidence("artifact-incomplete");
+      }
+      captureArtifact = null;
+    }
     let sessionEvidenceUnsafe = null;
     if (isolated) {
       try {
@@ -1816,26 +2488,6 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
     }
     const overallPassed = outcome.passed;
     const hostAfter = readHostLoad();
-    const snapshotCommit = worktree ? worktree.head : (repo.head || null);
-    const snapshotTreeHash = gitTreeHash(runCwd, snapshotCommit);
-    const snapshotClean = worktree ? true : !repo.dirty;
-    const permissions = {
-      runner,
-      arm: runnerArm,
-      isolatedWorktree: Boolean(task.isolatedWorktree),
-      worktree: Boolean(worktree),
-      approval: worktree
-        ? runner === "pi"
-          ? "--approve"
-          : runner === "claude"
-            ? "--dangerously-skip-permissions"
-            : "--allow-all"
-        : "default",
-      allowDirty: Boolean(allowDirty || task.allowDirty),
-      envOverrideKeys: Object.keys(envOverrides ?? {}).sort(),
-      ...(freshOnly ? { excludedTools: [...FRESH_ONLY_EXCLUDED_TOOLS] } : {}),
-      ...(timeoutOverride === 0 ? { timeoutMs: 0 } : {}),
-    };
     const protocol = {
       version: 1,
       ...(isolated ? { isolation: ISOLATED_WORKFLOW_PROTOCOL } : {}),
@@ -1854,7 +2506,9 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
         expectedTreeHash: task.snapshotTreeHash ?? null,
       },
       promptSha256,
+      instructionSha256,
       checkSha256,
+      ...(task.caseManifest ? { testManifest: manifestSummary(task.caseManifest) } : {}),
       permissions,
       config: maskEnvOverrides(envOverrides),
       hostLoad: { before: hostBefore, after: hostAfter },
@@ -2024,14 +2678,28 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       stderrTail: redact(run.stderr).slice(-2000),
     };
 
+    const evidenceSections = { capture: captureEvidence };
+    if (isSkillsOnlyArm(arm)) {
+      evidenceSections.skillsOnly = buildSkillsOnlyEvidence({
+        manifest: skillsOnly?.manifest ?? null,
+        skillLoads,
+        ...(skillsOnly ? {} : { unavailableReason: "skills-only-manifest-unavailable" }),
+      });
+    }
+    const recordWithEvidence = attachEvidenceEnvelope(record, {
+      identity: evidenceIdentity,
+      caseResults,
+      sections: evidenceSections,
+      requireCapture: true,
+    });
     // Every string stored in the cell record gets both exact --env secret
     // replacement and secret-like pattern redaction, not only `accounting`.
-    const storedRecord = sanitizeRecordStrings(record, redact);
+    const storedRecord = sanitizeRecordStrings(recordWithEvidence, redact);
     fs.mkdirSync(stateDir, { recursive: true });
     const tmpFile = `${outFile}.tmp-${process.pid}`;
     fs.writeFileSync(tmpFile, `${JSON.stringify(storedRecord, null, 2)}\n`);
     fs.renameSync(tmpFile, outFile);
-    return { skipped: false, outFile, record: storedRecord };
+    return { skipped: false, outFile, record: storedRecord, captureAttempted };
   } finally {
     if (isolation && typeof isolation.cleanup === "function") {
       try {
@@ -2365,10 +3033,10 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
           runtime.recordArm,
         );
       }
-      const terminal = ledger.terminalStop ?? (ledger.lastStop?.kind === "model-stop" ? ledger.lastStop : null);
+      const terminal = terminalStopFromLedger(ledger);
       if (terminal) {
         throw authorizationFailure(
-          "model-stop-terminal",
+          terminalStopReasonCode(terminal),
           {
             originalReason: terminal.reason ?? null,
             status: terminal.details?.status ?? null,
@@ -2493,11 +3161,11 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
 
 function checkAuthorizationBudget(session, { state, runtime, task, model, now = Date.now() }) {
   const { authorization, ledger, resultRoots, legacyCells, priorUsage } = session;
-  const terminal = ledger.terminalStop ?? (ledger.lastStop?.kind === "model-stop" ? ledger.lastStop : null);
+  const terminal = terminalStopFromLedger(ledger);
   if (terminal) {
     return {
       ok: false,
-      reason: "model-stop-terminal",
+      reason: terminalStopReasonCode(terminal),
       details: { originalReason: terminal.reason ?? null, status: terminal.details?.status ?? null },
     };
   }
@@ -2631,13 +3299,17 @@ function buildStopCells(unrunCells, { state, runtime, runner }) {
   }));
 }
 
-function writeModelStop(session, stop, { outRoot, state }) {
+function writeTerminalStop(session, stop, { outRoot, state, file }) {
   session.ledger.lastStop = stop;
   session.ledger.terminalStop = stop;
   writeAuthorizationLedger(session.paths, session.ledger);
   const stateDir = path.join(outRoot, state);
   fs.mkdirSync(stateDir, { recursive: true });
-  fs.writeFileSync(path.join(stateDir, "model-stop.json"), `${JSON.stringify(stop, null, 2)}\n`);
+  fs.writeFileSync(path.join(stateDir, file), `${JSON.stringify(stop, null, 2)}\n`);
+}
+
+function writeModelStop(session, stop, { outRoot, state }) {
+  writeTerminalStop(session, stop, { outRoot, state, file: "model-stop.json" });
 }
 
 function recordModelStop(session, { outRoot, state, reason, details, unrunCells, runtime, cell = null }) {
@@ -2664,6 +3336,33 @@ function recordModelStop(session, { outRoot, state, reason, details, unrunCells,
       : null,
   };
   writeModelStop(session, stop, { outRoot, state });
+  return stop;
+}
+
+function recordEvidenceStop(session, { outRoot, state, details, unrunCells, runtime, cell = null }) {
+  const auth = session.authorization;
+  const runner = auth.scope.runner;
+  const cells = buildStopCells(unrunCells, { state, runtime, runner });
+  const stop = {
+    schemaVersion: 1,
+    kind: "evidence-stop",
+    authorizationId: auth.id,
+    state,
+    stoppedAt: new Date().toISOString(),
+    reason: "evidence-integrity",
+    details: details ?? {},
+    unrunCells: cells,
+    cell: cell
+      ? {
+          state,
+          model: cell.model,
+          task: cell.task.id,
+          arm: runtime.recordArm,
+          cellKey: authorizationCellKey({ runner, arm: runtime.recordArm, model: cell.model, task: cell.task.id }),
+        }
+      : null,
+  };
+  writeTerminalStop(session, stop, { outRoot, state, file: "evidence-stop.json" });
   return stop;
 }
 
@@ -2810,12 +3509,78 @@ function recordBudgetStop(session, { outRoot, state, reason, details, unrunCells
   fs.writeFileSync(path.join(stateDir, "budget-stop.json"), `${JSON.stringify(stop, null, 2)}\n`);
 }
 
-async function main() {
-  const args = parseArgs(process.argv.slice(2));
+async function main(rawArgv, options = {}) {
+  const captureDependency = normalizeCaptureDependency(options.captureDependency);
+  const protectedStorage = normalizeProtectedStorage(options.protectedStorage);
+  if (protectedStorage) {
+    const startup = protectedStorage.startupCleanup();
+    if (!startup || startup.ok !== true) {
+      throw new Error("protected storage startup cleanup failed");
+    }
+  }
+  let controlCommand = null;
+  let argv = rawArgv;
+  if (rawArgv[0] === "pause" || rawArgv[0] === "resume") {
+    controlCommand = rawArgv[0];
+    argv = rawArgv.slice(1);
+    if (argv[0] !== undefined && !argv[0].startsWith("-")) {
+      const planId = argv.shift();
+      if (argv[0] !== undefined && !argv[0].startsWith("-") && controlCommand === "pause") {
+        argv = ["--pause-after-task", argv.shift(), ...argv];
+      }
+      argv = ["--plan-id", planId, ...argv];
+    }
+  }
+  const args = parseArgs(argv);
   if (args.help) {
     console.log(usage());
     return;
   }
+  const isStubControl =
+    controlCommand !== null ||
+    args.stubPlan !== undefined ||
+    args.stubStateDir !== undefined ||
+    args.pauseAfterTask !== undefined ||
+    args.continuationScope !== undefined ||
+    args.planId !== undefined;
+  if (isStubControl) {
+    if (!args.stubStateDir) throw new Error("synthetic-state-dir-required");
+    const onEvent = (event) => console.log(`stub-control ${JSON.stringify(event)}`);
+    let result;
+    if (controlCommand === "pause") {
+      result = await pauseStubPlan({
+        planId: args.planId,
+        stateDir: args.stubStateDir,
+        targetTaskId: args.pauseAfterTask,
+        onEvent,
+      });
+    } else if (controlCommand === "resume") {
+      result = await resumeStubPlan({
+        planId: args.planId,
+        stateDir: args.stubStateDir,
+        scopeFile: args.continuationScope,
+        planFile: args.stubPlan,
+        onEvent,
+      });
+    } else if (args.stubPlan !== undefined) {
+      result = await startStubPlan({
+        planFile: args.stubPlan,
+        stateDir: args.stubStateDir,
+        planId: args.planId,
+        pauseAfterTask: args.pauseAfterTask,
+        onEvent,
+      });
+    } else {
+      throw new Error("stub-plan-required");
+    }
+    console.log(`run-control ${JSON.stringify(result)}`);
+    if (result.exitCode) {
+      if (result.reason) console.error(`bench: ${result.reason}`);
+      process.exitCode = result.exitCode;
+    }
+    return;
+  }
+  const skillsOnlyRuntime = resolveSkillsOnlyRuntime(args);
   validateIsolatedReviewFlags(args);
   if (args.list) {
     // The catalogue view: the effective repo (so `--repo` shows up here), and
@@ -2825,8 +3590,14 @@ async function main() {
     }
     console.log(`arms\t${BENCH_ARMS.join(", ")}`);
     console.log(`candidate\t${CANDIDATE_ENV}=1 (opt-in, reversible; harness arm only)`);
+    console.log(`skills-only\t${SKILLS_ONLY_ARM}=explicit opt-in synthetic offline only; live activation disabled (${SKILLS_ONLY_LIVE_STATUS.reason})`);
     console.log(`models\t${normalizeModels(args.models, args.runner).join(", ")}`);
     return;
+  }
+  if (skillsOnlyRuntime && !args.dryRun) {
+    throw new Error(
+      `skills-only-live-activation-disabled (${SKILLS_ONLY_LIVE_STATUS.reason})`,
+    );
   }
   if (args.validateOracles) {
     if (args.timeout !== undefined && (!Number.isFinite(args.timeout) || args.timeout < 0)) {
@@ -2912,9 +3683,26 @@ async function main() {
         ? `\tfreshOnly=true\texcludedTools=${FRESH_ONLY_EXCLUDED_TOOLS.join(",")}`
         : "";
       const timeoutBits = args.timeout === 0 ? "\ttimeoutMs=0" : "";
+      const skillsOnlyBits = skillsOnlyRuntime
+        ? `\tskillsManifest=${skillsOnlyRuntime.manifest.id}:${skillsOnlyRuntime.manifest.digest}\tskillsLive=disabled:${SKILLS_ONLY_LIVE_STATUS.reason}`
+        : "";
+      let skillsInventory = null;
+      if (skillsOnlyRuntime) {
+        skillsInventory = inspectSkillsOnlyDryRunSandbox({
+          task,
+          model,
+          state: args.state,
+          args,
+          runtime,
+          skillsOnly: skillsOnlyRuntime,
+        });
+      }
       console.log(
-        `${args.state}\t${modelSlug(model)}\t${task.id}\t${task.repo}\tarm=${runtime.recordArm}\tconfig=${configLabel}\tsnapshot=${task.snapshotTreeHash ?? "-"}\trevision=${revision.commit ?? "-"}${freshOnlyBits}${timeoutBits}\t${routeBits.join("\t")}${willRun ? "" : "\tskip (exists; --force to rerun)"}`,
+        `${args.state}\t${modelSlug(model)}\t${task.id}\t${task.repo}\tarm=${runtime.recordArm}\tconfig=${configLabel}\tsnapshot=${task.snapshotTreeHash ?? "-"}\trevision=${revision.commit ?? "-"}${freshOnlyBits}${timeoutBits}${skillsOnlyBits}\t${routeBits.join("\t")}${willRun ? "" : "\tskip (exists; --force to rerun)"}`,
       );
+      if (skillsInventory) {
+        console.log(`skills-inventory\t${task.id}\t${JSON.stringify(skillsInventory)}`);
+      }
     }
     console.log(`${cells.length} cell(s)${skipped > 0 ? `, ${skipped} skipped (stored results; --force to rerun)` : ""}`);
     if (routeFailures.length > 0) {
@@ -3040,6 +3828,7 @@ async function main() {
         writeAuthorizationLedger(authSession.paths, authSession.ledger);
         budgetContext = {
           authorizationId: authSession.authorization.id,
+          planFingerprint: authSession.recordHash ?? null,
           reservationTokens: check.reservationTokens,
           cumulativeBeforeTokens: check.cumulativeBeforeTokens,
           softTargetTokens: authSession.authorization.budget.softTargetTokens,
@@ -3066,6 +3855,15 @@ async function main() {
           isolated: Boolean(args.isolated),
           freshOnly: Boolean(args.freshOnly),
           budgetContext,
+          skillsOnly: skillsOnlyRuntime,
+          captureDependency,
+          protectedStorage,
+          identityContext: budgetContext
+            ? {
+                authorizationId: budgetContext.authorizationId,
+                planFingerprint: budgetContext.planFingerprint,
+              }
+            : null,
         });
         if (paid && authSession) {
           if (result.skipped) {
@@ -3115,9 +3913,9 @@ async function main() {
           `${(record.wallMs / 1000).toFixed(1)} s, ${record.metrics.toolCallCount} calls, ${record.metrics.tokens} tok, ${verdictLabel(record)}`,
         );
         if (paid && authSession) {
+          const unrun = cells.slice(index + 1).filter(isPaidCell);
           const wrongModel = wrongModelStopForRecord(record, authSession.authorization);
           if (wrongModel) {
-            const unrun = cells.slice(index + 1).filter(isPaidCell);
             recordModelStop(authSession, {
               outRoot: args.out,
               state: args.state,
@@ -3129,6 +3927,46 @@ async function main() {
             });
             console.error(
               `bench: model stop: ${wrongModel.reason} (${task.id}, ${model}); unrun cells: ${unrun.length > 0 ? formatUnrunCells(unrun, args.state, runtime.recordArm) : "none"}`,
+            );
+            process.exitCode = 1;
+            stopped = true;
+            break;
+          }
+          const evidenceReasons = evidenceIntegrityReasons(record, {
+            captureAttempted: result.captureAttempted === true,
+            structured: Boolean(task.caseManifest),
+          });
+          if (evidenceReasons.length > 0) {
+            const usageSignal = totalUsageSignal(record);
+            if (!usageSignal.known) {
+              const budget = checkAuthorizationBudget(authSession, { state: args.state, runtime, task, model });
+              if (!budget.ok) {
+                recordBudgetStop(authSession, {
+                  outRoot: args.out,
+                  state: args.state,
+                  reason: budget.reason,
+                  details: budget.details,
+                  unrunCells: unrun,
+                  runtime,
+                });
+                console.error(
+                  `bench: budget stop: ${budget.reason}; unrun cells: ${unrun.length > 0 ? formatUnrunCells(unrun, args.state, runtime.recordArm) : "none"}`,
+                );
+                process.exitCode = 1;
+                stopped = true;
+                break;
+              }
+            }
+            recordEvidenceStop(authSession, {
+              outRoot: args.out,
+              state: args.state,
+              details: { reasons: evidenceReasons },
+              unrunCells: unrun,
+              runtime,
+              cell: { task, model },
+            });
+            console.error(
+              `bench: evidence stop: evidence-integrity (${evidenceReasons.join(",")}) (${task.id}, ${model}); unrun cells: ${unrun.length > 0 ? formatUnrunCells(unrun, args.state, runtime.recordArm) : "none"}`,
             );
             process.exitCode = 1;
             stopped = true;
@@ -3149,7 +3987,18 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(`bench: ${err instanceof Error ? err.message : String(err)}`);
-  process.exitCode = 1;
-});
+export async function runBenchmark(rawArgv = process.argv.slice(2), options = {}) {
+  return main(rawArgv, options);
+}
+
+const invokedDirectly =
+  typeof process.argv[1] === "string" &&
+  path.resolve(process.argv[1]) === path.resolve(import.meta.filename);
+
+if (invokedDirectly) {
+  runBenchmark().catch((err) => {
+    const message = err instanceof StubControlError ? err.reason : err instanceof Error ? err.message : String(err);
+    console.error(`bench: ${message}`);
+    process.exitCode = 1;
+  });
+}

@@ -81,9 +81,14 @@ export function createRunPreparation(options: RunPreparationOptions = {}): RunPr
 		activeTools: readonly string[],
 	): Promise<void> => {
 		if (usesSessionFile(run.mode ?? "standalone")) {
+			// Justification is a pre-dispatch gate: a refusal must not leave an
+			// empty seed run directory behind as evidence of a launched worker.
 			await requireInheritanceJustification(run, ctx);
+			await ensureRunDirectories(run);
 			run.workerBrief = buildBrief(run, ctx, activeTools);
 			await prepareHandoffSession(run, ctx);
+		} else {
+			await ensureRunDirectories(run);
 		}
 		await writeBrief(run, ctx, activeTools);
 	};

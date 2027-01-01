@@ -13,6 +13,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { evaluateModelVerification, totalUsageSignal } from "./lib/events.mjs";
 import { summarizeVerifiedCost, evaluateCellReview, evaluateReviewedAcceptance } from "./lib/verified-cost.mjs";
+import { evidenceProtocolCompatibility } from "./lib/evidence-envelope.mjs";
+import { buildUsageReport, usageReportMarkdownLines } from "./lib/usage-report.mjs";
 
 const BENCH_DIR = import.meta.dirname;
 
@@ -91,11 +93,67 @@ function loadStateCells(resultsDir, state) {
   return { root, cells, stops };
 }
 
+const REDACTED_REPORT_KEYS = new Set([
+  "prompt",
+  "checkCommand",
+  "command",
+  "outputTail",
+  "stderrTail",
+  "stdoutTail",
+  "answer",
+  "envOverrides",
+]);
+
+function sanitizeReportStrings(value, key = null) {
+  if (key && REDACTED_REPORT_KEYS.has(key)) {
+    if (typeof value === "string") return `[redacted:${value.length}]`;
+    if (Array.isArray(value)) return value.map((entry) => sanitizeReportStrings(entry, null));
+    if (value && typeof value === "object") return null;
+    return value ?? null;
+  }
+  if (Array.isArray(value)) return value.map((entry) => sanitizeReportStrings(entry, null));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [childKey, childValue] of Object.entries(value)) {
+      out[childKey] = sanitizeReportStrings(childValue, childKey);
+    }
+    return out;
+  }
+  return value;
+}
+
+function sanitizeVerifiedCostReport(report) {
+  return report && typeof report === "object" ? sanitizeReportStrings(report) : report;
+}
+
+function loadAuthorizationLedgers(resultsDir) {
+  const dir = path.join(resultsDir, ".authorization");
+  if (!fs.existsSync(dir)) return [];
+  const ledgers = [];
+  let names;
+  try {
+    names = fs.readdirSync(dir).filter((name) => name.endsWith(".json"));
+  } catch {
+    return [];
+  }
+  for (const name of names) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+      if (parsed && typeof parsed === "object" && Array.isArray(parsed.committed)) ledgers.push(parsed);
+    } catch {
+      // Read-only report: invalid ledgers are skipped, never rewritten.
+    }
+  }
+  return ledgers;
+}
+
 function summarizeSingleState(state, resultsDir, outArg) {
   const { root, cells, stops } = loadStateCells(resultsDir, state);
-  const verifiedCost = summarizeVerifiedCost([...cells, ...stops], null);
+  const verifiedCost = sanitizeVerifiedCostReport(summarizeVerifiedCost([...cells, ...stops], null));
+  const ledgers = loadAuthorizationLedgers(resultsDir);
+  const usageReport = buildUsageReport(cells, { state, ledgers });
 
-  const rows = cells.map((cell) => {
+  const rows = cells.map((cell, index) => {
     const verification = cellModelVerification(cell);
     const usageSignal = cellUsageSignal(cell);
     const acceptance = evaluateReviewedAcceptance(cell);
@@ -131,6 +189,9 @@ function summarizeSingleState(state, resultsDir, outArg) {
       modelVerification: verification,
       usageKnown: usageSignal.known,
       usageUnknownReasons: usageSignal.unknownReasons,
+      verifiedWin: usageReport.cells[index]?.verifiedWin === true,
+      caseResults: usageReport.cells[index]?.caseResults ?? null,
+      usage: usageReport.cells[index] ?? null,
     };
   });
 
@@ -172,6 +233,8 @@ function summarizeSingleState(state, resultsDir, outArg) {
   lines.push("");
   lines.push("Each model contributes **one** run per task, so a median across models is not a distribution. Treat wall-time differences below ~2x as noise until there is a second run.");
   lines.push("");
+  lines.push(...usageReportMarkdownLines(usageReport));
+  lines.push("");
   lines.push(...verifiedCostMarkdownLines(verifiedCost));
   lines.push("");
   lines.push("## Per-task median across models");
@@ -188,7 +251,15 @@ function summarizeSingleState(state, resultsDir, outArg) {
     );
   }
 
-  const summary = { schemaVersion: 1, state, generatedAt: new Date().toISOString(), cells: rows, verifiedCost };
+  const summary = {
+    schemaVersion: 1,
+    state,
+    generatedAt: new Date().toISOString(),
+    cells: rows,
+    usageReport,
+    caseMatrix: usageReport.caseMatrix,
+    verifiedCost,
+  };
   const out = outArg ?? path.join(root, "summary.json");
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.writeFileSync(out, `${JSON.stringify(summary, null, 2)}\n`);
@@ -643,9 +714,42 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
   const baseLoaded = loadStateCells(resultsDir, baseline);
   const chgLoaded = loadStateCells(resultsDir, changed);
   const expectedArms = expectedCrossArms(baseline, changed);
-  const verifiedCost = summarizeVerifiedCost(
-    [...baseLoaded.cells, ...baseLoaded.stops, ...chgLoaded.cells, ...chgLoaded.stops],
-    null,
+  const verifiedCost = sanitizeVerifiedCostReport(
+    summarizeVerifiedCost(
+      [...baseLoaded.cells, ...baseLoaded.stops, ...chgLoaded.cells, ...chgLoaded.stops],
+      null,
+    ),
+  );
+  const ledgerRecords = loadAuthorizationLedgers(resultsDir);
+  const usageReports = {
+    baseline: buildUsageReport(baseLoaded.cells, { state: baseline, ledgers: ledgerRecords }),
+    changed: buildUsageReport(chgLoaded.cells, { state: changed, ledgers: ledgerRecords }),
+  };
+  const usageComparison = {
+    sameModelClaim:
+      usageReports.baseline.sameModelClaim === true &&
+      usageReports.changed.sameModelClaim === true &&
+      JSON.stringify(usageReports.baseline.routes.map((route) => route.routeKey).sort()) ===
+        JSON.stringify(usageReports.changed.routes.map((route) => route.routeKey).sort()),
+    baselineMixedRoutes: usageReports.baseline.mixedRoutes,
+    changedMixedRoutes: usageReports.changed.mixedRoutes,
+    baselineMixedProtocols: usageReports.baseline.mixedProtocols,
+    changedMixedProtocols: usageReports.changed.mixedProtocols,
+    reasons: [
+      ...(usageReports.baseline.mixedRoutes ? ["baseline-mixed-routes"] : []),
+      ...(usageReports.changed.mixedRoutes ? ["changed-mixed-routes"] : []),
+      ...(usageReports.baseline.mixedProtocols ? ["baseline-mixed-protocols"] : []),
+      ...(usageReports.changed.mixedProtocols ? ["changed-mixed-protocols"] : []),
+    ],
+  };
+  if (!usageComparison.sameModelClaim && usageComparison.reasons.length === 0) {
+    usageComparison.reasons.push("route-sets-differ");
+  }
+  const baseUsageByKey = new Map(
+    usageReports.baseline.cells.map((entry) => [`${entry.task}\0${entry.model}`, entry]),
+  );
+  const chgUsageByKey = new Map(
+    usageReports.changed.cells.map((entry) => [`${entry.task}\0${entry.model}`, entry]),
   );
 
   const cellKey = (cell) => `${cell.cell.task}\0${cell.cell.model}`;
@@ -683,6 +787,19 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
     const baseVerification = baseRaw ? cellModelVerification(baseRaw) : null;
     const chgVerification = chgRaw ? cellModelVerification(chgRaw) : null;
     const protocol = baseRaw && chgRaw ? protocolFieldMismatches(baseRaw, chgRaw, expectedArms) : { base: null, chg: null, fields: [] };
+    if (baseRaw && chgRaw) {
+      const evidenceCompat = evidenceProtocolCompatibility(baseRaw, chgRaw);
+      if (!evidenceCompat.compatible) {
+        for (const mismatch of evidenceCompat.mismatches) {
+          protocol.fields.push({
+            field: `evidence.${mismatch.field}`,
+            kind: "mismatch",
+            baseline: mismatch.left,
+            changed: mismatch.right,
+          });
+        }
+      }
+    }
     const modelReasons = [];
     let sameModelVerified = false;
     if (presence === "both") {
@@ -822,6 +939,10 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
       baseline: baseMetrics,
       changed: chgMetrics,
       delta,
+      baselineCaseResults: baseUsageByKey.get(key)?.caseResults ?? null,
+      changedCaseResults: chgUsageByKey.get(key)?.caseResults ?? null,
+      baselineUsage: baseUsageByKey.get(key) ?? null,
+      changedUsage: chgUsageByKey.get(key) ?? null,
     });
   }
 
@@ -946,6 +1067,8 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
       note: "Isolated-review cells remain pending until externally verified detached review evidence is integrated; they are excluded from independent verification, efficiency, and verified-cost evidence until then.",
     },
     cells: rows,
+    usageReports,
+    usageComparison,
     verifiedCost,
   };
 
@@ -1125,6 +1248,16 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
       );
     }
   }
+  lines.push("");
+  lines.push("## Usage reports (R4)");
+  lines.push("");
+  lines.push(...usageReportMarkdownLines(usageReports.baseline, { heading: `### Usage report: ${baseline}` }));
+  lines.push("");
+  lines.push(...usageReportMarkdownLines(usageReports.changed, { heading: `### Usage report: ${changed}` }));
+  lines.push("");
+  lines.push(
+    `Same-model claim across states: ${usageComparison.sameModelClaim ? "allowed" : `no (${usageComparison.reasons.join(", ")})`}.`,
+  );
   lines.push("");
   lines.push(...verifiedCostMarkdownLines(verifiedCost));
 

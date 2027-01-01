@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
+import * as path from "node:path";
 import { test } from "node:test";
 
 import type { RunRecord } from "../../index.ts";
@@ -27,6 +28,34 @@ async function emitAssistantUsage(h: Harness, run: RunRecord, raw: unknown): Pro
 	});
 }
 
+async function writeDurableTranscript(
+	run: RunRecord,
+	records: Array<Record<string, unknown>>,
+): Promise<void> {
+	const sessionFile =
+		run.sessionFile ?? path.join(run.runDir, "session", `2026-01-01T00-00-00-000Z_${run.id}.jsonl`);
+	await mkdir(path.dirname(sessionFile), { recursive: true });
+	const lines = [
+		{ type: "session", version: 3, id: run.id, cwd: run.cwd },
+		{ type: "model_change", id: `mc-${run.id}`, provider: run.provider, modelId: run.model },
+		...records.map((record) => {
+			if (typeof record.type === "string") return record;
+			return {
+				type: "message",
+				message: {
+					role: record.role ?? "assistant",
+					provider: run.provider,
+					model: run.model,
+					content: [],
+					stopReason: "stop",
+					usage: record.usage,
+				},
+			};
+		}),
+	];
+	await writeFile(sessionFile, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`, "utf8");
+}
+
 test("settlement reconciles cumulative RPC and transcript snapshots without losing or doubling nested work", async () => {
 	await withHarness(undefined, async (h) => {
 		const run = (await h.call("subagent", { task: "nested usage reconciliation" })).details as unknown as RunRecord;
@@ -45,16 +74,19 @@ test("settlement reconciles cumulative RPC and transcript snapshots without losi
 			id: "advisor-fixed",
 			usage: completeUsage(5, 1, 2, 0.005),
 		});
-		// The transcript is an alternative cumulative view, not another delta.
-		// This fixture has only the main call; the RPC view also proves nested work.
-		await writeFile(run.sessionFile, [
-			JSON.stringify({ type: "session", version: 3, id: "fixed-session" }),
-			JSON.stringify({ type: "message", message: { role: "assistant", usage: main } }),
-		].join("\n") + "\n");
+		// The durable transcript is a matching cumulative view of the same work,
+		// not another delta. It carries identity plus nested/advisor usage so the
+		// complete terminal snapshot is corroborated before publication.
+		await writeDurableTranscript(run, [
+			{ usage: main },
+			{ role: "toolResult", usage: completeUsage(30, 6, 9, 0.03) },
+			{ type: "usage", kind: "advisor", usage: completeUsage(5, 1, 2, 0.005) },
+		]);
 		await h.completeRun(run, { output: "done" });
 
 		const settled = (await h.readRuns()).find((candidate) => candidate.id === run.id);
-		assert.equal(settled?.usage?.input, 135, "keep the larger cumulative RPC baseline, never 100 (lost nested) or 235 (double main)");
+		assert.equal(settled?.usage?.incomplete, false, "durable matching transcript and identity publish complete usage");
+		assert.equal(settled?.usage?.input, 135, "keep the larger cumulative baseline, never 100 (lost nested) or 235 (double main)");
 		assert.equal(settled?.usage?.output, 57);
 		assert.equal(settled?.usage?.cacheRead, 31);
 		assert.equal(settled?.usage?.totalTokens, 223);
@@ -73,6 +105,7 @@ test("plan status and wait reconcile task totals and every retry attempt", async
 		const first = (launched.details.runs as unknown as RunRecord[])[0]!;
 		const firstChild = await h.waitForChild(first.id);
 		await emitAssistantUsage(h, first, completeUsage(10, 5, 5, 0.01));
+		await writeDurableTranscript(first, [{ usage: completeUsage(10, 5, 5, 0.01) }]);
 		// An unexpected exit before settling is an explicitly retryable launch /
 		// unavailability outcome, unlike a settled worker failure.
 		firstChild.exitWith(1);
@@ -85,6 +118,7 @@ test("plan status and wait reconcile task totals and every retry attempt", async
 		});
 		assert.ok(second);
 		await emitAssistantUsage(h, second, completeUsage(20, 10, 10, 0.02));
+		await writeDurableTranscript(second, [{ usage: completeUsage(20, 10, 10, 0.02) }]);
 		await h.completeRun(second, { output: "second completed" });
 
 		const waited = await h.call("subagent_wait", { plan: plan.id, timeoutMs: 5_000 });
@@ -99,6 +133,7 @@ test("plan status and wait reconcile task totals and every retry attempt", async
 		assert.equal(waitedPlan.usage?.totalTokens, 60);
 		assert.equal(waitedPlan.usage?.cost, 0.03);
 		assert.equal(waitedPlan.usage?.turns, 2);
+		assert.equal(waitedPlan.usage?.incomplete, false);
 		assert.deepEqual(waitedStep.usage, waitedPlan.usage);
 
 		const attempts = waited.details.runs as unknown as RunRecord[];

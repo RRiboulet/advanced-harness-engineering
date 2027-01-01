@@ -180,9 +180,10 @@ export function createRunLaunchService(options: RunLaunchServiceOptions): RunLau
 		};
 		updateAttachCommand(run);
 
-		await options.preparation.ensureRunDirectories(run);
 		// Snapshot the handoff now, while the parent's branch is the one the
 		// user just asked about, rather than at launch once the run is dequeued.
+		// prepareHandoffAndBrief creates the run directories only after the
+		// inheritance justification gate succeeds.
 		await options.preparation.prepareHandoffAndBrief(run, ctx, activeTools);
 
 		await startRun(run);
