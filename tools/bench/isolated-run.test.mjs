@@ -63,6 +63,17 @@ try {
   REAL_BWRAP_REASON = `bubblewrap isolation unavailable: ${err instanceof Error ? err.message : String(err)}`;
 }
 
+test("offline: Pi CLI supports --exclude-tools without a model call", () => {
+  const res = spawnSync("/usr/bin/pi", ["--exclude-tools", "subagent_resume", "--help"], {
+    encoding: "utf8",
+    timeout: 15_000,
+    env: baseEnv(makeTrustedProfile()),
+  });
+  assert.equal(res.status, 0, `${res.stderr || res.stdout}`);
+  assert.match(res.stdout, /--exclude-tools/);
+  assert.match(res.stdout, /denylist/i);
+});
+
 function baseEnv(profileDir, extra = {}) {
   const env = {};
   const blocked = new Set([
@@ -461,6 +472,62 @@ function assertNoResultDir(checkout, state) {
   assert.equal(existsSync(path.join(dir, "typo.json")), false, "rejected cell must not write a result");
 }
 
+test("--fresh-only requires --isolated, refuses --force, and fails closed on existing result/session/worker state", () => {
+  const stub = writeStub("fs.writeFileSync(path.join(sessionDir, 'spawned-marker'), 'spawned');\nemitSuccess();");
+  const checkout = createCheckout({ stubPath: stub });
+  const profile = makeTrustedProfile();
+  const env = baseEnv(profile);
+  writeAuthRecord(checkout.root, authRecord(checkout.root));
+  const delegation = ["--env", `PI_ORCHESTRATOR_DELEGATION_CONFIG=${DELEGATION_ARG}`];
+
+  const withoutIsolated = runInCheckout(
+    checkout,
+    ["--state", "fresh-reject", "--tasks", "typo", "--models", MODEL, "--dry-run", "--fresh-only", ...delegation],
+    env,
+  );
+  assert.equal(withoutIsolated.status, 1, `${withoutIsolated.stdout} ${withoutIsolated.stderr}`);
+  assert.match(withoutIsolated.stderr, /requires --isolated/i);
+
+  const withForce = runInCheckout(checkout, isolatedArgs("fresh-force", ["--fresh-only", "--force", "--dry-run"]), env);
+  assert.equal(withForce.status, 1, `${withForce.stdout} ${withForce.stderr}`);
+  assert.match(withForce.stderr, /cannot be combined with --force/i);
+
+  const existingResultDir = path.join(checkout.resultsRoot, "fresh-existing", MODEL_DIR);
+  mkdirSync(existingResultDir, { recursive: true });
+  const resultPath = path.join(existingResultDir, "typo.json");
+  const priorResult = '{"cell":{"task":"typo"}}\n';
+  writeFileSync(resultPath, priorResult);
+  for (const extra of [["--dry-run"], []]) {
+    const res = runInCheckout(checkout, isolatedArgs("fresh-existing", ["--fresh-only", ...extra]), env);
+    assert.equal(res.status, 1, `${extra}: ${res.stdout} ${res.stderr}`);
+    assert.match(res.stderr, /existing|occupied|must not be reused/i, `${extra}: ${res.stderr}`);
+    assert.equal(readFileSync(resultPath, "utf8"), priorResult, `${extra}: existing result must stay untouched`);
+    assert.equal(existsSync(path.join(existingResultDir, "sessions", "typo", "spawned-marker")), false);
+  }
+  const ledgerDir = path.join(checkout.resultsRoot, ".authorization");
+  assert.equal(existsSync(ledgerDir) ? readdirSync(ledgerDir).length : 0, 0, "rejection must happen before reservation/ledger");
+
+  const sessionState = path.join(checkout.resultsRoot, "fresh-session", MODEL_DIR);
+  const occupiedSession = path.join(sessionState, "sessions", "typo");
+  mkdirSync(occupiedSession, { recursive: true });
+  const priorBytes = '{"type":"session","id":"prior-fresh-session"}\n';
+  writeFileSync(path.join(occupiedSession, "prior.jsonl"), priorBytes);
+  const sessionRes = runInCheckout(checkout, isolatedArgs("fresh-session", ["--fresh-only", "--dry-run"]), env);
+  assert.equal(sessionRes.status, 1, `${sessionRes.stdout} ${sessionRes.stderr}`);
+  assert.match(sessionRes.stderr, /existing|occupied|must not be reused/i);
+  assert.equal(readFileSync(path.join(occupiedSession, "prior.jsonl"), "utf8"), priorBytes);
+  assert.equal(existsSync(path.join(occupiedSession, "spawned-marker")), false);
+
+  const workerState = path.join(checkout.resultsRoot, "fresh-worker", MODEL_DIR);
+  const priorWorkerDir = path.join(workerState, "sessions", ".workers-typo-prior");
+  mkdirSync(priorWorkerDir, { recursive: true });
+  writeFileSync(path.join(priorWorkerDir, "prior.txt"), "prior worker evidence\n");
+  const workerRes = runInCheckout(checkout, isolatedArgs("fresh-worker", ["--fresh-only", "--dry-run"]), env);
+  assert.equal(workerRes.status, 1, `${workerRes.stdout} ${workerRes.stderr}`);
+  assert.match(workerRes.stderr, /existing|occupied|worker/i);
+  assert.equal(existsSync(path.join(workerState, "sessions", "typo", "spawned-marker")), false);
+});
+
 test("old --isolated-review stays offline/manual without spawn, both flags reject, removed --grok-review rejects, and reviewerModel grants fail closed", () => {
   const marker = path.join(scratchDir("compat-marker"), "spawned");
   const stub = writeStub(`fs.writeFileSync(${JSON.stringify(marker)}, "spawned");\nemitSuccess();`);
@@ -546,7 +613,59 @@ test("--isolated dry-run prints only eligible built-in cells and stays token-fre
   assert.equal(existsSync(path.join(checkout.resultsRoot, "dry-state")), false, "dry-run must not create result state");
 });
 
+test("--fresh-only dry-run displays freshOnly/excludedTools and creates no state", { skip: REAL_BWRAP ? false : REAL_BWRAP_REASON }, () => {
+  const checkout = createCheckout({ mockUnavailable: false });
+  const profile = makeTrustedProfile();
+  const env = baseEnv(profile);
+  const res = runInCheckout(checkout, [...isolatedArgs("fresh-dry", ["--fresh-only", "--dry-run"])], env);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.match(res.stdout, /\ttypo\t/);
+  assert.match(res.stdout, /freshOnly=true/);
+  assert.match(res.stdout, /excludedTools=subagent_resume/);
+  assert.equal(existsSync(path.join(checkout.resultsRoot, "fresh-dry")), false, "fresh-only dry-run must not create result state");
+});
+
 // --- live isolated cells with real bubblewrap + synthetic offline stub ---
+
+test("--fresh-only live cell inserts --exclude-tools subagent_resume before the prompt, records permissions, and leaves plain isolated unchanged", { skip: REAL_BWRAP ? false : REAL_BWRAP_REASON }, () => {
+  const stub = writeStub(`
+writeParentSession("fresh-parent-1");
+writeWorker("fresh-parent-1", "run-1", "child-1", 10);
+fs.writeFileSync("docs/guide.md", ${JSON.stringify(GUIDE_FIXED)});
+fs.writeFileSync(path.join(sessionDir, "captured-args.json"), JSON.stringify(args));
+emitSuccess("stub-ok");
+`);
+  const checkout = createCheckout({ stubPath: stub });
+  const profile = makeTrustedProfile();
+  const env = baseEnv(profile);
+  writeAuthRecord(checkout.root, authRecord(checkout.root));
+  const prompt = JSON.parse(readFileSync(path.join(checkout.tasksDir, "typo.json"), "utf8")).prompt;
+
+  const res = runInCheckout(checkout, isolatedArgs("fresh-live", ["--fresh-only"]), env);
+  assert.equal(res.status, 0, `stderr:\n${res.stderr}\nstdout:\n${res.stdout}`);
+  const record = readRecord(checkout, "fresh-live");
+  assert.equal(record.protocol.isolation, "bwrap-workflow-v1");
+  assert.equal(record.status, "accepted", JSON.stringify(record.acceptanceReasons));
+  assert.deepEqual(record.protocol.permissions.excludedTools, ["subagent_resume"]);
+  const captured = JSON.parse(
+    readFileSync(path.join(checkout.resultsRoot, "fresh-live", MODEL_DIR, "sessions", "typo", "captured-args.json"), "utf8"),
+  );
+  assert.equal(captured[captured.length - 1], prompt, "prompt must remain the final model argument");
+  assert.deepEqual(captured.slice(-3), ["--exclude-tools", "subagent_resume", prompt]);
+  assert.equal(captured.filter((arg) => arg === "--exclude-tools").length, 1);
+
+  const plainCheckout = createCheckout({ stubPath: stub });
+  writeAuthRecord(plainCheckout.root, authRecord(plainCheckout.root));
+  const plain = runInCheckout(plainCheckout, isolatedArgs("plain-live"), env);
+  assert.equal(plain.status, 0, `stderr:\n${plain.stderr}\nstdout:\n${plain.stdout}`);
+  const plainRecord = readRecord(plainCheckout, "plain-live");
+  assert.equal(Object.hasOwn(plainRecord.protocol.permissions, "excludedTools"), false);
+  const plainCaptured = JSON.parse(
+    readFileSync(path.join(plainCheckout.resultsRoot, "plain-live", MODEL_DIR, "sessions", "typo", "captured-args.json"), "utf8"),
+  );
+  assert.equal(plainCaptured[plainCaptured.length - 1], prompt);
+  assert.equal(plainCaptured.includes("--exclude-tools"), false);
+});
 
 test("--isolated runs a live built-in task with real bwrap, stub pi, durable evidence, stable candidateIntegrity, and sole agentDir accounting without forced review", { skip: REAL_BWRAP ? false : REAL_BWRAP_REASON }, () => {
   const stub = writeStub(`
@@ -896,6 +1015,88 @@ emitSuccess("stub-ok");
   assert.notEqual(record.status, "accepted");
   assert.ok(record.acceptanceReasons.includes("candidate-integrity-unavailable"));
   assert.equal(record.check.passed, true);
+});
+
+test("summarize --compare rejects cells whose protocol.permissions.excludedTools differ", () => {
+  const resultsDir = scratchDir("compare-fresh-permissions");
+  const hostLoad = {
+    before: { cpuCount: 2, loadavg1: 0.4, loadavg5: 0.4, loadavg15: 0.4, procLoadavg: "0.40 0.40 0.40 1/100 1" },
+    after: { cpuCount: 2, loadavg1: 0.4, loadavg5: 0.4, loadavg15: 0.4, procLoadavg: "0.40 0.40 0.40 1/100 1" },
+  };
+  const cellFor = (state, excludedTools) => ({
+    schemaVersion: 1,
+    cell: { task: "typo", model: "fast-model", state },
+    arm: "harness",
+    runner: "pi",
+    startedAt: "2026-12-31T00:00:00Z",
+    wallMs: 1000,
+    status: "accepted",
+    runnerStatus: "completed",
+    exitCode: 0,
+    timedOut: false,
+    repoState: { head: "a".repeat(40), dirty: false },
+    host: hostLoad,
+    protocol: {
+      version: 1,
+      isolation: "bwrap-workflow-v1",
+      category: "typo",
+      model: "fast-model",
+      arm: "harness",
+      runner: "pi",
+      snapshot: { treeHash: "a".repeat(40), clean: true },
+      promptSha256: "b".repeat(64),
+      checkSha256: "c".repeat(64),
+      permissions: {
+        runner: "pi",
+        arm: "harness",
+        isolatedWorktree: true,
+        worktree: true,
+        approval: "--approve",
+        allowDirty: false,
+        envOverrideKeys: [],
+        excludedTools,
+      },
+      hostLoad,
+    },
+    metrics: {
+      toolCallCount: 1,
+      longestToolMs: 10,
+      tokens: 100,
+      cost: 0.01,
+      errors: 0,
+      humanInterventions: 0,
+      rework: 0,
+      orchestration: { subagentSpawns: 0 },
+    },
+    overallPassed: true,
+    check: { passed: true, assessed: true, status: "passed" },
+  });
+  const writeCompareCell = (state, cell) => {
+    const dir = path.join(resultsDir, state, encodeURIComponent(cell.cell.model));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, `${cell.cell.task}.json`), JSON.stringify(cell, null, 2));
+  };
+  writeCompareCell("baseline", cellFor("baseline", ["subagent_resume"]));
+  writeCompareCell("changed", cellFor("changed", ["subagent_resume"]));
+  const cli = path.join(REPO_ROOT, "tools", "bench", "summarize.mjs");
+  const env = baseEnv(makeTrustedProfile());
+  const same = spawnSync(process.execPath, [cli, "--compare", "baseline", "changed", "--results-dir", resultsDir], {
+    encoding: "utf8",
+    env,
+  });
+  assert.equal(same.status, 0, same.stderr || same.stdout);
+
+  writeCompareCell("changed", cellFor("changed", []));
+  const different = spawnSync(process.execPath, [cli, "--compare", "baseline", "changed", "--results-dir", resultsDir], {
+    encoding: "utf8",
+    env,
+  });
+  assert.equal(different.status, 1, `different permissions must not be combined: ${different.stdout} ${different.stderr}`);
+  const report = JSON.parse(readFileSync(path.join(resultsDir, "compare-baseline-vs-changed.json"), "utf8"));
+  assert.ok(
+    report.protocolMismatches.some((entry) => entry.fields.some((field) => field.field === "permissions" && field.kind === "mismatch")),
+    JSON.stringify(report.protocolMismatches),
+  );
 });
 
 test("--isolated SIGTERM kills the sandbox process group and preserves durable worker evidence", { skip: REAL_BWRAP ? false : REAL_BWRAP_REASON }, async () => {

@@ -100,6 +100,7 @@ const STATE_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const CANDIDATE_ENV = "PI_HARNESS_ADAPTIVE";
 const ISOLATED_REVIEW_ISOLATION = "bwrap-v1";
 const ISOLATED_WORKFLOW_PROTOCOL = "bwrap-workflow-v1";
+const FRESH_ONLY_EXCLUDED_TOOLS = Object.freeze(["subagent_resume"]);
 const DELEGATION_CONFIG_ENV = "PI_ORCHESTRATOR_DELEGATION_CONFIG";
 const ISOLATED_REVIEW_ENV_KEYS = new Set([DELEGATION_CONFIG_ENV]);
 const BENCH_ARMS = ["vanilla", "current-warn", "candidate"];
@@ -216,6 +217,9 @@ function usage() {
   --symlink-venv          opt-in to symlinking source .venv into isolated worktrees
   --isolated              opt-in pi-only bubblewrap sandbox for built-in isolatedWorktree command tasks;
                           records bwrap-workflow-v1 and candidate integrity digests without finalReview
+  --fresh-only            requires --isolated; excludes Pi tool subagent_resume, records
+                          protocol.permissions.excludedTools, and refuses --force or existing
+                          result/session/worker state (no worker resume or retry)
   --isolated-review       compatibility only for offline/manual dry-run; never spawns cells
   --force                 overwrite an existing cell
   --recheck               re-evaluate check/suite from stored answers, no model run
@@ -559,6 +563,7 @@ function parseArgs(argv) {
       }
       case "--symlink-venv": args.symlinkVenv = true; break;
       case "--isolated": args.isolated = true; break;
+      case "--fresh-only": args.freshOnly = true; break;
       case "--isolated-review": args.isolatedReview = true; break;
       case "--force": args.force = true; break;
       case "--recheck": args.recheck = true; break;
@@ -835,6 +840,38 @@ function assertFreshSessionDir(sessionDir, stateDir) {
   }
 }
 
+function freshOnlyStateProblems({ task, stateDir, sessionDir }) {
+  const problems = [];
+  for (const name of [`${task.id}.json`, `${task.id}.diff`]) {
+    const target = path.join(stateDir, name);
+    if (lstatOrNull(target)) {
+      problems.push(`--fresh-only refuses existing ${name}: ${target}`);
+    }
+  }
+  const sessionsParent = path.dirname(sessionDir);
+  const parentStat = lstatOrNull(sessionsParent);
+  if (parentStat && parentStat.isDirectory() && !parentStat.isSymbolicLink()) {
+    for (const entry of fs.readdirSync(sessionsParent)) {
+      if (entry.startsWith(`.workers-${task.id}-`)) {
+        problems.push(`--fresh-only refuses existing worker state: ${path.join(sessionsParent, entry)}`);
+      }
+    }
+  }
+  return problems;
+}
+
+function excludeToolsBeforePrompt(argv, prompt, excludedTools) {
+  if (!Array.isArray(argv) || argv.length === 0 || argv[argv.length - 1] !== prompt) {
+    throw new Error("fresh-only requires the model prompt to be the final runner argument");
+  }
+  return [
+    ...argv.slice(0, -1),
+    "--exclude-tools",
+    excludedTools.join(","),
+    argv[argv.length - 1],
+  ];
+}
+
 function createFreshPrivateSessionDir(sessionDir, stateDir) {
   assertFreshSessionDir(sessionDir, stateDir);
   fs.mkdirSync(path.dirname(sessionDir), { recursive: true, mode: 0o700 });
@@ -891,6 +928,9 @@ function validateApprovedDelegationConfigPath(raw, flag = "--isolated-review") {
 }
 
 function validateIsolatedReviewFlags(args) {
+  if (args.freshOnly && !args.isolated) {
+    throw new Error("--fresh-only requires --isolated");
+  }
   if (args.isolated && args.isolatedReview) {
     throw new Error("--isolated and --isolated-review cannot be combined");
   }
@@ -901,6 +941,9 @@ function validateIsolatedReviewFlags(args) {
   }
   if (!args.isolated && !args.isolatedReview) return;
   const flag = args.isolated ? "--isolated" : "--isolated-review";
+  if (args.freshOnly && args.force) {
+    throw new Error("--fresh-only cannot be combined with --force; existing attempts must not be retried or overwritten");
+  }
   if (args.runner !== "pi") {
     throw new Error(`${flag} supports --runner pi only (got ${args.runner})`);
   }
@@ -993,7 +1036,12 @@ function validateIsolatedReviewEligibility({ args, tasks, models, scope }) {
       const sessionDir = path.join(stateDir, "sessions", task.id);
       try {
         assertSessionDirSymlinkSafe(sessionDir, stateDir);
-        if (scope && cellWillRun(task, model, scope)) {
+        if (args.freshOnly) {
+          for (const problem of freshOnlyStateProblems({ task, stateDir, sessionDir })) {
+            problems.push(`${task.id}: ${problem}`);
+          }
+        }
+        if (args.freshOnly || (scope && cellWillRun(task, model, scope))) {
           assertFreshSessionDir(sessionDir, stateDir);
         }
       } catch (err) {
@@ -1437,11 +1485,24 @@ async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, ru
   };
 }
 
-async function runCell({ task, model, state, arm = "harness", runnerArm = "harness", guidance = "warn", candidate = false, runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv, isolated = false, budgetContext = null }) {
+async function runCell({ task, model, state, arm = "harness", runnerArm = "harness", guidance = "warn", candidate = false, runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv, isolated = false, freshOnly = false, budgetContext = null }) {
   const runnerObj = getRunner(runner);
   const redact = (text) => redactSecretValues(redactSecretLike(text), envOverrides);
   const stateDir = safeModelStateDir(outRoot, state, model);
   const outFile = path.join(stateDir, `${task.id}.json`);
+  if (freshOnly && force) {
+    throw new Error(`${task.id}: --fresh-only cannot be combined with --force`);
+  }
+  if (freshOnly) {
+    const existingProblems = freshOnlyStateProblems({
+      task,
+      stateDir,
+      sessionDir: path.join(stateDir, "sessions", task.id),
+    });
+    if (existingProblems.length > 0) {
+      throw new Error(`${task.id}: ${existingProblems.join("; ")}`);
+    }
+  }
   if (recheck) {
     // --recheck is strictly offline: it never reaches the model runner. Reject
     // ambiguous/missing inputs here as well as in main so there is no fallthrough
@@ -1621,11 +1682,14 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       arm: runnerArm,
       sessionDir,
     });
+    const effectiveRunnerArgs = freshOnly
+      ? excludeToolsBeforePrompt(runnerArgs, prompt, FRESH_ONLY_EXCLUDED_TOOLS)
+      : runnerArgs;
     let modelInvocation;
     if (isolated) {
-      modelInvocation = assertProcessSpec(isolation.model(runnerArgs), "model");
+      modelInvocation = assertProcessSpec(isolation.model(effectiveRunnerArgs), "model");
     } else {
-      modelInvocation = { command: runnerObj.binary, argv: runnerArgs, env: spawnEnv };
+      modelInvocation = { command: runnerObj.binary, argv: effectiveRunnerArgs, env: spawnEnv };
     }
     const run = await runProcess(
       modelInvocation.command,
@@ -1763,6 +1827,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
         : "default",
       allowDirty: Boolean(allowDirty || task.allowDirty),
       envOverrideKeys: Object.keys(envOverrides ?? {}).sort(),
+      ...(freshOnly ? { excludedTools: [...FRESH_ONLY_EXCLUDED_TOOLS] } : {}),
     };
     const protocol = {
       version: 1,
@@ -2836,8 +2901,11 @@ async function main() {
       if (route.status === "mismatch") routeBits.push(`routeRoles=${route.mismatchedRoles.map((role) => role.role).join(",")}`);
       if (route.status === "unknown" && route.reason) routeBits.push(`routeReason=${route.reason}`);
       if (willRun && !route.ok) routeFailures.push({ task, model, route });
+      const freshOnlyBits = args.freshOnly
+        ? `\tfreshOnly=true\texcludedTools=${FRESH_ONLY_EXCLUDED_TOOLS.join(",")}`
+        : "";
       console.log(
-        `${args.state}\t${modelSlug(model)}\t${task.id}\t${task.repo}\tarm=${runtime.recordArm}\tconfig=${configLabel}\tsnapshot=${task.snapshotTreeHash ?? "-"}\trevision=${revision.commit ?? "-"}\t${routeBits.join("\t")}${willRun ? "" : "\tskip (exists; --force to rerun)"}`,
+        `${args.state}\t${modelSlug(model)}\t${task.id}\t${task.repo}\tarm=${runtime.recordArm}\tconfig=${configLabel}\tsnapshot=${task.snapshotTreeHash ?? "-"}\trevision=${revision.commit ?? "-"}${freshOnlyBits}\t${routeBits.join("\t")}${willRun ? "" : "\tskip (exists; --force to rerun)"}`,
       );
     }
     console.log(`${cells.length} cell(s)${skipped > 0 ? `, ${skipped} skipped (stored results; --force to rerun)` : ""}`);
@@ -2988,6 +3056,7 @@ async function main() {
           envOverrides: runtime.envOverrides,
           symlinkVenv: Boolean(args.symlinkVenv),
           isolated: Boolean(args.isolated),
+          freshOnly: Boolean(args.freshOnly),
           budgetContext,
         });
         if (paid && authSession) {

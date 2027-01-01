@@ -96,6 +96,19 @@ roots, repo overrides, virtualenv links, arbitrary environment overrides,
 namespaces, `/usr/bin/bwrap`, `/usr/bin/bash` and `/usr/bin/pi` are required.
 Missing prerequisites are errors, never a request to run on the host instead.
 
+**Fresh-only no-resume cells.** Add `--fresh-only` with `--isolated` when an
+experiment must not resume any worker or retry a previous attempt. The flag
+requires `--isolated` and cannot be combined with `--force`. It passes Pi's
+supported `--exclude-tools subagent_resume` immediately before the model prompt,
+records `protocol.permissions.excludedTools: ["subagent_resume"]`, and prints
+`freshOnly=true` and `excludedTools=subagent_resume` in `--dry-run`. It fails
+closed before any reservation or model spawn when a selected cell already has a
+result or diff file, an occupied parent session directory, or task-scoped worker
+state under `sessions/.workers-<task>-*`; existing state is preserved rather
+than skipped, overwritten or resumed. Other modes are unchanged, and
+`summarize.mjs --compare` rejects differing permissions instead of combining
+cells with different exclusions.
+
 **Trust boundary.** Use synthetic tasks and a disposable, least-privilege model
 profile. The model sandbox shares the host network for provider calls and
 receives selected Pi files including read-only credentials when present.
