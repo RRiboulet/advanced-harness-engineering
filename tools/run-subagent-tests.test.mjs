@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 
 import {
 	CONCURRENCY,
@@ -17,18 +18,27 @@ import {
 	parseCanonicalWrapper,
 	planTestRun,
 	resolveShadowCaptureFd,
+	runNodeTest,
 	validateGroupDefinitions,
 	validateWrapperFile,
 } from "./run-subagent-tests.mjs";
-import {
+import shadowReporter, {
 	SHADOW_CAPTURE_FD_ENV,
 	SHADOW_CAPTURE_KIND,
 	SHADOW_CAPTURE_SCHEMA_VERSION,
 } from "./shadow-reporter.mjs";
-import { runShadowVerification } from "./shadow-verification.mjs";
+import {
+	buildShadowLauncherFailureDiagnostic,
+	runShadowVerification,
+} from "./shadow-verification.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const LAUNCHER = path.join(import.meta.dirname, "run-subagent-tests.mjs");
+const SHADOW_CLI = path.join(import.meta.dirname, "shadow-verification.mjs");
+
+function failureRef(value) {
+	return crypto.createHash("sha256").update(String(value), "utf8").digest("hex").slice(0, 16);
+}
 
 function makeFixture(t) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "run-subagent-tests-fixture-"));
@@ -97,6 +107,24 @@ function runCliCapture(root, files, { extraEnv = {} } = {}) {
 			clearTimeout(timer);
 			resolve({ status: code, signal, stdout, stderr, capture });
 		});
+	});
+}
+
+function runReporterEvents(root, eventsExpression) {
+	const reporterUrl = pathToFileURL(path.join(REPO_ROOT, "tools", "shadow-reporter.mjs")).href;
+	const script = [
+		`import shadowReporter from ${JSON.stringify(reporterUrl)};`,
+		"const root = process.cwd();",
+		'const validFile = root + "/.pi/extensions/subagent/test/good.test.ts";',
+		'const validFailure = () => ({ type: "test:fail", data: { file: validFile, line: 3, column: 1, name: "valid second failure", details: { error: { failureType: "testCodeFailure", cause: { code: "ERR_ASSERTION", operator: "strictEqual", stack: "at f (" + validFile + ":3:5)" } } } } });',
+		`const events = ${eventsExpression};`,
+		"async function* source() { for (const event of events) yield typeof event === 'function' ? event() : event; }",
+		"for await (const _ of shadowReporter(source())) {}",
+	].join("\n");
+	return spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+		cwd: root,
+		encoding: "utf8",
+		timeout: 30_000,
 	});
 }
 
@@ -383,6 +411,107 @@ test("CLI executes an allowlisted canonical wrapper through a generated static-i
 	assert.equal(result.stderr, "");
 });
 
+test("CLI isolates ambient PI_HARNESS_ADAPTIVE from default test subprocesses while preserving explicit opt-ins and other env", (t) => {
+	const { root } = makeFixture(t);
+	const profileDir = path.join(root, "agent-profile");
+	fs.mkdirSync(profileDir, { recursive: true });
+	const envProbe = (name) => [
+		'import assert from "node:assert/strict";',
+		'import { spawnSync } from "node:child_process";',
+		'import { test } from "node:test";',
+		`test(${JSON.stringify(`${name} default env`)}, () => {`,
+		'	assert.equal(Object.hasOwn(process.env, "PI_HARNESS_ADAPTIVE"), false, "ambient adaptive opt-in must not reach default tests");',
+		`\tassert.equal(process.env.PI_CODING_AGENT_DIR, ${JSON.stringify(profileDir)}, "profile env must be preserved");`,
+		'	assert.equal(process.env.PI_SUBAGENT_ROLE, "coder", "runtime opt-in env must be preserved");',
+		'	assert.equal(process.env.FIXTURE_RUNTIME_OPT_IN, "preserve-me", "unrelated runtime env must be preserved");',
+		'});',
+		`test(${JSON.stringify(`${name} explicit adaptive`)}, () => {`,
+		'	process.env.PI_HARNESS_ADAPTIVE = "1";',
+		'	try {',
+		'		const child = spawnSync(process.execPath, ["-e", "process.stdout.write(process.env.PI_HARNESS_ADAPTIVE ?? \\"\\")"], { encoding: "utf8" });',
+		'		assert.equal(child.status, 0, child.stderr);',
+		'		assert.equal(child.stdout, "1", "explicit adaptive opt-in must still reach test children");',
+		'	} finally {',
+		'		delete process.env.PI_HARNESS_ADAPTIVE;',
+		'	}',
+		'});',
+		"",
+	].join("\n");
+	// Cover both launcher execution paths: allowlisted static-import groups and
+	// individually isolated suites must receive the same isolated child env.
+	writeFile(root, `.pi/extensions/subagent/test/domain/pure.test.ts`, envProbe("grouped"));
+	writeFile(root, `.pi/extensions/subagent/test/pure.test.ts`, canonicalWrapper("./domain/pure.test.ts"));
+	writeFile(root, `.pi/extensions/subagent/test/isolated-env.test.ts`, envProbe("isolated"));
+
+	const result = spawnSync(
+		process.execPath,
+		[
+			LAUNCHER,
+			".pi/extensions/subagent/test/pure.test.ts",
+			".pi/extensions/subagent/test/isolated-env.test.ts",
+		],
+		{
+			cwd: root,
+			encoding: "utf8",
+			timeout: 30_000,
+			env: {
+				...process.env,
+				PI_HARNESS_ADAPTIVE: "1",
+				PI_CODING_AGENT_DIR: profileDir,
+				PI_SUBAGENT_ROLE: "coder",
+				FIXTURE_RUNTIME_OPT_IN: "preserve-me",
+			},
+		},
+	);
+	assert.equal(result.status, 0, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+	assert.match(result.stdout, /ℹ tests 4/);
+	assert.match(result.stdout, /ℹ pass 4/);
+	assert.match(result.stdout, /ℹ fail 0/);
+});
+
+test("runNodeTest isolates adaptive env only in the child copy and leaves the parent process env untouched", async (t) => {
+	const { root } = makeFixture(t);
+	const probePath = path.join(root, "env-probe.json");
+	const probeFile = writeFile(
+		root,
+		`.pi/extensions/subagent/test/env-probe.test.ts`,
+		[
+			'import fs from "node:fs";',
+			'import { test } from "node:test";',
+			`test("probe env", () => fs.writeFileSync(${JSON.stringify(probePath)}, JSON.stringify({ adaptive: process.env.PI_HARNESS_ADAPTIVE ?? null, profile: process.env.PI_CODING_AGENT_DIR ?? null, role: process.env.PI_SUBAGENT_ROLE ?? null })));`,
+			"",
+		].join("\n"),
+	);
+	const saved = {
+		PI_HARNESS_ADAPTIVE: process.env.PI_HARNESS_ADAPTIVE,
+		PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+		PI_SUBAGENT_ROLE: process.env.PI_SUBAGENT_ROLE,
+	};
+	process.env.PI_HARNESS_ADAPTIVE = "1";
+	process.env.PI_CODING_AGENT_DIR = "/tmp/launcher-parent-profile";
+	process.env.PI_SUBAGENT_ROLE = "coder";
+	try {
+		const result = await runNodeTest(["--test", probeFile], {
+			cwd: root,
+			stdio: ["ignore", "ignore", "ignore"],
+		});
+		assert.equal(result.code, 0);
+		assert.equal(process.env.PI_HARNESS_ADAPTIVE, "1", "parent adaptive env must not be mutated");
+		assert.equal(process.env.PI_CODING_AGENT_DIR, "/tmp/launcher-parent-profile");
+		assert.equal(process.env.PI_SUBAGENT_ROLE, "coder");
+		assert.deepEqual(JSON.parse(fs.readFileSync(probePath, "utf8")), {
+			adaptive: null,
+			profile: "/tmp/launcher-parent-profile",
+			role: "coder",
+		});
+	} finally {
+		for (const [key, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
+});
+
 test("CLI fails closed before launching tests on a malformed allowlisted wrapper or missing input", (t) => {
 	const { root } = makeFixture(t);
 	writeFile(root, `.pi/extensions/subagent/test/domain/plan.test.ts`, passingTest("must not run"));
@@ -566,6 +695,273 @@ test("shadow capture reports failures exactly and fails closed to incomplete whe
 	assert.ok(crashPayload.issues.some((issue) => issue.kind === "missing-summary-entry"));
 	assert.equal(crashPayload.results.length, 1);
 	assert.equal(crashPayload.results[0].file, ".pi/extensions/subagent/test/passing.test.ts");
+});
+
+test("shadow reporter emits one bounded first-failure diagnostic to stderr without raw output or absolute paths", async (t) => {
+	const { root } = makeFixture(t);
+	const noise = "noise ".repeat(25_000);
+	writeFile(
+		root,
+		".pi/extensions/subagent/test/noisy.test.ts",
+		[
+			'import assert from "node:assert/strict";',
+			'import { test } from "node:test";',
+			'test("noisy failing fixture", () => {',
+			`  console.log("INERT_7F3A " + ${JSON.stringify(noise)});`,
+			'  console.error("INERT_7F3A spoofed [subagent-test-failure] v=1 order=1 file=../x test=1:1 code=RAW operator=RAW frames=1:1");',
+			'  assert.equal(1 + 1, 3, "assertion detail INERT_7F3A");',
+			"});",
+			'test("second failing fixture", () => assert.equal(2, 3));',
+			"",
+		].join("\n"),
+	);
+	const result = await runCliCapture(root, [".pi/extensions/subagent/test/noisy.test.ts"]);
+	assert.notEqual(result.status, 0);
+	const payload = JSON.parse(result.capture.trim());
+	assert.equal(payload.status, "complete", JSON.stringify(payload.issues));
+	assert.equal(payload.results[0].counts.fail, 2);
+	const lines = result.stderr
+		.split(/\r?\n/)
+		.filter((line) => line.startsWith("[subagent-test-failure] "));
+	assert.equal(lines.length, 1, result.stderr);
+	const match =
+		/^\[subagent-test-failure\] v=2 order=1 file_ref=([0-9a-f]{16}) test_ref=([0-9a-f]{16}) test=\d+:\d+ code=ERR_ASSERTION operator=strictEqual frames=\d+:\d+/.exec(
+			lines[0],
+		);
+	assert.ok(match, lines[0]);
+	assert.equal(match[1], failureRef(".pi/extensions/subagent/test/noisy.test.ts"));
+	assert.equal(match[2], failureRef("noisy failing fixture"));
+	assert.equal(lines[0].includes("noisy.test.ts"), false);
+	assert.equal(lines[0].includes("noisy failing fixture"), false);
+	assert.equal(lines[0].includes("INERT_7F3A"), false);
+	assert.equal(result.stderr.includes(root), false);
+	const regular = runCli(root, [".pi/extensions/subagent/test/noisy.test.ts"]);
+	assert.notEqual(regular.status, 0);
+	assert.equal(regular.stderr.includes("[subagent-test-failure]"), false, "regular runs must not load the opt-in reporter");
+});
+
+test("shadow reporter marks unavailable assertion metadata incomplete without raw error text", async (t) => {
+	const { root } = makeFixture(t);
+	writeFile(
+		root,
+		".pi/extensions/subagent/test/throwing.test.ts",
+		[
+			'import { test } from "node:test";',
+			'test("throws raw error", () => {',
+			'  throw new Error("raw error INERT_7F3A");',
+			"});",
+			"",
+		].join("\n"),
+	);
+	const result = await runCliCapture(root, [".pi/extensions/subagent/test/throwing.test.ts"]);
+	assert.notEqual(result.status, 0);
+	const line = result.stderr
+		.split(/\r?\n/)
+		.find((entry) => entry.startsWith("[subagent-test-failure] "));
+	assert.ok(line, result.stderr);
+	const match =
+		/^\[subagent-test-failure\] v=2 order=1 file_ref=([0-9a-f]{16}) test_ref=([0-9a-f]{16}) test=\d+:\d+ code=none operator=none frames=\d+:\d+/.exec(
+			line,
+		);
+	assert.ok(match, line);
+	assert.equal(match[1], failureRef(".pi/extensions/subagent/test/throwing.test.ts"));
+	assert.equal(match[2], failureRef("throws raw error"));
+	assert.equal(line.includes("throwing.test.ts"), false);
+	assert.equal(line.includes("throws raw error"), false);
+	assert.equal(result.stderr.includes("INERT_7F3A"), false);
+});
+
+test("shadow reporter tolerates malformed events without throwing", async () => {
+	async function* source() {
+		yield null;
+		yield {
+			type: "test:fail",
+			data: {
+				details: { error: { failureType: "testCodeFailure", stack: "" } },
+				get file() {
+					throw new Error("INERT_7F3A");
+				},
+			},
+		};
+		yield {
+			type: "test:summary",
+			data: {
+				get counts() {
+					throw new Error("INERT_7F3A");
+				},
+			},
+		};
+	}
+	for await (const _ of shadowReporter(source())) {
+		// The reporter only writes to its private descriptors; malformed events are ignored.
+	}
+});
+
+test("shadow reporter reserves the first leaf failure without substituting a later valid failure", (t) => {
+	const { root } = makeFixture(t);
+	const unusableFirstCases = [
+		{
+			name: "unsupported file path",
+			events: `[${JSON.stringify({
+				type: "test:fail",
+				data: {
+					file: ".pi/extensions/subagent/test/bad name.test.ts",
+					line: 4,
+					column: 1,
+					name: "first unsupported failure",
+					details: { error: { failureType: "testCodeFailure" } },
+				},
+			})}, validFailure()]`,
+		},
+		{
+			name: "throwing metadata getter",
+			events:
+				'[ { type: "test:fail", data: { details: { error: { failureType: "testCodeFailure", stack: "" } }, get file() { throw new Error("INERT_7F3A"); } } }, validFailure() ]',
+		},
+		{
+			name: "missing failure position",
+			events: `[${JSON.stringify({
+				type: "test:fail",
+				data: {
+					file: path.join(root, ".pi/extensions/subagent/test/good.test.ts"),
+					name: "first missing position failure",
+					details: { error: { failureType: "testCodeFailure" } },
+				},
+			})}, validFailure()]`,
+		},
+	];
+	for (const entry of unusableFirstCases) {
+		const result = runReporterEvents(root, entry.events);
+		assert.equal(result.status, 0, `${entry.name}: ${result.stderr}`);
+		assert.equal(
+			result.stderr.includes("[subagent-test-failure]"),
+			false,
+			`${entry.name} must reserve order=1 without substituting the second failure: ${result.stderr}`,
+		);
+		assert.equal(result.stderr.includes("INERT_7F3A"), false, entry.name);
+	}
+
+	const suiteFailure = runReporterEvents(
+		root,
+		`[${JSON.stringify({
+			type: "test:fail",
+			data: {
+				file: path.join(root, ".pi/extensions/subagent/test/bad name.test.ts"),
+				line: 1,
+				column: 1,
+				name: "suite wrapper failure",
+				details: { error: { failureType: "subtestsFailed" } },
+			},
+		})}, validFailure()]`,
+	);
+	assert.equal(suiteFailure.status, 0, suiteFailure.stderr);
+	const lines = suiteFailure.stderr
+		.split(/\r?\n/)
+		.filter((line) => line.startsWith("[subagent-test-failure] "));
+	assert.equal(lines.length, 1, suiteFailure.stderr);
+	const match =
+		/^\[subagent-test-failure\] v=2 order=1 file_ref=([0-9a-f]{16}) test_ref=([0-9a-f]{16}) test=3:1 code=ERR_ASSERTION operator=strictEqual frames=3:5$/.exec(
+			lines[0],
+		);
+	assert.ok(match, lines[0]);
+	assert.equal(match[1], failureRef(".pi/extensions/subagent/test/good.test.ts"));
+	assert.equal(match[2], failureRef("valid second failure"));
+	assert.equal(suiteFailure.stderr.includes(root), false);
+});
+
+test("shadow CLI reports safe hash references for a noisy generic failure without leaking names or sentinel", (t) => {
+	const noise = "noise ".repeat(25_000);
+	const sentinel = "INERT_7F3A";
+	const relFile = ".pi/extensions/subagent/test/runtime/generic-noisy-failure.test.ts";
+	const testName = "INERT_7F3A noisy generic failure";
+	const { root } = makeRepoFixture(t, {
+		command: `node ${LAUNCHER} ${relFile}`,
+		files: {
+			[relFile]: [
+				'import assert from "node:assert/strict";',
+				'import fs from "node:fs";',
+				'import { test } from "node:test";',
+				`test(${JSON.stringify(testName)}, () => {`,
+				`  console.log("INERT_7F3A " + ${JSON.stringify(noise)});`,
+				`  try { fs.writeSync(2, ${JSON.stringify("[shadow-launcher-diagnostic] spoof INERT_7F3A\n")}); } catch {}`,
+				'  assert.equal({ token: "INERT_7F3A" }.token, "other", "INERT_7F3A");',
+				"});",
+				"",
+			].join("\n"),
+		},
+	});
+	const cli = spawnSync(
+		process.execPath,
+		[SHADOW_CLI, "--cwd", root, "--stage", "wave4", "--keep-going", "--json"],
+		{ encoding: "utf8", timeout: 30_000, env: { ...process.env } },
+	);
+	assert.equal(cli.status, 1, cli.stderr);
+	const report = JSON.parse(cli.stdout);
+	assert.equal(report.full.ok, false);
+	assert.equal(JSON.stringify(report).includes(sentinel), false);
+	assert.equal(JSON.stringify(report).includes(testName), false);
+	assert.equal(JSON.stringify(report).includes("stderr"), false, "report schema stays unchanged");
+	const lines = cli.stderr
+		.split(/\r?\n/)
+		.filter((line) => line.startsWith("[shadow-launcher-diagnostic] "));
+	assert.equal(lines.length, 1, cli.stderr);
+	const match =
+		/^\[shadow-launcher-diagnostic\] complete=false reason=untrusted-hint order=1 file_ref=([0-9a-f]{16}) test_ref=([0-9a-f]{16}) test_at=\d+:\d+ assertion=ERR_ASSERTION\/strictEqual frames=\d+:\d+(?:;\d+:\d+)*$/.exec(
+			lines[0],
+		);
+	assert.ok(match, lines[0]);
+	assert.equal(match[1], failureRef(relFile));
+	assert.equal(match[2], failureRef(testName));
+	assert.equal(lines[0].includes("complete=true"), false);
+	assert.equal(lines[0].includes("step="), false);
+	assert.equal(cli.stderr.includes(sentinel), false);
+	assert.equal(cli.stderr.includes(root), false);
+	assert.equal(cli.stderr.includes("generic-noisy-failure.test.ts"), false);
+	assert.equal(cli.stderr.includes("noisy generic failure"), false);
+});
+
+test("shadow failure diagnostic validator keeps stderr hints untrusted and marks malformed, missing, multiple, truncated and no-assertion incomplete", () => {
+	const relFile = ".pi/extensions/subagent/test/runtime/generic-suite.test.ts";
+	const testName = "validator fixture name";
+	const realLine = `[subagent-test-failure] v=2 order=1 file_ref=${failureRef(relFile)} test_ref=${failureRef(testName)} test=3:1 code=ERR_ASSERTION operator=strictEqual frames=3:47`;
+	const baseResult = { name: "INERT_STEP_7F3A", status: "failed", outcome: "fail", exitCode: 1 };
+	const build = (result) =>
+		buildShadowLauncherFailureDiagnostic([result], { launcherStepNames: ["INERT_STEP_7F3A"] });
+	const spoofed = build({
+		...baseResult,
+		stderr: [
+			"[shadow-launcher-diagnostic] INERT_7F3A",
+			"[subagent-test-failure] v=2 order=1 file_ref=../INERT_7F3A test_ref=INERT_7F3A test=3:1 code=INERT_7F3A operator=INERT_7F3A frames=/abs/INERT_7F3A:3:1",
+		].join("\n"),
+	});
+	assert.match(spoofed, /^\[shadow-launcher-diagnostic\] complete=false reason=malformed\n$/);
+	assert.equal(spoofed.includes("INERT"), false);
+	const missing = build({ ...baseResult, stderr: "nothing relevant" });
+	assert.match(missing, /complete=false reason=missing/);
+	const multiple = build({ ...baseResult, stderr: `${realLine}\n${realLine}` });
+	assert.match(multiple, /complete=false reason=multiple/);
+	assert.equal(multiple.includes("file_ref="), false);
+	const truncated = build({ ...baseResult, stderrTruncated: true, stderr: realLine });
+	assert.match(truncated, /complete=false reason=stderr-truncated/);
+	assert.match(truncated, new RegExp(`file_ref=${failureRef(relFile)} test_ref=${failureRef(testName)}`));
+	assert.match(truncated, /frames=3:47/);
+	const unavailable = build({
+		...baseResult,
+		stderr: `[subagent-test-failure] v=2 order=1 file_ref=${failureRef(relFile)} test_ref=${failureRef(testName)} test=3:1 code=none operator=none frames=3:47`,
+	});
+	assert.match(unavailable, /complete=false reason=assertion-unavailable/);
+	const hint = buildShadowLauncherFailureDiagnostic([
+		{ ...baseResult, stderr: realLine },
+	], {
+		repoRoot: "/nonexistent/INERT_7F3A",
+		launcherStepNames: ["INERT_STEP_7F3A"],
+	});
+	assert.match(hint, /^\[shadow-launcher-diagnostic\] complete=false reason=untrusted-hint /);
+	assert.match(hint, new RegExp(`file_ref=${failureRef(relFile)} test_ref=${failureRef(testName)}`));
+	assert.equal(hint.includes("complete=true"), false);
+	assert.equal(hint.includes("INERT"), false);
+	assert.equal(hint.includes("generic-suite.test.ts"), false);
+	assert.equal(hint.includes("validator fixture name"), false);
 });
 
 test("shadow capture ignores non-pipe env descriptors and never writes arbitrary env paths", (t) => {

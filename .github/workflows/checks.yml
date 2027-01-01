@@ -51,17 +51,39 @@ jobs:
         with:
           node-version: 24
 
+      # Prep, not a gate: bench isolation binds only /usr with PATH
+      # /usr/bin:/bin and hardcodes /usr/bin/{bash,bwrap,pi}. Keep the pi prefix
+      # and Node 24 binary inside /usr so the sandbox can see them, without
+      # changing host security settings.
+      - name: Prepare pi prefix under /usr
+        run: sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /usr/local/share/pi-ci
+
+      - name: Install bubblewrap if missing
+        run: command -v bwrap >/dev/null || { sudo apt-get update && sudo apt-get install -y bubblewrap; }
+
+      - name: Provision setup-node Node at /usr/bin/node
+        run: test "$(realpath "$(command -v node)")" = /usr/bin/node || sudo install -m 0755 "$(command -v node)" /usr/bin/node
+
       # The subagent suite imports pi's packages, and setup-deps.sh links the
       # globally installed ones (`npm root -g`). Without this the link step
       # fails on a clean runner, which is why it is not a local-only concern.
+      # NPM_CONFIG_PREFIX is scoped to these steps so `npm root -g` resolves the
+      # same /usr prefix that the sandbox can see.
       - name: Install pi globally
+        env:
+          NPM_CONFIG_PREFIX: /usr/local/share/pi-ci
         run: npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent@latest
+
+      - name: Provision /usr/bin/pi
+        run: sudo ln -sf /usr/local/share/pi-ci/bin/pi /usr/bin/pi
 
       - name: Fetch the integration branch
         if: github.base_ref == 'dev' || github.ref == 'refs/heads/dev'
         run: git fetch origin dev
 
       - name: Link pi's packages into node_modules
+        env:
+          NPM_CONFIG_PREFIX: /usr/local/share/pi-ci
         run: bash .pi/extensions/subagent/test/setup-deps.sh
 
       - name: Syntax lint
@@ -102,6 +124,30 @@ jobs:
 
       - name: Subagent test launcher safety tests
         run: node --test tools/run-subagent-tests.test.mjs
+
+      - name: Bench candidate replay tests
+        run: node --test tools/bench/candidate-replay.test.mjs
+
+      - name: Bench case results tests
+        run: node --test tools/bench/case-results.test.mjs
+
+      - name: Bench evidence integration tests
+        run: node --test tools/bench/evidence-integration.test.mjs
+
+      - name: Bench protected storage tests
+        run: node --test tools/bench/protected-storage.test.mjs
+
+      - name: Bench run-control tests
+        run: node --test tools/bench/run-control.test.mjs
+
+      - name: Bench skills-only tests
+        run: node --test tools/bench/skills-only.test.mjs
+
+      - name: Bench usage report tests
+        run: node --test tools/bench/usage-report.test.mjs
+
+      - name: Bench worker lifecycle tests
+        run: node --test tools/bench/worker-lifecycle.test.mjs
 
       - name: Branch base
         if: github.base_ref == 'dev' || github.ref == 'refs/heads/dev'

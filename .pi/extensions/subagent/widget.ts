@@ -138,12 +138,16 @@ export function renderStatusRows(
 			return { row, header: row.planHeader };
 		}
 		const glyph = statusGlyph(row.kind, spinnerTick);
-		const safeRole = adaptive && row.role ? redactDisplayText(sanitizeAnsiForTui(row.role)) : row.role;
-		const label = formatRunLabel(row.runId || row.id, safeRole);
+		const safeRole = adaptive && row.role ? redactDisplayText(row.role) : row.role;
+		const label = formatRunLabel(
+			sanitizeAnsiForTui(row.runId || row.id),
+			safeRole === undefined ? undefined : sanitizeAnsiForTui(safeRole),
+		);
 		const rawActivity = row.detail || (adaptive ? humanStatusLabel(row.kind) : row.kind);
-		let activity = rawActivity;
+		const safeActivity = sanitizeAnsiForTui(adaptive ? redactDisplayText(rawActivity) : rawActivity);
+		let activity = safeActivity;
 		if (adaptive) {
-			const safeDetail = collapseWhitespace(redactDisplayText(sanitizeAnsiForTui(rawActivity)));
+			const safeDetail = collapseWhitespace(safeActivity);
 			const humanLabel = humanStatusLabel(row.kind);
 			const lowerDetail = safeDetail.toLowerCase();
 			activity =

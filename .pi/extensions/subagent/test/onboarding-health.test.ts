@@ -219,6 +219,44 @@ test("malformed state and settings produce safe required guidance without rewrit
 	}
 });
 
+test("W7-R1 malformed delegation config surfaces safe onboarding health guidance without marker leakage", async () => {
+	const ws = createTempWorkspace();
+	try {
+		healthyProfile(ws);
+		const completeMarker = "INERT_7F3A";
+		const partialMarker = "PARTIAL_9C2D";
+		writeRaw(
+			path.join(ws.agentDir, "orchestrator-delegation.json"),
+			`{"mode":"warn","probe":${completeMarker}}`,
+		);
+		writeRaw(
+			path.join(ws.cwd, ".pi", "orchestrator.json"),
+			`{"version":1,"delegation":{"mode":${partialMarker}}}`,
+		);
+		await withEnv(basePatch(ws), async () => {
+			const ctx = makeCtx(ws, {
+				trusted: true,
+				modelRegistry: makeRegistry([model("anthropic", "claude-test")], () => ({
+					configured: true,
+					source: "environment",
+				})),
+			});
+			const before = snapshotTree(ws.root);
+			const result = await inspectHealth(ctx);
+			const text = result.lines.join("\n");
+			assert.deepEqual(snapshotTree(ws.root), before);
+			assert.equal(result.blocked, true);
+			assert.match(text, /delegation configuration warning: global orchestrator-delegation\.json: invalid JSON/);
+			assert.match(text, /delegation configuration warning: project \.pi\/orchestrator\.json: invalid JSON/);
+			for (const exposed of [completeMarker, partialMarker, "INERT_7F", "PARTIAL_9C"]) {
+				assert.equal(text.includes(exposed), false, `health output must not expose ${exposed}`);
+			}
+		});
+	} finally {
+		ws.cleanup();
+	}
+});
+
 test("effective settings and delegation precedence honor env pins, alternate config path, and trust", async () => {
 	const ws = createTempWorkspace();
 	try {

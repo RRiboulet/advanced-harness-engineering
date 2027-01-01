@@ -71,6 +71,17 @@ and topic-dropping prose still fail. This accepts equivalent wording such as the
 historical vanilla `Concurrent requests … share the work` phrasing and
 explanations split across neighboring sentences or paragraphs.
 
+The contradiction grader narrowly accepts a qualified statement that
+`Infinity` is an accepted non-negative TTL and never expires, while still
+rejecting unqualified `cache never expires` claims, finite TTL
+contradictions, `maxEntries` infinity distractors, negated claims, keyword
+salad, and mixed contradictory sentences. This changes the
+`supplemental-feature-cache` task check hash (`checkSha256`) from
+`9ef70d15804b1c16be3528a8abd746fe554a098a74f505fe466f3057eb499e49` to
+`a50985a9660a452b9410ed6c7c7a59257065030be5c3e2fba9babe64553ed797`;
+the task prompt, timeout protocol, oracle/fixture data, and historical stored
+results are unchanged and were not regraded.
+
 Historical note (not a committed-test dependency): the original stored vanilla,
 current-warn, and `wave21-resume-candidate` `supplemental-feature-cache` diffs
 were also rechecked offline in disposable fixture copies against the updated

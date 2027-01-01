@@ -146,13 +146,23 @@ test("active parent wait defers the default takeover, sends no unscoped instruct
 		await triggerLaunchFailure(h, run);
 		await waiting;
 
+		let deferred: RunRecord | undefined;
 		await waitFor(async () => {
 			const current = (await h.readRuns()).find((candidate) => candidate.id === run.id);
-			return current?.recovery?.takeover?.status === "approved";
+			const takeover = current?.recovery?.takeover;
+			if (
+				takeover?.status === "approved" &&
+				typeof takeover.output === "string" &&
+				takeover.output.length > 0
+			) {
+				deferred = current;
+				return true;
+			}
+			return false;
 		});
-		const deferred = (await h.readRuns()).find((candidate) => candidate.id === run.id);
+		assert.ok(deferred, "approved takeover should expose its deferred output on the same snapshot");
 		assert.match(
-			deferred?.recovery?.takeover?.output ?? "",
+			deferred.recovery?.takeover?.output ?? "",
 			/deferred/i,
 			"the active parent wait path acknowledges the deferred delivery",
 		);

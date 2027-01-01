@@ -3124,9 +3124,20 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 			: process.env.PI_SUBAGENT_CHILD === "1" || process.env.PI_TMUX_SUBAGENT_CHILD === "1"
 				? "worker"
 				: "parent");
+	// Legacy env-only workers get their explicit normalized role, but never an
+	// implicit coder role: missing/blank/unknown roles retain the ordinary ceiling.
+	const legacyEnvWorkerRole = (() => {
+		if (actor !== "worker" || trustedLaunch !== undefined || options.role !== undefined) return undefined;
+		const raw = process.env.PI_SUBAGENT_ROLE;
+		if (typeof raw !== "string") return undefined;
+		const normalized = raw.trim().toLowerCase();
+		return normalized.length > 0 ? normalized : undefined;
+	})();
 	const role = policyId(
 		"role",
-		options.role ?? trustedLaunch?.role ?? (actor === "worker" ? process.env.PI_SUBAGENT_ROLE || "coder" : "parent"),
+		options.role ??
+			trustedLaunch?.role ??
+			(actor === "worker" ? legacyEnvWorkerRole ?? "worker" : "parent"),
 	);
 	let runId = policyId("run", options.trustedIdentity?.runId ?? trustedLaunch?.runId ?? `run:${actor}`);
 	let taskId = policyId("task", options.trustedIdentity?.taskId ?? trustedLaunch?.taskId ?? `task:${actor}`);
@@ -3403,15 +3414,10 @@ export function createPolicySession(options: PolicySessionOptions = {}): PolicyS
 					isRecord(details.input) && typeof details.input.command === "string"
 						? details.input.command
 						: "";
-				// Trusted launch/explicit role profiles keep the read-only shell ceiling; the
-				// legacy child-env role path retains its documented unrestricted bash contract.
-				const enforceReadOnlyShellCeiling =
-					shellTool &&
-					(trustedLaunch !== undefined ||
-						options.role !== undefined ||
-						workerPolicyMetadata.role !== undefined);
+				// Read-only role profiles enforce the shell ceiling on every path,
+				// including legacy env-only workers; there is no unrestricted fallback.
 				const shellAllowed =
-					!enforceReadOnlyShellCeiling || isReadOnlyRoleShellCommandAllowed(shellCommand, toolId);
+					!shellTool || isReadOnlyRoleShellCommandAllowed(shellCommand, toolId);
 				if (details.operationClass !== "ordinary" || !toolAllowed || !shellAllowed) {
 					ceilings.push({
 						ruleId: `role:read-only:${normalized}`,

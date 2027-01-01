@@ -95,6 +95,7 @@ test("W4-R10: repo quality.yaml preserves final_gate, timeouts, executed-test op
 			"worker-startup-smoke",
 			"rule-table-tests",
 			"tools-tests",
+			"bench-run-control-tests",
 		],
 	);
 
@@ -104,7 +105,7 @@ test("W4-R10: repo quality.yaml preserves final_gate, timeouts, executed-test op
 	assert.equal(byName["pi-subagent-tests"].command, "node tools/run-subagent-tests.mjs .pi/extensions/subagent/test/*.test.ts");
 	assert.equal(byName["worker-startup-smoke"].timeoutSeconds, 180);
 
-	for (const name of ["pi-subagent-tests", "worker-startup-smoke", "rule-table-tests", "tools-tests"]) {
+	for (const name of ["pi-subagent-tests", "worker-startup-smoke", "rule-table-tests", "tools-tests", "bench-run-control-tests"]) {
 		assert.equal(byName[name].requireExecutedTests, true, `${name} must keep require_executed_tests`);
 	}
 	for (const name of ["syntax", "validate-skills", "rule-table", "skills-index", "self-test"]) {

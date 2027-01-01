@@ -28,8 +28,8 @@ import { humanStatusLabel, isAdaptiveHumanProgressEnabled, type SubagentStatusKi
 import { formatRunLabel, sanitizeAnsiForTui, SPINNER_FRAMES, statusGlyph } from "./tui-format.ts";
 
 function inspectorText(text: string): string {
-	const safe = sanitizeAnsiForTui(text);
-	return isAdaptiveHumanProgressEnabled() ? redactDisplayText(safe) : safe;
+	const redacted = isAdaptiveHumanProgressEnabled() ? redactDisplayText(text) : text;
+	return sanitizeAnsiForTui(redacted);
 }
 
 export {
@@ -668,7 +668,10 @@ export function createInspectorComponent(options: {
 			const runIndex = orderedIds.indexOf(currentRunId);
 			const indexBadge = orderedIds.length > 1 ? ` [${(runIndex >= 0 ? runIndex : 0) + 1}/${orderedIds.length}]` : "";
 			const adaptive = isAdaptiveHumanProgressEnabled();
-			const runLabel = formatRunLabel(currentRunId, run?.role ? inspectorText(run.role) : undefined);
+			const runLabel = formatRunLabel(
+				inspectorText(currentRunId),
+				run?.role ? inspectorText(run.role) : undefined,
+			);
 			const model = inspectorText(run?.model ?? (adaptive ? "unknown" : "default"));
 			const turns = adaptive
 				? run?.usage && Number.isFinite(run.usage.turns)

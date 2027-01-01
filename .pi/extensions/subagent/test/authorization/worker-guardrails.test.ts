@@ -494,7 +494,7 @@ test("resolveMaxTurns rejects unsafe integers and applies 15% margin strictly on
 	});
 });
 
-test("explore/research/oracle child workers allow unrestricted bash while keeping write/edit, capability policy, and loop-breaker enforced", async () => {
+test("explore/research/oracle child workers enforce the read-only shell ceiling while keeping write/edit, capability policy, and loop-breaker enforced", async () => {
 	for (const role of ["explore", "research", "oracle"] as const) {
 		await withEnv(
 			{
@@ -506,13 +506,12 @@ test("explore/research/oracle child workers allow unrestricted bash while keepin
 				const host = createTestHost({ hasUI: false });
 				await host.fire("session_start");
 
-				// Unrestricted discovery/inspection bash commands are allowed
+				// Simple read-only inspection bash commands are allowed
 				for (const cmd of [
 					"rg -n foo .pi/",
-					"jq '.name' package.json",
 					"git ls-files",
-					"node -e 'console.log(1)'",
-					"python3 -c 'print(1)'",
+					"git status --short",
+					"ls",
 					"echo ok",
 				]) {
 					const res = await host.fire("tool_call", {
@@ -521,6 +520,17 @@ test("explore/research/oracle child workers allow unrestricted bash while keepin
 						input: { command: cmd },
 					});
 					assert.equal(res, undefined, `expected ${role} bash allowed: ${cmd}`);
+				}
+
+				// Mutating or arbitrary shell commands are denied by the read-only ceiling
+				for (const cmd of ["touch legacy-write.txt", "rm -rf /tmp/x", "jq '.name' package.json", "node -e 'console.log(1)'"]) {
+					const mutation = (await host.fire("tool_call", {
+						toolName: "bash",
+						toolCallId: `mut-shell-${cmd}`,
+						input: { command: cmd },
+					})) as { block?: boolean; reason?: string } | undefined;
+					assert.equal(mutation?.block, true, `expected ${role} shell denied: ${cmd}`);
+					assert.match(mutation?.reason ?? "", /role-denied|read-only ceiling/i);
 				}
 
 				// edit and write remain blocked
@@ -569,6 +579,150 @@ test("explore/research/oracle child workers allow unrestricted bash while keepin
 			},
 		);
 	}
+});
+
+test("legacy env-only worker fallback enforces read-only ceilings and grants no implicit coder role", async () => {
+	for (const role of ["explore", "research", "oracle", "reviewer", "security-reviewer", " Research "]) {
+		await withEnv(
+			{
+				PI_SUBAGENT_CHILD: "1",
+				PI_SUBAGENT_RPC: "1",
+				PI_SUBAGENT_ROLE: role,
+				PI_TMUX_SUBAGENT_CHILD: undefined,
+				PI_ORCHESTRATOR_ROLE: undefined,
+				[WORKER_LAUNCH_ENV]: undefined,
+			},
+			async () => {
+				const host = createTestHost({ hasUI: false });
+				await host.fire("session_start");
+				assert.equal(
+					await host.fire("tool_call", {
+						toolName: "bash",
+						toolCallId: `ro-safe-${role}`,
+						input: { command: "ls" },
+					}),
+					undefined,
+					`${role.trim()} must keep read-only shell inspection`,
+				);
+				assert.equal(
+					await host.fire("tool_call", {
+						toolName: "bash",
+						toolCallId: `ro-safe-git-${role}`,
+						input: { command: "git status --short" },
+					}),
+					undefined,
+					`${role.trim()} must keep read-only git inspection`,
+				);
+				const shellDenied = (await host.fire("tool_call", {
+					toolName: "bash",
+					toolCallId: `ro-mut-${role}`,
+					input: { command: "touch legacy-write.txt" },
+				})) as { block?: boolean; reason?: string } | undefined;
+				assert.equal(shellDenied?.block, true, `${role.trim()} env-only shell mutation must be blocked`);
+				assert.match(shellDenied?.reason ?? "", /role-denied|read-only ceiling/i);
+				for (const toolName of ["write", "edit"] as const) {
+					const blockedTool = (await host.fire("tool_call", {
+						toolName,
+						toolCallId: `ro-${toolName}-${role}`,
+						input: { path: "src/app.ts" },
+					})) as { block?: boolean; reason?: string } | undefined;
+					assert.equal(blockedTool?.block, true, `${role.trim()} env-only ${toolName} must be blocked`);
+				}
+			},
+		);
+	}
+
+	for (const role of [undefined, "unknown-legacy-role"] as const) {
+		await withEnv(
+			{
+				PI_SUBAGENT_CHILD: "1",
+				PI_SUBAGENT_RPC: "1",
+				PI_SUBAGENT_ROLE: role,
+				PI_TMUX_SUBAGENT_CHILD: undefined,
+				PI_ORCHESTRATOR_ROLE: undefined,
+				[WORKER_LAUNCH_ENV]: undefined,
+			},
+			async () => {
+				const host = createTestHost({ hasUI: false });
+				await host.fire("session_start");
+				const push = (await host.fire("tool_call", {
+					toolName: "bash",
+					toolCallId: `no-coder-${String(role)}`,
+					input: { command: "git push origin main" },
+				})) as { block?: boolean; reason?: string } | undefined;
+				assert.equal(push?.block, true, `${String(role)} must not gain coder-sensitive authority`);
+				assert.match(push?.reason ?? "", /role-denied|ordinary ceiling|worker-capability/i);
+				assert.doesNotMatch(
+					push?.reason ?? "",
+					/approval-required/,
+					`${String(role)} must not be treated as coder-sensitive approval path`,
+				);
+			},
+		);
+	}
+
+	// Explicit supported legacy coder remains safe: ordinary work is allowed while
+	// sensitive work still fails closed on the missing trusted launch identity.
+	await withEnv(
+		{
+			PI_SUBAGENT_CHILD: "1",
+			PI_SUBAGENT_RPC: "1",
+			PI_SUBAGENT_ROLE: " Coder ",
+			PI_TMUX_SUBAGENT_CHILD: undefined,
+			PI_ORCHESTRATOR_ROLE: undefined,
+			[WORKER_LAUNCH_ENV]: undefined,
+		},
+		async () => {
+			const host = createTestHost({ hasUI: false });
+			await host.fire("session_start");
+			assert.equal(
+				await host.fire("tool_call", {
+					toolName: "bash",
+					toolCallId: "legacy-coder-bash",
+					input: { command: "npm test" },
+				}),
+				undefined,
+			);
+			assert.equal(
+				await host.fire("tool_call", {
+					toolName: "write",
+					toolCallId: "legacy-coder-write",
+					input: { path: "src/app.ts", content: "ok" },
+				}),
+				undefined,
+			);
+			const push = (await host.fire("tool_call", {
+				toolName: "bash",
+				toolCallId: "legacy-coder-push",
+				input: { command: "git push origin main" },
+			})) as { block?: boolean; reason?: string } | undefined;
+			assert.equal(push?.block, true);
+			assert.match(push?.reason ?? "", /approval-required|trusted launch identity is missing/i);
+		},
+	);
+
+	// A malformed trusted launch record denies even with a valid role and an
+	// unrelated opt-in, never falling back to legacy env-only authority.
+	await withEnv(
+		{
+			PI_SUBAGENT_CHILD: "1",
+			PI_SUBAGENT_RPC: "1",
+			PI_SUBAGENT_ROLE: "coder",
+			PI_HARNESS_ADAPTIVE: "1",
+			[WORKER_LAUNCH_ENV]: "{not-json",
+		},
+		async () => {
+			const host = createTestHost({ hasUI: false });
+			await host.fire("session_start");
+			const read = (await host.fire("tool_call", {
+				toolName: "read",
+				toolCallId: "malformed-launch-read",
+				input: { path: "README.md" },
+			})) as { block?: boolean; reason?: string } | undefined;
+			assert.equal(read?.block, true);
+			assert.match(read?.reason ?? "", /invalid-launch-record/i);
+		},
+	);
 });
 
 test("parseChildMaxTurnsEnv accepts only positive integer strings", () => {

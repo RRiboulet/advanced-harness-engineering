@@ -16,8 +16,8 @@ import { computePlanWaves, formatRunLabel, sanitizeAnsiForTui, statusGlyph } fro
 import { formatUsage, type RunUsage } from "./usage.ts";
 
 function cardText(text: string): string {
-	const safe = sanitizeAnsiForTui(text);
-	return isAdaptiveHumanProgressEnabled() ? redactDisplayText(safe) : safe;
+	const redacted = isAdaptiveHumanProgressEnabled() ? redactDisplayText(text) : text;
+	return sanitizeAnsiForTui(redacted);
 }
 
 export type LifecycleToolName =
@@ -72,8 +72,9 @@ function firstLinePreview(text: string | undefined, maxChars = MAX_TASK_PREVIEW_
 }
 
 function formatShortTarget(id: unknown): string {
-	if (typeof id !== "string" || id.trim().length === 0) return "";
-	const trimmed = id.trim();
+	if (typeof id !== "string") return "";
+	const trimmed = cardText(id).trim();
+	if (trimmed.length === 0) return "";
 	return `#${trimmed.slice(0, 4)}`;
 }
 
@@ -193,7 +194,7 @@ export function renderLifecycleCallLines(
 				line += fg(theme, "muted", ` · ${waves.length} wave(s)`);
 				if (edges > 0) line += fg(theme, "muted", ` · ${edges} dependency edge(s)`);
 				if (typeof args.failurePolicy === "string" && args.failurePolicy) {
-					line += fg(theme, "muted", ` · ${args.failurePolicy}`);
+					line += fg(theme, "muted", ` · ${cardText(args.failurePolicy)}`);
 				}
 
 				const lines = [line];
@@ -202,23 +203,25 @@ export function renderLifecycleCallLines(
 					for (let i = 0; i < waveSteps.length; i++) {
 						const step = waveSteps[i]!;
 						const connector = i === waveSteps.length - 1 ? "└─" : "├─";
-						const rolePart = step.role ? ` ${fg(theme, "accent", step.role)}` : "";
+						const rolePart = step.role ? ` ${fg(theme, "accent", cardText(step.role))}` : "";
 						const depPart =
-							step.dependsOn.length > 0 ? ` ${fg(theme, "muted", `← ${step.dependsOn.join(", ")}`)}` : "";
+							step.dependsOn.length > 0
+								? ` ${fg(theme, "muted", `← ${step.dependsOn.map((dep) => cardText(dep)).join(", ")}`)}`
+								: "";
 						const taskPreview = firstLinePreview(step.task, 60);
 						const taskPart = taskPreview ? `  ${fg(theme, "dim", taskPreview)}` : "";
-						lines.push(`    ${fg(theme, "muted", connector)} ${fg(theme, "accent", step.id)}${rolePart}${depPart}${taskPart}`);
+						lines.push(`    ${fg(theme, "muted", connector)} ${fg(theme, "accent", cardText(step.id))}${rolePart}${depPart}${taskPart}`);
 					}
 				}
 				return lines;
 			}
-			const role = typeof args.role === "string" && args.role.trim() ? args.role.trim() : undefined;
+			const role = typeof args.role === "string" && args.role.trim() ? cardText(args.role.trim()) : undefined;
 			const preview = firstLinePreview(typeof args.task === "string" ? args.task : undefined) || "...";
 			const roleSegment = role ? `${fg(theme, "accent", role)} ` : "";
 			const lines = [`${title("subagent")} ${roleSegment}${fg(theme, "dim", preview)}`];
-			const overrides = [args.provider, args.model, args.thinking].filter(
-				(v): v is string => typeof v === "string" && v.trim().length > 0,
-			);
+			const overrides = [args.provider, args.model, args.thinking]
+				.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+				.map((v) => cardText(v));
 			if (overrides.length > 0) {
 				lines.push(`  ${fg(theme, "muted", overrides.join(" · "))}`);
 			}
@@ -258,7 +261,7 @@ export function renderLifecycleCallLines(
 			const target = formatShortTarget(args.id);
 			const mode =
 				typeof args.mode === "string" && args.mode.trim()
-					? fg(theme, "muted", ` (${args.mode.trim()})`)
+					? fg(theme, "muted", ` (${cardText(args.mode.trim())})`)
 					: "";
 			const preview = firstLinePreview(typeof args.message === "string" ? args.message : undefined);
 			const msgPart = preview ? ` ${fg(theme, "dim", preview)}` : "";
@@ -284,7 +287,7 @@ function renderSingleRunLines(
 ): string[] {
 	const kind = resolveRunStatusKind(run);
 	const glyph = statusGlyph(kind, options.spinnerTick);
-	const label = formatRunLabel(run.id, run.role);
+	const label = formatRunLabel(cardText(run.id), run.role ? cardText(run.role) : undefined);
 	const metrics = formatRunMetrics(run, options.now);
 	const summary = oneLineSummary(run);
 
@@ -320,15 +323,15 @@ function renderSingleRunLines(
 	}
 
 	if (options.expanded) {
-		lines.push(`  ${fg(theme, "dim", `model: ${run.provider}/${run.model} (${run.thinking})`)}`);
+		lines.push(`  ${fg(theme, "dim", `model: ${cardText(`${run.provider}/${run.model} (${run.thinking})`)}`)}`);
 		if (run.attachCommand) {
-			lines.push(`  ${fg(theme, "muted", `attach: ${run.attachCommand}`)}`);
+			lines.push(`  ${fg(theme, "muted", `attach: ${cardText(run.attachCommand)}`)}`);
 		}
 		if (run.sessionFile) {
-			lines.push(`  ${fg(theme, "muted", `child session: ${run.sessionFile}`)}`);
+			lines.push(`  ${fg(theme, "muted", `child session: ${cardText(run.sessionFile)}`)}`);
 		}
 		if (run.report?.artifactPath) {
-			lines.push(`  ${fg(theme, "muted", `report: ${run.report.artifactPath}`)}`);
+			lines.push(`  ${fg(theme, "muted", `report: ${cardText(run.report.artifactPath)}`)}`);
 		}
 		if (run.pane) {
 			lines.push(`  ${fg(theme, "dim", "pane:")}`);
@@ -458,8 +461,8 @@ function renderPlanLines(
 		...(cancelled > 0 ? [`${cancelled} cancelled`] : []),
 	];
 	const policySuffix =
-		plan.policy !== "continue" || options.expanded ? ` · policy ${plan.policy}` : "";
-	const header = `${fg(theme, headerGlyph.color, headerGlyph.icon)} ${fg(theme, "toolTitle", bold(theme, `Plan #${plan.id.slice(0, 4)}`))} ${fg(theme, "muted", `· ${counts.join(" · ")}${policySuffix}`)}`;
+		plan.policy !== "continue" || options.expanded ? ` · policy ${cardText(plan.policy)}` : "";
+	const header = `${fg(theme, headerGlyph.color, headerGlyph.icon)} ${fg(theme, "toolTitle", bold(theme, `Plan #${cardText(plan.id).slice(0, 4)}`))} ${fg(theme, "muted", `· ${counts.join(" · ")}${policySuffix}`)}`;
 
 	const lines: string[] = [header];
 	if (plan.reason) {
@@ -477,15 +480,17 @@ function renderPlanLines(
 			const stepKind = resolvePlanStepStatusKind(step, stepRun);
 			const stepGlyph = statusGlyph(stepKind, options.spinnerTick);
 
-			const idPart = fg(theme, "accent", bold(theme, step.id));
+			const idPart = fg(theme, "accent", bold(theme, cardText(step.id)));
+			const stepRoleSource = stepRun ? (stepRun.role ?? step.role) : step.role;
+			const stepRole = stepRoleSource ? cardText(stepRoleSource) : undefined;
 			const runLabel = stepRun
-				? formatRunLabel(stepRun.id, stepRun.role ?? step.role)
-				: step.role
-					? step.role
-					: undefined;
+				? formatRunLabel(cardText(stepRun.id), stepRole)
+				: stepRole;
 			const labelPart = runLabel ? ` ${fg(theme, "muted", runLabel)}` : "";
 			const depPart =
-				step.dependsOn.length > 0 ? ` ${fg(theme, "muted", `← ${step.dependsOn.join(", ")}`)}` : "";
+				step.dependsOn.length > 0
+					? ` ${fg(theme, "muted", `← ${step.dependsOn.map((dep) => cardText(dep)).join(", ")}`)}`
+					: "";
 			const attemptPart =
 				step.attempts > 1 ? ` ${fg(theme, "muted", `attempt ${step.attempts}/${step.retries + 1}`)}` : "";
 
@@ -523,21 +528,23 @@ function renderPlanLines(
 						lines.push(`      ${fg(theme, "muted", detail)}`);
 					}
 				} else {
-					lines.push(`      ${fg(theme, "dim", `model: ${step.provider}/${step.model} (${step.thinking})`)}`);
+					lines.push(
+						`      ${fg(theme, "dim", `model: ${cardText(`${step.provider}/${step.model} (${step.thinking})`)}`)}`,
+					);
 				}
 			} else if (options.expanded) {
 				const provider = stepRun?.provider ?? step.provider;
 				const model = stepRun?.model ?? step.model;
 				const thinking = stepRun?.thinking ?? step.thinking;
-				lines.push(`      ${fg(theme, "dim", `model: ${provider}/${model} (${thinking})`)}`);
+				lines.push(`      ${fg(theme, "dim", `model: ${cardText(`${provider}/${model} (${thinking})`)}`)}`);
 				if (stepRun?.attachCommand) {
-					lines.push(`      ${fg(theme, "muted", `attach: ${stepRun.attachCommand}`)}`);
+					lines.push(`      ${fg(theme, "muted", `attach: ${cardText(stepRun.attachCommand)}`)}`);
 				}
 				if (stepRun?.sessionFile) {
-					lines.push(`      ${fg(theme, "muted", `child session: ${stepRun.sessionFile}`)}`);
+					lines.push(`      ${fg(theme, "muted", `child session: ${cardText(stepRun.sessionFile)}`)}`);
 				}
 				if (stepRun?.report?.artifactPath) {
-					lines.push(`      ${fg(theme, "muted", `report: ${stepRun.report.artifactPath}`)}`);
+					lines.push(`      ${fg(theme, "muted", `report: ${cardText(stepRun.report.artifactPath)}`)}`);
 				}
 				if (stepRun?.pane) {
 					lines.push(`      ${fg(theme, "dim", "pane:")}`);

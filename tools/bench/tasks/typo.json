@@ -8,7 +8,7 @@
   "isolatedWorktree": true,
   "prompt": "Fix the spelling typo in docs/guide.md without changing any other text.",
   "check": {
-    "command": "grep -qx 'You will receive a confirmation email after setup.' docs/guide.md && ! grep -q 'recieve' docs/guide.md",
+    "command": "test \"$(git hash-object -- docs/guide.md)\" = \"e1681daaefe961125335f07c512b2373ec56a264\"",
     "expectExit": 0
   }
 }

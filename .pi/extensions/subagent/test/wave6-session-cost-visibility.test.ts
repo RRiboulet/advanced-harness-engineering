@@ -423,6 +423,120 @@ test("W6-R4 explicit custom delegation paths are attributed without exposing use
 	});
 });
 
+test("W7-R1 session-cost limits keep malformed delegation markers, paths, and read errors private", async () => {
+	await withTempDir(async (cwd) => {
+		const completeMarker = "INERT_7F3A";
+		const partialMarker = "PARTIAL_9C2D";
+		const agentDir = path.join(cwd, "agent");
+		const customDir = path.join(cwd, `private-${completeMarker}`);
+		const customPath = path.join(customDir, `custom-${partialMarker}.json`);
+		await mkdir(path.join(cwd, ".pi"), { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		await mkdir(customDir, { recursive: true });
+		await writeFile(customPath, `{"maxEditLines":11,"probe":${completeMarker}}`, "utf8");
+
+		const read = (override: string) => readConfiguredLimits({
+			cwd,
+			trusted: true,
+			agentDir,
+			env: {
+				PI_CODING_AGENT_DIR: agentDir,
+				PI_ORCHESTRATOR_DELEGATION_CONFIG: override,
+			},
+		});
+		const limits = read(customPath);
+		assert.ok(limits.degraded.length > 0);
+		assert.match(limits.degraded.join(" "), /invalid JSON/i);
+		assert.match(limits.degraded.join(" "), /global delegation config \(PI_ORCHESTRATOR_DELEGATION_CONFIG\)/);
+		const rendered = [
+			limits.degraded.join(" "),
+			formatSessionCostDetails({ mainCost: 0, subagentCost: 0, runCount: 0, limits }).join("\n"),
+			formatSessionCostStatus({ mainCost: 0, subagentCost: 0, runCount: 0, limits }),
+			compactConfiguredLimits(limits),
+			formatLimitGroupProvenance(limits.delegation),
+		].join("\n");
+		for (const exposed of [
+			completeMarker,
+			partialMarker,
+			"INERT_7F",
+			"PARTIAL_9C",
+			cwd,
+			customPath,
+			customDir,
+			"private-",
+			"Unexpected token",
+		]) {
+			assert.equal(rendered.includes(exposed), false, `cost output must not expose ${exposed}`);
+		}
+
+		// Controlled read error: directory at the override path.
+		const unreadablePath = path.join(customDir, `unreadable-${completeMarker}`);
+		await mkdir(unreadablePath, { recursive: true });
+		const unreadable = read(unreadablePath);
+		const unreadableRendered = [
+			unreadable.degraded.join(" "),
+			formatSessionCostDetails({ mainCost: 0, subagentCost: 0, runCount: 0, limits: unreadable }).join("\n"),
+			formatSessionCostStatus({ mainCost: 0, subagentCost: 0, runCount: 0, limits: unreadable }),
+		].join("\n");
+		assert.match(unreadableRendered, /unreadable file/);
+		for (const exposed of [completeMarker, "INERT_7F", unreadablePath, customDir, cwd, "EISDIR", "illegal operation"]) {
+			assert.equal(unreadableRendered.includes(exposed), false, `read-error output must not expose ${exposed}`);
+		}
+
+		// A missing explicit override remains actionable without leaking its path.
+		const missingPath = path.join(customDir, `missing-${completeMarker}.json`);
+		const missing = read(missingPath);
+		const missingRendered = [
+			missing.degraded.join(" "),
+			formatSessionCostDetails({ mainCost: 0, subagentCost: 0, runCount: 0, limits: missing }).join("\n"),
+			formatSessionCostStatus({ mainCost: 0, subagentCost: 0, runCount: 0, limits: missing }),
+		].join("\n");
+		assert.match(missingRendered, /PI_ORCHESTRATOR_DELEGATION_CONFIG/);
+		assert.match(missingRendered, /missing file/);
+		for (const exposed of [completeMarker, "INERT_7F", missingPath, customDir, cwd]) {
+			assert.equal(missingRendered.includes(exposed), false, `missing-override output must not expose ${exposed}`);
+		}
+	});
+});
+
+test("W7-R1 session-cost extension surfaces malformed delegation warning safely and deduplicates", async () => {
+	await withTempDir(async (cwd) => {
+		await mkdir(path.join(cwd, ".pi"), { recursive: true });
+		await withHarness({ cwd }, async (h, agentDir) => {
+			const marker = "INERT_7F3A";
+			await mkdir(agentDir, { recursive: true });
+			await writeFile(
+				path.join(agentDir, "orchestrator-delegation.json"),
+				`{"maxEditLines":11,"probe":${marker}}`,
+				"utf8",
+			);
+			sessionCostExtension(h.pi as never, { now: () => 10_000 });
+			await h.fire("session_start", { reason: "startup" });
+			const degraded = () =>
+				h.notifications.filter((n) => n.type === "warning" && /session-cost degraded:/.test(n.message));
+			await waitFor(() => degraded().length > 0);
+			assert.equal(degraded().length, 1);
+			assert.match(degraded()[0]!.message, /invalid JSON/i);
+			assert.match(degraded()[0]!.message, /global orchestrator-delegation\.json/);
+
+			await h.fire("turn_end", { turnIndex: 0 });
+			await h.fire("turn_end", { turnIndex: 1 });
+			assert.equal(degraded().length, 1, "unchanged degradation is not re-notified");
+
+			await h.commands.get("session-cost")!.handler("", h.ctx);
+			const details = h.notifications.at(-1);
+			assert.ok(details);
+			assert.match(details!.message, /invalid JSON/i);
+			assert.match(details!.message, /degraded/);
+			const allText = h.notifications.map((n) => n.message).join("\n");
+			for (const exposed of [marker, "INERT_7F"]) {
+				assert.equal(allText.includes(exposed), false, `session-cost notification must not expose ${exposed}`);
+			}
+			await h.fire("session_shutdown");
+		});
+	});
+});
+
 test("W6-R4 missing owner shows not configured/unknown, never zero/unlimited; unavailable read stays unknown", () => {
 	const unavailable = createUnavailableConfiguredLimits(`read failed ${SECRET_SK}`);
 	const group = unavailable.advisor;

@@ -72,6 +72,7 @@ test("interrupt resolves overlapping waits while the worker keeps its slot and t
 		await h.call("subagent_cancel", { id: first.id });
 		assert.equal(child.killed, true, "cancel kills the still-owned worker");
 		await waitFor(async () => (await h.readRuns()).find((run) => run.id === queued.id)?.status === "running");
+		await h.waitForChild(queued.id);
 		assert.equal(h.spawnedRpc.length, 2);
 		runs = await h.readRuns();
 		assert.equal(runs.find((run) => run.id === first.id)?.status, "cancelled");

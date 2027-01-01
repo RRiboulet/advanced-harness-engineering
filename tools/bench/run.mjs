@@ -68,6 +68,25 @@ import {
 import { VALID_RUNNERS, getRunner } from "./lib/runners.mjs";
 import { loadTasks, selectTasks, renderPrompt, resolveTaskRepos, REPO_ROOT } from "./lib/tasks.mjs";
 import {
+  collectCaseResults,
+  evaluateCaseOutcomes,
+  manifestSummary,
+  unavailableCaseResults,
+} from "./lib/case-results.mjs";
+import {
+  attachEvidenceEnvelope,
+  candidateBindingsFromIdentity,
+  readEvidenceEnvelope,
+} from "./lib/evidence-envelope.mjs";
+import {
+  SKILLS_ONLY_ARM,
+  SKILLS_ONLY_LIVE_STATUS,
+  buildSkillsOnlyEvidence,
+  isSkillsOnlyArm,
+  loadFrozenSkillsManifest,
+  validateSkillsOnlyArmSelection,
+} from "./lib/skills-only.mjs";
+import {
   captureWorktreeDiff,
   createIsolatedWorktree,
   overlayPathsFromRef,
@@ -77,11 +96,26 @@ import {
 } from "./lib/worktree.mjs";
 import { suiteFromAnswer } from "./lib/suite.mjs";
 import { ensureTaskFixtures } from "./lib/fixtures.mjs";
+import { assertIsolationAvailable, prepareIsolation } from "./lib/isolation.mjs";
+import { candidateDigest } from "./lib/final-review.mjs";
+import { isProtectedStore } from "./lib/protected-storage.mjs";
+import {
+  classifyRunnerExecution,
+  evaluateCellAcceptance,
+  evaluateCellOutcome,
+  runnerStatusFromRecord,
+} from "./lib/acceptance.mjs";
 import {
   evaluateWorkerRouting,
   formatRouteFailureDetails,
   resolveIsolatedAgentDirReadOnly,
 } from "./lib/routing.mjs";
+import {
+  pauseStubPlan,
+  resumeStubPlan,
+  startStubPlan,
+  StubControlError,
+} from "./lib/run-control.mjs";
 
 const BENCH_DIR = import.meta.dirname;
 const DEFAULT_TASKS_DIR = path.join(BENCH_DIR, "tasks");
@@ -90,6 +124,11 @@ const STDOUT_CAP = 40 * 1024 * 1024;
 const SECRET_KEY_RE = /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH/i;
 const STATE_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const CANDIDATE_ENV = "PI_HARNESS_ADAPTIVE";
+const ISOLATED_REVIEW_ISOLATION = "bwrap-v1";
+const ISOLATED_WORKFLOW_PROTOCOL = "bwrap-workflow-v1";
+const FRESH_ONLY_EXCLUDED_TOOLS = Object.freeze(["subagent_resume"]);
+const DELEGATION_CONFIG_ENV = "PI_ORCHESTRATOR_DELEGATION_CONFIG";
+const ISOLATED_REVIEW_ENV_KEYS = new Set([DELEGATION_CONFIG_ENV]);
 const BENCH_ARMS = ["vanilla", "current-warn", "candidate"];
 const ARM_DEFINITIONS = Object.freeze({
   vanilla: Object.freeze({ recordArm: "vanilla", runnerArm: "vanilla", guidance: "none", candidate: false }),
@@ -97,6 +136,7 @@ const ARM_DEFINITIONS = Object.freeze({
   "current-warn": Object.freeze({ recordArm: "current-warn", runnerArm: "harness", guidance: "warn", candidate: false }),
   warn: Object.freeze({ recordArm: "current-warn", runnerArm: "harness", guidance: "warn", candidate: false }),
   candidate: Object.freeze({ recordArm: "candidate", runnerArm: "harness", guidance: "adaptive", candidate: true }),
+  "skills-only": Object.freeze({ recordArm: SKILLS_ONLY_ARM, runnerArm: SKILLS_ONLY_ARM, guidance: "none", candidate: false }),
 });
 let cachedHarnessRevision = null;
 const ALLOWLISTED_ENV_KEYS = new Set([
@@ -175,6 +215,12 @@ function checkMaterial(check) {
   };
 }
 
+function graderCheckSha256(task, resolvedCheck) {
+  return task.caseManifest
+    ? sha256(JSON.stringify({ manifest: task.caseManifest }))
+    : sha256(JSON.stringify(checkMaterial(resolvedCheck)));
+}
+
 function usage() {
   return `usage: node tools/bench/run.mjs --state <label> [options]
 
@@ -184,13 +230,17 @@ function usage() {
                           (use provider/model to disambiguate)
   --state <label>         required; names the harness state (e.g. baseline, changed,
                           smoke, ablation-off; must match /^[A-Za-z0-9][A-Za-z0-9._-]*$/)
-  --arm <vanilla|harness|current-warn|candidate>
+  --arm <vanilla|harness|current-warn|candidate|skills-only>
                           benchmark arm, default harness (current warn). "vanilla" applies
                           runner-specific isolation flags: pi: --no-extensions --no-skills
                           --no-mcp; claude: --disable-slash-commands --strict-mcp-config;
                           copilot: --disable-builtin-mcps. "candidate" is the opt-in
                           adaptive harness arm (PI_HARNESS_ADAPTIVE=1, reversible config);
-                          harness/current-warn keep the default warn guidance.
+                          harness/current-warn keep the default warn guidance. "skills-only"
+                          is an explicit opt-in restricted arm requiring --isolated, runner pi
+                          and a read-only frozen synthetic manifest (--skills-manifest); live
+                          activation stays disabled until owner approval.
+  --skills-manifest <dir> read-only frozen synthetic skills manifest source for --arm skills-only
   --vanilla               shorthand for --arm vanilla
   --candidate             shorthand for --arm candidate (harness + PI_HARNESS_ADAPTIVE=1 only)
   --runner <pi|claude|copilot>
@@ -198,10 +248,17 @@ function usage() {
   --repo <path>           run every task in this workspace instead of each task's
                           own "repo" (resolved against your cwd); --repo wins
   --out <dir>             result root, default tools/bench/results
-  --timeout <ms>          override every task's timeout (0 disables per-task timeout)
+  --timeout <ms>          override every task's timeout (0 disables model and
+                          check/oracle execution deadlines)
   --env <KEY=VAL>         set env var on spawned pi process (repeatable; prefer --env-file for secrets)
   --env-file <path>       load KEY=VAL env overrides from file (avoids process-list secret exposure)
   --symlink-venv          opt-in to symlinking source .venv into isolated worktrees
+  --isolated              opt-in pi-only bubblewrap sandbox for built-in isolatedWorktree command tasks;
+                          records bwrap-workflow-v1 and candidate integrity digests without finalReview
+  --fresh-only            requires --isolated; excludes Pi tool subagent_resume, records
+                          protocol.permissions.excludedTools, and refuses --force or existing
+                          result/session/worker state (no worker resume or retry)
+  --isolated-review       compatibility only for offline/manual dry-run; never spawns cells
   --force                 overwrite an existing cell
   --recheck               re-evaluate check/suite from stored answers, no model run
   --validate-oracles      verify selected oracleCheck tasks fail on baseRef and pass on targetRef
@@ -212,6 +269,15 @@ function usage() {
                           check; live runs read workerModel from the recorded
                           authorization and a CLI value never authorizes spend
   --list                  list the tasks and models and exit
+
+Offline synthetic run control (benchctl-07/08; temp state only, no live calls):
+  --stub-plan <file>      run an explicit frozen synthetic stub plan (data-only outcomes)
+  --stub-state-dir <dir>  dedicated temporary synthetic state directory (never live results/ledgers)
+  --plan-id <id>          stub plan id (must match the plan file when supplied)
+  --pause-after-task <id> freeze a pause request after completing that task group
+  --continuation-scope <file> explicit scope for resume (only unrun cells)
+  pause <plan-id> [--pause-after-task <task-id>] --stub-state-dir <dir>
+  resume <plan-id> --continuation-scope <file> --stub-state-dir <dir>
 `;
 }
 
@@ -309,24 +375,151 @@ function redactSecretValues(text, envOverrides) {
   return out;
 }
 
-const SECRET_LIKE_PATTERNS = [
-  /\bsk-[A-Za-z0-9_-]{8,}\b/g,
-  /\bgh[pousr]_[A-Za-z0-9]{8,}\b/g,
-  /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g,
-  /\b(Bearer\s+)[A-Za-z0-9._~+\/-]{8,}=*/gi,
-  /\b((?:api[_-]?key|access[_-]?token|secret|password|credential|authorization)\s*[=:]\s*)([^\s"',;]+)/gi,
-];
+const SECRET_LIKE_MARKER_RE = /(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))(?:(sk-)|(gh[pousr]_)|(xox[baprs]-)|(Bearer)((?:[ \t\r\n]|\\[nrt])+)|((?:api[_-]?key|access[_-]?token|secret|password|credential|authorization)(?:[ \t\r\n]|\\[nrt])*[=:](?:[ \t\r\n]|\\[nrt])*["']?))/gi;
+const SECRET_LIKE_MARKER_AT_RE = new RegExp(SECRET_LIKE_MARKER_RE.source, "iy");
+const SECRET_TOKEN_CHAR_RE = /[A-Za-z0-9._~+\/=-]/;
+
+function isSecretMarkerAt(text, pos) {
+  SECRET_LIKE_MARKER_AT_RE.lastIndex = pos;
+  const match = SECRET_LIKE_MARKER_AT_RE.exec(text);
+  return Boolean(match && match.index === pos);
+}
+
+function isPlainProseLineAt(text, pos) {
+  let k = pos;
+  while (k < text.length && /[A-Za-z]/.test(text[k])) k++;
+  if (k === pos || k >= text.length || !/[ \t]/.test(text[k])) return false;
+  while (k < text.length && /[ \t]/.test(text[k])) k++;
+  return k < text.length && text[k] !== "\n" && text[k] !== "\r";
+}
+
+function scanSecretContinuationBreak(text, pos) {
+  // Returns the end of a run of tab/CR/LF or escaped \t/\r/\n breaks.
+  let j = pos;
+  let hasNewline = false;
+  while (j < text.length) {
+    const ch = text[j];
+    if (ch === "\t" || ch === "\r" || ch === "\n") {
+      hasNewline = hasNewline || ch !== "\t";
+      j++;
+      continue;
+    }
+    if (ch === "\\" && j + 1 < text.length && (text[j + 1] === "r" || text[j + 1] === "n" || text[j + 1] === "t")) {
+      hasNewline = hasNewline || text[j + 1] !== "t";
+      j += 2;
+      continue;
+    }
+    break;
+  }
+  return { end: j, hasNewline };
+}
 
 function redactSecretLike(text) {
-  let out = text;
-  for (const pattern of SECRET_LIKE_PATTERNS) {
-    out = out.replace(pattern, (...args) => {
-      const groups = args.slice(1, -2);
-      const prefix = typeof groups[0] === "string" && groups.length > 0 ? groups[0] : "";
-      return `${prefix}[REDACTED]`;
-    });
+  if (typeof text !== "string" || !text) return text;
+  let out = "";
+  let pos = 0;
+  let changed = false;
+
+  while (pos < text.length) {
+    SECRET_LIKE_MARKER_RE.lastIndex = pos;
+    const marker = SECRET_LIKE_MARKER_RE.exec(text);
+    if (!marker) {
+      out += text.slice(pos);
+      break;
+    }
+    const markerStart = marker.index;
+    let markerEnd = SECRET_LIKE_MARKER_RE.lastIndex;
+    const markerText = marker[0];
+    const isAssignment = marker[6] !== undefined;
+    const isBearer = marker[4] !== undefined;
+    const isSplitSecret = Boolean(marker[1] || marker[2] || marker[3]);
+    const minTokenChars = isAssignment ? 1 : 8;
+
+    // Preserve the marker prefix for Bearer/assignment. For sk-/gh_/xox- the
+    // marker itself is part of the secret and is masked with the body.
+    let firstTokenStart = isSplitSecret ? markerStart : markerEnd;
+    if (!isSplitSecret && markerEnd > 0 && (text[markerEnd - 1] === "\n" || text[markerEnd - 1] === "\r")) {
+      // The marker's whitespace crossed a line; preserve a unified-diff prefix.
+      if ((text[markerEnd] === "+" || text[markerEnd] === "-") && markerEnd + 1 < text.length && SECRET_TOKEN_CHAR_RE.test(text[markerEnd + 1])) {
+        firstTokenStart = markerEnd + 1;
+      }
+    }
+    if (isSplitSecret && markerStart > 0 && /[A-Za-z0-9_]/.test(text[markerStart - 1])) {
+      out += text.slice(pos, markerEnd);
+      pos = markerEnd;
+      continue;
+    }
+    if (text.startsWith("[REDACTED]", firstTokenStart)) {
+      out += text.slice(pos, firstTokenStart + "[REDACTED]".length);
+      pos = firstTokenStart + "[REDACTED]".length;
+      continue;
+    }
+
+    const segments = [];
+    const gaps = [];
+    let tokenCount = 0;
+    let cursor = firstTokenStart;
+    let segStart = cursor;
+    let scan = cursor;
+    while (scan < text.length && SECRET_TOKEN_CHAR_RE.test(text[scan])) {
+      scan++;
+      tokenCount++;
+    }
+    if (scan > segStart) {
+      segments.push([segStart, scan]);
+    }
+    let lastEnd = scan;
+    while (segments.length > 0) {
+      const breakStart = lastEnd;
+      if (breakStart >= text.length) break;
+      const ch = text[breakStart];
+      let breakEnd;
+      let hasNewline = false;
+      if (ch === "\t" || ch === "\r" || ch === "\n" || (ch === "\\" && breakStart + 1 < text.length && (text[breakStart + 1] === "r" || text[breakStart + 1] === "n" || text[breakStart + 1] === "t"))) {
+        const run = scanSecretContinuationBreak(text, breakStart);
+        breakEnd = run.end;
+        hasNewline = run.hasNewline;
+      } else {
+        break;
+      }
+      let next = breakEnd;
+      let diffPrefix = "";
+      if (hasNewline && (text[next] === "+" || text[next] === "-") && next + 1 < text.length && (SECRET_TOKEN_CHAR_RE.test(text[next + 1]) || isSecretMarkerAt(text, next + 1))) {
+        diffPrefix = text[next];
+        next++;
+      }
+      if (next >= text.length) break;
+      if (text.startsWith("[REDACTED]", next)) break;
+      if (isSecretMarkerAt(text, next)) break;
+      if (hasNewline && isPlainProseLineAt(text, next)) break;
+      if (!SECRET_TOKEN_CHAR_RE.test(text[next])) break;
+      gaps.push([breakStart, next]);
+      segStart = next;
+      scan = next;
+      while (scan < text.length && SECRET_TOKEN_CHAR_RE.test(text[scan])) {
+        scan++;
+        tokenCount++;
+      }
+      if (scan === segStart) break;
+      segments.push([segStart, scan]);
+      lastEnd = scan;
+    }
+
+    if (!segments.length || tokenCount < minTokenChars) {
+      out += text.slice(pos, markerEnd);
+      pos = markerEnd;
+      continue;
+    }
+
+    out += text.slice(pos, firstTokenStart);
+    for (let idx = 0; idx < segments.length; idx++) {
+      if (idx > 0) out += text.slice(gaps[idx - 1][0], gaps[idx - 1][1]);
+      out += "[REDACTED]";
+    }
+    changed = true;
+    pos = segments[segments.length - 1][1];
   }
-  return out;
+  return changed ? out : text;
 }
 
 function sanitizeRecordStrings(value, redact) {
@@ -372,10 +565,15 @@ function parseArgs(argv) {
       case "--arm": {
         const value = next();
         if (!Object.hasOwn(ARM_DEFINITIONS, value)) {
-          throw new Error(`invalid --arm "${value}": expected "vanilla", "harness", "current-warn", or "candidate"`);
+          throw new Error(`invalid --arm "${value}": expected "vanilla", "harness", "current-warn", "candidate", or "skills-only"`);
         }
         args.arm = value;
         args.armExplicit = true;
+        break;
+      }
+      case "--skills-manifest":
+      case "--skills-only-manifest": {
+        args.skillsManifest = next();
         break;
       }
       case "--vanilla":
@@ -400,7 +598,11 @@ function parseArgs(argv) {
         if (!raw.trim()) {
           throw new Error("--timeout must be a non-negative number of milliseconds (0 disables timeout)");
         }
-        args.timeout = Number(raw);
+        const timeout = Number(raw);
+        if (!Number.isFinite(timeout) || timeout < 0) {
+          throw new Error("--timeout must be a non-negative number of milliseconds (0 disables timeout)");
+        }
+        args.timeout = timeout;
         break;
       }
       case "--env": {
@@ -416,6 +618,9 @@ function parseArgs(argv) {
         break;
       }
       case "--symlink-venv": args.symlinkVenv = true; break;
+      case "--isolated": args.isolated = true; break;
+      case "--fresh-only": args.freshOnly = true; break;
+      case "--isolated-review": args.isolatedReview = true; break;
       case "--force": args.force = true; break;
       case "--recheck": args.recheck = true; break;
       case "--validate-oracles": args.validateOracles = true; break;
@@ -423,6 +628,13 @@ function parseArgs(argv) {
       case "--dry-run": args.dryRun = true; break;
       case "--worker-model": args.workerModel = next(); break;
       case "--list": args.list = true; break;
+      case "--stub-plan": args.stubPlan = next(); break;
+      case "--stub-state-dir":
+      case "--state-dir": args.stubStateDir = path.resolve(next()); break;
+      case "--plan-id": args.planId = next(); break;
+      case "--pause-after-task":
+      case "--after-task": args.pauseAfterTask = next(); break;
+      case "--continuation-scope": args.continuationScope = path.resolve(next()); break;
       case "-h":
       case "--help": args.help = true; break;
       default: throw new Error(`unknown argument: ${arg}`);
@@ -459,7 +671,7 @@ function resolveArmRuntime(args) {
     }
     envOverrides[CANDIDATE_ENV] = "1";
   }
-  const adaptive = definition.runnerArm !== "vanilla" && envOverrides[CANDIDATE_ENV] === "1";
+  const adaptive = definition.runnerArm === "harness" && envOverrides[CANDIDATE_ENV] === "1";
   return {
     recordArm: definition.recordArm,
     runnerArm: definition.runnerArm,
@@ -468,6 +680,38 @@ function resolveArmRuntime(args) {
     envOverrides,
     config: maskEnvOverrides(envOverrides),
   };
+}
+
+function resolveSkillsOnlyRuntime(args) {
+  if (!isSkillsOnlyArm(args.arm)) {
+    if (args.skillsManifest !== undefined) {
+      throw new Error("--skills-manifest requires --arm skills-only");
+    }
+    return null;
+  }
+  if (args.runner !== "pi") {
+    throw new Error("skills-only-unsupported-runner: --arm skills-only requires --runner pi");
+  }
+  if (!args.isolated) {
+    throw new Error("skills-only-isolation-required: --arm skills-only requires --isolated");
+  }
+  if (typeof args.skillsManifest !== "string" || !args.skillsManifest.trim()) {
+    throw new Error("skills-only-manifest-required: --arm skills-only requires --skills-manifest <dir>");
+  }
+  const loaded = loadFrozenSkillsManifest({ sourceRoot: path.resolve(args.skillsManifest) });
+  if (!loaded.ok) {
+    throw new Error(`skills-only arm refused (${loaded.reason})`);
+  }
+  const selection = validateSkillsOnlyArmSelection({
+    arm: args.arm,
+    runner: args.runner,
+    isolated: args.isolated === true,
+    skillsOnly: loaded,
+  });
+  if (!selection.ok) {
+    throw new Error(`skills-only arm refused (${selection.reason})`);
+  }
+  return loaded;
 }
 
 function cliConfigSummary(maskedConfig) {
@@ -628,6 +872,546 @@ function cellWillRun(task, model, { out, state, force, recheck }) {
   return !fs.existsSync(outFile);
 }
 
+function lstatOrNull(target) {
+  try {
+    return fs.lstatSync(target);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+function assertNoSymlinkEntries(dir) {
+  const stat = lstatOrNull(dir);
+  if (!stat) return;
+  if (stat.isSymbolicLink()) {
+    throw new Error(`unsafe session link: ${dir} is a symbolic link`);
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`unsafe session path: ${dir} is not a directory`);
+  }
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      throw new Error(`unsafe session link: ${full} is a symbolic link`);
+    }
+    if (entry.isDirectory()) assertNoSymlinkEntries(full);
+  }
+}
+
+function assertSessionDirSymlinkSafe(sessionDir, stateDir) {
+  const base = path.resolve(stateDir);
+  const abs = path.resolve(sessionDir);
+  const rel = path.relative(base, abs);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`unsafe session path: ${sessionDir} escapes ${stateDir}`);
+  }
+  const baseStat = lstatOrNull(base);
+  if (baseStat && baseStat.isSymbolicLink()) {
+    throw new Error(`unsafe session link: ${base} is a symbolic link`);
+  }
+  let current = base;
+  for (const segment of rel.split(path.sep).filter(Boolean)) {
+    current = path.join(current, segment);
+    const stat = lstatOrNull(current);
+    if (!stat) break;
+    if (stat.isSymbolicLink()) {
+      throw new Error(`unsafe session link: ${current} is a symbolic link`);
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`unsafe session path: ${current} is not a directory`);
+    }
+  }
+  if (lstatOrNull(abs)) assertNoSymlinkEntries(abs);
+}
+
+function assertFreshSessionDir(sessionDir, stateDir) {
+  assertSessionDirSymlinkSafe(sessionDir, stateDir);
+  if (lstatOrNull(sessionDir)) {
+    // Never mount or reuse a parent session directory that may already hold
+    // prior same-task evidence. Keep the old bytes untouched and fail closed
+    // before any authorization reservation or model spawn.
+    throw new Error(`occupied session directory must not be reused: ${sessionDir}`);
+  }
+}
+
+function freshOnlyStateProblems({ task, stateDir, sessionDir }) {
+  const problems = [];
+  for (const name of [`${task.id}.json`, `${task.id}.diff`]) {
+    const target = path.join(stateDir, name);
+    if (lstatOrNull(target)) {
+      problems.push(`--fresh-only refuses existing ${name}: ${target}`);
+    }
+  }
+  const sessionsParent = path.dirname(sessionDir);
+  const parentStat = lstatOrNull(sessionsParent);
+  if (parentStat && parentStat.isDirectory() && !parentStat.isSymbolicLink()) {
+    for (const entry of fs.readdirSync(sessionsParent)) {
+      if (entry.startsWith(`.workers-${task.id}-`)) {
+        problems.push(`--fresh-only refuses existing worker state: ${path.join(sessionsParent, entry)}`);
+      }
+    }
+  }
+  return problems;
+}
+
+function excludeToolsBeforePrompt(argv, prompt, excludedTools) {
+  if (!Array.isArray(argv) || argv.length === 0 || argv[argv.length - 1] !== prompt) {
+    throw new Error("fresh-only requires the model prompt to be the final runner argument");
+  }
+  return [
+    ...argv.slice(0, -1),
+    "--exclude-tools",
+    excludedTools.join(","),
+    argv[argv.length - 1],
+  ];
+}
+
+function createFreshPrivateSessionDir(sessionDir, stateDir) {
+  assertFreshSessionDir(sessionDir, stateDir);
+  fs.mkdirSync(path.dirname(sessionDir), { recursive: true, mode: 0o700 });
+  assertFreshSessionDir(sessionDir, stateDir);
+  try {
+    fs.mkdirSync(sessionDir, { mode: 0o700 });
+  } catch (err) {
+    if (err && err.code === "EEXIST") {
+      throw new Error(`occupied session directory must not be reused: ${sessionDir}`);
+    }
+    throw err;
+  }
+  const stat = fs.lstatSync(sessionDir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`unsafe session path: ${sessionDir} is not a private directory`);
+  }
+  fs.chmodSync(sessionDir, 0o700);
+}
+
+function validateApprovedDelegationConfigPath(raw, flag = "--isolated-review") {
+  if (typeof raw !== "string" || !raw.trim() || /[\0\r\n]/.test(raw)) {
+    throw new Error(`${flag} ${DELEGATION_CONFIG_ENV} must be a non-empty path`);
+  }
+  const trimmed = raw.trim();
+  const resolved = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(REPO_ROOT, trimmed);
+  let real;
+  try {
+    real = fs.realpathSync(resolved);
+  } catch {
+    throw new Error(`${flag} ${DELEGATION_CONFIG_ENV} must point to an existing approved delegation config`);
+  }
+  const fixturesRoot = (() => {
+    try {
+      return fs.realpathSync(path.join(REPO_ROOT, "tools", "bench", "fixtures"));
+    } catch {
+      return path.join(REPO_ROOT, "tools", "bench", "fixtures");
+    }
+  })();
+  if (path.dirname(real) !== fixturesRoot || path.basename(real) !== "wave21-typo-delegation.json") {
+    throw new Error(
+      `${flag} ${DELEGATION_CONFIG_ENV} must point to the approved tools/bench/fixtures/wave21-typo-delegation.json`,
+    );
+  }
+  let stat;
+  try {
+    stat = fs.lstatSync(real);
+  } catch {
+    throw new Error(`${flag} ${DELEGATION_CONFIG_ENV} config cannot be inspected`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(`${flag} ${DELEGATION_CONFIG_ENV} config must be a regular file`);
+  }
+  return real;
+}
+
+function validateIsolatedReviewFlags(args) {
+  if (args.freshOnly && !args.isolated) {
+    throw new Error("--fresh-only requires --isolated");
+  }
+  if (args.isolated && args.isolatedReview) {
+    throw new Error("--isolated and --isolated-review cannot be combined");
+  }
+  if (args.isolatedReview && !args.dryRun && !args.list) {
+    throw new Error(
+      "--isolated-review is retained only for offline/manual compatibility and does not spawn cells; use --isolated for sandboxed runs",
+    );
+  }
+  if (!args.isolated && !args.isolatedReview) return;
+  const flag = args.isolated ? "--isolated" : "--isolated-review";
+  if (args.freshOnly && args.force) {
+    throw new Error("--fresh-only cannot be combined with --force; existing attempts must not be retried or overwritten");
+  }
+  if (args.runner !== "pi") {
+    throw new Error(`${flag} supports --runner pi only (got ${args.runner})`);
+  }
+  if (args.repo !== undefined) {
+    throw new Error(`${flag} cannot be combined with --repo`);
+  }
+  if (args.recheck) {
+    throw new Error(`${flag} cannot be combined with --recheck`);
+  }
+  if (args.symlinkVenv) {
+    throw new Error(`${flag} cannot be combined with --symlink-venv`);
+  }
+  if (args.allowDirty) {
+    throw new Error(`${flag} cannot be combined with --allow-dirty; the workspace must be clean`);
+  }
+  if (args.validateOracles) {
+    throw new Error(`${flag} cannot be combined with --validate-oracles or oracle overlays`);
+  }
+  for (const key of Object.keys(args.env)) {
+    if (!ISOLATED_REVIEW_ENV_KEYS.has(key)) {
+      throw new Error(
+        `${flag} refuses arbitrary env/path override ${key}; only approved ${DELEGATION_CONFIG_ENV} is allowed`,
+      );
+    }
+  }
+  if (Object.hasOwn(args.env, DELEGATION_CONFIG_ENV)) {
+    args.env[DELEGATION_CONFIG_ENV] = validateApprovedDelegationConfigPath(args.env[DELEGATION_CONFIG_ENV], flag);
+  }
+}
+
+function validateIsolatedReviewEligibility({ args, tasks, models, scope }) {
+  const flag = args.isolated ? "--isolated" : "--isolated-review";
+  const allowedTaskDirs = new Set([
+    canonicalPath(path.join(REPO_ROOT, "tools", "bench", "tasks")),
+    canonicalPath(path.join(REPO_ROOT, "tools", "bench", "supplemental", "tasks")),
+  ]);
+  const tasksDirCanonical = canonicalPath(args.tasksDir);
+  if (!allowedTaskDirs.has(tasksDirCanonical)) {
+    throw new Error(
+      `${flag} allows only built-in benchmark task directories (tools/bench/tasks or tools/bench/supplemental/tasks); user-defined --tasks-dir is not allowed: ${args.tasksDir}`,
+    );
+  }
+  if (!isSkillsOnlyArm(args.arm) && !Object.hasOwn(args.env, DELEGATION_CONFIG_ENV)) {
+    throw new Error(
+      `${flag} requires the approved delegation config: pass --env ${DELEGATION_CONFIG_ENV}=tools/bench/fixtures/wave21-typo-delegation.json`,
+    );
+  }
+  const resultsRootAbs = path.resolve(REPO_ROOT, "tools", "bench", "results");
+  const problems = [];
+  for (const task of tasks) {
+    const add = (message) => problems.push(`${task.id}: ${message}`);
+    let realTaskFile = null;
+    try {
+      realTaskFile = fs.realpathSync(task.file);
+    } catch {
+      add("task definition cannot be resolved");
+      continue;
+    }
+    const inBuiltin = [...allowedTaskDirs].some((dir) => {
+      const rel = path.relative(dir, realTaskFile);
+      return rel && !rel.startsWith("..") && !path.isAbsolute(rel);
+    });
+    if (!inBuiltin) add("task definition is not a built-in benchmark task");
+    if (task.isolatedWorktree !== true) add("requires isolatedWorktree: true");
+    if (
+      !(task.check && typeof task.check.command === "string" && task.check.command.trim()) &&
+      !(task.caseManifest && Array.isArray(task.caseManifest.cases) && task.caseManifest.cases.length > 0)
+    ) {
+      add("requires a command check");
+    }
+    if (task.oracleCheck) add("oracleCheck/oracle overlays are not allowed");
+    if (task.symlinkVenv) add("symlinkVenv is not allowed");
+    if (task.allowDirty) add("allowDirty is not allowed");
+    if (task.repoOverride || args.repo !== undefined) add("--repo override is not allowed");
+    const state = repoState(task.repo);
+    if (!state.isGit) {
+      add(`repo ${task.repo} is not inside a git work tree`);
+    } else if (state.dirty) {
+      const shown = state.changes.slice(0, 3).join(", ");
+      add(`repo ${task.repo} is dirty (${shown}); ${flag} requires a clean repo`);
+    }
+  }
+  for (const model of models) {
+    const stateDir = safeModelStateDir(args.out, args.state, model);
+    const relToResults = path.relative(resultsRootAbs, path.resolve(stateDir));
+    if (!relToResults || relToResults.startsWith("..") || path.isAbsolute(relToResults)) {
+      problems.push(
+        `${flag} requires --out under tools/bench/results so session evidence stays inside the benchmark results root`,
+      );
+      continue;
+    }
+    for (const task of tasks) {
+      const sessionDir = path.join(stateDir, "sessions", task.id);
+      try {
+        assertSessionDirSymlinkSafe(sessionDir, stateDir);
+        if (args.freshOnly) {
+          for (const problem of freshOnlyStateProblems({ task, stateDir, sessionDir })) {
+            problems.push(`${task.id}: ${problem}`);
+          }
+        }
+        if (args.freshOnly || (scope && cellWillRun(task, model, scope))) {
+          assertFreshSessionDir(sessionDir, stateDir);
+        }
+      } catch (err) {
+        problems.push(`${task.id}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+  if (problems.length > 0) {
+    throw new Error(
+      `${problems.length} ${flag} eligibility problem(s):\n  ${problems.join("\n  ")}`,
+    );
+  }
+}
+
+function inspectSkillsOnlyDryRunSandbox({ task, model, state, args, runtime, skillsOnly }) {
+  const runnerObj = getRunner(args.runner);
+  const stateDir = safeModelStateDir(args.out, state, model);
+  const sessionsParent = path.join(stateDir, "sessions");
+  const sessionDir = path.join(sessionsParent, task.id);
+  const createdDirs = [];
+  for (const dir of [stateDir, sessionsParent, sessionDir]) {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      createdDirs.push(dir);
+    }
+  }
+  const worktree = createIsolatedWorktree(task.repo, {
+    baseRef: task.baseRef ?? "HEAD",
+    symlinkVenv: false,
+  });
+  let isolation = null;
+  try {
+    const prompt = renderPrompt(task.prompt, taskVars(task, worktree.path));
+    const baseEnv = buildCellEnv(process.env, {
+      agentDir: null,
+      envOverrides: {},
+      isolated: true,
+      cellLabel: `${state}/${model}/${task.id}`,
+    });
+    isolation = prepareIsolation({
+      cwd: worktree.path,
+      sessionDir,
+      env: baseEnv,
+      repoRoot: REPO_ROOT,
+      taskId: task.id,
+      arm: runtime.runnerArm,
+      skillsOnly,
+    });
+    const runnerArgs = runnerObj.buildArgs({
+      model,
+      prompt,
+      worktree: true,
+      arm: runtime.runnerArm,
+      sessionDir,
+      skillsOnly,
+    });
+    isolation.model(runnerArgs);
+    const inventory = isolation.inventory;
+    const manifestIds = skillsOnly.manifest.availableSkills.map((skill) => skill.id).sort();
+    const exposed = Array.isArray(inventory?.exposedSkills)
+      ? [...inventory.exposedSkills].sort()
+      : [];
+    const manifestOk =
+      inventory &&
+      typeof inventory === "object" &&
+      inventory.manifest &&
+      inventory.manifest.id === skillsOnly.manifest.id &&
+      inventory.manifest.digest === skillsOnly.manifest.digest &&
+      inventory.manifest.version === skillsOnly.manifest.version;
+    if (
+      !manifestOk ||
+      JSON.stringify(exposed) !== JSON.stringify(manifestIds) ||
+      inventory.runtimeEntries !== 0 ||
+      inventory.delegation !== false ||
+      inventory.userDiscovery !== false ||
+      inventory.projectOverrides !== false ||
+      inventory.skillsSource !== "frozen-read-only-manifest" ||
+      inventory.arm !== SKILLS_ONLY_ARM
+    ) {
+      throw new Error("skills-only sandbox inventory verification failed");
+    }
+    return {
+      arm: inventory.arm,
+      manifest: {
+        version: inventory.manifest.version,
+        id: inventory.manifest.id,
+        digest: inventory.manifest.digest,
+        available: inventory.manifest.available.map((skill) => ({
+          id: skill.id,
+          digest: skill.digest,
+        })),
+      },
+      exposedSkills: [...inventory.exposedSkills],
+      runtimeEntries: inventory.runtimeEntries,
+      delegation: inventory.delegation,
+      userDiscovery: inventory.userDiscovery,
+      projectOverrides: inventory.projectOverrides,
+      skillsSource: inventory.skillsSource,
+    };
+  } finally {
+    if (isolation && typeof isolation.agentDir === "string") {
+      try {
+        fs.rmSync(isolation.agentDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort dry-run cleanup; no durable worker state is retained.
+      }
+    }
+    worktree.cleanup();
+    for (const dir of createdDirs.reverse()) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Best-effort dry-run cleanup.
+      }
+    }
+  }
+}
+
+function captureCandidateDigestSafe(cwd) {
+  try {
+    const digest = candidateDigest(cwd);
+    if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) {
+      throw new Error("candidateDigest did not return a stable SHA-256 digest");
+    }
+    return { ok: true, digest };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function captureUnavailableEvidence(reason) {
+  const code =
+    typeof reason === "string" && /^[a-z0-9-]{1,64}$/.test(reason)
+      ? reason
+      : "capture-failed";
+  return {
+    captureVersion: 1,
+    state: "unavailable",
+    replayable: false,
+    reasonCodes: [code],
+    opaqueRef: null,
+    baseHead: null,
+    baseTree: null,
+    candidateDigest: null,
+    postCheckDigest: null,
+    counts: null,
+    bindingsDigest: null,
+  };
+}
+
+function normalizeCaptureDependency(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("trusted offline capture dependency must be an object");
+  }
+  const {
+    captureCandidateArtifact,
+    finalizeCandidateArtifact,
+    replayCandidateArtifact,
+  } = value;
+  if (
+    typeof captureCandidateArtifact !== "function" ||
+    typeof finalizeCandidateArtifact !== "function" ||
+    typeof replayCandidateArtifact !== "function"
+  ) {
+    throw new Error("trusted offline capture dependency is incomplete");
+  }
+  return { captureCandidateArtifact, finalizeCandidateArtifact, replayCandidateArtifact };
+}
+
+function normalizeProtectedStorage(value) {
+  if (value === null || value === undefined) return null;
+  if (!isProtectedStore(value)) {
+    throw new Error("trusted protected storage dependency is invalid");
+  }
+  return value;
+}
+
+function candidateIntegrityEvidenceReasons(record) {
+  if (!record || typeof record !== "object") return [];
+  const isolated =
+    record.protocol?.isolation === ISOLATED_WORKFLOW_PROTOCOL ||
+    Object.hasOwn(record, "candidateIntegrity");
+  if (!isolated) return [];
+  const integrity = record.candidateIntegrity;
+  if (!integrity || typeof integrity !== "object" || Array.isArray(integrity)) {
+    return ["candidate-integrity-unavailable"];
+  }
+  const validDigest = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+  if (!validDigest(integrity.candidateDigest) || !validDigest(integrity.postCheckDigest)) {
+    return ["candidate-integrity-unavailable"];
+  }
+  if (integrity.candidateDigest !== integrity.postCheckDigest) return ["candidate-integrity-changed"];
+  return [];
+}
+
+function evidenceIntegrityReasons(record, { captureAttempted = false, structured = false } = {}) {
+  const read = readEvidenceEnvelope(record);
+  const reasons = [];
+  if (!read.present) {
+    reasons.push("evidence-envelope-missing");
+  } else if (!read.supported) {
+    reasons.push(...(read.reasons.length > 0 ? read.reasons : ["evidence-envelope-unsupported"]));
+  } else {
+    if (!read.join?.ok) {
+      reasons.push(...(read.join?.reasons?.length ? read.join.reasons : ["evidence-join-invalid"]));
+    }
+    const evidence = read.outcomes?.evidence;
+    if (evidence && (evidence.status === "invalid" || evidence.status === "partial")) {
+      reasons.push(...(evidence.reasons.length > 0 ? evidence.reasons : [`evidence-${evidence.status}`]));
+    }
+    const caseStatus = read.caseResults?.status;
+    if (caseStatus === "invalid" || caseStatus === "partial") {
+      reasons.push(
+        ...(read.caseResults.reasons?.length
+          ? read.caseResults.reasons
+          : [`case-evidence-${caseStatus}`]),
+      );
+    }
+    if (structured && caseStatus !== "complete") reasons.push("case-evidence-required");
+    const capture = read.capture;
+    if (!capture?.present) {
+      reasons.push("capture-evidence-missing");
+    } else {
+      const captureReasons = read.outcomes?.capture?.reasons ?? capture.reasons ?? [];
+      if (captureReasons.includes("grading-mutation")) reasons.push("grading-mutation");
+      if (captureAttempted && capture.eligible !== true) {
+        reasons.push("capture-not-replayable", ...captureReasons);
+      }
+    }
+    reasons.push(...candidateIntegrityEvidenceReasons(record));
+  }
+  return [...new Set(reasons)].filter(
+    (reason) => typeof reason === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(reason),
+  );
+}
+
+function terminalStopFromLedger(ledger) {
+  if (!ledger || typeof ledger !== "object") return null;
+  if (ledger.terminalStop) return ledger.terminalStop;
+  const last = ledger.lastStop;
+  if (last && typeof last === "object" && (last.kind === "model-stop" || last.kind === "evidence-stop")) {
+    return last;
+  }
+  return null;
+}
+
+function terminalStopReasonCode(stop) {
+  const kind = stop && typeof stop === "object" ? stop.kind : null;
+  if (kind === "evidence-stop") return "evidence-stop-terminal";
+  if (kind === "model-stop") return "model-stop-terminal";
+  return "terminal-stop";
+}
+
+function assertProcessSpec(spec, label) {
+  if (!spec || typeof spec !== "object" || typeof spec.command !== "string" || !spec.command.trim()) {
+    throw new Error(`${label} isolation did not return a command`);
+  }
+  if (!Array.isArray(spec.argv) || spec.argv.some((arg) => typeof arg !== "string")) {
+    throw new Error(`${label} isolation did not return a string argv array`);
+  }
+  if (!spec.env || typeof spec.env !== "object" || Array.isArray(spec.env)) {
+    throw new Error(`${label} isolation did not return an environment object`);
+  }
+  for (const [key, value] of Object.entries(spec.env)) {
+    if (typeof key !== "string" || !key || typeof value !== "string") {
+      throw new Error(`${label} isolation returned an invalid environment entry`);
+    }
+  }
+  return { command: spec.command, argv: spec.argv, env: spec.env };
+}
+
 function taskVars(task, repoPath = task.repo) {
   const vars = { repo: repoPath, date: new Date().toISOString().slice(0, 10) };
   const state = repoState(repoPath);
@@ -690,6 +1474,29 @@ function canonicalDir(dir) {
 }
 
 function checkCellRouting({ task, model, state, args, runtime, hostEnv = process.env, expectedWorkerModel = null }) {
+  if (isSkillsOnlyArm(runtime.recordArm)) {
+    const route = evaluateWorkerRouting({
+      projectCwd: task.repo,
+      parentModel: model,
+      env: hostEnv,
+      agentDir: null,
+      repoRoot: REPO_ROOT,
+      arm: "vanilla",
+      runner: args.runner,
+      expectedWorkerModel,
+    });
+    return {
+      ...route,
+      ok: true,
+      status: "unaffected",
+      reason: "skills-only-unaffected",
+      arm: runtime.recordArm,
+      parent: null,
+      roles: [],
+      mismatchedRoles: [],
+      unknownRoles: [],
+    };
+  }
   if (args.runner !== "pi" || runtime.recordArm === "vanilla") {
     return evaluateWorkerRouting({
       projectCwd: task.repo,
@@ -864,11 +1671,126 @@ function runProcess(command, argv, { cwd, timeoutMs, env }) {
 }
 
 function verifyCmdTimeout(timeoutMs) {
-  return timeoutMs > 0 ? Math.min(timeoutMs, 300_000) : 300_000;
+  if (timeoutMs === 0) return 0;
+  return Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 300_000) : 300_000;
 }
 
-async function runCheck(check, { repo, timeoutMs, redact = (text) => text, isolated = false }) {
-  if (!check) return { passed: true, failures: [], command: null };
+function unassessedCheck(reason) {
+  return {
+    status: "not-assessed",
+    assessed: false,
+    passed: null,
+    failures: [],
+    command: null,
+    reason,
+  };
+}
+
+function hasCheckCriteria(check) {
+  if (!check || typeof check !== "object") return false;
+  const hasCommand = typeof check.command === "string" && check.command.trim().length > 0;
+  const hasAnswerCriteria =
+    Array.isArray(check.expectAnswerContains) && check.expectAnswerContains.length > 0;
+  return hasCommand || hasAnswerCriteria;
+}
+
+async function runCheck(check, { repo, timeoutMs, redact = (text) => text, isolated = false, isolationCheck = null, caseManifest = null, caseVars = {} }) {
+  if (caseManifest) {
+    const structuredFailure = (reason, caseResults, outputTail = "") => ({
+      check: {
+        status: "failed",
+        assessed: true,
+        passed: false,
+        failures: [reason],
+        command: null,
+        exitCode: null,
+        timedOut: false,
+        outputTail,
+      },
+      caseResults,
+    });
+    const hasIsolationCheck = typeof isolationCheck === "function";
+    if (
+      (isolated || (isolationCheck !== null && isolationCheck !== undefined)) &&
+      !hasIsolationCheck
+    ) {
+      return structuredFailure(
+        "isolated-check-unavailable",
+        evaluateCaseOutcomes({ manifest: caseManifest, observations: [], present: false }),
+      );
+    }
+    const diagnostics = [];
+    let isolationUnavailable = null;
+    const caseResults = await collectCaseResults({
+      manifest: caseManifest,
+      runCase: async (command) => {
+        const renderedCommand = renderPrompt(command, caseVars ?? {});
+        let invocation;
+        if (hasIsolationCheck) {
+          try {
+            invocation = assertProcessSpec(isolationCheck(renderedCommand), "check");
+          } catch (err) {
+            isolationUnavailable = err instanceof Error ? err.message : String(err);
+            throw err;
+          }
+        } else {
+          invocation = {
+            command: "bash",
+            argv: checkShellInvocation(renderedCommand, isolated),
+            env: buildCheckEnv(process.env, { isolated }),
+          };
+        }
+        const result = await runProcess(invocation.command, invocation.argv, {
+          cwd: repo,
+          timeoutMs: verifyCmdTimeout(timeoutMs),
+          env: invocation.env,
+        });
+        const output = redact(`${result.stdout}\n${result.stderr}`);
+        diagnostics.push(output.slice(-2000));
+        return {
+          exitCode: result.code,
+          signal: result.signal ?? null,
+          timedOut: result.timedOut === true,
+          error: result.error ?? null,
+        };
+      },
+    });
+    const outputTail = redact(diagnostics.join("\n")).slice(-2000);
+    if (isolationUnavailable !== null) {
+      return structuredFailure(
+        "isolated-check-unavailable",
+        evaluateCaseOutcomes({ manifest: caseManifest, observations: [], present: false }),
+        outputTail,
+      );
+    }
+    const failures = [];
+    if (caseResults.status === "partial") failures.push("case-report-incomplete");
+    else if (caseResults.status === "invalid") failures.push(...caseResults.reasons);
+    else if (caseResults.status === "complete" && caseResults.allPassed !== true) {
+      failures.push("cases-not-all-passed");
+    }
+    const boundedFailures = [...new Set(failures)].filter((reason) => /^[a-z0-9][a-z0-9-]{0,63}$/.test(reason));
+    const passed = caseResults.status === "complete" && caseResults.allPassed === true;
+    return {
+      check: {
+        status: passed ? "passed" : "failed",
+        assessed: true,
+        passed,
+        failures: boundedFailures,
+        command: null,
+        exitCode: null,
+        timedOut: false,
+        outputTail,
+      },
+      caseResults,
+    };
+  }
+  if (!check || !hasCheckCriteria(check)) {
+    return {
+      check: unassessedCheck(check ? "check-has-no-grading-criteria" : "task-has-no-check"),
+      caseResults: unavailableCaseResults(),
+    };
+  }
   const failures = [];
 
   if (Array.isArray(check.expectAnswerContains)) {
@@ -879,31 +1801,85 @@ async function runCheck(check, { repo, timeoutMs, redact = (text) => text, isola
   }
 
   if (!check.command) {
-    return { passed: failures.length === 0, failures, command: null };
+    const passed = failures.length === 0;
+    return {
+      check: {
+        status: passed ? "passed" : "failed",
+        assessed: true,
+        passed,
+        failures,
+        command: null,
+      },
+      caseResults: unavailableCaseResults(),
+    };
   }
 
-  const result = await runProcess("bash", checkShellInvocation(check.command, isolated), {
-    cwd: repo,
-    timeoutMs: verifyCmdTimeout(timeoutMs),
-    env: buildCheckEnv(process.env, { isolated }),
-  });
-  const output = redact(`${result.stdout}\n${result.stderr}`);
-  for (const needle of check.expectContains ?? []) {
-    if (!output.includes(needle)) failures.push(redact(`check output does not contain ${JSON.stringify(needle)}`));
+  const command = check.command;
+  let invocation;
+  try {
+    if (typeof isolationCheck === "function") {
+      try {
+        invocation = assertProcessSpec(isolationCheck(command), "check");
+      } catch (err) {
+        return {
+          check: {
+            status: "failed",
+            assessed: true,
+            passed: false,
+            failures: [redact(`isolated check unavailable: ${err instanceof Error ? err.message : String(err)}`)],
+            command: check.command,
+            exitCode: null,
+            timedOut: false,
+            outputTail: "",
+          },
+          caseResults: unavailableCaseResults(),
+        };
+      }
+    } else {
+      invocation = {
+        command: "bash",
+        argv: checkShellInvocation(command, isolated),
+        env: buildCheckEnv(process.env, { isolated }),
+      };
+    }
+
+    const result = await runProcess(invocation.command, invocation.argv, {
+      cwd: repo,
+      timeoutMs: verifyCmdTimeout(timeoutMs),
+      env: invocation.env,
+    });
+
+    const output = redact(`${result.stdout}\n${result.stderr}`);
+    for (const needle of check.expectContains ?? []) {
+      if (!output.includes(needle)) failures.push(redact(`check output does not contain ${JSON.stringify(needle)}`));
+    }
+    const expectExit = typeof check.expectExit === "number" ? check.expectExit : 0;
+    if (result.error) failures.push("check command failed to start");
+    if (result.timedOut) failures.push("check timed out");
+    if (result.signal && !result.timedOut) {
+      failures.push(`check signaled ${result.signal}, expected exit ${expectExit}`);
+    } else if (!result.error && !result.timedOut && result.code !== expectExit) {
+      failures.push(`check exited ${result.code}, expected exit ${expectExit}`);
+    }
+    const passed = failures.length === 0;
+    return {
+      check: {
+        status: passed ? "passed" : "failed",
+        assessed: true,
+        passed,
+        failures,
+        command: check.command,
+        exitCode: result.code,
+        ...(result.signal ? { signal: result.signal } : {}),
+        timedOut: result.timedOut,
+        outputTail: output.slice(-2000),
+      },
+      caseResults: unavailableCaseResults(),
+    };
+  } finally {
+    // No candidate-writable result channel or temporary repo file exists.
   }
-  if (typeof check.expectExit === "number" && result.code !== check.expectExit) {
-    failures.push(`check exited ${result.code}, expected ${check.expectExit}`);
-  }
-  if (result.timedOut) failures.push("check timed out");
-  return {
-    passed: failures.length === 0,
-    failures,
-    command: check.command,
-    exitCode: result.code,
-    outputTail: output.slice(-2000),
-  };
 }
-
 async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, runQuality = true, redact = (text) => text, isolated = false }) {
   if (overlay) {
     try {
@@ -966,11 +1942,24 @@ async function runOracleCheck(oracleCheck, { repo, timeoutMs, overlay = true, ru
   };
 }
 
-async function runCell({ task, model, state, arm = "harness", runnerArm = "harness", guidance = "warn", candidate = false, runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv, budgetContext = null }) {
+async function runCell({ task, model, state, arm = "harness", runnerArm = "harness", guidance = "warn", candidate = false, runner = "pi", outRoot, force, allowDirty, timeoutOverride, recheck, envOverrides, symlinkVenv, isolated = false, freshOnly = false, budgetContext = null, identityContext = null, skillsOnly = null, captureDependency = null, protectedStorage = null }) {
   const runnerObj = getRunner(runner);
   const redact = (text) => redactSecretValues(redactSecretLike(text), envOverrides);
   const stateDir = safeModelStateDir(outRoot, state, model);
   const outFile = path.join(stateDir, `${task.id}.json`);
+  if (freshOnly && force) {
+    throw new Error(`${task.id}: --fresh-only cannot be combined with --force`);
+  }
+  if (freshOnly) {
+    const existingProblems = freshOnlyStateProblems({
+      task,
+      stateDir,
+      sessionDir: path.join(stateDir, "sessions", task.id),
+    });
+    if (existingProblems.length > 0) {
+      throw new Error(`${task.id}: ${existingProblems.join("; ")}`);
+    }
+  }
   if (recheck) {
     // --recheck is strictly offline: it never reaches the model runner. Reject
     // ambiguous/missing inputs here as well as in main so there is no fallthrough
@@ -997,16 +1986,140 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
           expectContains: (task.check.expectContains ?? []).map((needle) => renderPrompt(needle, vars)),
         }
       : undefined;
-    existing.check = await runCheck({ ...(resolvedCheck ?? {}), answer: existing.answer }, { repo: task.repo, timeoutMs: task.timeoutMs, redact });
-    existing.overallPassed = existing.check.passed;
-    if (existing.protocol) existing.protocol.checkSha256 = sha256(JSON.stringify(checkMaterial(resolvedCheck)));
+    const expectedGraderSha256 = graderCheckSha256(task, resolvedCheck);
+    const priorRead = existing.evidence !== undefined ? readEvidenceEnvelope(existing) : null;
+    if (priorRead) {
+      const incompatible = (detail) =>
+        new Error(`${task.id}: incompatible --recheck: ${detail}; historical evidence is preserved`);
+      if (!priorRead.supported) {
+        throw incompatible(`existing evidence is unsupported (${priorRead.reasons.join(", ")})`);
+      }
+      if (!priorRead.join.ok) {
+        throw incompatible(`existing evidence join is inconsistent (${priorRead.join.reasons.join(", ")})`);
+      }
+      const existingIdentity = priorRead.envelope?.identity ?? {};
+      if (existingIdentity.graderSha256 !== expectedGraderSha256) {
+        throw incompatible("grader digest does not match the existing evidence binding");
+      }
+      const expectedManifestHash = task.caseManifest?.hash ?? null;
+      if ((existingIdentity.testManifestSha256 ?? null) !== expectedManifestHash) {
+        throw incompatible("test manifest does not match the existing evidence binding");
+      }
+      if (task.caseManifest) {
+        const expected = manifestSummary(task.caseManifest);
+        const recorded = priorRead.caseResults?.manifest ?? null;
+        if (
+          !recorded ||
+          recorded.hash !== expected.hash ||
+          recorded.version !== expected.version ||
+          recorded.protocol !== expected.protocol
+        ) {
+          throw incompatible("case manifest does not match the existing evidence");
+        }
+      } else if (priorRead.caseResults && priorRead.caseResults.status !== "unavailable") {
+        throw incompatible("structured case evidence requires a matching case manifest");
+      }
+    }
+    const checkOutcome = await runCheck(
+      resolvedCheck ? { ...resolvedCheck, answer: existing.answer } : null,
+      {
+        repo: task.repo,
+        timeoutMs: timeoutOverride ?? task.timeoutMs,
+        redact,
+        caseManifest: task.caseManifest ?? null,
+        caseVars: vars,
+      },
+    );
+    existing.check = checkOutcome.check;
+    const recheckedCaseResults = checkOutcome.caseResults;
+    const priorExplicitStatus =
+      typeof existing.status === "string" ? existing.status.trim().toLowerCase() : null;
+    let runnerStatus = runnerStatusFromRecord(existing);
+    if (
+      runnerStatus === "completed" &&
+      (priorExplicitStatus === "timeout" || priorExplicitStatus === "timed-out")
+    ) {
+      runnerStatus = "timeout";
+    }
+    const outcome = evaluateCellOutcome({
+      runnerStatus,
+      check: existing.check,
+      oracleCheck: existing.oracleCheck ?? null,
+      blocked:
+        existing.blocked === true ||
+        existing.check?.blocked === true ||
+        priorExplicitStatus === "blocked",
+      explicitStatus: priorExplicitStatus,
+    });
+    existing.runnerStatus = runnerStatus;
+    existing.status = outcome.status;
+    existing.overallPassed = outcome.passed;
+    existing.acceptanceReasons = outcome.reasons;
+    if (existing.protocol) {
+      existing.protocol.checkSha256 = expectedGraderSha256;
+      if (task.caseManifest) existing.protocol.testManifest = manifestSummary(task.caseManifest);
+    }
     if (task.parseSuite) existing.suite = suiteFromAnswer(existing.answer);
+    if (existing.evidence !== undefined || task.caseManifest) {
+      const identity = existing.evidence?.identity ?? {
+        authorizationId: existing.budget?.authorizationId ?? null,
+        planFingerprint: null,
+        cellKey: authorizationCellKey({
+          runner: existing.protocol?.runner ?? existing.runner ?? "pi",
+          arm: existing.protocol?.arm ?? existing.arm ?? "harness",
+          model: existing.cell?.model ?? model,
+          task: existing.cell?.task ?? task.id,
+        }),
+        fixtureTree: {
+          fixture: task.fixture ?? null,
+          declaredHash: task.snapshotTreeHash ?? null,
+          snapshotTreeHash: existing.protocol?.snapshot?.treeHash ?? null,
+        },
+        harnessRevision: existing.protocol?.revision ?? harnessRevision(),
+        promptSha256: existing.protocol?.promptSha256 ?? sha256(String(existing.prompt ?? "")),
+        instructionSha256: existing.protocol?.instructionSha256 ?? sha256(String(existing.prompt ?? "")),
+        graderSha256: expectedGraderSha256,
+        testManifestSha256: task.caseManifest?.hash ?? null,
+        modelRoute: {
+          model: existing.protocol?.model ?? existing.cell?.model ?? model,
+          arm: existing.protocol?.arm ?? existing.arm ?? "harness",
+          runner: existing.protocol?.runner ?? existing.runner ?? "pi",
+          guidance: existing.protocol?.guidance ?? null,
+          candidate: existing.protocol?.candidate ?? false,
+        },
+        toolPermissions: existing.protocol?.permissions ?? null,
+        timeoutPolicy: {
+          timeoutMs: timeoutOverride ?? task.timeoutMs,
+          override: timeoutOverride ?? null,
+          disabled: (timeoutOverride ?? task.timeoutMs) === 0,
+        },
+      };
+      delete existing.evidence;
+      const updated = attachEvidenceEnvelope(existing, {
+        identity,
+        caseResults: task.caseManifest ? recheckedCaseResults : priorRead.caseResults ?? recheckedCaseResults,
+      });
+      existing.evidence = updated.evidence;
+    }
     const recheckSessionDir = existing.sessionDir || path.join(stateDir, "sessions", task.id);
     const parentSessionId = (existing.runner ?? "pi") === "pi" ? extractSessionIdFromDir(recheckSessionDir) : null;
     if (parentSessionId && existing.metrics) {
+      const existingIsolatedProtocol =
+        existing.protocol?.isolation === ISOLATED_REVIEW_ISOLATION ||
+        existing.protocol?.isolation === ISOLATED_WORKFLOW_PROTOCOL;
+      const existingIsolated =
+        existingIsolatedProtocol &&
+        typeof existing.agentDir === "string" &&
+        existing.agentDir.trim().length > 0;
+      const recheckAgentDirs =
+        existingIsolatedProtocol
+          ? existingIsolated
+            ? [existing.agentDir]
+            : []
+          : candidateAgentDirs(null, envOverrides);
       const subagentUsage = aggregateSubagentUsageAcrossDirs(
         parentSessionId,
-        candidateAgentDirs(null, envOverrides),
+        recheckAgentDirs,
         recheckSessionDir,
       );
       const hasStoredSubagentUsage =
@@ -1036,6 +2149,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       })
     : null;
 
+  let isolation = null;
   try {
     const runCwd = worktree ? worktree.path : task.repo;
     const vars = taskVars(task, runCwd);
@@ -1050,18 +2164,66 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       : undefined;
     const timeoutMs = timeoutOverride ?? task.timeoutMs;
     const promptSha256 = sha256(prompt);
-    const checkSha256 = sha256(JSON.stringify(checkMaterial(resolvedCheck)));
+    const checkSha256 = graderCheckSha256(task, resolvedCheck);
+    const instructionSha256 = sha256(
+      JSON.stringify({ promptSha256, guidance, runner, arm, runnerArm, candidate: Boolean(candidate) }),
+    );
+    const skillsOnlyArm = isSkillsOnlyArm(runnerArm);
     const sessionDir = path.join(stateDir, "sessions", task.id);
-    fs.rmSync(sessionDir, { recursive: true, force: true });
-    fs.mkdirSync(sessionDir, { recursive: true });
+    if (isolated) {
+      createFreshPrivateSessionDir(sessionDir, stateDir);
+    } else {
+      fs.rmSync(sessionDir, { recursive: true, force: true });
+      fs.mkdirSync(sessionDir, { recursive: true });
+    }
 
-    const agentDir = worktree ? resolveWorktreeAgentDir(worktree.path) : null;
-    const spawnEnv = buildCellEnv(process.env, {
-      agentDir,
-      envOverrides,
-      isolated: Boolean(worktree),
-      cellLabel: `${state}/${model}/${task.id}`,
-    });
+    let agentDir = null;
+    let spawnEnv = null;
+    if (isolated) {
+      const isolationBaseEnv = buildCellEnv(process.env, {
+        agentDir: null,
+        envOverrides,
+        isolated: Boolean(worktree),
+        cellLabel: `${state}/${model}/${task.id}`,
+      });
+      const isolationOptions = {
+        cwd: runCwd,
+        sessionDir,
+        env: isolationBaseEnv,
+        repoRoot: REPO_ROOT,
+        taskId: task.id,
+      };
+      if (skillsOnlyArm) {
+        isolationOptions.arm = runnerArm;
+        isolationOptions.skillsOnly = skillsOnly;
+      }
+      isolation = prepareIsolation(isolationOptions);
+      if (
+        !isolation ||
+        typeof isolation !== "object" ||
+        typeof isolation.agentDir !== "string" ||
+        !isolation.agentDir.trim() ||
+        typeof isolation.model !== "function" ||
+        typeof isolation.check !== "function" ||
+        typeof isolation.cleanup !== "function"
+      ) {
+        throw new Error(`${task.id}: prepareIsolation returned an incomplete isolation handle`);
+      }
+      const agentStat = lstatOrNull(isolation.agentDir);
+      if (agentStat && (agentStat.isSymbolicLink() || !agentStat.isDirectory())) {
+        throw new Error(`${task.id}: isolation agentDir is not a private directory`);
+      }
+      agentDir = isolation.agentDir;
+      spawnEnv = isolationBaseEnv;
+    } else {
+      agentDir = worktree ? resolveWorktreeAgentDir(worktree.path) : null;
+      spawnEnv = buildCellEnv(process.env, {
+        agentDir,
+        envOverrides,
+        isolated: Boolean(worktree),
+        cellLabel: `${state}/${model}/${task.id}`,
+      });
+    }
 
     const startedAt = new Date().toISOString();
     const hostBefore = readHostLoad();
@@ -1071,49 +2233,27 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       worktree: Boolean(worktree),
       arm: runnerArm,
       sessionDir,
+      ...(skillsOnlyArm ? { skillsOnly } : {}),
     });
+    const effectiveRunnerArgs = freshOnly
+      ? excludeToolsBeforePrompt(runnerArgs, prompt, FRESH_ONLY_EXCLUDED_TOOLS)
+      : runnerArgs;
+    let modelInvocation;
+    if (isolated) {
+      modelInvocation = assertProcessSpec(isolation.model(effectiveRunnerArgs), "model");
+    } else {
+      modelInvocation = { command: runnerObj.binary, argv: effectiveRunnerArgs, env: spawnEnv };
+    }
     const run = await runProcess(
-      runnerObj.binary,
-      runnerArgs,
+      modelInvocation.command,
+      modelInvocation.argv,
       {
         cwd: runCwd,
         timeoutMs,
-        env: spawnEnv,
+        env: modelInvocation.env,
       },
     );
-
-    // A timeout kills the runner mid-line; the tolerant parse keeps every complete
-    // record before the cut instead of zeroing a cell that ran for twenty minutes.
-    const parsed = parseJsonlTolerant(run.stdout);
-    const summary = runnerObj.summarize(parsed.records, { homeDir: spawnEnv.HOME || os.homedir() });
-    const parseError = parsed.error;
-    const parseTruncated = parsed.truncated;
-
-    const skillLoads = summary.skillLoads ?? {};
-
-    const diffResult = worktree
-      ? captureWorktreeDiff(worktree.path, path.join(stateDir, `${task.id}.diff`), { baseHead: worktree.head, redact })
-      : null;
-
-    const check = await runCheck(
-      { ...(resolvedCheck ?? {}), answer: summary.finalAnswer },
-      { repo: runCwd, timeoutMs, redact, isolated: Boolean(worktree) },
-    );
-    const oracleCheck =
-      worktree && task.oracleCheck
-        ? await runOracleCheck(
-            {
-              ...task.oracleCheck,
-              command: renderPrompt(task.oracleCheck.command, vars),
-              qualityCommand: task.oracleCheck.qualityCommand
-                ? renderPrompt(task.oracleCheck.qualityCommand, vars)
-                : undefined,
-            },
-            { repo: runCwd, timeoutMs, overlay: true, runQuality: true, redact, isolated: Boolean(worktree) },
-          )
-        : null;
-    const overallPassed = check.passed && (oracleCheck ? oracleCheck.passed : true);
-    const hostAfter = readHostLoad();
+    const preCandidateDigest = isolated ? captureCandidateDigestSafe(runCwd) : null;
     const snapshotCommit = worktree ? worktree.head : (repo.head || null);
     const snapshotTreeHash = gitTreeHash(runCwd, snapshotCommit);
     const snapshotClean = worktree ? true : !repo.dirty;
@@ -1131,9 +2271,226 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
         : "default",
       allowDirty: Boolean(allowDirty || task.allowDirty),
       envOverrideKeys: Object.keys(envOverrides ?? {}).sort(),
+      ...(freshOnly ? { excludedTools: [...FRESH_ONLY_EXCLUDED_TOOLS] } : {}),
+      ...(timeoutOverride === 0 ? { timeoutMs: 0 } : {}),
     };
+    const evidenceIdentity = {
+      authorizationId: identityContext?.authorizationId ?? budgetContext?.authorizationId ?? null,
+      planFingerprint: identityContext?.planFingerprint ?? budgetContext?.planFingerprint ?? null,
+      cellKey: authorizationCellKey({ runner, arm, model, task: task.id }),
+      fixtureTree: {
+        fixture: task.fixture ?? null,
+        declaredHash: task.snapshotTreeHash ?? null,
+        snapshotTreeHash,
+      },
+      harnessRevision: harnessRevision(),
+      promptSha256,
+      instructionSha256,
+      graderSha256: checkSha256,
+      testManifestSha256: task.caseManifest?.hash ?? null,
+      modelRoute: { model, arm, runner, guidance, candidate: Boolean(candidate) },
+      toolPermissions: permissions,
+      timeoutPolicy: {
+        timeoutMs,
+        override: timeoutOverride ?? null,
+        disabled: timeoutMs === 0,
+      },
+    };
+    // Raw capture is explicitly prohibited on every live path. Only a
+    // programmatically injected trusted offline harness may provide capture
+    // callbacks; no env/CLI switch exists. Unavailable optional capture keeps
+    // the legacy outcome while verifiedWin remains false.
+    let captureArtifact = null;
+    let captureEvidence = captureUnavailableEvidence("capture-prohibited");
+    let captureBindings = null;
+    const captureAttempted = captureDependency !== null;
+    if (captureDependency) {
+      try {
+        captureBindings = candidateBindingsFromIdentity(evidenceIdentity);
+        const captured = captureDependency.captureCandidateArtifact({
+          workspace: runCwd,
+          baseRepo: task.repo,
+          baseHead: worktree ? worktree.head : (repo.head || null),
+          bindings: captureBindings,
+        });
+        if (captured?.ok === true && captured.artifact) captureArtifact = captured.artifact;
+        captureEvidence = captured?.evidence ?? captureUnavailableEvidence("capture-failed");
+      } catch {
+        captureEvidence = captureUnavailableEvidence("capture-failed");
+      }
+    }
+
+    // A timeout kills the runner mid-line; the tolerant parse keeps every complete
+    // record before the cut instead of zeroing a cell that ran for twenty minutes.
+    const parsed = parseJsonlTolerant(run.stdout);
+    const summary = runnerObj.summarize(parsed.records, {
+      homeDir: isolated ? (modelInvocation.env.HOME ?? null) : (spawnEnv.HOME || os.homedir()),
+    });
+    const parseError = parsed.error;
+    const parseTruncated = parsed.truncated;
+
+    const skillLoads = summary.skillLoads ?? {};
+
+    let diffResult = null;
+    let diffEvidenceError = null;
+    if (worktree) {
+      try {
+        diffResult = captureWorktreeDiff(worktree.path, path.join(stateDir, `${task.id}.diff`), { baseHead: worktree.head, redact });
+      } catch (err) {
+        if (!isolated) throw err;
+        diffEvidenceError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    const checkOutcome = await runCheck(
+      resolvedCheck ? { ...resolvedCheck, answer: summary.finalAnswer } : null,
+      {
+        repo: runCwd,
+        timeoutMs,
+        redact,
+        isolated: Boolean(worktree),
+        isolationCheck: isolated ? isolation.check : null,
+        caseManifest: task.caseManifest ?? null,
+        caseVars: vars,
+      },
+    );
+    const check = checkOutcome.check;
+    const caseResults = checkOutcome.caseResults;
+    if (isolated && task.oracleCheck) {
+      throw new Error(`${task.id}: oracle overlays are not allowed with --isolated`);
+    }
+    const oracleCheck =
+      worktree && task.oracleCheck
+        ? await runOracleCheck(
+            {
+              ...task.oracleCheck,
+              command: renderPrompt(task.oracleCheck.command, vars),
+              qualityCommand: task.oracleCheck.qualityCommand
+                ? renderPrompt(task.oracleCheck.qualityCommand, vars)
+                : undefined,
+            },
+            { repo: runCwd, timeoutMs, overlay: true, runQuality: true, redact, isolated: Boolean(worktree) },
+          )
+        : null;
+    const postCandidateDigest = captureCandidateDigestSafe(runCwd);
+    if (captureArtifact && captureDependency) {
+      const sealed = captureDependency.finalizeCandidateArtifact({
+        artifact: captureArtifact,
+        postCheckDigest: postCandidateDigest.ok ? postCandidateDigest.digest : null,
+      });
+      if (sealed?.ok === true && sealed.artifact) {
+        const replay = captureDependency.replayCandidateArtifact({
+          artifact: sealed.artifact,
+          baseRepo: task.repo,
+          expectedBindings: captureBindings,
+        });
+        if (replay?.ok === true && protectedStorage) {
+          let publication = null;
+          try {
+            publication = protectedStorage.publishSealedArtifact({
+              artifact: sealed.artifact,
+              baseRepo: task.repo,
+              context: {
+                isolated: Boolean(isolated),
+                protocol: isolated ? ISOLATED_WORKFLOW_PROTOCOL : null,
+                visibleRoots: [
+                  REPO_ROOT,
+                  path.resolve(task.repo),
+                  path.resolve(runCwd),
+                  path.resolve(stateDir),
+                  path.resolve(outRoot),
+                  path.resolve(sessionDir),
+                  path.resolve(REPO_ROOT, "tools", "bench", "results"),
+                  ...(typeof agentDir === "string" ? [path.resolve(agentDir)] : []),
+                  ...(isolation && typeof isolation.agentDir === "string"
+                    ? [path.resolve(isolation.agentDir)]
+                    : []),
+                ],
+              },
+            });
+          } catch {
+            publication = null;
+          }
+          if (publication?.ok === true) {
+            captureEvidence = replay.evidence ?? captureUnavailableEvidence("replay-failed");
+          } else {
+            const reason =
+              Array.isArray(publication?.reasonCodes) &&
+              typeof publication.reasonCodes[0] === "string"
+                ? publication.reasonCodes[0]
+                : "publication-interrupted";
+            captureEvidence = captureUnavailableEvidence(reason);
+          }
+        } else {
+          captureEvidence = replay?.evidence ?? captureUnavailableEvidence("replay-failed");
+        }
+      } else {
+        captureEvidence = sealed?.evidence ?? captureUnavailableEvidence("artifact-incomplete");
+      }
+      captureArtifact = null;
+    }
+    let sessionEvidenceUnsafe = null;
+    if (isolated) {
+      try {
+        assertNoSymlinkEntries(sessionDir);
+        if (lstatOrNull(isolation.agentDir)) assertNoSymlinkEntries(isolation.agentDir);
+      } catch (err) {
+        sessionEvidenceUnsafe = err instanceof Error ? err.message : String(err);
+      }
+    }
+    const runnerStatus = classifyRunnerExecution({
+      timedOut: run.timedOut,
+      exitCode: run.code,
+      signal: run.signal,
+      spawnError: run.error,
+      parseError,
+      parseTruncated,
+    });
+    const processCaptureComplete = !parseError && !parseTruncated;
+    const isolatedProcessComplete =
+      processCaptureComplete && !run.timedOut && runnerStatus === "completed";
+    let candidateIntegrity = null;
+    let integrityStatus = "pending";
+    if (isolated) {
+      let status = "pending";
+      if (!preCandidateDigest.ok || !postCandidateDigest.ok) {
+        status = "unavailable";
+      } else if (preCandidateDigest.digest !== postCandidateDigest.digest) {
+        status = "changed";
+      } else if (sessionEvidenceUnsafe) {
+        status = "failed";
+      }
+      integrityStatus = status;
+      candidateIntegrity = {
+        candidateDigest: preCandidateDigest.ok ? preCandidateDigest.digest : null,
+        postCheckDigest: postCandidateDigest.ok ? postCandidateDigest.digest : null,
+      };
+    }
+    let outcome = evaluateCellOutcome({ runnerStatus, check, oracleCheck });
+    if (isolated && integrityStatus !== "pending") {
+      const reasons = [...new Set([...outcome.reasons, `candidate-integrity-${integrityStatus}`])];
+      outcome = {
+        ...outcome,
+        status: outcome.status === "accepted" ? "failed" : outcome.status,
+        accepted: false,
+        passed: outcome.passed === true ? false : outcome.passed,
+        reasons,
+      };
+    }
+    if (isolated && sessionEvidenceUnsafe && !outcome.reasons.includes("isolation-unsafe-session-link")) {
+      outcome = {
+        ...outcome,
+        status: outcome.status === "accepted" ? "failed" : outcome.status,
+        accepted: false,
+        passed: outcome.passed === true ? false : outcome.passed,
+        reasons: [...outcome.reasons, "isolation-unsafe-session-link"],
+      };
+    }
+    const overallPassed = outcome.passed;
+    const hostAfter = readHostLoad();
     const protocol = {
       version: 1,
+      ...(isolated ? { isolation: ISOLATED_WORKFLOW_PROTOCOL } : {}),
       category: task.category ?? null,
       model,
       arm,
@@ -1149,7 +2506,9 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
         expectedTreeHash: task.snapshotTreeHash ?? null,
       },
       promptSha256,
+      instructionSha256,
       checkSha256,
+      ...(task.caseManifest ? { testManifest: manifestSummary(task.caseManifest) } : {}),
       permissions,
       config: maskEnvOverrides(envOverrides),
       hostLoad: { before: hostBefore, after: hostAfter },
@@ -1179,8 +2538,8 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
     };
     let subagentAccounting = {};
     if (runner === "pi") {
-      const parentSessionId = extractSessionIdFromDir(sessionDir);
-      const agentDirs = candidateAgentDirs(agentDir, envOverrides);
+      const parentSessionId = sessionEvidenceUnsafe ? null : extractSessionIdFromDir(sessionDir);
+      const agentDirs = isolated ? [isolation.agentDir] : candidateAgentDirs(agentDir, envOverrides);
       const subagentUsage = aggregateSubagentUsageAcrossDirs(
         parentSessionId,
         agentDirs,
@@ -1196,12 +2555,21 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       metrics.subagentSessionCount = 0;
       subagentAccounting = { workers: [], parentSessionModels: null };
     }
+    const accountingCaptureComplete = isolated
+      ? processCaptureComplete && !run.timedOut && !run.signal && !run.error && !sessionEvidenceUnsafe
+      : processCaptureComplete;
+    // An interrupted isolated process keeps its captured model/session evidence,
+    // but its usage is not proven: report the observed tokens as unknown rather
+    // than treating a timeout/signal as complete accounting.
+    if (isolated && !isolatedProcessComplete && summary.usageAccounting && typeof summary.usageAccounting === "object") {
+      summary.usageAccounting = { ...summary.usageAccounting, known: false };
+    }
     const accounting = sanitizeRecordStrings(
       buildCellAccounting({
         protocolModel: model,
         summary,
         subagentAccounting,
-        captureComplete: !parseError && !parseTruncated,
+        captureComplete: accountingCaptureComplete,
       }),
       redact,
     );
@@ -1265,12 +2633,18 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
             isolatedWorktree: true,
             worktreeBaseRef: worktree.ref,
             worktreeHead: worktree.head,
-            diff: {
-              path: path.relative(stateDir, diffResult.diffPath),
-              changedFiles: diffResult.changedFiles,
-              untrackedFiles: diffResult.untrackedFiles,
-              changedFileCount: diffResult.changedFiles.length + diffResult.untrackedFiles.length,
-            },
+            ...(diffResult
+              ? {
+                  diff: {
+                    path: path.relative(stateDir, diffResult.diffPath),
+                    changedFiles: diffResult.changedFiles,
+                    untrackedFiles: diffResult.untrackedFiles,
+                    changedFileCount: diffResult.changedFiles.length + diffResult.untrackedFiles.length,
+                  },
+                }
+              : diffEvidenceError
+                ? { diff: null, diffError: redact(diffEvidenceError).slice(0, 200) }
+                : {}),
           }
         : {}),
       startedAt,
@@ -1279,6 +2653,8 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       humanInterventions: 0,
       rework: 0,
       wallMs: run.wallMs,
+      status: outcome.status,
+      runnerStatus,
       exitCode: run.code,
       signal: run.signal,
       timedOut: run.timedOut,
@@ -1291,25 +2667,66 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       answer: redact(summary.finalAnswer),
       check,
       oracleCheck,
+      ...(candidateIntegrity ? { candidateIntegrity } : {}),
       overallPassed,
+      acceptanceReasons: outcome.reasons,
       suite,
       parseError,
       parseTruncated,
       sessionDir,
+      ...(isolated ? { agentDir: isolation.agentDir } : {}),
       stderrTail: redact(run.stderr).slice(-2000),
     };
 
+    const evidenceSections = { capture: captureEvidence };
+    if (isSkillsOnlyArm(arm)) {
+      evidenceSections.skillsOnly = buildSkillsOnlyEvidence({
+        manifest: skillsOnly?.manifest ?? null,
+        skillLoads,
+        ...(skillsOnly ? {} : { unavailableReason: "skills-only-manifest-unavailable" }),
+      });
+    }
+    const recordWithEvidence = attachEvidenceEnvelope(record, {
+      identity: evidenceIdentity,
+      caseResults,
+      sections: evidenceSections,
+      requireCapture: true,
+    });
     // Every string stored in the cell record gets both exact --env secret
     // replacement and secret-like pattern redaction, not only `accounting`.
-    const storedRecord = sanitizeRecordStrings(record, redact);
+    const storedRecord = sanitizeRecordStrings(recordWithEvidence, redact);
     fs.mkdirSync(stateDir, { recursive: true });
     const tmpFile = `${outFile}.tmp-${process.pid}`;
     fs.writeFileSync(tmpFile, `${JSON.stringify(storedRecord, null, 2)}\n`);
     fs.renameSync(tmpFile, outFile);
-    return { skipped: false, outFile, record: storedRecord };
+    return { skipped: false, outFile, record: storedRecord, captureAttempted };
   } finally {
+    if (isolation && typeof isolation.cleanup === "function") {
+      try {
+        isolation.cleanup();
+      } catch {
+        // Best-effort sandbox cleanup; durable evidence lives outside it.
+      }
+    }
     worktree?.cleanup();
   }
+}
+
+function verdictLabel(cell) {
+  const acceptance = evaluateCellAcceptance(cell);
+  if (acceptance.status === "accepted") return "pass";
+  if (acceptance.status === "timeout") return "TIMEOUT";
+  if (acceptance.status === "blocked") return "BLOCKED";
+  if (acceptance.status === "failed") {
+    if (acceptance.runnerStatus && acceptance.runnerStatus !== "completed") {
+      return `FAIL (${acceptance.runnerStatus})`;
+    }
+    return "FAIL";
+  }
+  if (acceptance.status === "unknown") {
+    return acceptance.assessed ? "UNKNOWN" : "NOT ASSESSED";
+  }
+  return "NOT ASSESSED";
 }
 
 function printTable(rows) {
@@ -1323,7 +2740,7 @@ function printTable(rows) {
     String(Math.round(row.metrics.longestToolMs)),
     String(row.metrics.tokens),
     String(row.metrics.errors),
-    (row.overallPassed ?? row.check.passed) ? "pass" : "FAIL",
+    verdictLabel(row),
   ]);
   const widths = columns.map((col, i) => Math.max(col.length, ...data.map((line) => line[i].length)));
   const line = (cells) => cells.map((cell, i) => cell.padEnd(widths[i])).join("  ");
@@ -1616,10 +3033,10 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
           runtime.recordArm,
         );
       }
-      const terminal = ledger.terminalStop ?? (ledger.lastStop?.kind === "model-stop" ? ledger.lastStop : null);
+      const terminal = terminalStopFromLedger(ledger);
       if (terminal) {
         throw authorizationFailure(
-          "model-stop-terminal",
+          terminalStopReasonCode(terminal),
           {
             originalReason: terminal.reason ?? null,
             status: terminal.details?.status ?? null,
@@ -1744,11 +3161,11 @@ function openAuthorizationSession({ args, runtime, paidCells }) {
 
 function checkAuthorizationBudget(session, { state, runtime, task, model, now = Date.now() }) {
   const { authorization, ledger, resultRoots, legacyCells, priorUsage } = session;
-  const terminal = ledger.terminalStop ?? (ledger.lastStop?.kind === "model-stop" ? ledger.lastStop : null);
+  const terminal = terminalStopFromLedger(ledger);
   if (terminal) {
     return {
       ok: false,
-      reason: "model-stop-terminal",
+      reason: terminalStopReasonCode(terminal),
       details: { originalReason: terminal.reason ?? null, status: terminal.details?.status ?? null },
     };
   }
@@ -1882,13 +3299,17 @@ function buildStopCells(unrunCells, { state, runtime, runner }) {
   }));
 }
 
-function writeModelStop(session, stop, { outRoot, state }) {
+function writeTerminalStop(session, stop, { outRoot, state, file }) {
   session.ledger.lastStop = stop;
   session.ledger.terminalStop = stop;
   writeAuthorizationLedger(session.paths, session.ledger);
   const stateDir = path.join(outRoot, state);
   fs.mkdirSync(stateDir, { recursive: true });
-  fs.writeFileSync(path.join(stateDir, "model-stop.json"), `${JSON.stringify(stop, null, 2)}\n`);
+  fs.writeFileSync(path.join(stateDir, file), `${JSON.stringify(stop, null, 2)}\n`);
+}
+
+function writeModelStop(session, stop, { outRoot, state }) {
+  writeTerminalStop(session, stop, { outRoot, state, file: "model-stop.json" });
 }
 
 function recordModelStop(session, { outRoot, state, reason, details, unrunCells, runtime, cell = null }) {
@@ -1915,6 +3336,33 @@ function recordModelStop(session, { outRoot, state, reason, details, unrunCells,
       : null,
   };
   writeModelStop(session, stop, { outRoot, state });
+  return stop;
+}
+
+function recordEvidenceStop(session, { outRoot, state, details, unrunCells, runtime, cell = null }) {
+  const auth = session.authorization;
+  const runner = auth.scope.runner;
+  const cells = buildStopCells(unrunCells, { state, runtime, runner });
+  const stop = {
+    schemaVersion: 1,
+    kind: "evidence-stop",
+    authorizationId: auth.id,
+    state,
+    stoppedAt: new Date().toISOString(),
+    reason: "evidence-integrity",
+    details: details ?? {},
+    unrunCells: cells,
+    cell: cell
+      ? {
+          state,
+          model: cell.model,
+          task: cell.task.id,
+          arm: runtime.recordArm,
+          cellKey: authorizationCellKey({ runner, arm: runtime.recordArm, model: cell.model, task: cell.task.id }),
+        }
+      : null,
+  };
+  writeTerminalStop(session, stop, { outRoot, state, file: "evidence-stop.json" });
   return stop;
 }
 
@@ -2061,12 +3509,79 @@ function recordBudgetStop(session, { outRoot, state, reason, details, unrunCells
   fs.writeFileSync(path.join(stateDir, "budget-stop.json"), `${JSON.stringify(stop, null, 2)}\n`);
 }
 
-async function main() {
-  const args = parseArgs(process.argv.slice(2));
+async function main(rawArgv, options = {}) {
+  const captureDependency = normalizeCaptureDependency(options.captureDependency);
+  const protectedStorage = normalizeProtectedStorage(options.protectedStorage);
+  if (protectedStorage) {
+    const startup = protectedStorage.startupCleanup();
+    if (!startup || startup.ok !== true) {
+      throw new Error("protected storage startup cleanup failed");
+    }
+  }
+  let controlCommand = null;
+  let argv = rawArgv;
+  if (rawArgv[0] === "pause" || rawArgv[0] === "resume") {
+    controlCommand = rawArgv[0];
+    argv = rawArgv.slice(1);
+    if (argv[0] !== undefined && !argv[0].startsWith("-")) {
+      const planId = argv.shift();
+      if (argv[0] !== undefined && !argv[0].startsWith("-") && controlCommand === "pause") {
+        argv = ["--pause-after-task", argv.shift(), ...argv];
+      }
+      argv = ["--plan-id", planId, ...argv];
+    }
+  }
+  const args = parseArgs(argv);
   if (args.help) {
     console.log(usage());
     return;
   }
+  const isStubControl =
+    controlCommand !== null ||
+    args.stubPlan !== undefined ||
+    args.stubStateDir !== undefined ||
+    args.pauseAfterTask !== undefined ||
+    args.continuationScope !== undefined ||
+    args.planId !== undefined;
+  if (isStubControl) {
+    if (!args.stubStateDir) throw new Error("synthetic-state-dir-required");
+    const onEvent = (event) => console.log(`stub-control ${JSON.stringify(event)}`);
+    let result;
+    if (controlCommand === "pause") {
+      result = await pauseStubPlan({
+        planId: args.planId,
+        stateDir: args.stubStateDir,
+        targetTaskId: args.pauseAfterTask,
+        onEvent,
+      });
+    } else if (controlCommand === "resume") {
+      result = await resumeStubPlan({
+        planId: args.planId,
+        stateDir: args.stubStateDir,
+        scopeFile: args.continuationScope,
+        planFile: args.stubPlan,
+        onEvent,
+      });
+    } else if (args.stubPlan !== undefined) {
+      result = await startStubPlan({
+        planFile: args.stubPlan,
+        stateDir: args.stubStateDir,
+        planId: args.planId,
+        pauseAfterTask: args.pauseAfterTask,
+        onEvent,
+      });
+    } else {
+      throw new Error("stub-plan-required");
+    }
+    console.log(`run-control ${JSON.stringify(result)}`);
+    if (result.exitCode) {
+      if (result.reason) console.error(`bench: ${result.reason}`);
+      process.exitCode = result.exitCode;
+    }
+    return;
+  }
+  const skillsOnlyRuntime = resolveSkillsOnlyRuntime(args);
+  validateIsolatedReviewFlags(args);
   if (args.list) {
     // The catalogue view: the effective repo (so `--repo` shows up here), and
     // nothing touched on disk, so this prints before any fixture exists.
@@ -2075,8 +3590,14 @@ async function main() {
     }
     console.log(`arms\t${BENCH_ARMS.join(", ")}`);
     console.log(`candidate\t${CANDIDATE_ENV}=1 (opt-in, reversible; harness arm only)`);
+    console.log(`skills-only\t${SKILLS_ONLY_ARM}=explicit opt-in synthetic offline only; live activation disabled (${SKILLS_ONLY_LIVE_STATUS.reason})`);
     console.log(`models\t${normalizeModels(args.models, args.runner).join(", ")}`);
     return;
+  }
+  if (skillsOnlyRuntime && !args.dryRun) {
+    throw new Error(
+      `skills-only-live-activation-disabled (${SKILLS_ONLY_LIVE_STATUS.reason})`,
+    );
   }
   if (args.validateOracles) {
     if (args.timeout !== undefined && (!Number.isFinite(args.timeout) || args.timeout < 0)) {
@@ -2123,11 +3644,18 @@ async function main() {
   // its repo in scope, and the whole preflight still happens before any cell
   // starts, so a bad workspace is never discovered mid-grid.
   const scope = { out: args.out, state: args.state, force: Boolean(args.force), recheck: Boolean(args.recheck) };
+  const runtime = resolveArmRuntime(args);
+  if (args.isolated || args.isolatedReview) {
+    validateIsolatedReviewEligibility({ args, tasks, models, scope });
+    const isolationAvailable = await assertIsolationAvailable();
+    if (isolationAvailable === false || isolationAvailable?.available === false) {
+      throw new Error(`${args.isolated ? "--isolated" : "--isolated-review"} isolation is unavailable`);
+    }
+  }
   preflightRepos(
     tasks.filter((task) => models.some((model) => cellWillRun(task, model, scope))),
     { allowDirty: Boolean(args.allowDirty), recheck: Boolean(args.recheck) },
   );
-  const runtime = resolveArmRuntime(args);
   const cells = tasks.flatMap((task) => models.map((model) => ({ task, model })));
 
   if (args.dryRun) {
@@ -2151,9 +3679,30 @@ async function main() {
       if (route.status === "mismatch") routeBits.push(`routeRoles=${route.mismatchedRoles.map((role) => role.role).join(",")}`);
       if (route.status === "unknown" && route.reason) routeBits.push(`routeReason=${route.reason}`);
       if (willRun && !route.ok) routeFailures.push({ task, model, route });
+      const freshOnlyBits = args.freshOnly
+        ? `\tfreshOnly=true\texcludedTools=${FRESH_ONLY_EXCLUDED_TOOLS.join(",")}`
+        : "";
+      const timeoutBits = args.timeout === 0 ? "\ttimeoutMs=0" : "";
+      const skillsOnlyBits = skillsOnlyRuntime
+        ? `\tskillsManifest=${skillsOnlyRuntime.manifest.id}:${skillsOnlyRuntime.manifest.digest}\tskillsLive=disabled:${SKILLS_ONLY_LIVE_STATUS.reason}`
+        : "";
+      let skillsInventory = null;
+      if (skillsOnlyRuntime) {
+        skillsInventory = inspectSkillsOnlyDryRunSandbox({
+          task,
+          model,
+          state: args.state,
+          args,
+          runtime,
+          skillsOnly: skillsOnlyRuntime,
+        });
+      }
       console.log(
-        `${args.state}\t${modelSlug(model)}\t${task.id}\t${task.repo}\tarm=${runtime.recordArm}\tconfig=${configLabel}\tsnapshot=${task.snapshotTreeHash ?? "-"}\trevision=${revision.commit ?? "-"}\t${routeBits.join("\t")}${willRun ? "" : "\tskip (exists; --force to rerun)"}`,
+        `${args.state}\t${modelSlug(model)}\t${task.id}\t${task.repo}\tarm=${runtime.recordArm}\tconfig=${configLabel}\tsnapshot=${task.snapshotTreeHash ?? "-"}\trevision=${revision.commit ?? "-"}${freshOnlyBits}${timeoutBits}${skillsOnlyBits}\t${routeBits.join("\t")}${willRun ? "" : "\tskip (exists; --force to rerun)"}`,
       );
+      if (skillsInventory) {
+        console.log(`skills-inventory\t${task.id}\t${JSON.stringify(skillsInventory)}`);
+      }
     }
     console.log(`${cells.length} cell(s)${skipped > 0 ? `, ${skipped} skipped (stored results; --force to rerun)` : ""}`);
     if (routeFailures.length > 0) {
@@ -2279,6 +3828,7 @@ async function main() {
         writeAuthorizationLedger(authSession.paths, authSession.ledger);
         budgetContext = {
           authorizationId: authSession.authorization.id,
+          planFingerprint: authSession.recordHash ?? null,
           reservationTokens: check.reservationTokens,
           cumulativeBeforeTokens: check.cumulativeBeforeTokens,
           softTargetTokens: authSession.authorization.budget.softTargetTokens,
@@ -2302,7 +3852,18 @@ async function main() {
           recheck: Boolean(args.recheck),
           envOverrides: runtime.envOverrides,
           symlinkVenv: Boolean(args.symlinkVenv),
+          isolated: Boolean(args.isolated),
+          freshOnly: Boolean(args.freshOnly),
           budgetContext,
+          skillsOnly: skillsOnlyRuntime,
+          captureDependency,
+          protectedStorage,
+          identityContext: budgetContext
+            ? {
+                authorizationId: budgetContext.authorizationId,
+                planFingerprint: budgetContext.planFingerprint,
+              }
+            : null,
         });
         if (paid && authSession) {
           if (result.skipped) {
@@ -2338,7 +3899,7 @@ async function main() {
           }
         }
         if (result.rechecked) {
-          console.log(`recheck (${result.record.check.passed ? "pass" : "FAIL"}${result.record.suite ? `, suite ${result.record.suite.passed}/${result.record.suite.failed}` : ""})`);
+          console.log(`recheck (${verdictLabel(result.record)}${result.record.suite ? `, suite ${result.record.suite.passed}/${result.record.suite.failed}` : ""})`);
           rows.push({ task: task.id, model, ...result.record });
           continue;
         }
@@ -2349,12 +3910,12 @@ async function main() {
         const { record } = result;
         rows.push({ task: task.id, model, ...record });
         console.log(
-          `${(record.wallMs / 1000).toFixed(1)} s, ${record.metrics.toolCallCount} calls, ${record.metrics.tokens} tok, ${record.overallPassed ? "pass" : "CHECK FAILED"}`,
+          `${(record.wallMs / 1000).toFixed(1)} s, ${record.metrics.toolCallCount} calls, ${record.metrics.tokens} tok, ${verdictLabel(record)}`,
         );
         if (paid && authSession) {
+          const unrun = cells.slice(index + 1).filter(isPaidCell);
           const wrongModel = wrongModelStopForRecord(record, authSession.authorization);
           if (wrongModel) {
-            const unrun = cells.slice(index + 1).filter(isPaidCell);
             recordModelStop(authSession, {
               outRoot: args.out,
               state: args.state,
@@ -2366,6 +3927,46 @@ async function main() {
             });
             console.error(
               `bench: model stop: ${wrongModel.reason} (${task.id}, ${model}); unrun cells: ${unrun.length > 0 ? formatUnrunCells(unrun, args.state, runtime.recordArm) : "none"}`,
+            );
+            process.exitCode = 1;
+            stopped = true;
+            break;
+          }
+          const evidenceReasons = evidenceIntegrityReasons(record, {
+            captureAttempted: result.captureAttempted === true,
+            structured: Boolean(task.caseManifest),
+          });
+          if (evidenceReasons.length > 0) {
+            const usageSignal = totalUsageSignal(record);
+            if (!usageSignal.known) {
+              const budget = checkAuthorizationBudget(authSession, { state: args.state, runtime, task, model });
+              if (!budget.ok) {
+                recordBudgetStop(authSession, {
+                  outRoot: args.out,
+                  state: args.state,
+                  reason: budget.reason,
+                  details: budget.details,
+                  unrunCells: unrun,
+                  runtime,
+                });
+                console.error(
+                  `bench: budget stop: ${budget.reason}; unrun cells: ${unrun.length > 0 ? formatUnrunCells(unrun, args.state, runtime.recordArm) : "none"}`,
+                );
+                process.exitCode = 1;
+                stopped = true;
+                break;
+              }
+            }
+            recordEvidenceStop(authSession, {
+              outRoot: args.out,
+              state: args.state,
+              details: { reasons: evidenceReasons },
+              unrunCells: unrun,
+              runtime,
+              cell: { task, model },
+            });
+            console.error(
+              `bench: evidence stop: evidence-integrity (${evidenceReasons.join(",")}) (${task.id}, ${model}); unrun cells: ${unrun.length > 0 ? formatUnrunCells(unrun, args.state, runtime.recordArm) : "none"}`,
             );
             process.exitCode = 1;
             stopped = true;
@@ -2386,7 +3987,18 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(`bench: ${err instanceof Error ? err.message : String(err)}`);
-  process.exitCode = 1;
-});
+export async function runBenchmark(rawArgv = process.argv.slice(2), options = {}) {
+  return main(rawArgv, options);
+}
+
+const invokedDirectly =
+  typeof process.argv[1] === "string" &&
+  path.resolve(process.argv[1]) === path.resolve(import.meta.filename);
+
+if (invokedDirectly) {
+  runBenchmark().catch((err) => {
+    const message = err instanceof StubControlError ? err.reason : err instanceof Error ? err.message : String(err);
+    console.error(`bench: ${message}`);
+    process.exitCode = 1;
+  });
+}

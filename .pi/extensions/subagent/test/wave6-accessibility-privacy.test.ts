@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
@@ -38,11 +38,24 @@ import { createFakeRpcSpawner } from "./support/rpc-harness.ts";
 import { withHarness } from "./support/lifecycle-harness.ts";
 import { waitFor, withEnv } from "./helpers.ts";
 import { startRpcWorker } from "../rpc-supervisor.ts";
-import { renderLifecycleResult } from "../cards.ts";
+import { renderLifecycleCall, renderLifecycleResult } from "../cards.ts";
 import type { RunRecord } from "../domain/run.ts";
 import { createInspectorComponent } from "../inspector.ts";
 import { createNotificationView } from "../presentation/notification-view.ts";
 import { formatRecoveryDetailLines, recoveryMessageForRun } from "../presentation/recovery-message.ts";
+import {
+	boundDisplayLines,
+	boundDisplayText as presentationBoundDisplayText,
+	redactDisplayText,
+} from "../presentation/redaction.ts";
+import {
+	boundDisplayText as provenanceBoundDisplayText,
+	formatProvenance,
+	projectBoundedLines,
+	projectHints,
+	wrapDisplayLines,
+} from "../presentation/provenance.ts";
+import { humanProgressForRun, MAX_HUMAN_PROGRESS_DETAIL_CHARS, MAX_HUMAN_PROGRESS_HEADLINE_CHARS } from "../presentation/human-progress.ts";
 import { statusGlyph } from "../tui-format.ts";
 import { renderStatusRows } from "../widget.ts";
 import { makeFixture } from "../../../../tools/verification-view.fixtures.mjs";
@@ -116,7 +129,21 @@ function assertCleanAndFits(lines: readonly string[], width: number, label: stri
 		);
 		const stripped = stripSgr(line);
 		assert.equal(stripped.includes("\x1b"), false, `${label} leaked non-SGR ANSI: ${JSON.stringify(line)}`);
-		assert.doesNotMatch(stripped, /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/, `${label} leaked a control character`);
+		assert.doesNotMatch(stripped, /[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f]/, `${label} leaked a control character`);
+		assertNoLoneSurrogates(line, label);
+	}
+}
+
+function assertNoLoneSurrogates(text: string, label: string): void {
+	for (let index = 0; index < text.length; index += 1) {
+		const code = text.charCodeAt(index);
+		if (code >= 0xd800 && code <= 0xdbff) {
+			const next = text.charCodeAt(index + 1);
+			assert.ok(next >= 0xdc00 && next <= 0xdfff, `${label} contains a lone high surrogate at ${index}`);
+			index += 1;
+		} else {
+			assert.equal(code >= 0xdc00 && code <= 0xdfff, false, `${label} contains a lone low surrogate at ${index}`);
+		}
 	}
 }
 
@@ -984,5 +1011,432 @@ test("W6-R7 seeded sentinel zero across RPC stream/persisted stream, no network/
 		]) {
 			assert.equal(source.includes(forbidden), false, `${rel} must not add ${forbidden}`);
 		}
+	}
+});
+
+const W7_R3_SPLIT_SECRET = "sk-live-secret1234567890abcdef";
+const W7_R3_GH_BODY = "abcdefghijklmnopqrstuvwxyz0123456789";
+const W7_R3_FRAGMENTS = [
+	W7_R3_SPLIT_SECRET,
+	"secret1234567890abcdef",
+	W7_R3_GH_BODY,
+	"ghp_end",
+	"github_pat_short",
+	"AKIA1234",
+	"xoxb-1234-abc",
+	"dXNlcjpwYXNz",
+	"supersecret",
+	"secret@host",
+	"unterminated",
+];
+
+function assertNoW7R3Fragments(value: unknown, label: string): void {
+	const text = typeof value === "string" ? value : JSON.stringify(value);
+	for (const fragment of W7_R3_FRAGMENTS) {
+		assert.equal(text.includes(fragment), false, `${label} leaked W7-R3 corpus fragment ${fragment}`);
+	}
+}
+
+test("W7-R3 common display-safety corpus runs through both helpers and wraps at 32/80", () => {
+	const corpus = [
+		{ name: "incomplete sk", input: "detail sk-live-incomplete end" },
+		{ name: "incomplete gh", input: "detail ghp_end" },
+		{ name: "incomplete pat", input: "detail github_pat_short" },
+		{ name: "incomplete aws", input: "detail AKIA1234" },
+		{ name: "incomplete slack", input: "detail xoxb-1234-abc" },
+		{ name: "bearer basic", input: `Authorization: Bearer ${W7_R3_GH_BODY} and Basic dXNlcjpwYXNz` },
+		{ name: "url userinfo", input: "clone https://alice:supersecret@example.com/repo.git" },
+		{ name: "url incomplete", input: "clone https://alice:supersecret" },
+		{ name: "sgr split", input: "value sk-live-\x1b[31msecret1234567890abcdef end" },
+		{ name: "osc split", input: `value ghp_\x1b]0;title\x07${W7_R3_GH_BODY} end` },
+		{ name: "c0 split", input: "value sk-live-\x08secret1234567890abcdef end" },
+		{ name: "c1 csi split", input: "value sk-live-\u009b31msecret1234567890abcdef end" },
+		{ name: "c1 osc split", input: `value ghp_\u009d0;title\u009c${W7_R3_GH_BODY} end` },
+		{ name: "c1 csi swallowed marker prefix", input: "value \u009bsk-live-secret1234567890abcdef end" },
+		{ name: "esc csi swallowed marker prefix", input: "value \x1b[sk-live-secret1234567890abcdef end" },
+		{ name: "c0 word boundary lost", input: "word\x08sk-live-secret1234567890abcdef end" },
+		{ name: "interior newline split", input: "value sk-live\nsecret1234567890abcdef end" },
+		{ name: "interior tab split", input: `value ghp_abc\tdefghijklmnopqrstuvwxyz0123456789 end` },
+		{ name: "url newline split", input: "clone https://alice:super\nsecret@host" },
+		{ name: "styled prefix ambiguous", input: "\x1b[31mvalue \u009bsk-live-secret1234567890abcdef end\x1b[0m" },
+		{ name: "combined controls word boundary", input: "word\x1b[31msk-live-secret1234567890abcdef end" },
+		{ name: "c1 controls", input: "hello \u009b2J\u009d0;evil\u0007\u009b31m world" },
+		{ name: "unterminated control", input: "value sk-live-\x1b]0;unterminated" },
+		{ name: "ansi osc plain", input: "hello \x1b]0;evil\x07\x1b[2Jworld\x1b[31m red" },
+		{ name: "combining", input: `note ${"e\u0301".repeat(20)}` },
+		{ name: "emoji", input: `note ${"👩‍👩‍👧‍👦😀".repeat(8)}` },
+	];
+	for (const entry of corpus) {
+		const provenance = provenanceBoundDisplayText(entry.input, 240);
+		const presentation = presentationBoundDisplayText(entry.input, 240);
+		for (const [owner, output] of [
+			["provenance", provenance],
+			["presentation", presentation],
+		] as const) {
+			assert.ok(output.length <= 240, `${owner} ${entry.name} exceeded bound: ${output.length}`);
+			assertNoLoneSurrogates(output, `${owner} ${entry.name}`);
+			assertNoW7R3Fragments(output, `${owner} ${entry.name}`);
+			const plain = stripSgr(output).replace(/\s+/g, " ").trim();
+			assert.doesNotMatch(plain, /[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f]/, `${owner} ${entry.name} leaked control`);
+			assert.equal(plain.includes("\x1b"), false, `${owner} ${entry.name} leaked non-SGR ANSI`);
+			for (const width of [32, 80]) {
+				const wrapped = wrapDisplayLines([output], width);
+				assertCleanAndFits(wrapped, width, `${owner} ${entry.name} wrap ${width}`);
+				wrapped.forEach((line) => assertNoW7R3Fragments(line, `${owner} ${entry.name} wrap ${width}`));
+			}
+		}
+		// Visible plain-text meaning must agree even when bytes differ because
+		// presentation preserves strict SGR and provenance strips all ANSI.
+		assert.equal(
+			stripSgr(presentation).replace(/\s+/g, " ").trim(),
+			stripSgr(provenance).replace(/\s+/g, " ").trim(),
+			`${entry.name} plain-text meaning differs between helpers`,
+		);
+		for (const bounded of [
+			provenanceBoundDisplayText(entry.input, 240),
+			presentationBoundDisplayText(entry.input, 240),
+			...projectBoundedLines(entry.input, { maxLines: 4, maxChars: 240 }).lines,
+			...boundDisplayLines(entry.input, { maxLines: 4, maxChars: 240 }).lines,
+			formatProvenance({ owner: entry.input, source: entry.input, scope: entry.input, revision: entry.input, freshness: "fresh" }),
+			...projectHints([entry.input], { maxItems: 1, maxChars: 80 }),
+		]) {
+			assertNoLoneSurrogates(bounded, `${entry.name} bounded projection`);
+			assertNoW7R3Fragments(bounded, `${entry.name} bounded projection`);
+		}
+	}
+
+	// Ambiguous control interpretations fail closed identically in both helpers;
+	// ordinary split-marker redaction and benign visible text stay intact.
+	for (const input of [
+		"value \u009bsk-live-secret1234567890abcdef end",
+		"word\x08sk-live-secret1234567890abcdef end",
+		"value \x1b[sk-live-secret1234567890abcdef end",
+		"\x1b[31mvalue \u009bsk-live-secret1234567890abcdef end\x1b[0m",
+		"word\x1b[31msk-live-secret1234567890abcdef end",
+	]) {
+		assert.equal(provenanceBoundDisplayText(input, 240), "[redacted]");
+		assert.equal(presentationBoundDisplayText(input, 240), "[redacted]");
+	}
+	assert.equal(provenanceBoundDisplayText("value sk-live-\x1b[31msecret1234567890abcdef end", 240), "value [redacted] end");
+	assert.equal(presentationBoundDisplayText("value sk-live-\x1b[31msecret1234567890abcdef end", 240), "value [redacted] end");
+	assert.equal(provenanceBoundDisplayText("value ordinary visible text end", 240), "value ordinary visible text end");
+	assert.equal(presentationBoundDisplayText("value ordinary visible text end", 240), "value ordinary visible text end");
+
+	// Documented intentional styling difference: provenance strips all ANSI
+	// (including SGR); presentation redaction preserves strict SGR for TUI.
+	const styled = "safe \x1b[31mstyled\x1b[0m";
+	assert.equal(provenanceBoundDisplayText(styled, 240), "safe styled");
+	assert.equal(presentationBoundDisplayText(styled, 240), styled);
+	assert.equal(stripSgr(presentationBoundDisplayText(styled, 240)), provenanceBoundDisplayText(styled, 240));
+
+	// A styled preview cut by the bound must not leak an unbalanced SGR style
+	// past the ellipsis; its plain meaning still matches provenance.
+	const longStyled = `\x1b[31m${"x".repeat(60)}\x1b[0m`;
+	for (const maxChars of [10, 32]) {
+		const boundedStyled = presentationBoundDisplayText(longStyled, maxChars);
+		assert.ok(boundedStyled.length <= maxChars, `styled bound exceeded ${maxChars}: ${boundedStyled.length}`);
+		assert.equal(
+			boundedStyled.includes("\x1b[31m") && !boundedStyled.slice(boundedStyled.indexOf("\x1b[31m")).includes("\x1b[0m"),
+			false,
+			`styled truncation left open SGR at ${maxChars}: ${JSON.stringify(boundedStyled)}`,
+		);
+		assert.equal(stripSgr(boundedStyled), provenanceBoundDisplayText(longStyled, maxChars));
+	}
+
+	// Truncation at a marker boundary keeps each documented maxChars bound and
+	// never exposes any part of the secret or splits a grapheme.
+	for (const maxChars of [8, 9, 10, 11, 12, 16, 24, 32, 40]) {
+		const input = `${"a".repeat(Math.max(0, maxChars - 6))} ${W7_R3_SPLIT_SECRET}`;
+		for (const output of [
+			provenanceBoundDisplayText(input, maxChars),
+			presentationBoundDisplayText(input, maxChars),
+		]) {
+			assert.ok(output.length <= maxChars, `marker boundary exceeded ${maxChars}: ${output.length}`);
+			assertNoW7R3Fragments(output, `marker boundary ${maxChars}`);
+			assertNoLoneSurrogates(output, `marker boundary ${maxChars}`);
+		}
+	}
+});
+
+test("W7-R3 rendered consumers redact raw before destructive sanitization and preserve styling", async () => {
+	const input = "word\x08sk-live-secret1234567890abcdef end";
+	assert.equal(redactDisplayText(input), "[redacted]", "direct helper fails closed on the ambiguous separator");
+	const styled = "safe \x1b[31mstyled\x1b[0m";
+	assert.equal(redactDisplayText(styled), styled, "direct helper preserves strict SGR on safe text");
+
+	const ws = createTempWorkspace();
+	try {
+		const runId = "11111111-2222-4333-8444-555555555555";
+		const runDir = path.join(ws.agentDir, runId);
+		mkdirSync(runDir, { recursive: true });
+		const records = [
+			{ seq: 1, type: "tool_execution_start", toolCallId: "t-raw", toolName: "bash", args: { command: input } },
+			{
+				seq: 2,
+				type: "tool_execution_end",
+				toolCallId: "t-raw",
+				toolName: "bash",
+				isError: false,
+				result: { content: [{ type: "text", text: input }] },
+			},
+		];
+		await writeFile(path.join(runDir, "stream.jsonl"), records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+
+		await withEnv({ PI_HARNESS_ADAPTIVE: "1" }, async () => {
+			const run = makeSeededRun({
+				id: runId,
+				role: input,
+				task: input,
+				error: `failed ${input}`,
+				pane: input,
+				output: input,
+				report: {
+					artifactPath: `/tmp/wave6/report-${SECRETS.url}.md`,
+					artifactBytes: 100,
+					head: `RAW ${SECRETS.sk}`,
+					truncated: false,
+					status: "failed",
+					summary: input,
+				},
+			});
+			const row = {
+				runId,
+				id: "11111111",
+				role: input,
+				task: input,
+				kind: "failed" as const,
+				elapsedText: "10s",
+				detail: input,
+			};
+			for (const width of [32, 80]) {
+				const widgetPlain = renderStatusRows([row], { width });
+				const widgetThemed = renderStatusRows([row], { width, theme: ansiTheme as never });
+				assertCleanAndFits(widgetPlain, width, `raw-first widget plain ${width}`);
+				assertCleanAndFits(widgetThemed, width, `raw-first widget themed ${width}`);
+				assertThemeParity(widgetThemed, widgetPlain, `raw-first widget ${width}`);
+				assertNoW7R3Fragments(widgetPlain, `raw-first widget plain ${width}`);
+				assertNoW7R3Fragments(widgetThemed, `raw-first widget themed ${width}`);
+
+				for (const expanded of [false, true]) {
+					const cardPlain = renderLifecycleResult(
+						{ details: run },
+						{ expanded, now: NOW },
+						plainTheme as never,
+					).render(width);
+					const cardThemed = renderLifecycleResult(
+						{ details: run },
+						{ expanded, now: NOW },
+						ansiTheme as never,
+					).render(width);
+					assertCleanAndFits(cardPlain, width, `raw-first cards plain ${width} expanded=${expanded}`);
+					assertCleanAndFits(cardThemed, width, `raw-first cards themed ${width} expanded=${expanded}`);
+					assertThemeParity(cardThemed, cardPlain, `raw-first cards ${width} expanded=${expanded}`);
+					assertNoW7R3Fragments(cardPlain, `raw-first cards plain ${width} expanded=${expanded}`);
+				}
+				const cardCall = renderLifecycleCall("subagent", { role: input, task: input }, plainTheme as never).render(width);
+				assertCleanAndFits(cardCall, width, `raw-first card call ${width}`);
+				assertNoW7R3Fragments(cardCall, `raw-first card call ${width}`);
+				const cardFallback = renderLifecycleResult(
+					{ content: [{ type: "text", text: input }] },
+					{},
+					plainTheme as never,
+				).render(width);
+				assertCleanAndFits(cardFallback, width, `raw-first card fallback ${width}`);
+				assertNoW7R3Fragments(cardFallback, `raw-first card fallback ${width}`);
+
+				let renderRequests = 0;
+				const inspector = createInspectorComponent({
+					tui: {
+						terminal: { rows: 40, columns: 100 },
+						requestRender: () => {
+							renderRequests += 1;
+						},
+					} as never,
+					theme: plainTheme as never,
+					keybindings: fakeKeybindings as never,
+					done: () => undefined,
+					getRun: () =>
+						makeSeededRun({
+							id: runId,
+							runDir,
+							role: input,
+							task: input,
+							status: "running",
+							finishedAt: undefined,
+						}) as never,
+					runId,
+					subscribeStream: () => () => undefined,
+					onSteer: async () => true,
+					onAbort: async () => true,
+				});
+				await waitFor(() => renderRequests > 0);
+				const inspectorLines = inspector.render(width);
+				assertCleanAndFits(inspectorLines, width, `raw-first inspector ${width}`);
+				assertNoW7R3Fragments(inspectorLines, `raw-first inspector ${width}`);
+			}
+
+			const styledRun = makeSeededRun({ id: runId, task: styled, report: undefined, status: "completed" });
+			const styledCard = renderLifecycleResult({ details: styledRun }, { expanded: false, now: NOW }, plainTheme as never).render(120);
+			assert.ok(styledCard.join("\n").includes("\x1b[31mstyled\x1b[0m"), "adaptive card text preserves safe SGR styling");
+			const styledWidget = renderStatusRows(
+				[{ runId, id: "11111111", role: "coder", task: styled, kind: "active", elapsedText: "1s", detail: "active" }],
+				{ width: 120 },
+			);
+			assert.ok(styledWidget.join("\n").includes("\x1b[31mstyled\x1b[0m"), "adaptive widget text preserves safe SGR styling");
+			const styledInspector = createInspectorComponent({
+				tui: { terminal: { rows: 40, columns: 120 }, requestRender: () => undefined } as never,
+				theme: plainTheme as never,
+				keybindings: fakeKeybindings as never,
+				done: () => undefined,
+				getRun: () => makeSeededRun({ id: runId, task: styled, status: "completed" }) as never,
+				runId,
+				subscribeStream: () => () => undefined,
+				onSteer: async () => true,
+				onAbort: async () => true,
+			});
+			assert.ok(styledInspector.render(120).join("\n").includes("\x1b[31mstyled\x1b[0m"), "adaptive inspector text preserves safe SGR styling");
+		});
+	} finally {
+		ws.cleanup();
+	}
+});
+
+test("W7-R3 rendered consumers stay safe and keep required controls at 32/80 themed and plain", async () => {
+	const corpus = [
+		"sk-live-",
+		"sk-live-\x1b[31msecret1234567890abcdef",
+		`ghp_\x1b]0;evil\x07${W7_R3_GH_BODY}`,
+		"sk-live-\x08secret1234567890abcdef",
+		"sk-live-\u009b31msecret1234567890abcdef",
+		`ghp_\u009d0;evil\u009c${W7_R3_GH_BODY}`,
+		"value \u009bsk-live-secret1234567890abcdef end",
+		"word\x08sk-live-secret1234567890abcdef end",
+		"value \x1b[sk-live-secret1234567890abcdef end",
+		"value sk-live\nsecret1234567890abcdef end",
+		"value ghp_abc\tdefghijklmnopqrstuvwxyz0123456789 end",
+		"\u009b2J\u009d0;title\u009c",
+		`\x1b[31m${"z".repeat(240)}\x1b[0m`,
+		"https://alice:wave6urlsecret@example.com/repo.git",
+		"\x1b[2J\x1b]0;title\x07",
+		"e\u0301".repeat(40),
+		"👩‍👩‍👧‍👦😀".repeat(10),
+		"safe \x1b[31mstyled\x1b[0m",
+	].join(" | ");
+	const ws = createTempWorkspace();
+	try {
+		const run = makeSeededRun({
+			task: corpus,
+			error: `failed ${corpus}`,
+			attachCommand: `pi --attach-subagent '${corpus}' token=${W7_R3_SPLIT_SECRET}`,
+			report: {
+				artifactPath: `/tmp/wave6/report-${SECRETS.url}.md`,
+				artifactBytes: 100,
+				head: `RAW ${SECRETS.sk} ${corpus}`,
+				truncated: false,
+				status: "failed",
+				summary: `summary ${corpus}`,
+				revision: `rev-${SECRETS.pat.slice(0, 12)}`,
+			},
+		});
+		const runDir = path.join(ws.agentDir, run.id);
+		mkdirSync(runDir, { recursive: true });
+		const row = {
+			runId: run.id,
+			id: "11111111",
+			role: `coder ${SECRETS.sk}`,
+			task: corpus,
+			kind: "failed" as const,
+			elapsedText: "10s",
+			detail: run.error,
+		};
+
+		await withEnv({ PI_HARNESS_ADAPTIVE: "1" }, async () => {
+			const progress = humanProgressForRun(run, { now: NOW });
+			assert.ok(progress.headline.length <= MAX_HUMAN_PROGRESS_HEADLINE_CHARS);
+			assert.ok(progress.details.length <= 10);
+			for (const line of [progress.headline, ...progress.details]) {
+				assert.ok(line.length <= MAX_HUMAN_PROGRESS_DETAIL_CHARS, `detail bound exceeded: ${line.length}`);
+				assertNoLoneSurrogates(line, "human progress corpus");
+				assertNoW7R3Fragments(line, "human progress corpus");
+			}
+
+			for (const width of [32, 80]) {
+				const widgetPlain = renderStatusRows([row], { width });
+				const widgetThemed = renderStatusRows([row], { width, theme: ansiTheme as never });
+				assertCleanAndFits(widgetPlain, width, `W7 widget plain ${width}`);
+				assertCleanAndFits(widgetThemed, width, `W7 widget themed ${width}`);
+				assertThemeParity(widgetThemed, widgetPlain, `W7 widget ${width}`);
+				assertNoSecrets(widgetPlain, `W7 widget plain ${width}`);
+				assertNoW7R3Fragments(widgetPlain, `W7 widget plain ${width}`);
+				assertNoW7R3Fragments(widgetThemed, `W7 widget themed ${width}`);
+
+				const cardPlain = renderLifecycleResult({ details: run }, { expanded: true, now: NOW }, plainTheme as never).render(width);
+				const cardThemed = renderLifecycleResult({ details: run }, { expanded: true, now: NOW }, ansiTheme as never).render(width);
+				assertCleanAndFits(cardPlain, width, `W7 cards plain ${width}`);
+				assertCleanAndFits(cardThemed, width, `W7 cards themed ${width}`);
+				assertThemeParity(cardThemed, cardPlain, `W7 cards ${width}`);
+				assertNoSecrets(cardPlain, `W7 cards plain ${width}`);
+				assertNoW7R3Fragments(cardPlain, `W7 cards plain ${width}`);
+				const cardText = stripSgr(cardPlain.join(" ")).replace(/\s+/g, " ");
+				assert.match(cardText, /role:/);
+				assert.match(cardText, /owner\s+subagent\.run/);
+
+				const inspectorRun = makeSeededRun({
+					id: run.id,
+					runDir,
+					task: corpus,
+					error: `failed ${corpus}`,
+					status: "running",
+					finishedAt: undefined,
+					planId: "plan-9",
+					resumeOf: "parent-run-1",
+					attempt: 2,
+					mode: "fork",
+				});
+				const makeInspector = (theme: typeof plainTheme | typeof ansiTheme) =>
+					createInspectorComponent({
+						tui: { terminal: { rows: 40, columns: 100 }, requestRender: () => undefined } as never,
+						theme: theme as never,
+						keybindings: fakeKeybindings as never,
+						done: () => undefined,
+						getRun: () => inspectorRun as never,
+						runId: run.id,
+						subscribeStream: () => () => undefined,
+						onSteer: async () => true,
+						onAbort: async () => true,
+					});
+				const inspectorPlain = makeInspector(plainTheme);
+				const inspectorThemed = makeInspector(ansiTheme);
+				const collapsedPlain = inspectorPlain.render(width);
+				const collapsedThemed = inspectorThemed.render(width);
+				assertCleanAndFits(collapsedPlain, width, `W7 inspector plain ${width}`);
+				assertCleanAndFits(collapsedThemed, width, `W7 inspector themed ${width}`);
+				assertThemeParity(collapsedThemed, collapsedPlain, `W7 inspector ${width}`);
+				assertNoW7R3Fragments(collapsedPlain, `W7 inspector plain ${width}`);
+				assertNoW7R3Fragments(collapsedThemed, `W7 inspector themed ${width}`);
+				const inspectorText = stripSgr(collapsedPlain.join(" ")).replace(/[│╭╮╰╯─├┤]/g, " ").replace(/\s+/g, " ");
+				for (const control of ["d details", "s steer", "K abort", "Esc"]) {
+					assert.ok(inspectorText.includes(control), `W7 inspector ${width} hid required control ${control}`);
+				}
+				inspectorPlain.handleInput?.("d");
+				const expandedPlain = inspectorPlain.render(width);
+				assertCleanAndFits(expandedPlain, width, `W7 inspector expanded ${width}`);
+				assertNoW7R3Fragments(expandedPlain, `W7 inspector expanded ${width}`);
+
+				const recovery = recoveryMessageForRun(makeSeededRun({ task: corpus, error: `failed ${corpus}` }), { now: NOW });
+				assert.ok(recovery, "recovery message exists for failed seeded run");
+				const recoveryLines = formatRecoveryDetailLines(recovery, { width });
+				assertCleanAndFits(recoveryLines, width, `W7 recovery ${width}`);
+				assertNoW7R3Fragments(recoveryLines, `W7 recovery ${width}`);
+				assert.match(stripSgr(recoveryLines.join(" ")), /next:/i);
+
+				const notifications = createNotificationView({ reportSummaryDigestChars: 120, width });
+				const resultNotification = notifications.formatResultNotification(makeSeededRun({ task: corpus, error: `failed ${corpus}` }));
+				assertCleanAndFits(resultNotification.content.split("\n"), width, `W7 notification ${width}`);
+				assertNoW7R3Fragments(resultNotification, `W7 notification ${width}`);
+			}
+		});
+	} finally {
+		ws.cleanup();
 	}
 });

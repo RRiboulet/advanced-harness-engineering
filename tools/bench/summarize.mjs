@@ -12,7 +12,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { evaluateModelVerification, totalUsageSignal } from "./lib/events.mjs";
-import { summarizeVerifiedCost } from "./lib/verified-cost.mjs";
+import { summarizeVerifiedCost, evaluateCellReview, evaluateReviewedAcceptance } from "./lib/verified-cost.mjs";
+import { evidenceProtocolCompatibility } from "./lib/evidence-envelope.mjs";
+import { buildUsageReport, usageReportMarkdownLines } from "./lib/usage-report.mjs";
 
 const BENCH_DIR = import.meta.dirname;
 
@@ -91,13 +93,71 @@ function loadStateCells(resultsDir, state) {
   return { root, cells, stops };
 }
 
+const REDACTED_REPORT_KEYS = new Set([
+  "prompt",
+  "checkCommand",
+  "command",
+  "outputTail",
+  "stderrTail",
+  "stdoutTail",
+  "answer",
+  "envOverrides",
+]);
+
+function sanitizeReportStrings(value, key = null) {
+  if (key && REDACTED_REPORT_KEYS.has(key)) {
+    if (typeof value === "string") return `[redacted:${value.length}]`;
+    if (Array.isArray(value)) return value.map((entry) => sanitizeReportStrings(entry, null));
+    if (value && typeof value === "object") return null;
+    return value ?? null;
+  }
+  if (Array.isArray(value)) return value.map((entry) => sanitizeReportStrings(entry, null));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [childKey, childValue] of Object.entries(value)) {
+      out[childKey] = sanitizeReportStrings(childValue, childKey);
+    }
+    return out;
+  }
+  return value;
+}
+
+function sanitizeVerifiedCostReport(report) {
+  return report && typeof report === "object" ? sanitizeReportStrings(report) : report;
+}
+
+function loadAuthorizationLedgers(resultsDir) {
+  const dir = path.join(resultsDir, ".authorization");
+  if (!fs.existsSync(dir)) return [];
+  const ledgers = [];
+  let names;
+  try {
+    names = fs.readdirSync(dir).filter((name) => name.endsWith(".json"));
+  } catch {
+    return [];
+  }
+  for (const name of names) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+      if (parsed && typeof parsed === "object" && Array.isArray(parsed.committed)) ledgers.push(parsed);
+    } catch {
+      // Read-only report: invalid ledgers are skipped, never rewritten.
+    }
+  }
+  return ledgers;
+}
+
 function summarizeSingleState(state, resultsDir, outArg) {
   const { root, cells, stops } = loadStateCells(resultsDir, state);
-  const verifiedCost = summarizeVerifiedCost([...cells, ...stops], null);
+  const verifiedCost = sanitizeVerifiedCostReport(summarizeVerifiedCost([...cells, ...stops], null));
+  const ledgers = loadAuthorizationLedgers(resultsDir);
+  const usageReport = buildUsageReport(cells, { state, ledgers });
 
-  const rows = cells.map((cell) => {
+  const rows = cells.map((cell, index) => {
     const verification = cellModelVerification(cell);
     const usageSignal = cellUsageSignal(cell);
+    const acceptance = evaluateReviewedAcceptance(cell);
+    const review = acceptance.review;
     return {
       task: cell.cell.task,
       model: cell.cell.model,
@@ -108,15 +168,30 @@ function summarizeSingleState(state, resultsDir, outArg) {
       parentTokens: finiteNumber(cell.metrics?.parentTokens) ?? finiteNumber(cell.metrics?.tokens),
       workerTokens: finiteNumber(cell.metrics?.subagentTokens),
       errors: cell.metrics.errors,
-      passed: effectivePassed(cell),
+      passed: acceptance.passed,
+      status: acceptance.status,
+      accepted: acceptance.accepted,
+      automatedAccepted: acceptance.automatedAccepted,
+      assessed: acceptance.assessed,
+      runnerStatus: acceptance.runnerStatus,
+      acceptanceReasons: acceptance.reasons,
+      review,
+      reviewStatus: review.status,
+      reviewRequired: review.required,
+      reviewPending: review.pending,
+      reviewVerified: review.gatePassed,
+      independentlyVerified: acceptance.accepted && verification.verified === true && review.gatePassed,
       checkPassed: typeof cell.check?.passed === "boolean" ? cell.check.passed : null,
       oraclePassed: cell.oracleCheck ? (typeof cell.oracleCheck.passed === "boolean" ? cell.oracleCheck.passed : null) : null,
       suite: cell.suite ?? null,
-      timedOut: cell.timedOut,
+      timedOut: cell.timedOut === true || acceptance.status === "timeout",
       head: cell.repoState?.head?.slice(0, 7) ?? "",
       modelVerification: verification,
       usageKnown: usageSignal.known,
       usageUnknownReasons: usageSignal.unknownReasons,
+      verifiedWin: usageReport.cells[index]?.verifiedWin === true,
+      caseResults: usageReport.cells[index]?.caseResults ?? null,
+      usage: usageReport.cells[index] ?? null,
     };
   });
 
@@ -134,19 +209,31 @@ function summarizeSingleState(state, resultsDir, outArg) {
   const starts = cells.map((cell) => cell.startedAt).filter(Boolean).sort();
   lines.push(`Recorded: ${starts[0] ?? "?"} .. ${starts[starts.length - 1] ?? "?"}; harness head: ${heads.join(", ")}.`);
   lines.push("");
-  lines.push("| task | model | wall s | calls | longest ms | tokens | parent/worker tok | errors | check | suite | model verification |");
-  lines.push("|---|---|---|---|---|---|---|---|---|---|---|");
+  lines.push("| task | model | wall s | calls | longest ms | tokens | parent/worker tok | errors | check | suite | model verification | review |");
+  lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|");
   for (const row of rows) {
     const suite = row.suite ? `${row.suite.passed}/${row.suite.failed}${row.suite.green ? "" : " red"}` : "-";
     const breakdown = `${row.parentTokens ?? "?"}/${row.workerTokens ?? "?"}${row.usageKnown ? "" : " (unknown)"}`;
+    const verdict =
+      row.passed === true
+        ? row.reviewPending
+          ? "pass (automated; pending review)"
+          : "pass"
+        : row.passed === false
+          ? `FAIL${row.timedOut ? " (timeout)" : ""}`
+          : row.assessed === false
+            ? "unknown (not assessed)"
+            : "unknown";
     lines.push(
-      `| ${row.task} | ${row.model} | ${row.wallS} | ${row.calls} | ${row.longestMs} | ${row.tokens} | ${breakdown} | ${row.errors} | ${row.passed ? "pass" : `FAIL${row.timedOut ? " (timeout)" : ""}`} | ${suite} | ${row.modelVerification.status}${row.modelVerification.mismatchFlags.length ? ` (${row.modelVerification.mismatchFlags.join(", ")})` : ""} |`,
+      `| ${row.task} | ${row.model} | ${row.wallS} | ${row.calls} | ${row.longestMs} | ${row.tokens} | ${breakdown} | ${row.errors} | ${verdict} | ${suite} | ${row.modelVerification.status}${row.modelVerification.mismatchFlags.length ? ` (${row.modelVerification.mismatchFlags.join(", ")})` : ""} | ${reviewLabel(row.review)} |`,
     );
   }
   lines.push("");
   lines.push("`check` means the task was completed; `suite` is the runner's own pass/fail count when the task reports one. A red suite with a passing check is a completed task that measured a red suite, not a green one.");
   lines.push("");
   lines.push("Each model contributes **one** run per task, so a median across models is not a distribution. Treat wall-time differences below ~2x as noise until there is a second run.");
+  lines.push("");
+  lines.push(...usageReportMarkdownLines(usageReport));
   lines.push("");
   lines.push(...verifiedCostMarkdownLines(verifiedCost));
   lines.push("");
@@ -164,7 +251,15 @@ function summarizeSingleState(state, resultsDir, outArg) {
     );
   }
 
-  const summary = { schemaVersion: 1, state, generatedAt: new Date().toISOString(), cells: rows, verifiedCost };
+  const summary = {
+    schemaVersion: 1,
+    state,
+    generatedAt: new Date().toISOString(),
+    cells: rows,
+    usageReport,
+    caseMatrix: usageReport.caseMatrix,
+    verifiedCost,
+  };
   const out = outArg ?? path.join(root, "summary.json");
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.writeFileSync(out, `${JSON.stringify(summary, null, 2)}\n`);
@@ -175,9 +270,21 @@ function summarizeSingleState(state, resultsDir, outArg) {
 }
 
 function effectivePassed(cell) {
-  if (typeof cell.overallPassed === "boolean") return cell.overallPassed;
-  if (typeof cell.check?.passed === "boolean") return cell.check.passed;
-  return null;
+  return evaluateReviewedAcceptance(cell).passed;
+}
+
+function reviewLabel(review) {
+  if (!review) return "-";
+  if (review.metadataValid === false) {
+    return `INVALID REVIEW METADATA (${review.reasons.join(", ") || "invalid"})`;
+  }
+  if (!review.required) return "-";
+  if (review.pending) return "PENDING REVIEW (not independently verified)";
+  return `INVALID REVIEW METADATA (${review.reasons.join(", ") || "invalid"})`;
+}
+
+function reviewGatePassed(cell) {
+  return evaluateCellReview(cell).gatePassed;
 }
 
 function cellModelVerification(cell) {
@@ -210,16 +317,6 @@ function stableStringify(value) {
   if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item)).join(",")}]`;
   const keys = Object.keys(value).sort();
   return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(",")}}`;
-}
-
-function cellStatus(cell) {
-  const explicit = cell?.status ?? cell?.outcome ?? cell?.check?.status;
-  if (cell?.blocked === true || cell?.check?.blocked === true || explicit === "blocked") return "blocked";
-  if (cell?.timedOut === true || explicit === "timeout" || explicit === "timed-out") return "timeout";
-  const passed = effectivePassed(cell);
-  if (passed === true) return "accepted";
-  if (passed === false) return explicit === "failed" || explicit === "fail" ? "failed" : "failed";
-  return "unknown";
 }
 
 function extractHostLoad(cell) {
@@ -288,6 +385,7 @@ function extractProtocol(cell) {
     guidance: protocol.guidance ?? null,
     revision: protocol.revision ?? null,
     runner: protocol.runner ?? cell?.runner ?? null,
+    isolation: typeof protocol.isolation === "string" ? protocol.isolation : null,
     snapshotTreeHash,
     snapshotClean,
     promptSha256,
@@ -338,6 +436,14 @@ function protocolFieldMismatches(baseCell, chgCell, expectedArms = null) {
     compareRequired("arm", base.arm, chg.arm);
   }
   compareRequired("runner", base.runner, chg.runner);
+  if ((base.isolation ?? null) !== (chg.isolation ?? null)) {
+    fields.push({
+      field: "isolation",
+      kind: base.isolation === null || chg.isolation === null ? "missing" : "mismatch",
+      baseline: base.isolation,
+      changed: chg.isolation,
+    });
+  }
   compareRequired("snapshot.treeHash", base.snapshotTreeHash, chg.snapshotTreeHash);
   if (base.snapshotClean === false || chg.snapshotClean === false) {
     fields.push({ field: "snapshot.clean", kind: "mismatch", baseline: base.snapshotClean, changed: chg.snapshotClean });
@@ -372,15 +478,25 @@ function protocolFieldMismatches(baseCell, chgCell, expectedArms = null) {
 function extractCellMetrics(cell) {
   const orch = cell?.metrics?.orchestration;
   const protocol = extractProtocol(cell);
-  const status = cellStatus(cell);
-  const passed = effectivePassed(cell);
+  const acceptance = evaluateReviewedAcceptance(cell);
+  const status = acceptance.status;
+  const passed = acceptance.passed;
+  const review = acceptance.review;
   return {
     status,
-    accepted: passed === true,
+    accepted: acceptance.accepted,
+    automatedAccepted: acceptance.automatedAccepted,
     passed,
+    assessed: acceptance.assessed,
+    runnerStatus: acceptance.runnerStatus,
+    review,
+    reviewStatus: review.status,
+    reviewRequired: review.required,
+    reviewPending: review.pending,
+    reviewVerified: review.gatePassed,
     checkPassed: typeof cell?.check?.passed === "boolean" ? cell.check.passed : null,
     oraclePassed: cell?.oracleCheck ? (typeof cell.oracleCheck.passed === "boolean" ? cell.oracleCheck.passed : null) : null,
-    timedOut: cell?.timedOut === true,
+    timedOut: cell?.timedOut === true || status === "timeout",
     blocked: status === "blocked",
     wallS: finiteNumber(cell?.wallMs) !== null ? Number((cell.wallMs / 1000).toFixed(3)) : null,
     tokens: finiteNumber(cell?.metrics?.tokens),
@@ -467,7 +583,8 @@ const EFFICIENCY_METRICS = [
 
 function summarizeAcceptedEfficiency(cells) {
   const acceptedAll = cells.filter((cell) => effectivePassed(cell) === true);
-  const accepted = acceptedAll.filter((cell) => cellModelVerification(cell).verified);
+  const modelVerified = acceptedAll.filter((cell) => cellModelVerification(cell).verified);
+  const accepted = modelVerified.filter((cell) => reviewGatePassed(cell));
   const metrics = accepted.map((cell) => extractCellMetrics(cell));
   const summary = {};
   for (const metric of EFFICIENCY_METRICS) {
@@ -475,7 +592,8 @@ function summarizeAcceptedEfficiency(cells) {
   }
   return {
     acceptedCells: accepted.length,
-    acceptedUnverifiedModelCells: acceptedAll.length - accepted.length,
+    acceptedUnverifiedModelCells: acceptedAll.length - modelVerified.length,
+    excludedReviewCells: modelVerified.length - accepted.length,
     totalCells: cells.length,
     metrics: summary,
   };
@@ -521,10 +639,10 @@ function fmtPair(b, c, d, digits) {
   return `${fmtNum(b, digits)} -> ${fmtNum(c, digits)} (${fmtSigned(d, digits)})`;
 }
 
-function fmtPass(passed) {
+function fmtPass(passed, assessed = true) {
   if (passed === true) return "pass";
   if (passed === false) return "FAIL";
-  return "?";
+  return assessed === false ? "not assessed" : "unknown";
 }
 
 function fmtHostLoad(hostLoad) {
@@ -553,6 +671,11 @@ function verifiedCostMarkdownLines(report) {
   lines.push(
     `Acceptance: ${acceptance.acceptedCells}/${acceptance.plannedCells} planned cells accepted (${passRate}); accepted verified changes ${acceptance.acceptedVerifiedCells}; failures ${report.failures.length}; timeouts ${report.timeouts.length}; blocked ${report.blocked.length}; unknown ${report.unknownCells.length}; unrun ${report.unrunCells.length}.`,
   );
+  if ((acceptance.pendingReviewCells ?? 0) > 0 || (acceptance.invalidReviewCells ?? 0) > 0) {
+    lines.push(
+      `Review: ${acceptance.pendingReviewCells ?? 0} cell(s) pending review (not independently verified; excluded from verified cost, efficiency, and ranking); ${acceptance.invalidReviewCells ?? 0} cell(s) with invalid/unstable review metadata (not counted accepted).`,
+    );
+  }
   if (report.failures.length + report.timeouts.length + report.blocked.length + report.unknownCells.length + report.unrunCells.length > 0) {
     const retained = [
       ...report.failures.map((row) => `${row.task} [failed]`),
@@ -591,9 +714,42 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
   const baseLoaded = loadStateCells(resultsDir, baseline);
   const chgLoaded = loadStateCells(resultsDir, changed);
   const expectedArms = expectedCrossArms(baseline, changed);
-  const verifiedCost = summarizeVerifiedCost(
-    [...baseLoaded.cells, ...baseLoaded.stops, ...chgLoaded.cells, ...chgLoaded.stops],
-    null,
+  const verifiedCost = sanitizeVerifiedCostReport(
+    summarizeVerifiedCost(
+      [...baseLoaded.cells, ...baseLoaded.stops, ...chgLoaded.cells, ...chgLoaded.stops],
+      null,
+    ),
+  );
+  const ledgerRecords = loadAuthorizationLedgers(resultsDir);
+  const usageReports = {
+    baseline: buildUsageReport(baseLoaded.cells, { state: baseline, ledgers: ledgerRecords }),
+    changed: buildUsageReport(chgLoaded.cells, { state: changed, ledgers: ledgerRecords }),
+  };
+  const usageComparison = {
+    sameModelClaim:
+      usageReports.baseline.sameModelClaim === true &&
+      usageReports.changed.sameModelClaim === true &&
+      JSON.stringify(usageReports.baseline.routes.map((route) => route.routeKey).sort()) ===
+        JSON.stringify(usageReports.changed.routes.map((route) => route.routeKey).sort()),
+    baselineMixedRoutes: usageReports.baseline.mixedRoutes,
+    changedMixedRoutes: usageReports.changed.mixedRoutes,
+    baselineMixedProtocols: usageReports.baseline.mixedProtocols,
+    changedMixedProtocols: usageReports.changed.mixedProtocols,
+    reasons: [
+      ...(usageReports.baseline.mixedRoutes ? ["baseline-mixed-routes"] : []),
+      ...(usageReports.changed.mixedRoutes ? ["changed-mixed-routes"] : []),
+      ...(usageReports.baseline.mixedProtocols ? ["baseline-mixed-protocols"] : []),
+      ...(usageReports.changed.mixedProtocols ? ["changed-mixed-protocols"] : []),
+    ],
+  };
+  if (!usageComparison.sameModelClaim && usageComparison.reasons.length === 0) {
+    usageComparison.reasons.push("route-sets-differ");
+  }
+  const baseUsageByKey = new Map(
+    usageReports.baseline.cells.map((entry) => [`${entry.task}\0${entry.model}`, entry]),
+  );
+  const chgUsageByKey = new Map(
+    usageReports.changed.cells.map((entry) => [`${entry.task}\0${entry.model}`, entry]),
   );
 
   const cellKey = (cell) => `${cell.cell.task}\0${cell.cell.model}`;
@@ -631,6 +787,19 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
     const baseVerification = baseRaw ? cellModelVerification(baseRaw) : null;
     const chgVerification = chgRaw ? cellModelVerification(chgRaw) : null;
     const protocol = baseRaw && chgRaw ? protocolFieldMismatches(baseRaw, chgRaw, expectedArms) : { base: null, chg: null, fields: [] };
+    if (baseRaw && chgRaw) {
+      const evidenceCompat = evidenceProtocolCompatibility(baseRaw, chgRaw);
+      if (!evidenceCompat.compatible) {
+        for (const mismatch of evidenceCompat.mismatches) {
+          protocol.fields.push({
+            field: `evidence.${mismatch.field}`,
+            kind: "mismatch",
+            baseline: mismatch.left,
+            changed: mismatch.right,
+          });
+        }
+      }
+    }
     const modelReasons = [];
     let sameModelVerified = false;
     if (presence === "both") {
@@ -720,12 +889,28 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
       });
     }
 
+    const baseReviewBlocked = Boolean(
+      baseMetrics &&
+        (baseMetrics.review.metadataValid === false ||
+          (baseMetrics.review.required && baseMetrics.review.gatePassed !== true)),
+    );
+    const chgReviewBlocked = Boolean(
+      chgMetrics &&
+        (chgMetrics.review.metadataValid === false ||
+          (chgMetrics.review.required && chgMetrics.review.gatePassed !== true)),
+    );
+    const reviewComparable = !baseReviewBlocked && !chgReviewBlocked;
+    const reviewPending = Boolean(baseMetrics?.review?.pending || chgMetrics?.review?.pending);
+    const reviewInvalid = Boolean(
+      baseMetrics?.review?.metadataValid === false || chgMetrics?.review?.metadataValid === false,
+    );
     const efficiencyComparable = Boolean(
       baseRaw &&
         chgRaw &&
         baseMetrics?.passed === true &&
         chgMetrics?.passed === true &&
-        sameModelVerified,
+        sameModelVerified &&
+        reviewComparable,
     );
     const delta = efficiencyComparable ? computeDelta(baseMetrics, chgMetrics) : null;
 
@@ -741,14 +926,23 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
         changed: chgMetrics ? chgMetrics.passed : null,
         baselineStatus: baseMetrics?.status ?? null,
         changedStatus: chgMetrics?.status ?? null,
+        baselineAutomatedAccepted: baseMetrics?.automatedAccepted ?? null,
+        changedAutomatedAccepted: chgMetrics?.automatedAccepted ?? null,
       },
       efficiencyComparable,
+      reviewComparable,
+      reviewPending,
+      reviewInvalid,
       sameModelVerified,
       modelComparison,
       protocolMismatches: protocol.fields,
       baseline: baseMetrics,
       changed: chgMetrics,
       delta,
+      baselineCaseResults: baseUsageByKey.get(key)?.caseResults ?? null,
+      changedCaseResults: chgUsageByKey.get(key)?.caseResults ?? null,
+      baselineUsage: baseUsageByKey.get(key) ?? null,
+      changedUsage: chgUsageByKey.get(key) ?? null,
     });
   }
 
@@ -856,9 +1050,25 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
           row.changed?.passed === true &&
           !row.sameModelVerified,
       ).length,
+      excludedReviewCells: rows.filter(
+        (row) =>
+          row.presence === "both" &&
+          row.baseline?.passed === true &&
+          row.changed?.passed === true &&
+          row.sameModelVerified &&
+          !row.reviewComparable,
+      ).length,
       matchedAcceptedDeltas: matchedAcceptedDelta,
     },
+    review: {
+      pendingCells: rows.filter((row) => row.reviewPending).length,
+      invalidCells: rows.filter((row) => row.reviewInvalid).length,
+      independentlyVerified: false,
+      note: "Isolated-review cells remain pending until externally verified detached review evidence is integrated; they are excluded from independent verification, efficiency, and verified-cost evidence until then.",
+    },
     cells: rows,
+    usageReports,
+    usageComparison,
     verifiedCost,
   };
 
@@ -885,14 +1095,14 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
     `Acceptance pass rate: baseline ${baseAcceptance.acceptedCells}/${baseAcceptance.totalCells} (${baseAcceptance.passRate === null ? "-" : `${(baseAcceptance.passRate * 100).toFixed(1)}%`}); changed ${chgAcceptance.acceptedCells}/${chgAcceptance.totalCells} (${chgAcceptance.passRate === null ? "-" : `${(chgAcceptance.passRate * 100).toFixed(1)}%`}).`,
   );
   lines.push("");
-  lines.push("| task | model | category | presence | acceptance (base -> chg) | status (base -> chg) | model verification (base -> chg) | host load base | host load chg |");
-  lines.push("|---|---|---|---|---|---|---|---|---|");
+  lines.push("| task | model | category | presence | acceptance (base -> chg) | status (base -> chg) | model verification (base -> chg) | review (base -> chg) | host load base | host load chg |");
+  lines.push("|---|---|---|---|---|---|---|---|---|---|");
   for (const row of rows) {
     const b = row.baseline;
     const c = row.changed;
     const fmtStagePass = (m) => {
       if (!m) return "-";
-      const overall = fmtPass(m.passed);
+      const overall = fmtPass(m.passed, m.assessed);
       if (m.oraclePassed === null || m.oraclePassed === undefined) return overall;
       return `${overall} (c:${fmtPass(m.checkPassed)}/o:${fmtPass(m.oraclePassed)})`;
     };
@@ -904,8 +1114,17 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
     else passText = `${fmtStagePass(b)} -> ${fmtStagePass(c)}`;
     const statusText = `${b?.status ?? "-"} -> ${c?.status ?? "-"}`;
     const modelText = `${row.modelComparison.baseline?.status ?? "-"} -> ${row.modelComparison.changed?.status ?? "-"} (${row.modelComparison.status}${row.sameModelVerified ? "" : ", excluded"})`;
+    const reviewText = `${reviewLabel(b?.review)} -> ${reviewLabel(c?.review)}`;
     lines.push(
-      `| ${row.task} | ${row.model} | ${row.category} | ${row.presence} | ${passText} | ${statusText} | ${modelText} | ${fmtHostLoad(b?.hostLoad)} | ${fmtHostLoad(c?.hostLoad)} |`,
+      `| ${row.task} | ${row.model} | ${row.category} | ${row.presence} | ${passText} | ${statusText} | ${modelText} | ${reviewText} | ${fmtHostLoad(b?.hostLoad)} | ${fmtHostLoad(c?.hostLoad)} |`,
+    );
+  }
+  const pendingReviewRows = rows.filter((row) => row.reviewPending);
+  const invalidReviewRows = rows.filter((row) => row.reviewInvalid);
+  if (pendingReviewRows.length > 0 || invalidReviewRows.length > 0) {
+    lines.push("");
+    lines.push(
+      `Review pending: ${pendingReviewRows.length} paired cell(s) pending review (not independently verified; excluded from efficiency and cost-per-verified-change); ${invalidReviewRows.length} cell(s) with invalid/unstable review metadata (not counted accepted).`,
     );
   }
   lines.push("");
@@ -974,9 +1193,14 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
       }
       return fmtPair(b?.[metric] ?? null, c?.[metric] ?? null, d?.[metric] ?? null, digits);
     };
+    const reviewExclusion = row.presence === "both" && row.sameModelVerified && !row.reviewComparable
+      ? row.reviewPending
+        ? ", review pending"
+        : ", review invalid"
+      : "";
     const comparableText = row.efficiencyComparable
       ? "yes"
-      : `no (${row.modelComparison.status}${row.presence === "both" && !row.sameModelVerified ? ", model excluded" : ""})`;
+      : `no (${row.modelComparison.status}${row.presence === "both" && !row.sameModelVerified ? ", model excluded" : ""}${reviewExclusion})`;
     lines.push(
       `| ${row.task} | ${row.model} | ${comparableText} | ${value("wallS", 3)} | ${value("freshTokens", 0)} | ${value("cachedTokens", 0)} | ${value("outputTokens", 0)} | ${value("tokens", 0)} | ${value("cost", 6)} | ${value("workerLaunches", 0)} | ${value("toolCalls", 0)} | ${value("humanInterventions", 0)} | ${value("rework", 0)} | ${fmtHostLoad(c?.hostLoad ?? b?.hostLoad)} |`,
     );
@@ -1024,6 +1248,16 @@ function compareStates({ baseline, changed }, resultsDir, outArg) {
       );
     }
   }
+  lines.push("");
+  lines.push("## Usage reports (R4)");
+  lines.push("");
+  lines.push(...usageReportMarkdownLines(usageReports.baseline, { heading: `### Usage report: ${baseline}` }));
+  lines.push("");
+  lines.push(...usageReportMarkdownLines(usageReports.changed, { heading: `### Usage report: ${changed}` }));
+  lines.push("");
+  lines.push(
+    `Same-model claim across states: ${usageComparison.sameModelClaim ? "allowed" : `no (${usageComparison.reasons.join(", ")})`}.`,
+  );
   lines.push("");
   lines.push(...verifiedCostMarkdownLines(verifiedCost));
 

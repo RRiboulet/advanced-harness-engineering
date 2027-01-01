@@ -188,7 +188,6 @@ export function registerParentExtension(
 			values: () => registry.values(),
 			build: (plan, step) => planRunBuilder.build(plan, step),
 			prepare: async (run) => {
-				await runPreparation.ensureRunDirectories(run);
 				const ctx = session.getContext();
 				if (!ctx) throw new Error("No parent session context is available for a worker brief.");
 				const activeTools = toolExposure.getActiveToolsForWorkerBrief();

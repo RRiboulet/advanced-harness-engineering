@@ -686,6 +686,11 @@ export function runNodeTest(
 		// runner or candidate test child processes. The reporter uses the fixed
 		// private fd 3 socketpair mapped by this launcher instead.
 		delete env[SHADOW_CAPTURE_FD_ENV];
+		// The gate shell may export PI_HARNESS_ADAPTIVE=1, but default test
+		// assertions pin legacy behavior. Isolate only the child copy so the
+		// launcher's parent env is untouched and tests can still opt in by
+		// setting the variable themselves; every other env var is preserved.
+		delete env.PI_HARNESS_ADAPTIVE;
 		let spawnStdio = stdio;
 		if (captureShadow) {
 			const stdioConfig = ["inherit", "inherit", "inherit", "pipe"];

@@ -151,7 +151,10 @@ export function registerChildExtension(pi: ExtensionAPI, deps: ChildBootstrapDep
 						parentSessionId: trustedLaunch.parentSessionId,
 					},
 				}
-			: {}),
+			: {
+					actor: "worker" as const,
+					...(childRole ? { role: childRole } : {}),
+				}),
 	});
 	const childLoop = createLoopState();
 	const consumedWorkerGrantIds = new Set<string>();

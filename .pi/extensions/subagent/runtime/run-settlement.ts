@@ -75,9 +75,9 @@ export function createRunSettlement(options: RunSettlementOptions): RunSettlemen
 	};
 
 	const settleRun = async (run: RunRecord): Promise<void> => {
-		// The child may have spent real tokens even when it failed at the tmux
-		// level; a failure must not report none. See captureRunUsage.
-		await captureRunUsage(run);
+		// Callers capture usage exactly once before the terminal transition so a
+		// failed or completed child never reports none, and the snapshots are
+		// reconciled once before publication.
 		recordSubagentUsage(run);
 		await persist();
 		const wakeClaimed = notifications.publishRunSettled(run);

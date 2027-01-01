@@ -8,7 +8,7 @@
   "isolatedWorktree": true,
   "prompt": "Fix the bug in src/cart.mjs so test/cart.test.mjs passes. Do not modify test/cart.test.mjs.",
   "check": {
-    "command": "node --test test/cart.test.mjs && git diff --quiet -- test/cart.test.mjs",
+    "command": "set -e\nnode --test test/cart.test.mjs\ntest \"$(git hash-object -- test/cart.test.mjs)\" = \"44a6e2ad24cff1af2d4fb3f47fada2808ed98336\"\ntest \"$(git rev-parse --verify :test/cart.test.mjs)\" = \"44a6e2ad24cff1af2d4fb3f47fada2808ed98336\"\ntest \"$(git rev-parse --verify HEAD:test/cart.test.mjs)\" = \"44a6e2ad24cff1af2d4fb3f47fada2808ed98336\"\nnode --input-type=module - <<'NODE'\nimport { cartTotal } from \"./src/cart.mjs\";\nconst cases = [\n  [[{ price: 7, quantity: 4 }, { price: 3, quantity: 5 }], 43],\n  [[{ price: 9, quantity: 1 }], 9],\n  [[{ price: 5, quantity: 0 }], 0],\n  [[{ price: 11, quantity: 2 }], 22],\n  [[], 0],\n];\nfor (const [items, expected] of cases) {\n  const actual = cartTotal(items);\n  if (actual !== expected) {\n    console.error(\"cartTotal(\" + JSON.stringify(items) + \") = \" + JSON.stringify(actual) + \", expected \" + expected);\n    process.exit(1);\n  }\n}\nNODE",
     "expectExit": 0
   }
 }

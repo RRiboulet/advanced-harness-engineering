@@ -251,6 +251,9 @@ test("UCE-02 ordinary calls do not prompt while shell classes, credential reads,
 
 			const worker = createPolicySession({
 				actor: "worker",
+				// Missing roles no longer inherit implicit coder authority; name the
+				// coder profile explicitly to keep the worker sensitive-prompt case.
+				role: "coder",
 				workerId: "worker:uce-02",
 				trustedIdentity: { runId: "run:uce-02-w", taskId: "task:uce-02-w", parentSessionId: "session:uce-02" },
 			});

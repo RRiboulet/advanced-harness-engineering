@@ -167,7 +167,6 @@ export function createFailureRecovery(options: FailureRecoveryOptions): FailureR
 			};
 			updateAttachCommand(run);
 			try {
-				await options.preparation.ensureRunDirectories(run);
 				await options.preparation.prepareHandoffAndBrief(run, ctx, activeTools);
 				if (options.isShuttingDown()) return;
 				await options.startRun(run);

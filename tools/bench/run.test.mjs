@@ -21,15 +21,23 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { loadTasks, resolveRepo, REQUIRED_CATEGORIES } from "./lib/tasks.mjs";
 import { authorizationLedgerPaths } from "./lib/authorization.mjs";
 import { summarizeVerifiedCost } from "./lib/verified-cost.mjs";
+import { classifyRunnerExecution, evaluateCellAcceptance, evaluateCellOutcome, runnerStatusFromRecord } from "./lib/acceptance.mjs";
+import "./baseline.test.mjs";
+import "./acceptance-controls.test.mjs";
+import "./behavior-controls.test.mjs";
+import "./isolated-run.test.mjs";
+import "./isolation.test.mjs";
+import "./final-review.test.mjs";
+import "./review-scoring.test.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
@@ -237,8 +245,8 @@ function writeAuthRecord(root, markdown) {
 	writeFileSync(ticketPath, markdown);
 }
 
-function runInCheckout(checkout, args, env = ENV) {
-	const result = spawnSync(process.execPath, [checkout.cli, ...args], { cwd: checkout.root, encoding: "utf8", env });
+function runInCheckout(checkout, args, env = ENV, { nodeArgs = [] } = {}) {
+	const result = spawnSync(process.execPath, [...nodeArgs, checkout.cli, ...args], { cwd: checkout.root, encoding: "utf8", env });
 	return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
@@ -268,21 +276,67 @@ function authorizedCheckoutForArgs(args) {
 	return checkout;
 }
 
-function run(args, env = ENV) {
+function run(args, env = ENV, { nodeArgs = [] } = {}) {
 	const offlineOnly =
 		args.includes("--list") ||
 		args.includes("--dry-run") ||
 		args.includes("--validate-oracles");
 	if (offlineOnly) {
-		const result = spawnSync(process.execPath, [CLI, ...args], { cwd: REPO_ROOT, encoding: "utf8", env });
+		const result = spawnSync(process.execPath, [...nodeArgs, CLI, ...args], { cwd: REPO_ROOT, encoding: "utf8", env });
 		return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 	}
 	const checkout = authorizedCheckoutForArgs(args);
 	try {
-		return runInCheckout(checkout, args, env);
+		return runInCheckout(checkout, args, env, { nodeArgs });
 	} finally {
 		rmSync(checkout.root, { recursive: true, force: true });
 	}
+}
+
+/** Preload that records every finite setTimeout delay requested by run.mjs. */
+function timerProbe() {
+	const dir = scratchDir("timer-probe");
+	const log = path.join(dir, "timers.log");
+	const preload = path.join(dir, "timer-probe.mjs");
+	writeFileSync(
+		preload,
+		`import { appendFileSync } from "node:fs";
+const log = process.env.BENCH_TIMER_PROBE_LOG;
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = function (callback, delay, ...args) {
+  if (log) appendFileSync(log, String(delay) + "\\n");
+  return realSetTimeout.call(globalThis, callback, delay, ...args);
+};
+`,
+	);
+	return {
+		preload,
+		log,
+		nodeArgs: ["--import", pathToFileURL(preload).href],
+		env: { BENCH_TIMER_PROBE_LOG: log },
+	};
+}
+
+function readTimers(log) {
+	if (!existsSync(log)) return [];
+	return readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(Number);
+}
+
+function seedStoredResult(out, state, model, taskId) {
+	const dir = path.join(out, state, encodeURIComponent(model));
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(
+		path.join(dir, `${taskId}.json`),
+		`${JSON.stringify({
+			schemaVersion: 1,
+			cell: { task: taskId, model, state },
+			runner: "pi",
+			arm: "harness",
+			answer: "stub-ok",
+			metrics: {},
+			check: { passed: false },
+		}, null, 2)}\n`,
+	);
 }
 
 /**
@@ -1485,6 +1539,317 @@ test("--timeout 0 disables per-task timeout while still recording wallMs, and ne
 	assert.ok(typeof record.wallMs === "number" && record.wallMs >= 100, `expected wallMs >= 100, got ${record.wallMs}`);
 });
 
+test("--timeout 0 disables model and check timers, records protocol.permissions.timeoutMs, and labels dry-run", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("timeout-zero-perm-tasks");
+	const out = scratchDir("timeout-zero-perm-out");
+	writeFileSync(
+		path.join(tasksDir, "zero-slow-check.json"),
+		JSON.stringify({
+			id: "zero-slow-check",
+			repo,
+			timeoutMs: 50,
+			prompt: "Wait before finishing",
+			check: { command: "node -e \"setTimeout(() => {}, 150)\"", expectExit: 0 },
+		}),
+	);
+	const probe = timerProbe();
+	const env = {
+		...stubPiEnv(`Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120);`),
+		...probe.env,
+	};
+	const res = run(
+		[
+			"--state", "baseline",
+			"--tasks-dir", tasksDir,
+			"--tasks", "zero-slow-check",
+			"--models", "fast-model",
+			"--timeout", "0",
+			"--out", out,
+		],
+		env,
+		{ nodeArgs: probe.nodeArgs },
+	);
+	assert.equal(res.status, 0, res.stderr || res.stdout);
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "zero-slow-check.json"), "utf8"));
+	assert.equal(record.timedOut, false);
+	assert.equal(record.check.timedOut, false);
+	assert.equal(record.check.passed, true);
+	assert.equal(record.protocol.permissions.timeoutMs, 0);
+	assert.deepEqual(readTimers(probe.log), [], "explicit --timeout 0 must not schedule model or check timers");
+
+	const dry = run([
+		"--state", "baseline",
+		"--tasks-dir", tasksDir,
+		"--tasks", "zero-slow-check",
+		"--models", "fast-model",
+		"--timeout", "0",
+		"--dry-run",
+		"--out", scratchDir("timeout-zero-perm-dry"),
+	]);
+	assert.equal(dry.status, 0, dry.stderr || dry.stdout);
+	assert.match(dry.stdout, /\ttimeoutMs=0(?:\t|$)/m, dry.stdout);
+	const defaultDry = run([
+		"--state", "baseline",
+		"--tasks-dir", tasksDir,
+		"--tasks", "zero-slow-check",
+		"--models", "fast-model",
+		"--dry-run",
+		"--out", scratchDir("timeout-default-dry"),
+	]);
+	assert.equal(defaultDry.status, 0, defaultDry.stderr || defaultDry.stdout);
+	assert.doesNotMatch(defaultDry.stdout, /\ttimeoutMs=0(?:\t|$)/m, "task defaults must not be labeled as zero");
+});
+
+test("--timeout 0 disables oracle and quality timers and --validate-oracles respects it", () => {
+	const { repo, baseSha, targetSha } = makeOracleRepo();
+	const extDir = scratchDir("timeout-zero-oracle-tasks");
+	writeIsolatedTask(extDir, "zero-oracle", repo, {
+		timeoutMs: 50,
+		baseRef: baseSha,
+		check: { command: "node -e \"setTimeout(() => {}, 100)\" && grep -q '=> 2' app.js", expectExit: 0 },
+		oracleCheck: {
+			targetRef: targetSha,
+			overlayPaths: ["oracle/hidden.test.js"],
+			command: "node -e \"setTimeout(() => {}, 100)\" && node oracle/hidden.test.js",
+			expectExit: 0,
+			expectContains: "ORACLE_OK",
+			qualityCommand: "node -e \"setTimeout(() => {}, 100)\" && echo LINT_OK",
+		},
+	});
+	const out = scratchDir("timeout-zero-oracle-out");
+	const probe = timerProbe();
+	const env = {
+		...stubPiEnv(`require("node:fs").writeFileSync("app.js", "module.exports = () => 2;\\n");`),
+		...probe.env,
+	};
+	const res = run(
+		[
+			"--tasks-dir", extDir,
+			"--state", "baseline",
+			"--tasks", "zero-oracle",
+			"--models", "fast-model",
+			"--timeout", "0",
+			"--out", out,
+		],
+		env,
+		{ nodeArgs: probe.nodeArgs },
+	);
+	assert.equal(res.status, 0, res.stderr || res.stdout);
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "zero-oracle.json"), "utf8"));
+	assert.equal(record.check.timedOut, false);
+	assert.equal(record.check.passed, true);
+	assert.equal(record.oracleCheck.passed, true);
+	assert.equal(record.oracleCheck.command.timedOut, false);
+	assert.equal(record.oracleCheck.quality.timedOut, false);
+	assert.equal(record.protocol.permissions.timeoutMs, 0);
+	assert.deepEqual(readTimers(probe.log), [], "explicit --timeout 0 must not schedule check, oracle, or quality timers");
+
+	const validate = run(
+		["--tasks-dir", extDir, "--validate-oracles", "--timeout", "0"],
+		env,
+		{ nodeArgs: probe.nodeArgs },
+	);
+	assert.equal(validate.status, 0, validate.stderr || validate.stdout);
+	assert.match(validate.stdout, /zero-oracle/);
+	assert.deepEqual(readTimers(probe.log), [], "explicit --timeout 0 must not schedule oracle-validation timers");
+});
+
+test("--recheck respects --timeout override and zero schedules no grader timer", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("recheck-timeout-tasks");
+	const out = scratchDir("recheck-timeout-out");
+	const writeTask = (id, timeoutMs) =>
+		writeFileSync(
+			path.join(tasksDir, `${id}.json`),
+			JSON.stringify({
+				id,
+				repo,
+				timeoutMs,
+				prompt: "Say stub-ok.",
+				check: { command: "node -e \"setTimeout(() => {}, 120)\"", expectExit: 0 },
+			}),
+		);
+	writeTask("recheck-zero", 50);
+	writeTask("recheck-short", 5000);
+	seedStoredResult(out, "baseline", "fast-model", "recheck-zero");
+	seedStoredResult(out, "baseline", "fast-model", "recheck-short");
+
+	const probe = timerProbe();
+	const zeroRes = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "recheck-zero",
+			"--models", "fast-model",
+			"--out", out,
+			"--recheck",
+			"--timeout", "0",
+		],
+		{ ...ENV, ...probe.env },
+		{ nodeArgs: probe.nodeArgs },
+	);
+	assert.equal(zeroRes.status, 0, zeroRes.stderr || zeroRes.stdout);
+	const zeroRecord = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "recheck-zero.json"), "utf8"));
+	assert.equal(zeroRecord.check.timedOut, false);
+	assert.equal(zeroRecord.check.passed, true);
+	assert.deepEqual(readTimers(probe.log), [], "--recheck --timeout 0 must not schedule a grader timer");
+
+	const shortProbe = timerProbe();
+	const shortRes = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "recheck-short",
+			"--models", "fast-model",
+			"--out", out,
+			"--recheck",
+			"--timeout", "50",
+		],
+		{ ...ENV, ...shortProbe.env },
+		{ nodeArgs: shortProbe.nodeArgs },
+	);
+	assert.equal(shortRes.status, 0, shortRes.stderr || shortRes.stdout);
+	const shortRecord = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "recheck-short.json"), "utf8"));
+	assert.equal(shortRecord.check.timedOut, true);
+	assert.equal(shortRecord.check.passed, false);
+	assert.deepEqual(readTimers(shortProbe.log).sort((a, b) => a - b), [50, 5050]);
+});
+
+test("finite task defaults and positive --timeout still enforce deadlines and kill timed-out checks", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("finite-timeout-tasks");
+	const out = scratchDir("finite-timeout-out");
+	const pidFile = path.join(scratchDir("finite-timeout-pid"), "child.pid");
+	writeFileSync(
+		path.join(tasksDir, "finite-check.json"),
+		JSON.stringify({
+			id: "finite-check",
+			repo,
+			timeoutMs: 2000,
+			prompt: "Say stub-ok.",
+			check: { command: `sleep 30 & echo $! > ${pidFile}; wait`, expectExit: 0 },
+		}),
+	);
+	writeFileSync(
+		path.join(tasksDir, "finite-runner.json"),
+		JSON.stringify({
+			id: "finite-runner",
+			repo,
+			timeoutMs: 5000,
+			prompt: "Never finish",
+			check: { command: "true", expectExit: 0 },
+		}),
+	);
+
+	const defaultProbe = timerProbe();
+	const defaultRes = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "finite-check",
+			"--models", "fast-model",
+			"--out", out,
+		],
+		{ ...stubPiEnv(), ...defaultProbe.env },
+		{ nodeArgs: defaultProbe.nodeArgs },
+	);
+	assert.equal(defaultRes.status, 0, defaultRes.stderr || defaultRes.stdout);
+	const checkRecord = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "finite-check.json"), "utf8"));
+	assert.equal(checkRecord.check.timedOut, true);
+	assert.equal(checkRecord.check.passed, false);
+	assert.equal(Object.hasOwn(checkRecord.protocol.permissions, "timeoutMs"), false);
+	assert.deepEqual(readTimers(defaultProbe.log).sort((a, b) => a - b), [2000, 2000, 7000, 7000]);
+	const childPid = Number(readFileSync(pidFile, "utf8").trim());
+	assert.ok(Number.isInteger(childPid) && childPid > 0);
+	let childAlive = true;
+	try {
+		process.kill(childPid, 0);
+	} catch (err) {
+		if (err?.code === "ESRCH") childAlive = false;
+	}
+	if (childAlive) {
+		try { process.kill(childPid, "SIGKILL"); } catch { /* best effort cleanup */ }
+	}
+	assert.equal(childAlive, false, "timed-out check process group must be SIGKILLed");
+
+	const overrideProbe = timerProbe();
+	const overrideRes = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "finite-runner",
+			"--models", "fast-model",
+			"--timeout", "2000",
+			"--out", out,
+		],
+		{ ...stubPiEnv("setInterval(() => {}, 1000);"), ...overrideProbe.env },
+		{ nodeArgs: overrideProbe.nodeArgs },
+	);
+	assert.equal(overrideRes.status, 0, overrideRes.stderr || overrideRes.stdout);
+	const runnerRecord = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "finite-runner.json"), "utf8"));
+	assert.equal(runnerRecord.timedOut, true);
+	assert.equal(runnerRecord.status, "timeout");
+	assert.equal(Object.hasOwn(runnerRecord.protocol.permissions, "timeoutMs"), false);
+	assert.deepEqual(readTimers(overrideProbe.log).sort((a, b) => a - b), [2000, 2000, 7000, 7000]);
+});
+
+test("invalid --timeout values are rejected on --list and --dry-run", () => {
+	for (const value of ["abc", "NaN", "Infinity", "-1"]) {
+		const listRes = run(["--list", "--timeout", value]);
+		assert.equal(listRes.status, 1, `--list --timeout ${value} must fail`);
+		assert.match(listRes.stderr, /--timeout/);
+		const dryRes = run([
+			"--state", "baseline",
+			"--tasks", "head-hash",
+			"--models", "fast-model",
+			"--timeout", value,
+			"--dry-run",
+		]);
+		assert.equal(dryRes.status, 1, `--dry-run --timeout ${value} must fail`);
+		assert.match(dryRes.stderr, /--timeout/);
+	}
+});
+
+test("summarize --compare refuses to pool timed and --timeout 0 cells", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("compare-timeout-tasks");
+	const out = scratchDir("compare-timeout-out");
+	writeFileSync(
+		path.join(tasksDir, "compare-timeout.json"),
+		JSON.stringify({
+			id: "compare-timeout",
+			repo,
+			timeoutMs: 5000,
+			prompt: "Say stub-ok.",
+			check: { expectAnswerContains: ["stub-ok"] },
+		}),
+	);
+	const baseArgs = [
+		"--tasks-dir", tasksDir,
+		"--tasks", "compare-timeout",
+		"--models", "fast-model",
+		"--out", out,
+	];
+	const timed = run([...baseArgs, "--state", "timed"], stubPiEnv());
+	assert.equal(timed.status, 0, timed.stderr || timed.stdout);
+	const untimed = run([...baseArgs, "--state", "untimed", "--timeout", "0"], stubPiEnv());
+	assert.equal(untimed.status, 0, untimed.stderr || untimed.stdout);
+	const timedRecord = JSON.parse(readFileSync(path.join(out, "timed", MODEL_DIR, "compare-timeout.json"), "utf8"));
+	const untimedRecord = JSON.parse(readFileSync(path.join(out, "untimed", MODEL_DIR, "compare-timeout.json"), "utf8"));
+	assert.equal(Object.hasOwn(timedRecord.protocol.permissions, "timeoutMs"), false);
+	assert.equal(untimedRecord.protocol.permissions.timeoutMs, 0);
+
+	const compared = summarizeCli(out, "--compare", "timed", "untimed");
+	assert.equal(compared.status, 1, `timed and untimed cells must not be pooled: ${compared.stdout} ${compared.stderr}`);
+	const report = JSON.parse(readFileSync(path.join(out, "compare-timed-vs-untimed.json"), "utf8"));
+	assert.ok(
+		report.protocolMismatches.some((entry) =>
+			entry.fields.some((field) => field.field === "permissions" && field.kind === "mismatch")),
+		JSON.stringify(report.protocolMismatches),
+	);
+});
+
 test("run.mjs redacts secret --env values from stderrTail and answer, passes --approve for worktrees, and handles non-ASCII untracked filenames", () => {
 	const repo = cleanRepo();
 	const tasksDir = scratchDir("review-fixes-tasks");
@@ -1751,6 +2116,147 @@ test("run.mjs redacts split secrets across tail boundaries and in check, oracle,
 	const diffText = readFileSync(path.join(out, "baseline", MODEL_DIR, "redact-all.diff"), "utf8");
 	assert.ok(!diffText.includes(secret), `diff leaked secret:\n${diffText}`);
 	assert.match(diffText, /\[REDACTED\]/);
+});
+
+test("run.mjs redacts split secret-like markers across tabs, CRLF, newlines, assignments, and unified diff prefixes", () => {
+	const repo = cleanRepo();
+	writeFileSync(path.join(repo, "README.md"), "# fixture\n\nordinary diff context line\n");
+	git(repo, "add", "README.md");
+	git(repo, "commit", "-q", "-m", "add ordinary context");
+
+	const tasksDir = scratchDir("split-marker-tasks");
+	const out = scratchDir("split-marker-out");
+	const prompt = "Say stub-ok. Ignore prompt marker sk-\nINERT_PROMPT_AI_END_37383930 for this inert test.";
+	writeIsolatedTask(tasksDir, "split-markers", repo, {
+		prompt,
+		check: {
+			command: `printf 'check ordinary begin\\npassword=INERT_CHECK_ASSIGN\\r\\nCHECK_ASSIGN_SUFFIX_778899\\nBearer\\tINERT_CHECK_BEARER_END_112233\\ncheck ordinary end\\n'`,
+			expectExit: 0,
+		},
+	});
+
+	const answer = [
+		"answer ordinary header",
+		"sk-",
+		"INERT_ANSWER_AI_END_10101010",
+		"ghp_INERT_ANSWER_GH\r\nBODY_GH_SUFFIX_20202020",
+		"xoxb-",
+		"INERT_ANSWER_SVC_END_30303030",
+		"Bearer\tINERT_ANSWER_BEARER_END_40404040",
+		"api_key=INERT_ANSWER_ASSIGN\r\nASSIGN_SUFFIX_50505050",
+		"secret=\tINERT_ANSWER_SECRET\nSECRET_SUFFIX_60606060",
+		"ordinary answer footer",
+	].join("\n");
+	const stderrText = [
+		"stderr ordinary before",
+		"ghp_INERT_STDERR\tGH_SUFFIX_44556677",
+		"xoxb-",
+		"INERT_STDERR_SVC_END_889900",
+		"stderr ordinary after",
+	].join("\n");
+	const diffText = [
+		"",
+		"sk-",
+		"INERT_DIFF_AI_END_11121314",
+		"ghp_INERT_DIFF_GH",
+		"GH_DIFF_SUFFIX_31323334",
+		"xoxb-INERT_DIFF_SVC",
+		"-SVC_DIFF_SUFFIX_51525354",
+		"api_key=INERT_DIFF_ASSIGN",
+		"DIFF_ASSIGN_SUFFIX_71727374",
+		"Bearer",
+		"INERT_DIFF_BEARER_END_91929394",
+		"ordinary diff footer",
+		"",
+	].join("\n");
+
+	const env = stubPiEnv(`
+		const fs = require("node:fs");
+		const path = require("node:path");
+		fs.appendFileSync("README.md", ${JSON.stringify(diffText)});
+		process.stderr.write(${JSON.stringify(stderrText)});
+		const sidx = process.argv.indexOf("--session-dir");
+		const sdir = sidx !== -1 ? process.argv[sidx + 1] : null;
+		if (sdir) {
+			fs.mkdirSync(sdir, { recursive: true });
+			fs.writeFileSync(
+				path.join(sdir, "2026-01-01T00-00-00-000Z_split-markers-parent.jsonl"),
+				[
+					JSON.stringify({ type: "session", id: "split-markers-parent" }),
+					JSON.stringify({ type: "model_change", id: "split-markers-mc", provider: "stub", modelId: "fast-model" }),
+				].join("\\n") + "\\n",
+			);
+		}
+		console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", provider: "stub", model: "fast-model", content: [{ type: "text", text: ${JSON.stringify(answer)} }] } }));
+		process.exit(0);
+	`);
+
+	const res = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "split-markers",
+			"--models", "fast-model",
+			"--out", out,
+		],
+		env,
+	);
+	assert.equal(res.status, 0, res.stderr || res.stdout);
+
+	const recordPath = path.join(out, "baseline", MODEL_DIR, "split-markers.json");
+	const raw = readFileSync(recordPath, "utf8");
+	const record = JSON.parse(raw);
+	const diffPath = path.join(out, "baseline", MODEL_DIR, "split-markers.diff");
+	const savedDiff = readFileSync(diffPath, "utf8");
+
+	const fragments = [
+		["answer AI suffix", "INERT_ANSWER_AI_END_10101010"],
+		["answer GitHub body", "INERT_ANSWER_GH"],
+		["answer GitHub suffix", "BODY_GH_SUFFIX_20202020"],
+		["answer service suffix", "INERT_ANSWER_SVC_END_30303030"],
+		["answer Bearer suffix", "INERT_ANSWER_BEARER_END_40404040"],
+		["answer assignment suffix", "ASSIGN_SUFFIX_50505050"],
+		["answer secret assignment suffix", "SECRET_SUFFIX_60606060"],
+		["prompt AI suffix", "INERT_PROMPT_AI_END_37383930"],
+		["check assignment suffix", "CHECK_ASSIGN_SUFFIX_778899"],
+		["check Bearer suffix", "INERT_CHECK_BEARER_END_112233"],
+		["stderr GitHub suffix", "GH_SUFFIX_44556677"],
+		["stderr service suffix", "INERT_STDERR_SVC_END_889900"],
+		["diff AI suffix", "INERT_DIFF_AI_END_11121314"],
+		["diff GitHub suffix", "GH_DIFF_SUFFIX_31323334"],
+		["diff service suffix", "SVC_DIFF_SUFFIX_51525354"],
+		["diff assignment suffix", "DIFF_ASSIGN_SUFFIX_71727374"],
+		["diff Bearer suffix", "INERT_DIFF_BEARER_END_91929394"],
+	];
+	const surfaces = [
+		["cell JSON", raw],
+		["answer", record.answer],
+		["prompt", record.prompt],
+		["check output", record.check.outputTail],
+		["stderrTail", record.stderrTail],
+		["saved diff", savedDiff],
+	];
+	for (const [surfaceName, surfaceValue] of surfaces) {
+		for (const [fragmentName, fragment] of fragments) {
+			assert.equal(surfaceValue.includes(fragment), false, `${surfaceName} leaked ${fragmentName}`);
+		}
+	}
+
+	assert.ok(record.answer.includes("[REDACTED]"), "answer should keep redaction markers");
+	assert.ok(record.answer.includes("answer ordinary header"), "answer ordinary header changed");
+	assert.ok(record.answer.includes("ordinary answer footer"), "ordinary answer footer changed");
+	assert.ok(/api_key=\[REDACTED\]/.test(record.answer), "assignment prefix not preserved in answer");
+	assert.ok(/Bearer\t\[REDACTED\]/.test(record.answer), "Bearer prefix not preserved in answer");
+	assert.ok(record.stderrTail.includes("stderr ordinary before"), "stderr ordinary line changed");
+	assert.ok(record.stderrTail.includes("stderr ordinary after"), "stderr ordinary line changed");
+	assert.ok(record.check.outputTail.includes("check ordinary begin"), "check ordinary line changed");
+	assert.ok(record.check.outputTail.includes("check ordinary end"), "check ordinary line changed");
+	assert.ok(record.check.outputTail.includes("password=[REDACTED]"), "check assignment prefix not preserved");
+	assert.ok(savedDiff.includes("diff --git"), "diff header changed");
+	assert.ok(savedDiff.includes("ordinary diff context line"), "diff ordinary context changed");
+	assert.ok(savedDiff.includes("+ordinary diff footer"), "diff ordinary added line changed");
+	assert.ok(savedDiff.includes("+api_key=[REDACTED]"), "diff assignment prefix not preserved");
+	assert.ok(savedDiff.includes("+Bearer"), "diff Bearer prefix not preserved");
 });
 
 test("run.mjs rejects path-traversal --models values before touching the filesystem", () => {
@@ -5348,4 +5854,542 @@ test("wave21 prior: only exact attributed cells are exempt; other unattributed c
 	assert.equal(stop.details.priorUsage.id, "prior-partial");
 	assert.equal(stop.details.priorUsage.totalTokens, 35319);
 	assert.ok(stop.details.observedLegacyTokens > 0, "other unattributed cells must still be observed");
+});
+
+
+// --- fail-closed scoring: ungraded cells and runner failures are never wins ---
+
+function writeRawTask(dir, id, value) {
+	writeFileSync(path.join(dir, `${id}.json`), `${JSON.stringify({ id, ...value }, null, 2)}\n`);
+}
+
+function summarizeCli(resultsDir, ...args) {
+	return spawnSync(
+		process.execPath,
+		[path.join(REPO_ROOT, "tools", "bench", "summarize.mjs"), ...args, "--results-dir", resultsDir],
+		{ encoding: "utf8", env: ENV },
+	);
+}
+
+test("fail-closed scoring: no-check cells are explicit unknown/not assessed in run, summarize, compare, and verified cost", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("ungraded-tasks");
+	const out = scratchDir("ungraded-out");
+	writeRawTask(tasksDir, "ungraded-probe", {
+		repo,
+		timeoutMs: 10000,
+		prompt: "Say stub-ok.",
+	});
+
+	const res = run(
+		["--tasks-dir", tasksDir, "--state", "baseline", "--tasks", "ungraded-probe", "--models", "fast-model", "--out", out],
+		stubPiEnv(),
+	);
+	assert.equal(res.status, 0, res.stderr || res.stdout);
+
+	const recordPath = path.join(out, "baseline", MODEL_DIR, "ungraded-probe.json");
+	const record = JSON.parse(readFileSync(recordPath, "utf8"));
+	assert.equal(record.check.passed, null, "unassessed check must not claim pass");
+	assert.equal(record.check.assessed, false);
+	assert.equal(record.check.status, "not-assessed");
+	assert.equal(record.overallPassed, null, "ungraded cell must not be accepted through a fallback");
+	assert.equal(record.status, "unknown");
+	assert.equal(record.runnerStatus, "completed");
+	assert.ok(record.acceptanceReasons.includes("check-not-assessed"), JSON.stringify(record.acceptanceReasons));
+	assert.match(res.stdout, /NOT ASSESSED/i);
+	assert.doesNotMatch(res.stdout, /tok, pass\b/);
+
+	const single = summarizeCli(out, "--state", "baseline");
+	assert.equal(single.status, 0, single.stderr || single.stdout);
+	const summary = JSON.parse(readFileSync(path.join(out, "baseline", "summary.json"), "utf8"));
+	assert.equal(summary.cells[0].passed, null);
+	assert.equal(summary.cells[0].status, "unknown");
+	assert.equal(summary.cells[0].assessed, false);
+	assert.match(single.stdout, /unknown \(not assessed\)/);
+	assert.equal(summary.verifiedCost.acceptance.acceptedCells, 0);
+	assert.equal(summary.verifiedCost.acceptance.notAssessedCells, 1);
+	assert.ok(
+		summary.verifiedCost.unknownCells.some((row) => row.task === "ungraded-probe" && row.assessed === false),
+		JSON.stringify(summary.verifiedCost.unknownCells),
+	);
+	assert.equal(summary.verifiedCost.perAcceptedVerifiedChange.wallS.count, 0);
+	assert.equal(summary.verifiedCost.perAcceptedVerifiedChange.wallS.median, null);
+
+	const changedDir = path.join(out, "changed", MODEL_DIR);
+	mkdirSync(changedDir, { recursive: true });
+	const changedRecord = { ...record, cell: { ...record.cell, state: "changed" } };
+	writeFileSync(path.join(changedDir, "ungraded-probe.json"), `${JSON.stringify(changedRecord, null, 2)}\n`);
+	const compare = summarizeCli(out, "--compare", "baseline", "changed", "--out", path.join(out, "compare.json"));
+	assert.equal(compare.status, 0, compare.stderr || compare.stdout);
+	const report = JSON.parse(readFileSync(path.join(out, "compare.json"), "utf8"));
+	assert.equal(report.cells[0].acceptance.baseline, null);
+	assert.equal(report.cells[0].acceptance.changed, null);
+	assert.equal(report.cells[0].efficiencyComparable, false);
+	assert.equal(report.cells[0].delta, null);
+	assert.equal(report.acceptance.baseline.acceptedCells, 0);
+	assert.equal(report.acceptance.changed.acceptedCells, 0);
+	assert.equal(report.verifiedCost.acceptance.acceptedCells, 0);
+	assert.equal(report.verifiedCost.acceptance.notAssessedCells, 2);
+});
+
+test("fail-closed scoring: timeout, nonzero, signal, spawn error, and malformed capture cannot pass with a passing grader", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("runner-failure-tasks");
+	const out = scratchDir("runner-failure-out");
+	const scenarios = [
+		{ name: "runner-timeout", timeoutMs: 250, expectedStatus: "timeout", expectedRunner: "timeout", expectedExit: 0 },
+		{ name: "runner-nonzero", timeoutMs: 10000, expectedStatus: "failed", expectedRunner: "nonzero-exit", expectedExit: 0 },
+		{ name: "runner-signal", timeoutMs: 10000, expectedStatus: "failed", expectedRunner: "signal", expectedExit: 0 },
+		{ name: "runner-malformed", timeoutMs: 10000, expectedStatus: "failed", expectedRunner: "malformed-capture", expectedExit: 1 },
+		{ name: "runner-spawn", timeoutMs: 10000, expectedStatus: "failed", expectedRunner: "spawn-error", expectedExit: 1 },
+	];
+	for (const scenario of scenarios) {
+		writeRawTask(tasksDir, scenario.name, {
+			repo,
+			timeoutMs: scenario.timeoutMs,
+			prompt: "Say stub-ok.",
+			check: { command: "true", expectExit: 0 },
+		});
+	}
+
+	const envFor = (name) => {
+		if (name === "runner-timeout") return stubPiEnv(`setInterval(() => {}, 1000);`);
+		if (name === "runner-nonzero") return stubPiEnv(`process.exitCode = 1;`);
+		if (name === "runner-signal") return stubPiEnv(`setTimeout(() => process.kill(process.pid, "SIGTERM"), 50);`);
+		if (name === "runner-malformed") return stubPiEnv(`process.stdout.write("not-json-line\\n");`);
+		if (name === "runner-spawn") {
+			// A PATH with the utilities the runner/check needs but no `pi` at all:
+			// spawning the runner fails with a real spawn error instead of falling
+			// through to another host binary.
+			const env = stubPiEnv();
+			const minimal = scratchDir("spawn-minimal-bin");
+			symlinkSync("/usr/bin/git", path.join(minimal, "git"));
+			symlinkSync("/usr/bin/bash", path.join(minimal, "bash"));
+			symlinkSync("/usr/bin/sh", path.join(minimal, "sh"));
+			return { ...env, PATH: minimal };
+		}
+		throw new Error(`unknown scenario ${name}`);
+	};
+
+	for (const scenario of scenarios) {
+		const res = run(
+			[
+				"--tasks-dir", tasksDir,
+				"--state", "baseline",
+				"--tasks", scenario.name,
+				"--models", "fast-model",
+				"--out", out,
+			],
+			envFor(scenario.name),
+		);
+		assert.equal(res.status, scenario.expectedExit, `${scenario.name}: ${res.stderr || res.stdout}`);
+		if (scenario.expectedExit !== 0) {
+			assert.match(res.stderr, /model-parity-unknown|model stop/i, "spawn failure still preserves the model stop guardrail");
+		}
+		const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, `${scenario.name}.json`), "utf8"));
+		assert.equal(record.check.passed, true, `${scenario.name}: raw independent grader outcome must be preserved`);
+		assert.equal(record.check.assessed, true);
+		assert.equal(record.overallPassed, false, `${scenario.name}: runner failure must not be accepted`);
+		assert.equal(record.status, scenario.expectedStatus, `${scenario.name}`);
+		assert.equal(record.runnerStatus, scenario.expectedRunner, `${scenario.name}: ${JSON.stringify({ runnerStatus: record.runnerStatus, spawnError: record.spawnError, exitCode: record.exitCode, signal: record.signal })}`);
+		assert.ok(
+			record.acceptanceReasons.includes(`runner-${scenario.expectedRunner}`),
+			`${scenario.name}: ${JSON.stringify(record.acceptanceReasons)}`,
+		);
+		assert.doesNotMatch(res.stdout, /tok, pass\b/, `${scenario.name}: CLI must not report a win`);
+	}
+	const malformedRecord = JSON.parse(
+		readFileSync(path.join(out, "baseline", MODEL_DIR, "runner-malformed.json"), "utf8"),
+	);
+	assert.ok(malformedRecord.parseError, "malformed capture must record its parse error");
+	const timeoutRecord = JSON.parse(
+		readFileSync(path.join(out, "baseline", MODEL_DIR, "runner-timeout.json"), "utf8"),
+	);
+	assert.equal(timeoutRecord.timedOut, true);
+
+	const single = summarizeCli(out, "--state", "baseline");
+	assert.equal(single.status, 0, single.stderr || single.stdout);
+	const summary = JSON.parse(readFileSync(path.join(out, "baseline", "summary.json"), "utf8"));
+	for (const scenario of scenarios) {
+		const row = summary.cells.find((cell) => cell.task === scenario.name);
+		assert.ok(row, `summary missing ${scenario.name}`);
+		assert.equal(row.passed, false, `${scenario.name}: summary must not treat runner failure as pass`);
+		assert.equal(row.checkPassed, true, `${scenario.name}: summary must keep raw check verdict`);
+		assert.equal(row.status, scenario.expectedStatus);
+		assert.equal(row.runnerStatus, scenario.expectedRunner);
+	}
+	const verified = summary.verifiedCost;
+	assert.equal(verified.acceptance.acceptedCells, 0);
+	assert.equal(verified.timeouts.length, 1);
+	assert.equal(verified.timeouts[0].task, "runner-timeout");
+	assert.equal(verified.failures.length, 4);
+	assert.deepEqual(
+		verified.failures.map((row) => row.runnerStatus).sort(),
+		["malformed-capture", "nonzero-exit", "signal", "spawn-error"],
+	);
+	assert.equal(verified.perAcceptedVerifiedChange.wallS.count, 0);
+});
+
+test("fail-closed scoring: --recheck converts a legacy ungraded win into explicit not-assessed", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("ungraded-recheck-tasks");
+	const out = scratchDir("ungraded-recheck-out");
+	writeRawTask(tasksDir, "ungraded-recheck", {
+		repo,
+		timeoutMs: 10000,
+		prompt: "Say stub-ok.",
+	});
+	const resultDir = path.join(out, "baseline", MODEL_DIR);
+	mkdirSync(resultDir, { recursive: true });
+	writeFileSync(
+		path.join(resultDir, "ungraded-recheck.json"),
+		`${JSON.stringify({
+			schemaVersion: 1,
+			cell: { task: "ungraded-recheck", model: "fast-model", state: "baseline" },
+			runner: "pi",
+			arm: "harness",
+			answer: "stub-ok",
+			metrics: {},
+			check: { passed: true, failures: [], command: null },
+			overallPassed: true,
+		}, null, 2)}\n`,
+	);
+
+	const res = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "ungraded-recheck",
+			"--models", "fast-model",
+			"--out", out,
+			"--recheck",
+		],
+		stubPiEnv(),
+	);
+	assert.equal(res.status, 0, res.stderr || res.stdout);
+	const record = JSON.parse(readFileSync(path.join(resultDir, "ungraded-recheck.json"), "utf8"));
+	assert.equal(record.check.passed, null);
+	assert.equal(record.check.assessed, false);
+	assert.equal(record.check.status, "not-assessed");
+	assert.equal(record.overallPassed, null);
+	assert.equal(record.status, "unknown");
+	assert.equal(record.runnerStatus, "completed");
+	assert.ok(record.acceptanceReasons.includes("check-not-assessed"));
+	assert.match(res.stdout, /recheck \(NOT ASSESSED/);
+});
+
+test("fail-closed scoring: failed runner/check metadata and recheck do not echo secrets", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("score-secret-tasks");
+	const out = scratchDir("score-secret-out");
+	const secret = "score_secret_value_987654321";
+	writeRawTask(tasksDir, "score-secret", {
+		repo,
+		timeoutMs: 10000,
+		prompt: "Say stub-ok.",
+		check: { command: `echo "check leak=${secret}" && exit 1`, expectExit: 0 },
+	});
+	const env = stubPiEnv(`
+process.stderr.write("stderr leak=" + (process.env.MY_API_KEY || "") + "\\n");
+process.exitCode = 1;
+`);
+	const args = [
+		"--tasks-dir", tasksDir,
+		"--state", "baseline",
+		"--tasks", "score-secret",
+		"--models", "fast-model",
+		"--out", out,
+		"--env", `MY_API_KEY=${secret}`,
+	];
+	const res = run(args, env);
+	assert.equal(res.status, 0, res.stderr || res.stdout);
+	const resultPath = path.join(out, "baseline", MODEL_DIR, "score-secret.json");
+	const raw = readFileSync(resultPath, "utf8");
+	assert.ok(!raw.includes(secret), `result echoed secret:\n${raw}`);
+	assert.ok(!res.stdout.includes(secret), "CLI stdout echoed secret");
+	assert.ok(!res.stderr.includes(secret), "CLI stderr echoed secret");
+	const record = JSON.parse(raw);
+	assert.equal(record.runnerStatus, "nonzero-exit");
+	assert.equal(record.check.passed, false);
+	assert.equal(record.overallPassed, false);
+	assert.ok(record.check.outputTail.includes("[REDACTED]"));
+	assert.ok(record.stderrTail.includes("[REDACTED]"));
+
+	const recheck = run([...args, "--recheck"], env);
+	assert.equal(recheck.status, 0, recheck.stderr || recheck.stdout);
+	const recheckedRaw = readFileSync(resultPath, "utf8");
+	assert.ok(!recheckedRaw.includes(secret), `recheck echoed secret:\n${recheckedRaw}`);
+	assert.ok(!recheck.stdout.includes(secret), "recheck CLI stdout echoed secret");
+	assert.ok(!recheck.stderr.includes(secret), "recheck CLI stderr echoed secret");
+	const rechecked = JSON.parse(recheckedRaw);
+	assert.equal(rechecked.runnerStatus, "nonzero-exit");
+	assert.equal(rechecked.check.passed, false);
+	assert.equal(rechecked.overallPassed, false);
+});
+
+
+// --- fail-closed scoring: explicit metadata cannot hide failure evidence ---
+
+test("fail-closed scoring: explicit completed runnerStatus cannot hide timeout, signal, nonzero, spawn, or malformed capture", () => {
+	for (const [fields, expected] of [
+		[{ timedOut: true }, "timeout"],
+		[{ signal: "SIGTERM" }, "signal"],
+		[{ exitCode: 1 }, "nonzero-exit"],
+		[{ spawnError: "ENOENT" }, "spawn-error"],
+		[{ parseError: "invalid JSON" }, "malformed-capture"],
+		[{ parseTruncated: true }, "malformed-capture"],
+	]) {
+		const record = { runnerStatus: "completed", overallPassed: true, check: { passed: true, assessed: true, status: "passed" }, ...fields };
+		assert.equal(
+			runnerStatusFromRecord(record),
+			expected,
+			`explicit completed must not hide ${JSON.stringify(fields)}`,
+		);
+		const acceptance = evaluateCellAcceptance(record);
+		assert.equal(acceptance.accepted, false, JSON.stringify(fields));
+		assert.notEqual(acceptance.passed, true, JSON.stringify(fields));
+		assert.equal(acceptance.runnerStatus, expected);
+	}
+	assert.equal(classifyRunnerExecution({ exitCode: 0, signal: null, timedOut: false }), "completed");
+});
+
+test("fail-closed scoring: stale overallPassed true cannot override failed, unknown, or malformed status", () => {
+	const baseCheck = { passed: true, assessed: true, status: "passed" };
+	for (const [patch, expectedStatus] of [
+		[{ status: "failed" }, "failed"],
+		[{ status: "fail" }, "failed"],
+		[{ status: "unknown" }, "unknown"],
+		[{ check: { passed: true, assessed: true, status: "failed" } }, "failed"],
+		[{ check: { passed: true, assessed: true, status: "unknown" } }, "unknown"],
+		[{ status: "bogus" }, "unknown"],
+		[{ overallPassed: "true" }, "unknown"],
+		[{ check: { passed: "true" } }, "unknown"],
+		[{ check: "passed" }, "unknown"],
+		[{ blocked: "true" }, "unknown"],
+		[{ runnerStatus: "bogus" }, "failed"],
+	]) {
+		const acceptance = evaluateCellAcceptance({ overallPassed: true, check: baseCheck, ...patch });
+		assert.equal(acceptance.accepted, false, JSON.stringify(patch));
+		assert.notEqual(acceptance.passed, true, JSON.stringify(patch));
+		assert.equal(acceptance.status, expectedStatus, JSON.stringify(patch));
+	}
+	const accepted = evaluateCellAcceptance({ overallPassed: true, check: baseCheck });
+	assert.equal(accepted.accepted, true);
+	assert.equal(accepted.status, "accepted");
+});
+
+test("fail-closed scoring: stale overallPassed or accepted status cannot hide malformed or nested failed oracle metadata", () => {
+	const baseCheck = { passed: true, assessed: true, status: "passed" };
+	const malformedCases = [
+		["overallPassed missing passed", { overallPassed: true, check: baseCheck, oracleCheck: { command: { passed: false } } }],
+		["accepted status missing passed", { status: "accepted", check: baseCheck, oracleCheck: { command: { passed: true } } }],
+		["accepted status empty oracle", { status: "accepted", overallPassed: true, check: baseCheck, oracleCheck: {} }],
+		["non-boolean oracle passed", { status: "accepted", check: baseCheck, oracleCheck: { passed: "true", command: { passed: true } } }],
+	];
+	for (const [label, record] of malformedCases) {
+		const acceptance = evaluateCellAcceptance(record);
+		assert.equal(acceptance.accepted, false, label);
+		assert.notEqual(acceptance.passed, true, label);
+		assert.equal(acceptance.status, "unknown", label);
+		assert.ok(acceptance.reasons.includes("malformed-oracle-check"), `${label}: ${JSON.stringify(acceptance.reasons)}`);
+		assert.ok(acceptance.reasons.every((reason) => typeof reason === "string" && reason.length > 0), `${label}: ${JSON.stringify(acceptance.reasons)}`);
+	}
+
+	const nestedCases = [
+		["overallPassed hides failed command", { overallPassed: true, check: baseCheck, oracleCheck: { passed: true, command: { passed: false }, quality: { passed: true } } }, "oracle-command-failed"],
+		["accepted hides failed quality", { status: "accepted", overallPassed: true, check: baseCheck, oracleCheck: { passed: true, command: { passed: true }, quality: { passed: false } } }, "oracle-quality-failed"],
+		["accepted hides failed aggregate and command", { status: "accepted", check: baseCheck, oracleCheck: { passed: false, command: { passed: false }, quality: null } }, "oracle-command-failed"],
+	];
+	for (const [label, record, expectedReason] of nestedCases) {
+		const acceptance = evaluateCellAcceptance(record);
+		assert.equal(acceptance.accepted, false, label);
+		assert.notEqual(acceptance.passed, true, label);
+		assert.equal(acceptance.status, "failed", label);
+		assert.ok(acceptance.reasons.includes("oracle-failed"), `${label}: ${JSON.stringify(acceptance.reasons)}`);
+		assert.ok(acceptance.reasons.includes(expectedReason), `${label}: ${JSON.stringify(acceptance.reasons)}`);
+		assert.ok(acceptance.reasons.every((reason) => typeof reason === "string" && reason.length > 0), `${label}: ${JSON.stringify(acceptance.reasons)}`);
+	}
+
+	// Legacy healthy records, including explicit wins without per-field status, stay accepted.
+	for (const [label, record] of [
+		["legacy overallPassed", { overallPassed: true, check: { passed: true } }],
+		["legacy accepted status", { status: "accepted", check: { passed: true } }],
+		["healthy oracle", { overallPassed: true, check: baseCheck, oracleCheck: { passed: true, command: { passed: true }, quality: { passed: true } } }],
+	]) {
+		const acceptance = evaluateCellAcceptance(record);
+		assert.equal(acceptance.accepted, true, label);
+		assert.equal(acceptance.passed, true, label);
+		assert.equal(acceptance.status, "accepted", label);
+		assert.ok(acceptance.reasons.every((reason) => typeof reason === "string" && reason.length > 0), `${label}: ${JSON.stringify(acceptance.reasons)}`);
+	}
+});
+
+test("fail-closed scoring: accepted cell status cannot hide contrary check status or conflicting outcomes", () => {
+	for (const [checkStatus, expectedStatus] of [
+		["failed", "failed"],
+		["fail", "failed"],
+		["blocked", "blocked"],
+		["timeout", "timeout"],
+		["timed-out", "timeout"],
+		["unknown", "unknown"],
+	]) {
+		for (const passed of [true, undefined]) {
+			const check = passed === undefined ? { status: checkStatus } : { passed, status: checkStatus };
+			const label = `accepted hides check.status ${checkStatus} passed=${String(passed)}`;
+			const acceptance = evaluateCellAcceptance({ status: "accepted", overallPassed: true, check });
+			assert.equal(acceptance.accepted, false, label);
+			assert.notEqual(acceptance.passed, true, label);
+			assert.equal(acceptance.status, expectedStatus, label);
+			assert.ok(acceptance.reasons.every((reason) => typeof reason === "string" && reason.length > 0), `${label}: ${JSON.stringify(acceptance.reasons)}`);
+		}
+	}
+
+	for (const [label, record] of [
+		["passed status conflicts with passed false", { status: "accepted", overallPassed: true, check: { passed: false, status: "passed" } }],
+		["accepted check status conflicts with passed false", { status: "accepted", check: { passed: false, status: "accepted" } }],
+		["overallPassed false conflicts with accepted status", { status: "accepted", overallPassed: false, check: { passed: true, status: "passed" } }],
+		["oracle failure conflicts with accepted status", { status: "accepted", check: { passed: true, status: "passed" }, oracleCheck: { passed: false } }],
+	]) {
+		const acceptance = evaluateCellAcceptance(record);
+		assert.equal(acceptance.accepted, false, label);
+		assert.notEqual(acceptance.passed, true, label);
+		assert.equal(acceptance.status, "failed", label);
+		assert.ok(acceptance.reasons.every((reason) => typeof reason === "string" && reason.length > 0), `${label}: ${JSON.stringify(acceptance.reasons)}`);
+	}
+
+	const healthy = evaluateCellAcceptance({ status: "accepted", overallPassed: true, check: { passed: true, status: "passed" } });
+	assert.equal(healthy.accepted, true);
+	assert.equal(healthy.passed, true);
+	assert.equal(healthy.status, "accepted");
+});
+
+test("fail-closed scoring: stale/malformed statuses stay non-wins in summarize and verified cost", () => {
+	const resultsDir = scratchDir("stale-status-results");
+	const dir = path.join(resultsDir, "baseline", MODEL_DIR);
+	mkdirSync(dir, { recursive: true });
+	const hostLoad = { before: { cpuCount: 2, loadavg1: 0.4, procLoadavg: "0.40 0.40 0.40 1/100 1" }, after: { cpuCount: 2, loadavg1: 0.4, procLoadavg: "0.40 0.40 0.40 1/100 1" } };
+	const protocol = {
+		version: 1,
+		category: "single-file-bug",
+		model: "fast-model",
+		arm: "harness",
+		runner: "pi",
+		snapshot: { treeHash: "a".repeat(40), clean: true },
+		promptSha256: "b".repeat(64),
+		checkSha256: "c".repeat(64),
+		permissions: { runner: "pi", arm: "harness", isolatedWorktree: true, worktree: true, approval: "--approve", allowDirty: false, envOverrideKeys: [] },
+		hostLoad,
+	};
+	const mk = (task, patch) => ({
+		schemaVersion: 1,
+		cell: { task, model: "fast-model", state: "baseline" },
+		arm: "harness",
+		runner: "pi",
+		startedAt: "2026-12-30T00:00:00Z",
+		wallMs: 1000,
+		repoState: { head: "a".repeat(40), dirty: false },
+		host: hostLoad,
+		protocol,
+		metrics: { toolCallCount: 1, longestToolMs: 10, tokens: 100, cost: 0.01, errors: 0, humanInterventions: 0, rework: 0, orchestration: { subagentSpawns: 0 } },
+		overallPassed: true,
+		check: { passed: true, assessed: true, status: "passed" },
+		...patch,
+	});
+	const cells = [
+		["stale-failed", { status: "failed" }],
+		["stale-unknown", { status: "unknown" }],
+		["stale-check-unknown", { check: { passed: true, assessed: true, status: "unknown" } }],
+		["malformed-overall", { overallPassed: "true" }],
+		["malformed-check", { check: { passed: "true" } }],
+		["malformed-runner", { runnerStatus: "bogus" }],
+		["hidden-nonzero", { runnerStatus: "completed", exitCode: 1 }],
+	];
+	for (const [task, patch] of cells) {
+		writeFileSync(path.join(dir, `${task}.json`), `${JSON.stringify(mk(task, patch), null, 2)}\n`);
+	}
+	const single = summarizeCli(resultsDir, "--state", "baseline");
+	assert.equal(single.status, 0, single.stderr || single.stdout);
+	const summary = JSON.parse(readFileSync(path.join(resultsDir, "baseline", "summary.json"), "utf8"));
+	for (const [task] of cells) {
+		const row = summary.cells.find((cell) => cell.task === task);
+		assert.ok(row, `summary missing ${task}`);
+		assert.notEqual(row.passed, true, `${task} must not be a win`);
+	}
+	const verified = summary.verifiedCost;
+	assert.equal(verified.acceptance.acceptedCells, 0);
+	assert.equal(verified.acceptance.acceptedVerifiedCells, 0);
+	assert.equal(verified.perAcceptedVerifiedChange.wallS.count, 0);
+	assert.equal(verified.efficiency ?? null, null);
+	const statuses = Object.fromEntries(verified.cells.map((cell) => [cell.task, cell.status]));
+	assert.equal(statuses["stale-failed"], "failed");
+	assert.equal(statuses["stale-unknown"], "unknown");
+	assert.equal(statuses["stale-check-unknown"], "unknown");
+	assert.equal(statuses["malformed-overall"], "unknown");
+	assert.equal(statuses["malformed-check"], "unknown");
+	assert.equal(statuses["malformed-runner"], "failed");
+	assert.equal(statuses["hidden-nonzero"], "failed");
+	assert.ok(verified.failures.some((row) => row.task === "hidden-nonzero" && row.runnerStatus === "nonzero-exit"));
+	assert.ok(verified.unknownCells.some((row) => row.task === "stale-unknown"));
+
+	const changedDir = path.join(resultsDir, "changed", MODEL_DIR);
+	mkdirSync(changedDir, { recursive: true });
+	for (const [task, patch] of cells) {
+		const record = mk(task, patch);
+		record.cell = { ...record.cell, state: "changed" };
+		writeFileSync(path.join(changedDir, `${task}.json`), `${JSON.stringify(record, null, 2)}\n`);
+	}
+	const compare = summarizeCli(resultsDir, "--compare", "baseline", "changed", "--out", path.join(resultsDir, "compare.json"));
+	assert.equal(compare.status, 0, compare.stderr || compare.stdout);
+	const report = JSON.parse(readFileSync(path.join(resultsDir, "compare.json"), "utf8"));
+	assert.equal(report.acceptance.baseline.acceptedCells, 0);
+	assert.equal(report.acceptance.changed.acceptedCells, 0);
+	assert.equal(report.verifiedCost.acceptance.acceptedCells, 0);
+	assert.ok(report.cells.every((row) => row.efficiencyComparable === false && row.delta === null));
+});
+
+test("fail-closed scoring: --recheck preserves stale failed/unknown status over passing metadata", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("stale-recheck-tasks");
+	const out = scratchDir("stale-recheck-out");
+	writeRawTask(tasksDir, "stale-recheck-failed", {
+		repo,
+		timeoutMs: 10000,
+		prompt: "Say stub-ok.",
+		check: { command: "true", expectExit: 0 },
+	});
+	writeRawTask(tasksDir, "stale-recheck-unknown", {
+		repo,
+		timeoutMs: 10000,
+		prompt: "Say stub-ok.",
+		check: { command: "true", expectExit: 0 },
+	});
+	const dir = path.join(out, "baseline", MODEL_DIR);
+	mkdirSync(dir, { recursive: true });
+	const base = (task, status) => ({
+		schemaVersion: 1,
+		cell: { task, model: "fast-model", state: "baseline" },
+		runner: "pi",
+		arm: "harness",
+		answer: "stub-ok",
+		runnerStatus: "completed",
+		status,
+		overallPassed: true,
+		metrics: {},
+		check: { passed: true, assessed: true, status: "passed", failures: [], command: null },
+	});
+	writeFileSync(path.join(dir, "stale-recheck-failed.json"), `${JSON.stringify(base("stale-recheck-failed", "failed"))}\n`);
+	writeFileSync(path.join(dir, "stale-recheck-unknown.json"), `${JSON.stringify(base("stale-recheck-unknown", "unknown"))}\n`);
+
+	const res = run(
+		["--tasks-dir", tasksDir, "--state", "baseline", "--tasks", "stale-recheck-failed,stale-recheck-unknown", "--models", "fast-model", "--out", out, "--recheck"],
+		stubPiEnv(),
+	);
+	assert.equal(res.status, 0, res.stderr || res.stdout);
+	const failed = JSON.parse(readFileSync(path.join(dir, "stale-recheck-failed.json"), "utf8"));
+	assert.equal(failed.status, "failed");
+	assert.equal(failed.overallPassed, false);
+	const unknown = JSON.parse(readFileSync(path.join(dir, "stale-recheck-unknown.json"), "utf8"));
+	assert.equal(unknown.status, "unknown");
+	assert.equal(unknown.overallPassed, null);
+	assert.doesNotMatch(res.stdout, /recheck \(pass\b/);
 });

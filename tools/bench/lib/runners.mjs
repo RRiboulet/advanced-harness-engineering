@@ -3,6 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { parseJsonlTolerant, summarizeEvents } from "./events.mjs";
 import { scanSession } from "../skills.mjs";
+import {
+  SKILLS_ONLY_ARM,
+  skillsOnlySandboxPath,
+  validateLoadedSkillsOnlyManifest,
+  validateSkillsOnlyModelArgs,
+} from "./skills-only.mjs";
 
 export const VALID_RUNNERS = ["pi", "claude", "copilot"];
 
@@ -380,7 +386,35 @@ export const RUNNERS = {
     normalizeModel(m) {
       return m;
     },
-    buildArgs({ model, prompt, worktree, arm, sessionDir }) {
+    buildArgs({ model, prompt, worktree, arm, sessionDir, skillsOnly }) {
+      if (arm === SKILLS_ONLY_ARM) {
+        const validated = validateLoadedSkillsOnlyManifest(skillsOnly);
+        if (!validated.ok) {
+          throw new Error(`skills-only arm requires a valid frozen skills manifest (${validated.reason})`);
+        }
+        const args = [
+          "--mode",
+          "json",
+          ...(worktree ? ["--approve"] : []),
+          "--no-extensions",
+          "--no-skills",
+          "--no-mcp",
+          ...validated.manifest.availableSkills.flatMap((skill) => [
+            "--skill",
+            skillsOnlySandboxPath(skill.id),
+          ]),
+          "--model",
+          model,
+          "--session-dir",
+          sessionDir,
+          prompt,
+        ];
+        const exposure = validateSkillsOnlyModelArgs(args, validated.manifest);
+        if (!exposure.ok) {
+          throw new Error(`skills-only arm exposure rejected (${exposure.reason})`);
+        }
+        return args;
+      }
       return [
         "--mode",
         "json",
@@ -407,6 +441,9 @@ export const RUNNERS = {
       return m;
     },
     buildArgs({ model, prompt, worktree, arm }) {
+      if (arm === SKILLS_ONLY_ARM) {
+        throw new Error("skills-only arm is only supported by the pi runner");
+      }
       // Note: Do NOT pass --bare for vanilla; --bare skips ~/.claude/settings.json
       // and breaks apiKeyHelper auth in this environment.
       // Use --disable-slash-commands + --strict-mcp-config instead.
@@ -432,6 +469,9 @@ export const RUNNERS = {
       return m;
     },
     buildArgs({ model, prompt, worktree, arm }) {
+      if (arm === SKILLS_ONLY_ARM) {
+        throw new Error("skills-only arm is only supported by the pi runner");
+      }
       // copilot --help has no --no-extensions/--no-skills/--no-mcp flags;
       // --disable-builtin-mcps disables built-in MCP servers while keeping AGENTS.md
       // (do NOT pass --no-custom-instructions, which disables AGENTS.md).

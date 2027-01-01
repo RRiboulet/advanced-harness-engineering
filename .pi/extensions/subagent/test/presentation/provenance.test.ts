@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { test } from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
 
 import {
 	COMPLETENESS_STATES,
@@ -23,6 +24,7 @@ import {
 	STRICT_READINESS_VERSION,
 	VERIFICATION_FRESHNESS,
 	formatProvenance,
+	boundDisplayText,
 	projectBoundedLines,
 	projectEnforcementMode,
 	projectGuidance,
@@ -32,6 +34,7 @@ import {
 	projectReadiness,
 	projectRolloutState,
 	projectVerification,
+	wrapDisplayLines,
 } from "../../presentation/provenance.ts";
 
 const NOW_REVISION = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -648,5 +651,200 @@ test("bounded projections and hints redact secrets, bound output, and return dat
 		"fetch(",
 	]) {
 		assert.equal(moduleSource.includes(forbidden), false, `provenance helper must not use ${forbidden}`);
+	}
+});
+
+const W7_PARTIAL_SECRET = "sk-live-incomplete";
+const W7_SPLIT_SECRET = "sk-live-secret1234567890abcdef";
+const W7_GH_BODY = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+function assertNoLoneSurrogate(text: string, label: string): void {
+	for (let index = 0; index < text.length; index += 1) {
+		const code = text.charCodeAt(index);
+		if (code >= 0xd800 && code <= 0xdbff) {
+			const next = text.charCodeAt(index + 1);
+			assert.ok(next >= 0xdc00 && next <= 0xdfff, `${label} contains a lone high surrogate at ${index}`);
+			index += 1;
+		} else {
+			assert.equal(code >= 0xdc00 && code <= 0xdfff, false, `${label} contains a lone low surrogate at ${index}`);
+		}
+	}
+}
+
+function assertProvenanceSafe(text: string, label: string, fragments: readonly string[]): void {
+	assert.equal(text.includes("\x1b"), false, `${label} leaked ANSI/ESC: ${JSON.stringify(text)}`);
+	assert.doesNotMatch(text, /[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f]/, `${label} leaked a control character: ${JSON.stringify(text)}`);
+	assertNoLoneSurrogate(text, label);
+	for (const fragment of fragments) {
+		assert.equal(text.includes(fragment), false, `${label} leaked secret fragment ${fragment}: ${JSON.stringify(text)}`);
+	}
+}
+
+test("W7-R3 provenance display safety corpus redacts partial/split credentials, controls and bounds", () => {
+	const corpus = [
+		{ name: "incomplete sk", input: `detail ${W7_PARTIAL_SECRET} end`, fragments: [W7_PARTIAL_SECRET] },
+		{ name: "incomplete gh", input: "detail ghp_end", fragments: ["ghp_end"] },
+		{ name: "incomplete pat", input: "detail github_pat_short", fragments: ["github_pat_short"] },
+		{ name: "incomplete aws", input: "detail AKIA1234", fragments: ["AKIA1234"] },
+		{ name: "incomplete slack", input: "detail xoxb-1234-abc", fragments: ["xoxb-1234-abc"] },
+		{ name: "bearer and basic", input: `Authorization: Bearer ${W7_GH_BODY} and Basic dXNlcjpwYXNz`, fragments: [W7_GH_BODY, "dXNlcjpwYXNz"] },
+		{ name: "url userinfo", input: "clone https://alice:supersecret@example.com/repo.git", fragments: ["supersecret"] },
+		{ name: "url incomplete userinfo", input: "clone https://alice:supersecret", fragments: ["supersecret"] },
+		{ name: "sgr split marker", input: `value sk-live-\x1b[31msecret1234567890abcdef end`, fragments: [W7_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "osc split marker", input: `value ghp_\x1b]0;title\x07${W7_GH_BODY} end`, fragments: [`ghp_${W7_GH_BODY}`, W7_GH_BODY] },
+		{ name: "c0 split marker", input: `value sk-live-\x08secret1234567890abcdef end`, fragments: [W7_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "c1 csi split marker", input: `value sk-live-\u009b31msecret1234567890abcdef end`, fragments: [W7_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "c1 osc split marker", input: `value ghp_\u009d0;title\u009c${W7_GH_BODY} end`, fragments: [`ghp_${W7_GH_BODY}`, W7_GH_BODY] },
+		{ name: "c1 csi swallowed marker prefix", input: `value \u009bsk-live-secret1234567890abcdef end`, fragments: [W7_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "esc csi swallowed marker prefix", input: `value \x1b[sk-live-secret1234567890abcdef end`, fragments: [W7_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "c0 word boundary lost", input: `word\x08sk-live-secret1234567890abcdef end`, fragments: [W7_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "styled prefix c1 ambiguous marker", input: `\x1b[31mvalue \u009bsk-live-secret1234567890abcdef end\x1b[0m`, fragments: [W7_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "styled prefix c0 ambiguous marker", input: `\x1b[31mword\x08sk-live-secret1234567890abcdef end\x1b[0m`, fragments: [W7_SPLIT_SECRET, "secret1234567890abcdef"] },
+		{ name: "c1 controls", input: "hello \u009b2J\u009d0;evil\u0007world\u009b31m red", fragments: ["evil"] },
+		{ name: "unterminated control", input: "value sk-live-\x1b]0;unterminated", fragments: ["unterminated"] },
+		{ name: "ansi and osc", input: "hello \x1b]0;evil\x07\x1b[2Jworld\x1b[31m red", fragments: ["evil"] },
+		{ name: "combining", input: `note ${'e\u0301'.repeat(20)}`, fragments: [] },
+		{ name: "emoji", input: `note ${'👩‍👩‍👧‍👦😀'.repeat(8)}`, fragments: [] },
+	];
+	for (const entry of corpus) {
+		const bounded = boundDisplayText(entry.input, 240);
+		assert.ok(bounded.length <= 240, `${entry.name} bounded length`);
+		assertProvenanceSafe(bounded, `provenance bound ${entry.name}`, entry.fragments);
+		if (entry.fragments.length > 0 && entry.name !== "ansi and osc" && entry.name !== "c1 controls") assert.match(bounded, /redacted/i, `${entry.name} keeps a redaction marker`);
+
+		const lines = projectBoundedLines(entry.input, { maxLines: 4, maxChars: 240 });
+		for (const line of lines.lines) {
+			assert.ok(line.length <= 240, `${entry.name} line bounded`);
+			assertProvenanceSafe(line, `provenance lines ${entry.name}`, entry.fragments);
+		}
+		const formatted = formatProvenance({
+			owner: entry.input,
+			source: entry.input,
+			scope: entry.input,
+			revision: entry.input,
+			freshness: "fresh",
+		});
+		assert.ok(formatted.length <= 240, `${entry.name} provenance line bounded`);
+		assertProvenanceSafe(formatted, `formatProvenance ${entry.name}`, entry.fragments);
+		const hints = projectHints([entry.input], { maxItems: 1, maxChars: 80 });
+		for (const hint of hints) {
+			assert.ok(hint.length <= 80, `${entry.name} hint bounded`);
+			assertProvenanceSafe(hint, `projectHints ${entry.name}`, entry.fragments);
+		}
+	}
+
+	// Ambiguous control interpretations fail closed to a fixed marker, while
+	// ordinary split-marker redaction and benign visible text stay intact.
+	for (const input of [
+		"value \u009bsk-live-secret1234567890abcdef end",
+		"word\x08sk-live-secret1234567890abcdef end",
+		"value \x1b[sk-live-secret1234567890abcdef end",
+		"\x1b[31mvalue \u009bsk-live-secret1234567890abcdef end\x1b[0m",
+	]) {
+		assert.equal(boundDisplayText(input, 240), "[redacted]", `ambiguous input must fail closed: ${JSON.stringify(input)}`);
+	}
+	assert.equal(boundDisplayText("value sk-live-\x1b[31msecret1234567890abcdef end", 240), "value [redacted] end");
+	assert.equal(boundDisplayText("value ordinary visible text end", 240), "value ordinary visible text end");
+	assert.equal(boundDisplayText("\x1b[31msafe styled\x1b[0m", 240), "safe styled");
+});
+
+test("W7-R3 provenance closes whitespace/control splits, URL userinfo gaps and quadratic input", () => {
+	for (const input of [
+		"value sk-live-\tsecret1234567890abcdef end",
+		"value sk-live-\nsecret1234567890abcdef end",
+	]) {
+		const bounded = boundDisplayText(input, 240);
+		assert.equal(bounded.includes("secret1234567890abcdef"), false, `whitespace split leaked: ${JSON.stringify(bounded)}`);
+		for (const line of projectBoundedLines(input, { maxLines: 4, maxChars: 240 }).lines) {
+			assert.equal(line.includes("secret1234567890abcdef"), false, `line leaked: ${JSON.stringify(line)}`);
+		}
+	}
+	for (const input of [
+		"words\x1b[31mk-live-secret1234567890abcdef end",
+		"words\u009b31mk-live-secret1234567890abcdef end",
+	]) {
+		assert.equal(boundDisplayText(input, 240), "[redacted]", `intra-marker control must fail closed: ${JSON.stringify(input)}`);
+	}
+	const interiorSplitCases = [
+		{ input: "value sk-live\nsecret1234567890abcdef end", fragment: "secret1234567890abcdef" },
+		{ input: "value sk-live\tsecret1234567890abcdef end", fragment: "secret1234567890abcdef" },
+		{ input: "value sk-live\n   secret1234567890abcdef end", fragment: "secret1234567890abcdef" },
+		{ input: "value ghp_abc\tdefghijklmnopqrstuvwxyz0123456789 end", fragment: "defghijklmnopqrstuvwxyz0123456789" },
+		{ input: "value github_pat_abc\nsecret1234567890abcdef end", fragment: "secret1234567890abcdef" },
+		{ input: "value AKIA1234\n567890ABCDEFGH end", fragment: "567890ABCDEFGH" },
+		{ input: "value xoxb-1234\n-abcd end", fragment: "-abcd" },
+		{ input: "value Bearer abc\nsecret1234567890abcdef end", fragment: "secret1234567890abcdef" },
+		{ input: "value Basic dXNlcjpw\nYXNz end", fragment: "YXNz" },
+		{ input: "clone https://alice:super\nsecret@host", fragment: "secret@host" },
+	];
+	for (const { input, fragment } of interiorSplitCases) {
+		for (const output of [
+			boundDisplayText(input, 240),
+			...projectBoundedLines(input, { maxLines: 4, maxChars: 240 }).lines,
+		]) {
+			assert.equal(
+				output.includes(fragment),
+				false,
+				`interior whitespace split leaked: ${JSON.stringify(input)} -> ${JSON.stringify(output)}`,
+			);
+		}
+	}
+	const usernameOnly = boundDisplayText("https://INERT_VALUE@host.com/path", 240);
+	assert.equal(usernameOnly.includes("INERT_VALUE"), false, `username-only userinfo leaked: ${usernameOnly}`);
+	assert.equal(boundDisplayText("http://localhost:3000/dashboard", 240), "http://localhost:3000/dashboard");
+	assert.equal(
+		boundDisplayText("value ghp_abc\tINERT_VALUE end", 240).includes("_VALUE"),
+		false,
+		"tab-split classic GitHub marker must redact the full underscore-containing body",
+	);
+	assert.equal(
+		boundDisplayText("clone https://:INERT_VALUE", 240).includes("INERT_VALUE"),
+		false,
+		"empty-username incomplete URL must not leak its password suffix",
+	);
+	assert.equal(boundDisplayText("http://[::1]:8080/dashboard", 240), "http://[::1]:8080/dashboard");
+	assert.equal(boundDisplayText("clone https://alice:supersecret", 240).includes("supersecret"), false);
+	assert.equal(boundDisplayText("risk-\nnext", 240), "risk- next");
+	for (const input of ["a".repeat(20_000), "sk-".repeat(10_000), "http://:".repeat(4_000)]) {
+		const started = performance.now();
+		boundDisplayText(input, 240);
+		const elapsed = performance.now() - started;
+		assert.ok(elapsed < 500, `redaction took ${elapsed.toFixed(1)}ms on long input`);
+	}
+});
+
+test("W7-R3 provenance truncation is grapheme-safe and wrapping fits 32/80", () => {
+	// Truncation must never split a surrogate pair or a base/combining cluster.
+	assert.equal(boundDisplayText("a😀😀😀", 3), "a…");
+	assert.equal(boundDisplayText("ae\u0301e\u0301", 3), "a…");
+	const boundLines = projectBoundedLines("a😀😀😀😀😀\nae\u0301e\u0301e\u0301", { maxLines: 5, maxChars: 5 });
+	for (const line of boundLines.lines) {
+		assert.ok(line.length <= 5, `bounded line too long: ${JSON.stringify(line)}`);
+		assertNoLoneSurrogate(line, "bounded lines");
+		assert.equal(line.includes("ae…"), false, `combining cluster was split: ${JSON.stringify(line)}`);
+	}
+
+	// Bare carriage returns are terminal controls, not retained display text.
+	const carriage = projectBoundedLines("a\rb\r\nc", { maxLines: 5, maxChars: 40 });
+	for (const line of carriage.lines) assertProvenanceSafe(line, "carriage return", []);
+
+	const corpus = [
+		`value sk-live-\x1b[31msecret1234567890abcdef`,
+		`value sk-live-\u009b31msecret1234567890abcdef`,
+		`value ghp_\u009d0;title\u009c${W7_GH_BODY}`,
+		`value ${'e\u0301'.repeat(20)}`,
+		`value ${'👩‍👩‍👧‍👦😀'.repeat(10)}`,
+		`value https://alice:supersecret@example.com/repo.git`,
+	];
+	for (const width of [32, 80]) {
+		for (const input of corpus) {
+			const wrapped = wrapDisplayLines([boundDisplayText(input, 240)], width);
+			assert.ok(wrapped.length > 0, `wrap ${width} rendered nothing`);
+			for (const line of wrapped) {
+				assert.ok(visibleWidth(line) <= width, `wrap ${width} exceeded: ${visibleWidth(line)} ${JSON.stringify(line)}`);
+				assertNoLoneSurrogate(line, `wrap ${width}`);
+				assertProvenanceSafe(line, `wrap ${width}`, ["secret1234567890abcdef", "supersecret"]);
+			}
+		}
 	}
 });

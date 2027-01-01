@@ -1,11 +1,184 @@
 # Harness benchmark
 
-Ticket 00's measurement harness. One command records a baseline, the same
-command records the changed state, and the difference is a table instead of an
-argument.
+Measure whether the harness improves accepted engineering outcomes, then
+compare what those outcomes cost. See [BENCH-01–03](../../ROADMAP.md#measurement-p1).
 
-It measures two different things, because one kind does not fit all five
-tickets:
+## Start here: freeze a comparison before collecting results
+
+```bash
+node tools/bench/baseline.mjs
+node tools/bench/baseline.mjs --json > /tmp/bench-plan.json
+node tools/bench/baseline.mjs --check /tmp/bench-plan.json
+```
+
+These commands read definitions, not results. They do not execute tasks,
+materialize worktrees, contact providers or authorize spend. Keep a copy of
+that JSON **outside the candidate workspace** before the first run. Check it
+again before another arm or a later comparison. A mismatch means a new
+experiment, not a reason to overwrite the old plan. A matching plan does not
+prove the live workspace, model route or environment matched: use the runner's
+`--dry-run`, then check captured protocol and accounting records.
+
+| Panel | Tasks | Question | Report separately |
+|---|---:|---|---|
+| Legacy | 14 | Does the runtime use the right skill or tool and return the expected information? | Six ungraded diagnostics, eight answer probes including two host-dependent `devc` tasks |
+| Representative | 12 | Can it do the everyday work in the [catalog](catalog.json)? | Eight executable checks; explanation, diagnosis, review and large-repository answers are proxies, not verified changes |
+| [Complex](supplemental/README.md) | 3 | Can it handle interacting requirements and add meaningful tests? | Retry scheduling, concurrent cache, security-sensitive redaction |
+
+**Eleven tasks are eligible for a coding outcome.** Don't report 29 coding
+wins, average all panels into one score, or interpret a missing check as a
+pass. The legacy prompts and answer probes are useful for diagnosing *why*
+a run changed. The `devc` probes require a suitable host and are not portable.
+
+### Run and interpret the experiment
+
+1. Record the plan, selected tasks, runner/version, revision and dirty state,
+   exact parent and worker models, configuration, fixture pins, check hashes,
+   timeouts, trial count, budget, exclusions and stopping rule. Keep the two
+   task directories separate for authorization. The plan proposes serial,
+   rotating arm order within each panel; it does not schedule live calls.
+   Keep all arms of a task together and avoid concurrent test loads. Record
+   [host load](../../docs/harness/testing.md#host-load-rule) before and after.
+2. Before spending, run `node --test tools/bench/run.test.mjs` **and**
+   `node --test tools/bench/supplemental/supplemental.test.mjs`. Check known
+   good and deliberately wrong solutions. Keep hidden checks, other arms,
+   prior sessions and reference patches out of the agent's environment.
+   A detached worktree is **not** a sandbox. If isolation evidence is
+   missing, record the limitation; don't claim blind evaluation or independent
+   approval.
+3. Score task outcomes first. Preserve the raw grader result even if the agent
+   timed out or failed. Report planned, attempted, accepted, failed, timed out,
+   blocked, ungraded and unrun counts. Include stopping reasons and missing
+   cells, even when no JSON was written for them. Do not add a reviewer to
+   every cell: only workflows that already use review get native reviews, with
+   the same accounting and limits. A grader or check pass is not independent
+   approval; report task acceptance separately from any review evidence.
+4. Compare matched tasks only. Keep role-split and same-model results distinct.
+   Report paired wins/losses/ties and denominators before median and p95
+   wall time, token breakdowns, cost, tools, workers, rework and interventions.
+   For a whole-budget estimate include failed attempts in the numerator,
+   divide by verified successes, and report unavailable for zero successes or
+   incomplete usage. Never substitute parent-only usage for a missing worker.
+   Don't infer reliability or tail latency from one attempt per arm. A future
+   repeated trial requires separate preregistration and authorization, never
+   retrying selected failures. Retain all attempts. No automatic promotion.
+
+Design references: [SWE-bench Verified](https://openai.com/index/introducing-swe-bench-verified/)
+explains how ambiguous prompts and overly specific tests reject valid fixes;
+[agent evaluation guidance](https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents)
+distinguishes outcomes from trajectories; [τ-bench](https://arxiv.org/abs/2406.12045)
+distinguishes consistent success over repeated trials from occasional success.
+These are design references, not scores on those external benchmarks.
+
+## Isolated cells
+
+For built-in Pi coding tasks, use `--isolated` (`bwrap-workflow-v1`) on **every
+arm** of a comparison. This is opt-in. It does not require a reviewer, add a
+controller/manual review step or change legacy results or create a live spend
+authorization. Check the route and host without calling a model:
+
+```bash
+node tools/bench/run.mjs --isolated --dry-run \
+  --tasks-dir tools/bench/supplemental/tasks --tasks supplemental-retry-bug \
+  --state offline-test --arm current-warn --models openai-codex/gpt-6.3-astra \
+  --worker-model opencode-go/deepseek-v4.1-flash \
+  --env PI_ORCHESTRATOR_DELEGATION_CONFIG=tools/bench/fixtures/wave21-typo-delegation.json
+```
+
+`--worker-model` is dry-run only. Paid runs still require the existing active,
+scoped authorization and ledger. Dry-run checks eligibility and bubblewrap
+availability, not provider authentication or a successful future run. Use clean
+pinned fixtures, a fresh state, the approved delegation file and a dedicated
+`PI_CODING_AGENT_DIR` with the harness installed from this checkout. Only Pi
+isolated-worktree tasks with command checks are supported; no custom task
+roots, repo overrides, virtualenv links, arbitrary environment overrides,
+`--allow-dirty`, oracle overlays or `--recheck`. Linux, usable unprivileged
+namespaces, `/usr/bin/bwrap`, `/usr/bin/bash` and `/usr/bin/pi` are required.
+Missing prerequisites are errors, never a request to run on the host instead.
+
+**Fresh-only no-resume cells.** Add `--fresh-only` with `--isolated` when an
+experiment must not resume any worker or retry a previous attempt. The flag
+requires `--isolated` and cannot be combined with `--force`. It passes Pi's
+supported `--exclude-tools subagent_resume` immediately before the model prompt,
+records `protocol.permissions.excludedTools: ["subagent_resume"]`, and prints
+`freshOnly=true` and `excludedTools=subagent_resume` in `--dry-run`. It fails
+closed before any reservation or model spawn when a selected cell already has a
+result or diff file, an occupied parent session directory, or task-scoped worker
+state under `sessions/.workers-<task>-*`; existing state is preserved rather
+than skipped, overwritten or resumed. Other modes are unchanged, and
+`summarize.mjs --compare` rejects differing permissions instead of combining
+cells with different exclusions.
+
+**No-deadline prepared runs.** Reuse the existing `--timeout 0` flag; no new
+flags are added. An explicit zero disables both the model runner deadline and
+the check/oracle/quality-command deadlines; omitted or positive task timeouts
+stay unchanged, invalid values are rejected, and `--recheck` honors the
+override. Cells run with explicit zero record
+`protocol.permissions.timeoutMs: 0` (timed cells omit it), and `--dry-run`
+prints `timeoutMs=0`; `summarize.mjs --compare` therefore rejects pairing timed
+and untimed cells instead of pooling them. The prepared three supplemental
+tasks × three arms pilot is nine single cells in the frozen rotation, not an
+arm-first loop:
+
+- `supplemental-audit-redaction`: `vanilla` → `current-warn` → `candidate`
+- `supplemental-feature-cache`: `current-warn` → `candidate` → `vanilla`
+- `supplemental-retry-bug`: `candidate` → `vanilla` → `current-warn`
+
+Preflight one cell with `--dry-run` and `--worker-model`:
+
+```bash
+node tools/bench/run.mjs \
+  --state wave7-untimed-vanilla --arm vanilla \
+  --tasks-dir tools/bench/supplemental/tasks \
+  --tasks supplemental-audit-redaction \
+  --models openai-codex/gpt-6.3-astra \
+  --worker-model opencode-go/deepseek-v4.1-flash \
+  --isolated --fresh-only --timeout 0 --dry-run \
+  --env PI_ORCHESTRATOR_DELEGATION_CONFIG=tools/bench/fixtures/wave21-typo-delegation.json
+```
+
+For a live cell, remove `--dry-run` and `--worker-model` (the worker identity
+must come from the active structured authorization record), keep the frozen
+cell order and do not wrap `node` or any cell in `timeout`, `gtimeout`, a
+controller deadline, or any other outer timer: `--timeout 0` is the only
+deadline setting and there is no outer timer. After each cell, explicitly check
+the dedicated model profile, authorization/ledger state, remaining spend and
+recorded usage/accounting evidence; stop immediately if any check fails or a
+stop condition triggers, without retrying, substituting, forcing or reordering
+a cell. Do not add `--grok-review`, controller/manual review, or a blanket
+reviewer; native reviews run only when a cell's existing workflow requests
+them, with the same accounting and limits. Live execution still requires an
+active authorization record and the usual ledger/stop checks; `--timeout 0`
+creates no authorization or bypass.
+
+**Trust boundary.** Use synthetic tasks and a disposable, least-privilege model
+profile. The model sandbox shares the host network for provider calls and
+receives selected Pi files including read-only credentials when present.
+Read-only is not secret isolation from tools running as the same user. Do not
+use personal credentials or assume network egress filtering. The separate
+check process has neither the model profile nor host networking. The worktree
+is writable, but the Git metadata is read-only. The checkout, system tools,
+configuration and benchmark controller are trusted. This is not a
+general-purpose sandbox for hostile code.
+
+**Interruption.** Worker sessions are written directly to a private per-cell
+agent directory in the ignored `sessions/` area. No copy-on-success step is
+needed. Keep those directories private and retain them for diagnosis. If the
+model is killed, partial usage is not a total. A missing session or unproven
+resume boundary still stops spending. If the controller itself dies, preserve
+the pending reservation; do not delete the ledger or replay the cell.
+
+**Reviews.** Do not add a blanket reviewer to every cell or create a new review
+workflow. Native reviews run only when a cell's existing workflow already
+requests them; their usage is included in the same accounting and authorization
+limits, with no extra cell or reservation. A passing grader or check is not
+independent approval, and a review request is not an approval. Keep the exact
+fixture, saved patch and result evidence for reconciliation; never edit a saved
+cell to mark it approved. Ordinary summaries do not trust inline approval flags
+or use pending results to rank efficiency. This workflow does not grant release
+approval or replace the strict readiness controller.
+
+## Measurement tools
 
 - **Model runs** (`run.mjs`) for harness-level changes: fixed tasks, fixed
   models, two states. Tool calls, wall clock, longest tool call, tokens, errors,
