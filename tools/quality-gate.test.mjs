@@ -143,12 +143,38 @@ test("parseQualityYaml parses this repo's .agent/quality.yaml and resolves final
 	assert.ok(lint[0].command.includes('"$f"'), "double-quoted escapes preserved");
 
 	const finalGate = resolveSteps(config, { stage: "final_gate" });
-	assert.equal(finalGate.length, 9);
+	assert.equal(finalGate.length, 10);
 	assert.equal(finalGate[0].stage, "lint");
 	assert.equal(finalGate[4].name, "self-test");
 	assert.equal(finalGate[4].timeoutSeconds, 240);
 	assert.equal(finalGate[6].name, "worker-startup-smoke");
 	assert.equal(finalGate[6].timeoutSeconds, 180);
+	assert.equal(finalGate[9].name, "bench-run-control-tests");
+});
+
+test("repo quality.yaml wires every bench evidence and run-control test added in 6fd17f9 exactly once", () => {
+	const expected = [
+		"tools/bench/candidate-replay.test.mjs",
+		"tools/bench/case-results.test.mjs",
+		"tools/bench/evidence-integration.test.mjs",
+		"tools/bench/protected-storage.test.mjs",
+		"tools/bench/run-control.test.mjs",
+		"tools/bench/skills-only.test.mjs",
+		"tools/bench/usage-report.test.mjs",
+		"tools/bench/worker-lifecycle.test.mjs",
+	];
+	const config = loadQualityConfig(REPO_ROOT);
+	const finalGate = resolveSteps(config, { stage: "final_gate" });
+	for (const file of expected) {
+		const hits = finalGate.flatMap((step) =>
+			step.command
+				.split(/\s+/)
+				.filter((token) => token === file)
+				.map(() => step),
+		);
+		assert.equal(hits.length, 1, `${file} must be selected exactly once by final_gate`);
+		assert.equal(hits[0].requireExecutedTests, true, `${file} must run under require_executed_tests`);
+	}
 });
 
 test("parseQualityYaml parses multi-stage external-style .agent/quality.yaml with env vars and timeouts", () => {
@@ -2919,7 +2945,7 @@ test("cons-04: repo quality.yaml opts in only verified Node test checks", () => 
 	const config = loadQualityConfig(REPO_ROOT);
 	const fullTest = resolveSteps(config, { stage: "full_test" });
 	const byName = Object.fromEntries(fullTest.map((step) => [step.name, step]));
-	for (const name of ["pi-subagent-tests", "worker-startup-smoke", "rule-table-tests", "tools-tests"]) {
+	for (const name of ["pi-subagent-tests", "worker-startup-smoke", "rule-table-tests", "tools-tests", "bench-run-control-tests"]) {
 		assert.equal(byName[name].requireExecutedTests, true, `${name} must require executed tests`);
 	}
 	assert.equal(byName["self-test"].requireExecutedTests, false, "self-test shell check is not opted in");

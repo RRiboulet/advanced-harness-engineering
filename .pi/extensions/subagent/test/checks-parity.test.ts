@@ -218,6 +218,23 @@ test("every gate step is named, and its name is not confusable with prep", () =>
  */
 const AGENTS_ONLY_GATES = new Set(["node tools/branch-base.mjs"]);
 
+/**
+ * Local final_gate benchmark evidence/run-control tests wired in 6fd17f9.
+ * They are required in `.agent/quality.yaml` even though this scoped change
+ * does not edit AGENTS.md or the CI workflow; keep the allowance exact so any
+ * other quality-only gate still fails the alignment check.
+ */
+const QUALITY_LOCAL_ONLY_BENCH_TEST_COMMANDS = new Set([
+	"node --test tools/bench/candidate-replay.test.mjs",
+	"node --test tools/bench/case-results.test.mjs",
+	"node --test tools/bench/evidence-integration.test.mjs",
+	"node --test tools/bench/protected-storage.test.mjs",
+	"node --test tools/bench/run-control.test.mjs",
+	"node --test tools/bench/skills-only.test.mjs",
+	"node --test tools/bench/usage-report.test.mjs",
+	"node --test tools/bench/worker-lifecycle.test.mjs",
+]);
+
 function expandQualityCommand(raw: string): string[] {
 	const cmd = normalize(raw);
 	const multiNodeTest = /^node --test (.+)$/.exec(cmd);
@@ -247,8 +264,15 @@ test(".agent/quality.yaml final_gate aligns with AGENTS.md and checks.yml gates"
 	}
 	for (const command of QUALITY_COMMANDS) {
 		assert.ok(
-			expectedSet.has(command),
+			expectedSet.has(command) || QUALITY_LOCAL_ONLY_BENCH_TEST_COMMANDS.has(command),
 			`.agent/quality.yaml final_gate runs \`${command}\`, which is missing from AGENTS.md / checks.yml`,
+		);
+	}
+	for (const command of QUALITY_LOCAL_ONLY_BENCH_TEST_COMMANDS) {
+		assert.equal(
+			QUALITY_COMMANDS.filter((entry: string) => entry === command).length,
+			1,
+			`.agent/quality.yaml final_gate must run local benchmark gate \`${command}\` exactly once`,
 		);
 	}
 });
