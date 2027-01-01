@@ -26,7 +26,7 @@ import {
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { collectSubagentAccounting } from "./lib/events.mjs";
 import { candidateDigest } from "./lib/final-review.mjs";
 
@@ -309,16 +309,16 @@ function writeAuthRecord(root, record) {
   writeFileSync(file, `# fixture\n\n\`\`\`json bench-authorization\n${JSON.stringify(record, null, 2)}\n\`\`\`\n`);
 }
 
-function runInCheckout(checkout, args, env, { timeout = 30_000, asynchronously = false } = {}) {
+function runInCheckout(checkout, args, env, { timeout = 30_000, asynchronously = false, nodeArgs = [] } = {}) {
   if (asynchronously) {
-    return spawn(process.execPath, [checkout.cli, ...args], {
+    return spawn(process.execPath, [...nodeArgs, checkout.cli, ...args], {
       cwd: checkout.root,
       env,
       stdio: ["ignore", "pipe", "pipe"],
       detached: true,
     });
   }
-  const res = spawnSync(process.execPath, [checkout.cli, ...args], {
+  const res = spawnSync(process.execPath, [...nodeArgs, checkout.cli, ...args], {
     cwd: checkout.root,
     env,
     encoding: "utf8",
@@ -623,6 +623,65 @@ test("--fresh-only dry-run displays freshOnly/excludedTools and creates no state
   assert.match(res.stdout, /freshOnly=true/);
   assert.match(res.stdout, /excludedTools=subagent_resume/);
   assert.equal(existsSync(path.join(checkout.resultsRoot, "fresh-dry")), false, "fresh-only dry-run must not create result state");
+});
+
+test("--isolated --fresh-only --timeout 0 records timeoutMs 0, labels dry-run, and schedules no finite deadline", { skip: REAL_BWRAP ? false : REAL_BWRAP_REASON }, () => {
+  const stub = writeStub(`
+writeParentSession("zero-parent-1");
+writeWorker("zero-parent-1", "run-1", "child-zero", 10);
+fs.writeFileSync("docs/guide.md", ${JSON.stringify(GUIDE_FIXED)});
+emitSuccess("stub-ok");
+`);
+  const checkout = createCheckout({ stubPath: stub });
+  const profile = makeTrustedProfile();
+  const env = baseEnv(profile);
+  writeAuthRecord(checkout.root, authRecord(checkout.root));
+
+  const probeDir = scratchDir("zero-timeout-probe");
+  const probeLog = path.join(probeDir, "timers.log");
+  const probePreload = path.join(probeDir, "probe.mjs");
+  writeFileSync(
+    probePreload,
+    `import { appendFileSync } from "node:fs";
+const log = process.env.BENCH_TIMER_PROBE_LOG;
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = function (callback, delay, ...args) {
+  if (log) appendFileSync(log, String(delay) + "\\n");
+  return realSetTimeout.call(globalThis, callback, delay, ...args);
+};
+`,
+  );
+  const probeEnv = { ...env, BENCH_TIMER_PROBE_LOG: probeLog };
+  const nodeArgs = ["--import", pathToFileURL(probePreload).href];
+
+  const dry = runInCheckout(
+    checkout,
+    isolatedArgs("zero-dry", ["--fresh-only", "--timeout", "0", "--dry-run"]),
+    probeEnv,
+    { nodeArgs },
+  );
+  assert.equal(dry.status, 0, dry.stderr || dry.stdout);
+  assert.match(dry.stdout, /freshOnly=true/);
+  assert.match(dry.stdout, /excludedTools=subagent_resume/);
+  assert.match(dry.stdout, /\ttimeoutMs=0(?:\t|$)/m, dry.stdout);
+  assert.equal(existsSync(path.join(checkout.resultsRoot, "zero-dry")), false);
+
+  const res = runInCheckout(
+    checkout,
+    isolatedArgs("zero-live", ["--fresh-only", "--timeout", "0"]),
+    probeEnv,
+    { nodeArgs },
+  );
+  assert.equal(res.status, 0, `stderr:\n${res.stderr}\nstdout:\n${res.stdout}`);
+  const record = readRecord(checkout, "zero-live");
+  assert.equal(record.protocol.isolation, "bwrap-workflow-v1");
+  assert.equal(record.status, "accepted", JSON.stringify(record.acceptanceReasons));
+  assert.equal(record.protocol.permissions.timeoutMs, 0);
+  assert.deepEqual(record.protocol.permissions.excludedTools, ["subagent_resume"]);
+  const timers = existsSync(probeLog)
+    ? readFileSync(probeLog, "utf8").trim().split("\n").filter(Boolean).map(Number)
+    : [];
+  assert.deepEqual(timers, [], "explicit --timeout 0 must not schedule model or isolated check timers");
 });
 
 // --- live isolated cells with real bubblewrap + synthetic offline stub ---

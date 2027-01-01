@@ -109,6 +109,48 @@ than skipped, overwritten or resumed. Other modes are unchanged, and
 `summarize.mjs --compare` rejects differing permissions instead of combining
 cells with different exclusions.
 
+**No-deadline prepared runs.** Reuse the existing `--timeout 0` flag; no new
+flags are added. An explicit zero disables both the model runner deadline and
+the check/oracle/quality-command deadlines; omitted or positive task timeouts
+stay unchanged, invalid values are rejected, and `--recheck` honors the
+override. Cells run with explicit zero record
+`protocol.permissions.timeoutMs: 0` (timed cells omit it), and `--dry-run`
+prints `timeoutMs=0`; `summarize.mjs --compare` therefore rejects pairing timed
+and untimed cells instead of pooling them. The prepared three supplemental
+tasks × three arms pilot is nine single cells in the frozen rotation, not an
+arm-first loop:
+
+- `supplemental-audit-redaction`: `vanilla` → `current-warn` → `candidate`
+- `supplemental-feature-cache`: `current-warn` → `candidate` → `vanilla`
+- `supplemental-retry-bug`: `candidate` → `vanilla` → `current-warn`
+
+Preflight one cell with `--dry-run` and `--worker-model`:
+
+```bash
+node tools/bench/run.mjs \
+  --state wave7-untimed-vanilla --arm vanilla \
+  --tasks-dir tools/bench/supplemental/tasks \
+  --tasks supplemental-audit-redaction \
+  --models openai-codex/gpt-6.3-astra \
+  --worker-model opencode-go/deepseek-v4.1-flash \
+  --isolated --fresh-only --timeout 0 --dry-run \
+  --env PI_ORCHESTRATOR_DELEGATION_CONFIG=tools/bench/fixtures/wave21-typo-delegation.json
+```
+
+For a live cell, remove `--dry-run` and `--worker-model` (the worker identity
+must come from the active structured authorization record), keep the frozen
+cell order and do not wrap `node` or any cell in `timeout`, `gtimeout`, a
+controller deadline, or any other outer timer: `--timeout 0` is the only
+deadline setting and there is no outer timer. After each cell, explicitly check
+the dedicated model profile, authorization/ledger state, remaining spend and
+recorded usage/accounting evidence; stop immediately if any check fails or a
+stop condition triggers, without retrying, substituting, forcing or reordering
+a cell. Do not add `--grok-review`, controller/manual review, or a blanket
+reviewer; native reviews run only when a cell's existing workflow requests
+them, with the same accounting and limits. Live execution still requires an
+active authorization record and the usual ledger/stop checks; `--timeout 0`
+creates no authorization or bypass.
+
 **Trust boundary.** Use synthetic tasks and a disposable, least-privilege model
 profile. The model sandbox shares the host network for provider calls and
 receives selected Pi files including read-only credentials when present.

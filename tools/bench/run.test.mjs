@@ -25,7 +25,7 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readF
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { loadTasks, resolveRepo, REQUIRED_CATEGORIES } from "./lib/tasks.mjs";
 import { authorizationLedgerPaths } from "./lib/authorization.mjs";
@@ -245,8 +245,8 @@ function writeAuthRecord(root, markdown) {
 	writeFileSync(ticketPath, markdown);
 }
 
-function runInCheckout(checkout, args, env = ENV) {
-	const result = spawnSync(process.execPath, [checkout.cli, ...args], { cwd: checkout.root, encoding: "utf8", env });
+function runInCheckout(checkout, args, env = ENV, { nodeArgs = [] } = {}) {
+	const result = spawnSync(process.execPath, [...nodeArgs, checkout.cli, ...args], { cwd: checkout.root, encoding: "utf8", env });
 	return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
@@ -276,21 +276,67 @@ function authorizedCheckoutForArgs(args) {
 	return checkout;
 }
 
-function run(args, env = ENV) {
+function run(args, env = ENV, { nodeArgs = [] } = {}) {
 	const offlineOnly =
 		args.includes("--list") ||
 		args.includes("--dry-run") ||
 		args.includes("--validate-oracles");
 	if (offlineOnly) {
-		const result = spawnSync(process.execPath, [CLI, ...args], { cwd: REPO_ROOT, encoding: "utf8", env });
+		const result = spawnSync(process.execPath, [...nodeArgs, CLI, ...args], { cwd: REPO_ROOT, encoding: "utf8", env });
 		return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 	}
 	const checkout = authorizedCheckoutForArgs(args);
 	try {
-		return runInCheckout(checkout, args, env);
+		return runInCheckout(checkout, args, env, { nodeArgs });
 	} finally {
 		rmSync(checkout.root, { recursive: true, force: true });
 	}
+}
+
+/** Preload that records every finite setTimeout delay requested by run.mjs. */
+function timerProbe() {
+	const dir = scratchDir("timer-probe");
+	const log = path.join(dir, "timers.log");
+	const preload = path.join(dir, "timer-probe.mjs");
+	writeFileSync(
+		preload,
+		`import { appendFileSync } from "node:fs";
+const log = process.env.BENCH_TIMER_PROBE_LOG;
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = function (callback, delay, ...args) {
+  if (log) appendFileSync(log, String(delay) + "\\n");
+  return realSetTimeout.call(globalThis, callback, delay, ...args);
+};
+`,
+	);
+	return {
+		preload,
+		log,
+		nodeArgs: ["--import", pathToFileURL(preload).href],
+		env: { BENCH_TIMER_PROBE_LOG: log },
+	};
+}
+
+function readTimers(log) {
+	if (!existsSync(log)) return [];
+	return readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(Number);
+}
+
+function seedStoredResult(out, state, model, taskId) {
+	const dir = path.join(out, state, encodeURIComponent(model));
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(
+		path.join(dir, `${taskId}.json`),
+		`${JSON.stringify({
+			schemaVersion: 1,
+			cell: { task: taskId, model, state },
+			runner: "pi",
+			arm: "harness",
+			answer: "stub-ok",
+			metrics: {},
+			check: { passed: false },
+		}, null, 2)}\n`,
+	);
 }
 
 /**
@@ -1491,6 +1537,317 @@ test("--timeout 0 disables per-task timeout while still recording wallMs, and ne
 	assert.equal(record.timedOut, false);
 	assert.equal(record.overallPassed, true);
 	assert.ok(typeof record.wallMs === "number" && record.wallMs >= 100, `expected wallMs >= 100, got ${record.wallMs}`);
+});
+
+test("--timeout 0 disables model and check timers, records protocol.permissions.timeoutMs, and labels dry-run", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("timeout-zero-perm-tasks");
+	const out = scratchDir("timeout-zero-perm-out");
+	writeFileSync(
+		path.join(tasksDir, "zero-slow-check.json"),
+		JSON.stringify({
+			id: "zero-slow-check",
+			repo,
+			timeoutMs: 50,
+			prompt: "Wait before finishing",
+			check: { command: "node -e \"setTimeout(() => {}, 150)\"", expectExit: 0 },
+		}),
+	);
+	const probe = timerProbe();
+	const env = {
+		...stubPiEnv(`Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120);`),
+		...probe.env,
+	};
+	const res = run(
+		[
+			"--state", "baseline",
+			"--tasks-dir", tasksDir,
+			"--tasks", "zero-slow-check",
+			"--models", "fast-model",
+			"--timeout", "0",
+			"--out", out,
+		],
+		env,
+		{ nodeArgs: probe.nodeArgs },
+	);
+	assert.equal(res.status, 0, res.stderr || res.stdout);
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "zero-slow-check.json"), "utf8"));
+	assert.equal(record.timedOut, false);
+	assert.equal(record.check.timedOut, false);
+	assert.equal(record.check.passed, true);
+	assert.equal(record.protocol.permissions.timeoutMs, 0);
+	assert.deepEqual(readTimers(probe.log), [], "explicit --timeout 0 must not schedule model or check timers");
+
+	const dry = run([
+		"--state", "baseline",
+		"--tasks-dir", tasksDir,
+		"--tasks", "zero-slow-check",
+		"--models", "fast-model",
+		"--timeout", "0",
+		"--dry-run",
+		"--out", scratchDir("timeout-zero-perm-dry"),
+	]);
+	assert.equal(dry.status, 0, dry.stderr || dry.stdout);
+	assert.match(dry.stdout, /\ttimeoutMs=0(?:\t|$)/m, dry.stdout);
+	const defaultDry = run([
+		"--state", "baseline",
+		"--tasks-dir", tasksDir,
+		"--tasks", "zero-slow-check",
+		"--models", "fast-model",
+		"--dry-run",
+		"--out", scratchDir("timeout-default-dry"),
+	]);
+	assert.equal(defaultDry.status, 0, defaultDry.stderr || defaultDry.stdout);
+	assert.doesNotMatch(defaultDry.stdout, /\ttimeoutMs=0(?:\t|$)/m, "task defaults must not be labeled as zero");
+});
+
+test("--timeout 0 disables oracle and quality timers and --validate-oracles respects it", () => {
+	const { repo, baseSha, targetSha } = makeOracleRepo();
+	const extDir = scratchDir("timeout-zero-oracle-tasks");
+	writeIsolatedTask(extDir, "zero-oracle", repo, {
+		timeoutMs: 50,
+		baseRef: baseSha,
+		check: { command: "node -e \"setTimeout(() => {}, 100)\" && grep -q '=> 2' app.js", expectExit: 0 },
+		oracleCheck: {
+			targetRef: targetSha,
+			overlayPaths: ["oracle/hidden.test.js"],
+			command: "node -e \"setTimeout(() => {}, 100)\" && node oracle/hidden.test.js",
+			expectExit: 0,
+			expectContains: "ORACLE_OK",
+			qualityCommand: "node -e \"setTimeout(() => {}, 100)\" && echo LINT_OK",
+		},
+	});
+	const out = scratchDir("timeout-zero-oracle-out");
+	const probe = timerProbe();
+	const env = {
+		...stubPiEnv(`require("node:fs").writeFileSync("app.js", "module.exports = () => 2;\\n");`),
+		...probe.env,
+	};
+	const res = run(
+		[
+			"--tasks-dir", extDir,
+			"--state", "baseline",
+			"--tasks", "zero-oracle",
+			"--models", "fast-model",
+			"--timeout", "0",
+			"--out", out,
+		],
+		env,
+		{ nodeArgs: probe.nodeArgs },
+	);
+	assert.equal(res.status, 0, res.stderr || res.stdout);
+	const record = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "zero-oracle.json"), "utf8"));
+	assert.equal(record.check.timedOut, false);
+	assert.equal(record.check.passed, true);
+	assert.equal(record.oracleCheck.passed, true);
+	assert.equal(record.oracleCheck.command.timedOut, false);
+	assert.equal(record.oracleCheck.quality.timedOut, false);
+	assert.equal(record.protocol.permissions.timeoutMs, 0);
+	assert.deepEqual(readTimers(probe.log), [], "explicit --timeout 0 must not schedule check, oracle, or quality timers");
+
+	const validate = run(
+		["--tasks-dir", extDir, "--validate-oracles", "--timeout", "0"],
+		env,
+		{ nodeArgs: probe.nodeArgs },
+	);
+	assert.equal(validate.status, 0, validate.stderr || validate.stdout);
+	assert.match(validate.stdout, /zero-oracle/);
+	assert.deepEqual(readTimers(probe.log), [], "explicit --timeout 0 must not schedule oracle-validation timers");
+});
+
+test("--recheck respects --timeout override and zero schedules no grader timer", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("recheck-timeout-tasks");
+	const out = scratchDir("recheck-timeout-out");
+	const writeTask = (id, timeoutMs) =>
+		writeFileSync(
+			path.join(tasksDir, `${id}.json`),
+			JSON.stringify({
+				id,
+				repo,
+				timeoutMs,
+				prompt: "Say stub-ok.",
+				check: { command: "node -e \"setTimeout(() => {}, 120)\"", expectExit: 0 },
+			}),
+		);
+	writeTask("recheck-zero", 50);
+	writeTask("recheck-short", 5000);
+	seedStoredResult(out, "baseline", "fast-model", "recheck-zero");
+	seedStoredResult(out, "baseline", "fast-model", "recheck-short");
+
+	const probe = timerProbe();
+	const zeroRes = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "recheck-zero",
+			"--models", "fast-model",
+			"--out", out,
+			"--recheck",
+			"--timeout", "0",
+		],
+		{ ...ENV, ...probe.env },
+		{ nodeArgs: probe.nodeArgs },
+	);
+	assert.equal(zeroRes.status, 0, zeroRes.stderr || zeroRes.stdout);
+	const zeroRecord = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "recheck-zero.json"), "utf8"));
+	assert.equal(zeroRecord.check.timedOut, false);
+	assert.equal(zeroRecord.check.passed, true);
+	assert.deepEqual(readTimers(probe.log), [], "--recheck --timeout 0 must not schedule a grader timer");
+
+	const shortProbe = timerProbe();
+	const shortRes = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "recheck-short",
+			"--models", "fast-model",
+			"--out", out,
+			"--recheck",
+			"--timeout", "50",
+		],
+		{ ...ENV, ...shortProbe.env },
+		{ nodeArgs: shortProbe.nodeArgs },
+	);
+	assert.equal(shortRes.status, 0, shortRes.stderr || shortRes.stdout);
+	const shortRecord = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "recheck-short.json"), "utf8"));
+	assert.equal(shortRecord.check.timedOut, true);
+	assert.equal(shortRecord.check.passed, false);
+	assert.deepEqual(readTimers(shortProbe.log).sort((a, b) => a - b), [50, 5050]);
+});
+
+test("finite task defaults and positive --timeout still enforce deadlines and kill timed-out checks", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("finite-timeout-tasks");
+	const out = scratchDir("finite-timeout-out");
+	const pidFile = path.join(scratchDir("finite-timeout-pid"), "child.pid");
+	writeFileSync(
+		path.join(tasksDir, "finite-check.json"),
+		JSON.stringify({
+			id: "finite-check",
+			repo,
+			timeoutMs: 100,
+			prompt: "Say stub-ok.",
+			check: { command: `sleep 30 & echo $! > ${pidFile}; wait`, expectExit: 0 },
+		}),
+	);
+	writeFileSync(
+		path.join(tasksDir, "finite-runner.json"),
+		JSON.stringify({
+			id: "finite-runner",
+			repo,
+			timeoutMs: 5000,
+			prompt: "Never finish",
+			check: { command: "true", expectExit: 0 },
+		}),
+	);
+
+	const defaultProbe = timerProbe();
+	const defaultRes = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "finite-check",
+			"--models", "fast-model",
+			"--out", out,
+		],
+		{ ...stubPiEnv(), ...defaultProbe.env },
+		{ nodeArgs: defaultProbe.nodeArgs },
+	);
+	assert.equal(defaultRes.status, 0, defaultRes.stderr || defaultRes.stdout);
+	const checkRecord = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "finite-check.json"), "utf8"));
+	assert.equal(checkRecord.check.timedOut, true);
+	assert.equal(checkRecord.check.passed, false);
+	assert.equal(Object.hasOwn(checkRecord.protocol.permissions, "timeoutMs"), false);
+	assert.deepEqual(readTimers(defaultProbe.log).sort((a, b) => a - b), [100, 100, 5100, 5100]);
+	const childPid = Number(readFileSync(pidFile, "utf8").trim());
+	assert.ok(Number.isInteger(childPid) && childPid > 0);
+	let childAlive = true;
+	try {
+		process.kill(childPid, 0);
+	} catch (err) {
+		if (err?.code === "ESRCH") childAlive = false;
+	}
+	if (childAlive) {
+		try { process.kill(childPid, "SIGKILL"); } catch { /* best effort cleanup */ }
+	}
+	assert.equal(childAlive, false, "timed-out check process group must be SIGKILLed");
+
+	const overrideProbe = timerProbe();
+	const overrideRes = run(
+		[
+			"--tasks-dir", tasksDir,
+			"--state", "baseline",
+			"--tasks", "finite-runner",
+			"--models", "fast-model",
+			"--timeout", "120",
+			"--out", out,
+		],
+		{ ...stubPiEnv("setInterval(() => {}, 1000);"), ...overrideProbe.env },
+		{ nodeArgs: overrideProbe.nodeArgs },
+	);
+	assert.equal(overrideRes.status, 0, overrideRes.stderr || overrideRes.stdout);
+	const runnerRecord = JSON.parse(readFileSync(path.join(out, "baseline", MODEL_DIR, "finite-runner.json"), "utf8"));
+	assert.equal(runnerRecord.timedOut, true);
+	assert.equal(runnerRecord.status, "timeout");
+	assert.equal(Object.hasOwn(runnerRecord.protocol.permissions, "timeoutMs"), false);
+	assert.deepEqual(readTimers(overrideProbe.log).sort((a, b) => a - b), [120, 120, 5120, 5120]);
+});
+
+test("invalid --timeout values are rejected on --list and --dry-run", () => {
+	for (const value of ["abc", "NaN", "Infinity", "-1"]) {
+		const listRes = run(["--list", "--timeout", value]);
+		assert.equal(listRes.status, 1, `--list --timeout ${value} must fail`);
+		assert.match(listRes.stderr, /--timeout/);
+		const dryRes = run([
+			"--state", "baseline",
+			"--tasks", "head-hash",
+			"--models", "fast-model",
+			"--timeout", value,
+			"--dry-run",
+		]);
+		assert.equal(dryRes.status, 1, `--dry-run --timeout ${value} must fail`);
+		assert.match(dryRes.stderr, /--timeout/);
+	}
+});
+
+test("summarize --compare refuses to pool timed and --timeout 0 cells", () => {
+	const repo = cleanRepo();
+	const tasksDir = scratchDir("compare-timeout-tasks");
+	const out = scratchDir("compare-timeout-out");
+	writeFileSync(
+		path.join(tasksDir, "compare-timeout.json"),
+		JSON.stringify({
+			id: "compare-timeout",
+			repo,
+			timeoutMs: 5000,
+			prompt: "Say stub-ok.",
+			check: { expectAnswerContains: ["stub-ok"] },
+		}),
+	);
+	const baseArgs = [
+		"--tasks-dir", tasksDir,
+		"--tasks", "compare-timeout",
+		"--models", "fast-model",
+		"--out", out,
+	];
+	const timed = run([...baseArgs, "--state", "timed"], stubPiEnv());
+	assert.equal(timed.status, 0, timed.stderr || timed.stdout);
+	const untimed = run([...baseArgs, "--state", "untimed", "--timeout", "0"], stubPiEnv());
+	assert.equal(untimed.status, 0, untimed.stderr || untimed.stdout);
+	const timedRecord = JSON.parse(readFileSync(path.join(out, "timed", MODEL_DIR, "compare-timeout.json"), "utf8"));
+	const untimedRecord = JSON.parse(readFileSync(path.join(out, "untimed", MODEL_DIR, "compare-timeout.json"), "utf8"));
+	assert.equal(Object.hasOwn(timedRecord.protocol.permissions, "timeoutMs"), false);
+	assert.equal(untimedRecord.protocol.permissions.timeoutMs, 0);
+
+	const compared = summarizeCli(out, "--compare", "timed", "untimed");
+	assert.equal(compared.status, 1, `timed and untimed cells must not be pooled: ${compared.stdout} ${compared.stderr}`);
+	const report = JSON.parse(readFileSync(path.join(out, "compare-timed-vs-untimed.json"), "utf8"));
+	assert.ok(
+		report.protocolMismatches.some((entry) =>
+			entry.fields.some((field) => field.field === "permissions" && field.kind === "mismatch")),
+		JSON.stringify(report.protocolMismatches),
+	);
 });
 
 test("run.mjs redacts secret --env values from stderrTail and answer, passes --approve for worktrees, and handles non-ASCII untracked filenames", () => {

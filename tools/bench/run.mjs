@@ -211,7 +211,8 @@ function usage() {
   --repo <path>           run every task in this workspace instead of each task's
                           own "repo" (resolved against your cwd); --repo wins
   --out <dir>             result root, default tools/bench/results
-  --timeout <ms>          override every task's timeout (0 disables per-task timeout)
+  --timeout <ms>          override every task's timeout (0 disables model and
+                          check/oracle execution deadlines)
   --env <KEY=VAL>         set env var on spawned pi process (repeatable; prefer --env-file for secrets)
   --env-file <path>       load KEY=VAL env overrides from file (avoids process-list secret exposure)
   --symlink-venv          opt-in to symlinking source .venv into isolated worktrees
@@ -546,7 +547,11 @@ function parseArgs(argv) {
         if (!raw.trim()) {
           throw new Error("--timeout must be a non-negative number of milliseconds (0 disables timeout)");
         }
-        args.timeout = Number(raw);
+        const timeout = Number(raw);
+        if (!Number.isFinite(timeout) || timeout < 0) {
+          throw new Error("--timeout must be a non-negative number of milliseconds (0 disables timeout)");
+        }
+        args.timeout = timeout;
         break;
       }
       case "--env": {
@@ -1322,7 +1327,8 @@ function runProcess(command, argv, { cwd, timeoutMs, env }) {
 }
 
 function verifyCmdTimeout(timeoutMs) {
-  return timeoutMs > 0 ? Math.min(timeoutMs, 300_000) : 300_000;
+  if (timeoutMs === 0) return 0;
+  return Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 300_000) : 300_000;
 }
 
 function unassessedCheck(reason) {
@@ -1531,7 +1537,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       : undefined;
     existing.check = await runCheck(
       resolvedCheck ? { ...resolvedCheck, answer: existing.answer } : null,
-      { repo: task.repo, timeoutMs: task.timeoutMs, redact },
+      { repo: task.repo, timeoutMs: timeoutOverride ?? task.timeoutMs, redact },
     );
     const priorExplicitStatus =
       typeof existing.status === "string" ? existing.status.trim().toLowerCase() : null;
@@ -1828,6 +1834,7 @@ async function runCell({ task, model, state, arm = "harness", runnerArm = "harne
       allowDirty: Boolean(allowDirty || task.allowDirty),
       envOverrideKeys: Object.keys(envOverrides ?? {}).sort(),
       ...(freshOnly ? { excludedTools: [...FRESH_ONLY_EXCLUDED_TOOLS] } : {}),
+      ...(timeoutOverride === 0 ? { timeoutMs: 0 } : {}),
     };
     const protocol = {
       version: 1,
@@ -2904,8 +2911,9 @@ async function main() {
       const freshOnlyBits = args.freshOnly
         ? `\tfreshOnly=true\texcludedTools=${FRESH_ONLY_EXCLUDED_TOOLS.join(",")}`
         : "";
+      const timeoutBits = args.timeout === 0 ? "\ttimeoutMs=0" : "";
       console.log(
-        `${args.state}\t${modelSlug(model)}\t${task.id}\t${task.repo}\tarm=${runtime.recordArm}\tconfig=${configLabel}\tsnapshot=${task.snapshotTreeHash ?? "-"}\trevision=${revision.commit ?? "-"}${freshOnlyBits}\t${routeBits.join("\t")}${willRun ? "" : "\tskip (exists; --force to rerun)"}`,
+        `${args.state}\t${modelSlug(model)}\t${task.id}\t${task.repo}\tarm=${runtime.recordArm}\tconfig=${configLabel}\tsnapshot=${task.snapshotTreeHash ?? "-"}\trevision=${revision.commit ?? "-"}${freshOnlyBits}${timeoutBits}\t${routeBits.join("\t")}${willRun ? "" : "\tskip (exists; --force to rerun)"}`,
       );
     }
     console.log(`${cells.length} cell(s)${skipped > 0 ? `, ${skipped} skipped (stored results; --force to rerun)` : ""}`);
